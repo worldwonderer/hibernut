@@ -5,7 +5,7 @@ members = ["crates/hibernut", "crates/hibernut-desktop"]
 default-members = ["crates/hibernut"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/worldwonderer/hibernut"
@@ -13,6 +13,64 @@ homepage = "https://hibernut.com"
 authors = ["hibernut contributors"]
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 strip = true
+
+# Smaller code for crates off the hot path (network, CLI parsing, TUI, window):
+# the scan's hot path (serde_json, zstd, blake3, SQLite, hibernut itself) keeps
+# opt-level 3. Same scan speed, about a fifth smaller binaries.
+[profile.release.package.opendal]
+opt-level = "s"
+[profile.release.package.reqwest]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.ring]
+opt-level = "s"
+[profile.release.package.reqsign]
+opt-level = "s"
+[profile.release.package.quick-xml]
+opt-level = "s"
+[profile.release.package.hyper]
+opt-level = "s"
+[profile.release.package.hyper-util]
+opt-level = "s"
+[profile.release.package.http]
+opt-level = "s"
+[profile.release.package.axum]
+opt-level = "s"
+[profile.release.package.tokio]
+opt-level = "s"
+[profile.release.package.clap_builder]
+opt-level = "s"
+[profile.release.package.clap]
+opt-level = "s"
+[profile.release.package.ratatui]
+opt-level = "s"
+[profile.release.package.crossterm]
+opt-level = "s"
+[profile.release.package.toml_edit]
+opt-level = "s"
+[profile.release.package.regex-automata]
+opt-level = "s"
+[profile.release.package.regex-syntax]
+opt-level = "s"
+[profile.release.package.aho-corasick]
+opt-level = "s"
+[profile.release.package.i18n-embed]
+opt-level = "s"
+[profile.release.package.webpki-roots]
+opt-level = "s"
+[profile.release.package.tray-icon]
+opt-level = "s"
+[profile.release.package.tao]
+opt-level = "s"
+[profile.release.package.wry]
+opt-level = "s"
+[profile.release.package.moka]
+opt-level = "s"
+[profile.release.package.chrono]
+opt-level = "s"
+[profile.release.package.url]
+opt-level = "s"
