@@ -1,0 +1,102 @@
+name: Desktop
+# Builds, packages and smoke-tests the desktop app (macOS .dmg, Windows installer)
+# plus the CLI archives for those platforms. Called by CI and by Release.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: "0.0.0"
+      tag:
+        type: string
+        default: "dev"
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p hibernut-desktop -- -D warnings
+      - name: Build (Apple Silicon + Intel)
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target $t -p hibernut -p hibernut-desktop
+          done
+          mkdir -p target/universal
+          for b in hibernut hibernut-desktop; do
+            lipo -create -output target/universal/$b target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
+          done
+      - name: Package .app / .dmg and CLI archives
+        run: |
+          mkdir -p dist
+          packaging/macos/bundle.sh target/universal/hibernut-desktop target/universal/hibernut "${{ inputs.version }}" dist
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            n=hibernut-${{ inputs.tag }}-$t
+            mkdir -p dist/$n && cp README.md LICENSE target/$t/release/hibernut dist/$n/
+            tar -C dist -czf dist/$n.tar.gz $n
+          done
+      - name: Smoke test the app
+        run: |
+          export HIBERNUT_HOME=$RUNNER_TEMP/hh HIBERNUT_CLAUDE_DIR=$RUNNER_TEMP/a/c HIBERNUT_CODEX_DIR=$RUNNER_TEMP/a/x HIBERNUT_AGY_CLI_DIR=$RUNNER_TEMP/a/g HIBERNUT_AGY_IDE_DIR=$RUNNER_TEMP/a/i
+          dist/hibernut.app/Contents/MacOS/hibernut-desktop > app.log 2>&1 &
+          pid=$!
+          api() { curl -sf -H "x-hibernut-token: $(cat $HIBERNUT_HOME/data/web-token)" "http://127.0.0.1:7878$1"; }
+          for i in $(seq 60); do api /api/ping >/dev/null 2>&1 && break; sleep 1; done
+          sleep 5
+          screencapture -x shot-macos.png || true
+          kill -0 $pid || { cat app.log; echo "::error::app exited"; exit 1; }
+          api /api/overview | grep -q '"sessions"' || { cat app.log; echo "::error::service not answering"; exit 1; }
+          # A second launch hands over to the first and exits.
+          dist/hibernut.app/Contents/MacOS/hibernut-desktop
+          [ "$(pgrep -f hibernut.app/Contents/MacOS/hibernut-desktop | wc -l)" -eq 1 ] || { echo "::error::second instance kept running"; exit 1; }
+          dist/hibernut.app/Contents/MacOS/hibernut status
+          kill $pid
+          hdiutil verify dist/hibernut-macos.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: |
+            dist/hibernut-macos.dmg
+            dist/*.tar.gz
+            shot-macos.png
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p hibernut-desktop -- -D warnings
+      - run: cargo build --release -p hibernut -p hibernut-desktop
+      - name: Package installer and CLI archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage, dist | Out-Null
+          Copy-Item target\release\hibernut.exe, target\release\hibernut-desktop.exe, LICENSE stage\
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+          $nsis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $nsis) { $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          & $nsis /V2 "/DVERSION=${{ inputs.version }}" "/DSRC=$PWD\stage" "/DOUT=$PWD\dist\hibernut-windows-setup.exe" packaging\windows\installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $n = "hibernut-${{ inputs.tag }}-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force "dist\$n" | Out-Null
+          Copy-Item README.md, LICENSE, target\release\hibernut.exe "dist\$n\"
+          Compress-Archive -Path "dist\$n" -DestinationPath "dist\$n.zip" -Force
+      - name: Install, launch, uninstall (smoke test)
+        shell: pwsh
+        run: packaging\windows\smoke-test.ps1 -Setup dist\hibernut-windows-setup.exe -Shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-windows
+          path: |
+            dist/hibernut-windows-setup.exe
+            dist/*.zip
+            shots/

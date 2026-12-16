@@ -1,0 +1,404 @@
+//! hibernut desktop app: a native window around the local UI, a menu bar /
+//! tray icon, and the background service (scheduled backups) built in.
+//! Closing the window keeps hibernut running in the menu bar; "退出" stops it.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use hibernut::config::{Config, Paths};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{TrayIconBuilder, TrayIconEvent};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icon-256.png");
+
+/// Tiny HTTP client for our own loopback API (no extra dependencies).
+fn call(port: u16, token: &str, method: &str, path: &str) -> Option<serde_json::Value> {
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let body = if method == "POST" { "{}" } else { "" };
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-hibernut-token: {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).ok()?;
+    let (_, b) = resp.split_once("\r\n\r\n")?;
+    serde_json::from_str(b).ok()
+}
+
+fn alive(port: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_ok()
+}
+
+fn decode_png(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
+    let mut dec = png::Decoder::new(bytes);
+    dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = dec.read_info().expect("icon png");
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).expect("icon png");
+    buf.truncate(info.buffer_size());
+    (buf, info.width, info.height)
+}
+
+/// macOS: a black template icon (a sleeping nut) that follows the menu bar's light/dark look.
+#[cfg(target_os = "macos")]
+fn tray_icon() -> tray_icon::Icon {
+    let n = 44u32;
+    let mut rgba = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            let fx = x as f32 + 0.5 - n as f32 / 2.0;
+            let fy = y as f32 + 0.5;
+            let body = (fx / 14.0).powi(2) + ((fy - 26.0) / 15.0).powi(2) <= 1.0;
+            let cap = (fx / 17.0).powi(2) + ((fy - 14.0) / 7.0).powi(2) <= 1.0;
+            let gap = (fy - 20.5).abs() < 1.2;
+            let stem = fx.abs() < 2.0 && (3.0..8.0).contains(&fy);
+            if (body || cap || stem) && !(gap && !stem) {
+                rgba[((y * n + x) * 4 + 3) as usize] = 255;
+            }
+        }
+    }
+    tray_icon::Icon::from_rgba(rgba, n, n).expect("icon")
+}
+
+/// Windows / Linux: the full-colour app icon (a black template icon disappears on dark taskbars).
+#[cfg(not(target_os = "macos"))]
+fn tray_icon() -> tray_icon::Icon {
+    let (rgba, w, h) = decode_png(APP_ICON_PNG);
+    tray_icon::Icon::from_rgba(rgba, w, h).expect("icon")
+}
+
+fn open_external(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+}
+
+fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = path.parent().map(|p| std::process::Command::new("xdg-open").arg(p).spawn());
+}
+
+/// A free file name in the Downloads folder.
+fn download_target(suggested: &Path) -> PathBuf {
+    let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+    let name = suggested.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "hibernut-export.md".into());
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (name.clone(), String::new()),
+    };
+    let mut p = dir.join(&name);
+    let mut i = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem} ({i}){ext}"));
+        i += 1;
+    }
+    p
+}
+
+fn autolauncher() -> Option<auto_launch::AutoLaunch> {
+    let exe = std::env::current_exe().ok()?;
+    let mut b = auto_launch::AutoLaunchBuilder::new();
+    b.set_app_name("hibernut").set_app_path(&exe.to_string_lossy()).set_args(&["--hidden"]);
+    #[cfg(target_os = "macos")]
+    b.set_use_launch_agent(true);
+    b.build().ok()
+}
+
+/// Turn on "start at login" the first time an installed copy runs.
+fn first_run_autostart(paths: &Paths) {
+    let marker = paths.data_dir.join("desktop-first-run");
+    if marker.exists() || std::env::var_os("HIBERNUT_HOME").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
+    let installed = if cfg!(target_os = "macos") { exe.contains("/Applications/") } else { !exe.contains("target") };
+    if installed {
+        if let Some(a) = autolauncher() {
+            let _ = a.enable();
+        }
+    }
+    let _ = std::fs::write(marker, b"1");
+}
+
+#[cfg(target_os = "macos")]
+fn set_dock_visible<T>(target: &EventLoopWindowTarget<T>, visible: bool) {
+    use tao::platform::macos::{ActivationPolicy, EventLoopWindowTargetExtMacOS};
+    target.set_activation_policy_at_runtime(if visible { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
+}
+#[cfg(not(target_os = "macos"))]
+fn set_dock_visible<T>(_: &EventLoopWindowTarget<T>, _: bool) {}
+
+fn show<T>(window: &Window, target: &EventLoopWindowTarget<T>) {
+    set_dock_visible(target, true);
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+}
+
+fn hide<T>(window: &Window, target: &EventLoopWindowTarget<T>) {
+    window.set_visible(false);
+    set_dock_visible(target, false);
+}
+
+/// The macOS menu bar menus (needed for ⌘C / ⌘V / ⌘A to work in the window).
+#[cfg(target_os = "macos")]
+fn app_menu(quit: &MenuItem) -> anyhow::Result<Menu> {
+    use tray_icon::menu::{AboutMetadata, Submenu};
+    let about = AboutMetadata {
+        name: Some("hibernut".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        website: Some("https://hibernut.com".into()),
+        ..Default::default()
+    };
+    let m = Menu::new();
+    m.append_items(&[
+        &Submenu::with_items(
+            "hibernut",
+            true,
+            &[&PredefinedMenuItem::about(None, Some(about)), &PredefinedMenuItem::separator(), &PredefinedMenuItem::hide(None), &PredefinedMenuItem::hide_others(None), &PredefinedMenuItem::separator(), quit],
+        )?,
+        &Submenu::with_items(
+            "编辑",
+            true,
+            &[
+                &PredefinedMenuItem::undo(None),
+                &PredefinedMenuItem::redo(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::cut(None),
+                &PredefinedMenuItem::copy(None),
+                &PredefinedMenuItem::paste(None),
+                &PredefinedMenuItem::select_all(None),
+            ],
+        )?,
+        &Submenu::with_items("窗口", true, &[&PredefinedMenuItem::minimize(None), &PredefinedMenuItem::close_window(Some("关闭窗口"))])?,
+    ])?;
+    m.init_for_nsapp();
+    Ok(m)
+}
+
+fn main() -> anyhow::Result<()> {
+    let start_hidden = std::env::args().any(|a| a == "--hidden");
+    let paths = Paths::resolve()?;
+    let cfg = Config::load_or_init(&paths)?;
+    let port = cfg.web.port;
+    let token = hibernut::web::load_token(&paths)?;
+
+    // One app per data folder: a second launch asks the first one to show its window.
+    let show_flag = paths.data_dir.join("desktop-show");
+    // macOS: a lock file (must be an absolute path we can write); Windows: a named mutex; Linux: a socket name.
+    let lock_name = if cfg!(target_os = "macos") {
+        paths.data_dir.join("desktop.lock").to_string_lossy().to_string()
+    } else {
+        format!("hibernut-desktop-{}", hibernut_hash(&paths.data_dir.to_string_lossy()))
+    };
+    let instance = single_instance::SingleInstance::new(&lock_name)?;
+    if !instance.is_single() {
+        let _ = std::fs::write(&show_flag, b"1");
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&show_flag);
+    first_run_autostart(&paths);
+
+    // Run the service inside the app unless one is already running (e.g. `hibernut service`).
+    if !alive(port) {
+        std::thread::spawn(|| {
+            if let Err(e) = hibernut::web::run_daemon() {
+                eprintln!("hibernut service stopped: {e:#}");
+            }
+        });
+        let t = Instant::now();
+        while !alive(port) && t.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let url = hibernut::web::ui_url(port, &token);
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let event_loop = EventLoopBuilder::new().build();
+
+    let (rgba, w, h) = decode_png(APP_ICON_PNG);
+    let window = WindowBuilder::new()
+        .with_title("hibernut")
+        .with_inner_size(LogicalSize::new(1120.0, 780.0))
+        .with_min_inner_size(LogicalSize::new(760.0, 520.0))
+        .with_visible(false)
+        .with_window_icon(tao::window::Icon::from_rgba(rgba, w, h).ok())
+        .build(&event_loop)?;
+
+    // Windows keeps WebView2 data next to the exe by default; give it our own folder.
+    let mut web_context = wry::WebContext::new(if cfg!(windows) { Some(paths.data_dir.join("webview")) } else { None });
+    let nav_origin = origin.clone();
+    let builder = wry::WebViewBuilder::with_web_context(&mut web_context)
+        .with_url(&url)
+        .with_navigation_handler(move |u: String| {
+            if u.starts_with(&nav_origin) || u.starts_with("about:") || u.starts_with("data:") {
+                true
+            } else {
+                open_external(&u);
+                false
+            }
+        })
+        .with_new_window_req_handler(|u: String| {
+            open_external(&u);
+            false
+        })
+        .with_download_started_handler(|_u: String, path: &mut PathBuf| {
+            *path = download_target(path);
+            true
+        })
+        .with_download_completed_handler(|_u: String, path: Option<PathBuf>, ok: bool| {
+            if let (true, Some(p)) = (ok, path) {
+                reveal(&p);
+            }
+        });
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder.build(&window)?;
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(window.default_vbox().expect("gtk vbox"))?
+    };
+
+    // Menus.
+    let status = MenuItem::new("hibernut 正在启动…", false, None);
+    let open_item = MenuItem::new("打开 hibernut", true, None);
+    let backup = MenuItem::new("立即备份", true, None);
+    let pause = MenuItem::new(if cfg.paused { "继续自动备份" } else { "暂停自动备份" }, true, None);
+    let login = CheckMenuItem::new("开机时启动", true, autolauncher().and_then(|a| a.is_enabled().ok()).unwrap_or(false), None);
+    let quit = MenuItem::new("退出 hibernut", true, None);
+    let menu = Menu::new();
+    menu.append_items(&[&status, &PredefinedMenuItem::separator(), &open_item, &backup, &pause, &login, &PredefinedMenuItem::separator(), &quit])?;
+    #[cfg(target_os = "macos")]
+    let app_quit = MenuItem::new("退出 hibernut", true, Some(tray_icon::menu::accelerator::Accelerator::new(Some(tray_icon::menu::accelerator::Modifiers::SUPER), tray_icon::menu::accelerator::Code::KeyQ)));
+    #[cfg(target_os = "macos")]
+    let _app_menu = app_menu(&app_quit)?;
+    #[cfg(target_os = "macos")]
+    let quit_ids = [quit.id().clone(), app_quit.id().clone()];
+    #[cfg(not(target_os = "macos"))]
+    let quit_ids = [quit.id().clone()];
+
+    let mut tray = None;
+    let mut next_poll = Instant::now();
+    let mut webview = Some(webview);
+
+    event_loop.run(move |event, target, control_flow| {
+        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                let mut b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_icon(tray_icon()).with_tooltip("hibernut");
+                #[cfg(target_os = "macos")]
+                {
+                    b = b.with_icon_as_template(true);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    b = b.with_menu_on_left_click(false);
+                }
+                tray = b.build().ok();
+                if start_hidden {
+                    hide(&window, target);
+                } else {
+                    show(&window, target);
+                }
+            }
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => hide(&window, target),
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } => show(&window, target),
+            _ => {}
+        }
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::DoubleClick { .. } | TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } = ev {
+                if cfg!(not(target_os = "macos")) {
+                    show(&window, target);
+                }
+            }
+        }
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            if ev.id == *open_item.id() {
+                show(&window, target);
+            } else if ev.id == *backup.id() {
+                call(port, &token, "POST", "/api/backup");
+                next_poll = Instant::now();
+            } else if ev.id == *pause.id() {
+                let mut c = Config::load_or_init(&paths).unwrap_or_default();
+                c.paused = !c.paused;
+                let _ = c.save(&paths);
+                pause.set_text(if c.paused { "继续自动备份" } else { "暂停自动备份" });
+                next_poll = Instant::now();
+            } else if ev.id == *login.id() {
+                if let Some(a) = autolauncher() {
+                    let _ = if login.is_checked() { a.enable() } else { a.disable() };
+                    login.set_checked(a.is_enabled().unwrap_or(false));
+                }
+            } else if quit_ids.contains(&ev.id) {
+                webview.take();
+                tray.take();
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
+        }
+        if show_flag.exists() {
+            let _ = std::fs::remove_file(&show_flag);
+            show(&window, target);
+        }
+        if Instant::now() >= next_poll {
+            next_poll = Instant::now() + Duration::from_secs(15);
+            status.set_text(status_text(port, &token));
+        }
+    });
+}
+
+fn status_text(port: u16, token: &str) -> String {
+    match call(port, token, "GET", "/api/job") {
+        Some(j) if j["running"].as_bool() == Some(true) => {
+            let total = j["total"].as_u64().unwrap_or(0);
+            if total > 0 {
+                format!("正在处理 {} / {}", j["done"], total)
+            } else {
+                "正在处理…".to_string()
+            }
+        }
+        Some(_) => match call(port, token, "GET", "/api/overview") {
+            Some(o) if o["paused"].as_bool() == Some(true) => "已暂停".into(),
+            Some(o) => {
+                let last = o["last_backup"].as_i64().unwrap_or(0);
+                let free = o["archivable_bytes"].as_u64().unwrap_or(0);
+                let mut s = if last > 0 { format!("已备份 · {}", hibernut::util::ago(last)) } else { "还没有备份".into() };
+                if free > 0 {
+                    s.push_str(&format!(" · 可释放 {}", hibernut::util::human_bytes(free)));
+                }
+                s
+            }
+            None => "hibernut".into(),
+        },
+        None => "后台服务没有运行".into(),
+    }
+}
+
+/// Short stable hash for naming the single-instance lock.
+fn hibernut_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}

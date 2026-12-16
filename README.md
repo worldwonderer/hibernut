@@ -37,16 +37,27 @@ Everything runs locally. There is no hibernut server and no account.
 
 ## Install
 
+**Desktop app** (recommended): a window for browsing and restoring sessions, a
+menu bar / tray icon, and automatic backups in the background.
+
+- macOS 11+ (Apple silicon and Intel): [hibernut-macos.dmg](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-macos.dmg)
+  — drag hibernut into Applications. This build isn't notarized yet, so the
+  first time, right-click hibernut → **Open**.
+- Windows 10/11: [hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe)
+  — installs for your user only, no admin rights needed. It also puts the
+  `hibernut` command on your PATH.
+
+**Command line only** (macOS / Linux):
+
 ```bash
-# macOS / Linux
 curl -fsSL https://hibernut.com/install.sh | sh
 
 # or build from source
 cargo install --git https://github.com/worldwonderer/hibernut hibernut
 ```
 
-Prebuilt binaries for macOS (Apple silicon / Intel), Linux and Windows are on the
-[releases page](https://github.com/worldwonderer/hibernut/releases).
+All downloads are on the [releases page](https://github.com/worldwonderer/hibernut/releases).
+The macOS app also contains the CLI at `/Applications/hibernut.app/Contents/MacOS/hibernut`.
 
 ## Quick start
 
@@ -149,7 +160,8 @@ and nothing else in your Drive.
 
 ```bash
 cargo build --release                       # CLI, web UI, MCP, TUI
-cargo build --release -p hibernut-tray      # menu bar app (macOS / Windows / Linux with GTK)
+cargo build --release -p hibernut-desktop   # desktop app (macOS / Windows)
+packaging/macos/bundle.sh target/release/hibernut-desktop target/release/hibernut 0.1.0 dist   # .app + .dmg
 cargo test
 ```
 

@@ -1,6 +1,6 @@
 [package]
-name = "hibernut-tray"
-description = "Menu bar / system tray app for hibernut"
+name = "hibernut-desktop"
+description = "Desktop app for hibernut: native window, menu bar / tray icon, background backups"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,9 +8,10 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 publish = false
+build = "build.rs"
 
 [[bin]]
-name = "hibernut-tray"
+name = "hibernut-desktop"
 path = "src/main.rs"
 
 [dependencies]
@@ -19,3 +20,11 @@ anyhow = "1"
 serde_json = "1"
 tray-icon = "0.19"
 tao = "0.30"
+wry = "0.47"
+png = "0.17"
+auto-launch = "0.5"
+single-instance = "0.3"
+dirs = "5"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "2.5"

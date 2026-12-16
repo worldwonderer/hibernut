@@ -5,42 +5,55 @@ on:
 permissions:
   contents: write
 jobs:
-  build:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      v: ${{ steps.v.outputs.v }}
+    steps:
+      - id: v
+        run: echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  linux:
     strategy:
-      fail-fast: false
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin, tray: true }
-          - { os: macos-13, target: x86_64-apple-darwin, tray: true }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, tray: false }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, tray: false }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, tray: true }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release -p hibernut
+      - run: |
+          n=hibernut-${{ github.ref_name }}-${{ matrix.target }}
+          mkdir -p dist/$n && cp README.md LICENSE target/release/hibernut dist/$n/
+          tar -C dist -czf dist/$n.tar.gz $n
+      - uses: actions/upload-artifact@v4
         with:
-          targets: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }} -p hibernut
-      - if: matrix.tray
-        run: cargo build --release --target ${{ matrix.target }} -p hibernut-tray
-      - name: Package
-        shell: bash
-        run: |
-          name=hibernut-${{ github.ref_name }}-${{ matrix.target }}
-          mkdir -p dist/$name
-          cp README.md LICENSE dist/$name/
-          if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp target/${{ matrix.target }}/release/hibernut.exe dist/$name/
-            cp target/${{ matrix.target }}/release/hibernut-tray.exe dist/$name/ || true
-            (cd dist && 7z a $name.zip $name)
-          else
-            cp target/${{ matrix.target }}/release/hibernut dist/$name/
-            cp target/${{ matrix.target }}/release/hibernut-tray dist/$name/ 2>/dev/null || true
-            tar -C dist -czf dist/$name.tar.gz $name
-          fi
+          name: cli-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  desktop:
+    needs: version
+    uses: ./.github/workflows/desktop.yml
+    with:
+      version: ${{ needs.version.outputs.v }}
+      tag: ${{ github.ref_name }}
+
+  publish:
+    needs: [linux, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist && (cd dist && sha256sum *.dmg *.exe *.tar.gz *.zip > SHA256SUMS.txt)
       - uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/hibernut-macos.dmg
+            dist/hibernut-windows-setup.exe
             dist/*.tar.gz
             dist/*.zip
+            dist/SHA256SUMS.txt

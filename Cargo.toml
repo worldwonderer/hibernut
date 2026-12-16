@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/hibernut", "crates/hibernut-tray"]
+members = ["crates/hibernut", "crates/hibernut-desktop"]
 # The tray app needs a desktop (GTK on Linux); build it explicitly.
 default-members = ["crates/hibernut"]
 

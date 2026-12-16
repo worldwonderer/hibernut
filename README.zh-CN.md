@@ -26,11 +26,18 @@ AI 编程会话越攒越多：几百份对话记录、工具输出、SQLite 文�
 
 ## 安装
 
+**桌面版**（推荐）：有窗口可以浏览、放回会话，菜单栏 / 托盘常驻，后台自动备份。
+
+- macOS 11+（Apple 芯片和 Intel 通用）：[hibernut-macos.dmg](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-macos.dmg)，把 hibernut 拖进“应用程序”。暂未公证，第一次打开请右键 hibernut →「打开」。
+- Windows 10/11：[hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe)，只装给当前用户，不需要管理员权限，同时会把 `hibernut` 命令加进 PATH。
+
+**只要命令行**（macOS / Linux）：
+
 ```bash
 curl -fsSL https://hibernut.com/install.sh | sh
 ```
 
-也可以在 [Releases](https://github.com/worldwonderer/hibernut/releases) 下载 macOS / Linux / Windows 版本，或 `cargo install --git https://github.com/worldwonderer/hibernut hibernut`。
+也可以在 [Releases](https://github.com/worldwonderer/hibernut/releases) 下载全部版本，或 `cargo install --git https://github.com/worldwonderer/hibernut hibernut`。
 
 ## 上手
 
