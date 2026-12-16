@@ -3,3 +3,4 @@ target/
 *.swp
 /sandbox/
 /site/node_modules/
+dist/
