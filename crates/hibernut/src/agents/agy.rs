@@ -1,0 +1,150 @@
+//! Antigravity (CLI `~/.gemini/antigravity-cli` and app `~/.gemini/antigravity`):
+//! a session is `conversations/<id>.db` (SQLite, plus -wal/-shm while open),
+//! its `brain/<id>/` folder and any `annotations/<id>*`. Titles come from
+//! `conversation_summaries.db`, which we only ever open read-only.
+
+use super::{stat, walk_files, Found, Meta, Root};
+use anyhow::Result;
+use std::collections::HashMap;
+use std::path::Path;
+
+pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    let conv = root.path.join("conversations");
+    let mut ids: Vec<String> = vec![];
+    if conv.is_dir() {
+        for e in std::fs::read_dir(&conv)?.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(id) = name.strip_suffix(".db") {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    // Sessions that only have a brain folder (older versions) still count.
+    let brain = root.path.join("brain");
+    if brain.is_dir() {
+        for e in std::fs::read_dir(&brain)?.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let id = e.file_name().to_string_lossy().to_string();
+                if id.len() >= 32 && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    let annotations: Vec<std::path::PathBuf> = std::fs::read_dir(root.path.join("annotations"))
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let mut out = vec![];
+    for id in ids {
+        let mut files = vec![];
+        for suffix in [".db", ".db-wal", ".db-shm"] {
+            if let Some(s) = stat(&root.path, &conv.join(format!("{id}{suffix}"))) {
+                files.push(s);
+            }
+        }
+        let b = brain.join(&id);
+        if b.is_dir() {
+            walk_files(&root.path, &b, &mut files);
+        }
+        for a in annotations.iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&id)).unwrap_or(false)) {
+            if a.is_dir() {
+                walk_files(&root.path, a, &mut files);
+            } else if let Some(s) = stat(&root.path, a) {
+                files.push(s);
+            }
+        }
+        if !files.is_empty() {
+            out.push(Found { agent: root.agent, root: root.label.clone(), id, files });
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Summary {
+    pub title: String,
+    pub preview: String,
+    pub steps: u32,
+    pub workspace: String,
+}
+
+/// Read titles from conversation_summaries.db without taking any lock.
+pub fn summaries(root: &Path) -> HashMap<String, Summary> {
+    let mut map = HashMap::new();
+    let db = root.join("conversation_summaries.db");
+    if !db.exists() {
+        return map;
+    }
+    let uri = format!("file:{}?mode=ro&immutable=1", db.display());
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    let Ok(conn) = rusqlite::Connection::open_with_flags(uri, flags) else { return map };
+    let Ok(mut stmt) = conn.prepare("SELECT conversation_id, title, preview, step_count, workspace_uris FROM conversation_summaries")
+    else {
+        return map;
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            Summary {
+                title: r.get::<_, String>(1).unwrap_or_default(),
+                preview: r.get::<_, String>(2).unwrap_or_default(),
+                steps: r.get::<_, i64>(3).unwrap_or(0) as u32,
+                workspace: r.get::<_, String>(4).unwrap_or_default(),
+            },
+        ))
+    });
+    if let Ok(rows) = rows {
+        for (id, s) in rows.flatten() {
+            map.insert(id, s);
+        }
+    }
+    map
+}
+
+pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
+    let mut meta = Meta::default();
+    let mut text = String::new();
+    if let Some(t) = found.files.iter().find(|f| f.rel.ends_with("transcript_full.jsonl")) {
+        let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t.rel), crate::transcript::SUMMARY_BUDGET)?;
+        text = crate::transcript::search_text(&parsed.turns, 200_000);
+        meta = parsed.meta;
+    }
+    if let Some(s) = summaries(&root.path).remove(&found.id) {
+        if !s.title.is_empty() {
+            meta.title = s.title;
+        }
+        if meta.first_user.is_empty() {
+            meta.first_user = crate::util::one_line(&s.preview, 200);
+        }
+        if !s.workspace.is_empty() {
+            meta.project = workspace_path(&s.workspace);
+        }
+        if meta.turns == 0 {
+            meta.turns = s.steps;
+        }
+    }
+    meta.origin = if root.label == "agy-ide" { "Antigravity 应用".into() } else { "agy".into() };
+    if meta.title.is_empty() {
+        meta.title = format!("Antigravity 会话 {}", super::short_id(&found.id));
+    }
+    Ok((meta, text))
+}
+
+/// workspace_uris is a list like `["file:///Users/me/app"]` (or a bare string).
+fn workspace_path(raw: &str) -> String {
+    let first = serde_json::from_str::<Vec<String>>(raw)
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .unwrap_or_else(|| raw.split(',').next().unwrap_or("").to_string());
+    first.trim().trim_start_matches("file://").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ws() {
+        assert_eq!(workspace_path(r#"["file:///Users/me/app"]"#), "/Users/me/app");
+        assert_eq!(workspace_path("file:///x"), "/x");
+    }
+}

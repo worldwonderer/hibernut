@@ -1,0 +1,21 @@
+[package]
+name = "hibernut-tray"
+description = "Menu bar / system tray app for hibernut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "hibernut-tray"
+path = "src/main.rs"
+
+[dependencies]
+hibernut = { path = "../hibernut" }
+anyhow = "1"
+serde_json = "1"
+tray-icon = "0.19"
+tao = "0.30"

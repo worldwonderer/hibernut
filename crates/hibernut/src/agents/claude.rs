@@ -1,0 +1,73 @@
+//! Claude Code: `~/.claude/projects/<project-dir>/<session>.jsonl`, plus an
+//! optional `<session>/` folder next to it (subagents, tool results, title).
+
+use super::{stat, walk_files, Found, Meta, Root};
+use anyhow::Result;
+
+pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    let mut out = vec![];
+    for proj in std::fs::read_dir(&root.path)?.flatten() {
+        if !proj.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(proj.path()) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+            let mut files = vec![];
+            if let Some(s) = stat(&root.path, &path) {
+                files.push(s);
+            }
+            let dir = proj.path().join(&id);
+            if dir.is_dir() {
+                walk_files(&root.path, &dir, &mut files);
+            }
+            if !files.is_empty() {
+                out.push(Found { agent: root.agent, root: root.label.clone(), id, files });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
+    let main = found
+        .files
+        .iter()
+        .find(|f| f.rel.ends_with(".jsonl") && !f.rel.contains(&format!("{}/", found.id)))
+        .ok_or_else(|| anyhow::anyhow!("no transcript"))?;
+    let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&main.rel), crate::transcript::SUMMARY_BUDGET)?;
+    // The desktop app keeps the title it shows in <session>/custom-title.json.
+    if let Some(t) = found.files.iter().find(|f| f.rel.ends_with("/custom-title.json")) {
+        if let Ok(text) = std::fs::read_to_string(root.path.join(&t.rel)) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(title) = v["customTitle"].as_str().filter(|s| !s.is_empty()) {
+                    parsed.meta.title = title.to_string();
+                }
+            }
+        }
+    }
+    let text = crate::transcript::search_text(&parsed.turns, 200_000);
+    Ok((parsed.meta, text))
+}
+
+/// Claude names a project's folder after its path: every character that is
+/// not a letter, digit or '-' becomes '-'.
+pub fn project_dir_name(cwd: &str) -> String {
+    cwd.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dir_name() {
+        assert_eq!(
+            project_dir_name("/Users/me/code/muses/.claude/worktrees/a1"),
+            "-Users-me-code-muses--claude-worktrees-a1"
+        );
+    }
+}

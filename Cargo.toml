@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/hibernut", "crates/hibernut-tray"]
+# The tray app needs a desktop (GTK on Linux); build it explicitly.
+default-members = ["crates/hibernut"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/worldwonderer/hibernut"
+homepage = "https://hibernut.com"
+authors = ["hibernut contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

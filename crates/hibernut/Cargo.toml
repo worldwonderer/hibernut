@@ -1,0 +1,53 @@
+[package]
+name = "hibernut"
+description = "Compress, back up and archive your AI coding sessions (Claude Code, Codex, Antigravity). Let old sessions hibernate, wake them anytime."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["claude-code", "codex", "backup", "archive", "mcp"]
+categories = ["command-line-utilities", "compression"]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "hibernut"
+path = "src/main.rs"
+
+[features]
+default = ["remote", "tui"]
+remote = ["dep:opendal", "dep:reqwest"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+blake3 = "1"
+zstd = "0.13"
+fastcdc = "3"
+age = "0.11"
+rusqlite = { version = "0.32", features = ["bundled"] }
+walkdir = "2"
+dirs = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+regex = "1"
+hex = "0.4"
+rand = "0.8"
+hostname = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+axum = "0.7"
+opendal = { version = "0.50", default-features = false, features = ["services-webdav", "services-s3", "services-gdrive"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"], optional = true }
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

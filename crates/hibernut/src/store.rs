@@ -1,0 +1,326 @@
+//! The backup store: content-defined chunks, deduplicated, packed together
+//! and compressed with a long zstd window (sessions repeat a lot of text
+//! across files, which per-file gzip can't see), then encrypted.
+//!
+//! Layout (same in every destination):
+//!
+//! ```text
+//! hibernut.json                  format + public key (not secret)
+//! packs/<xx>/<pack-id>           age(zstd(chunk ‖ chunk ‖ …))
+//! index/<pack-id>                age(json: chunk → offset, length)
+//! snapshots/<device>/<snap-id>   age(json Manifest)
+//! devices/<device>               age(json Device)
+//! ```
+
+use crate::agents::{FileStat, Meta};
+use crate::backend::Backend;
+use crate::crypto::Keys;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+pub const PACK_TARGET: usize = 32 * 1024 * 1024;
+pub const CHUNK_MIN: u32 = 16 * 1024;
+pub const CHUNK_AVG: u32 = 64 * 1024;
+pub const CHUNK_MAX: u32 = 512 * 1024;
+const WINDOW_LOG: u32 = 27;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoInfo {
+    pub format: u32,
+    pub public_key: String,
+    pub created: i64,
+    pub app: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileEntry {
+    #[serde(flatten)]
+    pub stat: FileStat,
+    /// blake3 of the whole file.
+    pub hash: String,
+    pub chunks: Vec<String>,
+    #[serde(default)]
+    pub mode: u32,
+}
+
+/// One saved version of one session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub id: String,
+    pub device: String,
+    pub device_name: String,
+    pub created: i64,
+    pub agent: String,
+    pub root: String,
+    pub session_id: String,
+    pub fingerprint: String,
+    pub meta: Meta,
+    pub files: Vec<FileEntry>,
+    /// "auto", "manual", "archive", "external-change".
+    pub reason: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+impl Manifest {
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.stat.size).sum()
+    }
+    pub fn mtime(&self) -> i64 {
+        self.files.iter().map(|f| f.stat.mtime).max().unwrap_or(self.created)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub updated: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PackIndex {
+    pack: String,
+    raw: u64,
+    chunks: Vec<(String, u64, u64)>,
+}
+
+pub struct Store {
+    pub local: Box<dyn Backend>,
+    pub remotes: Vec<Box<dyn Backend>>,
+    keys: Keys,
+    level: i32,
+    cache: Mutex<Vec<(String, Arc<Vec<u8>>)>>,
+}
+
+pub fn pack_key(id: &str) -> String {
+    let rand_part = id.rsplit('-').next().unwrap_or(id);
+    format!("packs/{}/{}", &rand_part[..2.min(rand_part.len())], id)
+}
+
+impl Store {
+    pub fn new(local: Box<dyn Backend>, remotes: Vec<Box<dyn Backend>>, keys: Keys, level: i32) -> Result<Store> {
+        let s = Store { local, remotes, keys, level, cache: Mutex::new(vec![]) };
+        s.ensure_info()?;
+        Ok(s)
+    }
+
+    fn ensure_info(&self) -> Result<()> {
+        if self.local.exists("hibernut.json")? {
+            let info: RepoInfo = serde_json::from_slice(&self.local.get("hibernut.json")?)?;
+            anyhow::ensure!(
+                info.public_key == self.keys.public_key(),
+                "本机备份库属于另一把密钥。如果是换了电脑，请用 `hibernut init --recover` 输入恢复密钥。"
+            );
+            return Ok(());
+        }
+        let info = RepoInfo { format: 1, public_key: self.keys.public_key(), created: crate::util::now_ms(), app: "hibernut".into() };
+        self.local.put("hibernut.json", &serde_json::to_vec_pretty(&info)?)?;
+        Ok(())
+    }
+
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
+    /// Encrypt and write an object to the local store.
+    pub fn put_object(&self, key: &str, plaintext: &[u8]) -> Result<()> {
+        let c = self.keys.encrypt(plaintext)?;
+        self.local.put(key, &c)
+    }
+
+    /// Fetch raw bytes, falling back to remotes (and caching locally).
+    pub fn fetch_raw(&self, key: &str) -> Result<Vec<u8>> {
+        if let Ok(b) = self.local.get(key) {
+            return Ok(b);
+        }
+        let mut last_err = None;
+        for r in &self.remotes {
+            match r.get(key) {
+                Ok(b) => {
+                    let _ = self.local.put(key, &b);
+                    return Ok(b);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("找不到备份对象：{key}")))
+    }
+
+    pub fn get_object(&self, key: &str) -> Result<Vec<u8>> {
+        let c = self.fetch_raw(key)?;
+        self.keys.decrypt(&c)
+    }
+
+    /// Compress + encrypt a pack and its index; returns stored size.
+    pub fn write_pack(&self, id: &str, raw: &[u8], entries: &[(String, u64, u64)]) -> Result<u64> {
+        let mut enc = zstd::stream::Encoder::new(Vec::with_capacity(raw.len() / 4), self.level)?;
+        enc.long_distance_matching(true)?;
+        enc.window_log(WINDOW_LOG)?;
+        enc.include_checksum(true)?;
+        enc.write_all(raw)?;
+        let compressed = enc.finish()?;
+        let sealed = self.keys.encrypt(&compressed)?;
+        self.local.put(&pack_key(id), &sealed)?;
+        let idx = PackIndex { pack: id.to_string(), raw: raw.len() as u64, chunks: entries.to_vec() };
+        self.put_object(&format!("index/{id}"), &serde_json::to_vec(&idx)?)?;
+        Ok(sealed.len() as u64)
+    }
+
+    /// Decrypted, decompressed pack contents (small LRU cache).
+    pub fn read_pack(&self, id: &str) -> Result<Arc<Vec<u8>>> {
+        {
+            let mut c = self.cache.lock().unwrap();
+            if let Some(pos) = c.iter().position(|(k, _)| k == id) {
+                let item = c.remove(pos);
+                let v = item.1.clone();
+                c.push(item);
+                return Ok(v);
+            }
+        }
+        let sealed = self.fetch_raw(&pack_key(id)).with_context(|| format!("找不到备份包 {id}"))?;
+        let compressed = self.keys.decrypt(&sealed)?;
+        let mut dec = zstd::stream::Decoder::new(&compressed[..])?;
+        dec.window_log_max(WINDOW_LOG + 1)?;
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).context("备份包解压失败")?;
+        let raw = Arc::new(raw);
+        let mut c = self.cache.lock().unwrap();
+        c.push((id.to_string(), raw.clone()));
+        if c.len() > 3 {
+            c.remove(0);
+        }
+        Ok(raw)
+    }
+
+    pub fn read_pack_index(&self, id: &str) -> Result<(u64, Vec<(String, u64, u64)>)> {
+        let idx: PackIndex = serde_json::from_slice(&self.get_object(&format!("index/{id}"))?)?;
+        Ok((idx.raw, idx.chunks))
+    }
+
+    pub fn write_manifest(&self, m: &Manifest) -> Result<()> {
+        self.put_object(&format!("snapshots/{}/{}", m.device, m.id), &serde_json::to_vec(m)?)
+    }
+
+    pub fn delete_manifest(&self, device: &str, id: &str) -> Result<()> {
+        self.local.delete(&format!("snapshots/{device}/{id}"))
+    }
+
+    pub fn write_device(&self, d: &DeviceInfo) -> Result<()> {
+        self.put_object(&format!("devices/{}", d.id), &serde_json::to_vec(d)?)
+    }
+
+    pub fn delete_pack(&self, id: &str) -> Result<()> {
+        self.local.delete(&pack_key(id))?;
+        self.local.delete(&format!("index/{id}"))?;
+        self.cache.lock().unwrap().retain(|(k, _)| k != id);
+        Ok(())
+    }
+}
+
+/// Collects new chunks until a pack is full.
+pub struct Packer {
+    pub device: String,
+    buf: Vec<u8>,
+    entries: Vec<(String, u64, u64)>,
+    pending: HashMap<String, ()>,
+}
+
+pub struct FlushedPack {
+    pub id: String,
+    pub stored: u64,
+    pub raw: u64,
+    pub entries: Vec<(String, u64, u64)>,
+}
+
+impl Packer {
+    pub fn new(device: &str) -> Packer {
+        Packer { device: device.to_string(), buf: Vec::new(), entries: vec![], pending: HashMap::new() }
+    }
+    pub fn has(&self, hash: &str) -> bool {
+        self.pending.contains_key(hash)
+    }
+    pub fn add(&mut self, hash: String, data: &[u8]) {
+        let off = self.buf.len() as u64;
+        self.buf.extend_from_slice(data);
+        self.entries.push((hash.clone(), off, data.len() as u64));
+        self.pending.insert(hash, ());
+    }
+    pub fn is_full(&self) -> bool {
+        self.buf.len() >= PACK_TARGET
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn flush(&mut self, store: &Store) -> Result<Option<FlushedPack>> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        let id = format!("{}-{}", self.device, &uuid::Uuid::new_v4().simple().to_string()[..20]);
+        let stored = store.write_pack(&id, &self.buf, &self.entries)?;
+        let out = FlushedPack { id, stored, raw: self.buf.len() as u64, entries: std::mem::take(&mut self.entries) };
+        self.buf.clear();
+        self.pending.clear();
+        Ok(Some(out))
+    }
+}
+
+/// Split a reader into content-defined chunks: (blake3 hex, bytes).
+pub fn chunk_reader<R: Read>(r: R, mut each: impl FnMut(String, Vec<u8>) -> Result<()>) -> Result<String> {
+    let mut whole = blake3::Hasher::new();
+    let cdc = fastcdc::v2020::StreamCDC::new(r, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX);
+    for chunk in cdc {
+        let chunk = chunk.map_err(|e| anyhow::anyhow!("读取文件失败：{e}"))?;
+        whole.update(&chunk.data);
+        let h = blake3::hash(&chunk.data).to_hex().to_string();
+        each(h, chunk.data)?;
+    }
+    Ok(whole.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::LocalBackend;
+
+    #[test]
+    fn pack_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(Box::new(LocalBackend::new(dir.path().into(), "本机")), vec![], Keys::generate(), 3).unwrap();
+        let mut p = Packer::new("dev1");
+        let data: Vec<u8> = (0..300_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        let mut hashes = vec![];
+        let whole = chunk_reader(&data[..], |h, d| {
+            if !p.has(&h) {
+                p.add(h.clone(), &d);
+            }
+            hashes.push(h);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(whole, blake3::hash(&data).to_hex().to_string());
+        let fp = p.flush(&store).unwrap().unwrap();
+        assert!(fp.stored < fp.raw);
+        let raw = store.read_pack(&fp.id).unwrap();
+        let mut rebuilt = vec![];
+        for h in &hashes {
+            let (_, off, len) = fp.entries.iter().find(|e| &e.0 == h).unwrap();
+            rebuilt.extend_from_slice(&raw[*off as usize..(*off + *len) as usize]);
+        }
+        assert_eq!(rebuilt, data);
+        let (rawlen, entries) = store.read_pack_index(&fp.id).unwrap();
+        assert_eq!(rawlen, fp.raw);
+        assert_eq!(entries.len(), fp.entries.len());
+    }
+
+    #[test]
+    fn wrong_key_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::new(Box::new(LocalBackend::new(dir.path().into(), "本机")), vec![], Keys::generate(), 3).unwrap();
+        assert!(Store::new(Box::new(LocalBackend::new(dir.path().into(), "本机")), vec![], Keys::generate(), 3).is_err());
+    }
+}

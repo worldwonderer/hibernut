@@ -1,0 +1,1463 @@
+//! The core: scan → back up → archive / restore → sync → prune.
+//! Every front end (CLI, web UI, MCP, TUI, tray app) calls into this.
+
+use crate::agents::{self, AgentKind, FileStat, Found, Meta, Root};
+use crate::backend::{self, Backend, LocalBackend};
+use crate::config::{Config, Paths};
+use crate::crypto::Keys;
+use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
+use crate::store::{chunk_reader, DeviceInfo, FileEntry, Manifest, Packer, Store};
+use crate::util::now_ms;
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Progress callback: (stage, done, total, detail).
+pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize, &str) + Sync);
+
+/// Bump when session parsing changes, so cached titles get refreshed.
+const META_VERSION: &str = "5";
+
+pub fn no_progress(_: &str, _: usize, _: usize, _: &str) {}
+
+pub struct Engine {
+    pub paths: Paths,
+    pub cfg: Config,
+    pub index: Index,
+    pub store: Store,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ScanReport {
+    pub found: usize,
+    pub changed: usize,
+    pub gone: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct BackupReport {
+    pub sessions: usize,
+    pub snapshots: usize,
+    pub unchanged: usize,
+    pub new_bytes: u64,
+    pub stored_bytes: u64,
+    pub failed: Vec<(String, String)>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct ArchiveReport {
+    pub archived: Vec<String>,
+    pub freed: u64,
+    pub skipped_in_use: Vec<String>,
+    pub skipped_other: Vec<(String, String)>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RestoreOpts {
+    pub snapshot: Option<String>,
+    /// Re-point the project path: (old prefix, new prefix).
+    pub map: Option<(String, String)>,
+    /// Save as a new session (new id) instead of putting the original back.
+    pub as_new: bool,
+    /// Overwrite a different version already on disk (it is backed up first).
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct RestoreReport {
+    pub key: String,
+    pub session_id: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub skipped_same: usize,
+    pub resume: Option<String>,
+    pub project: String,
+    pub dry_run: bool,
+}
+
+/// Restore refused because the project folder is gone; the UI asks for a new one.
+#[derive(Debug)]
+pub struct PathGone {
+    pub project: String,
+}
+impl std::fmt::Display for PathGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "原项目目录已不存在：{}。请用 --map 旧路径=新路径 指定放到哪个目录下。", self.project)
+    }
+}
+impl std::error::Error for PathGone {}
+
+#[derive(Debug, Default, Serialize)]
+pub struct SyncReport {
+    pub destination: String,
+    pub uploaded: usize,
+    pub uploaded_bytes: u64,
+    pub deleted: usize,
+    pub imported_snapshots: usize,
+    pub imported_packs: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct PruneReport {
+    pub snapshots_removed: usize,
+    pub packs_removed: usize,
+    pub packs_rewritten: usize,
+    pub bytes_freed: u64,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct VerifyReport {
+    pub snapshots: usize,
+    pub chunks_checked: usize,
+    pub missing_chunks: usize,
+    pub corrupt_chunks: usize,
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentStat {
+    pub agent: AgentKind,
+    pub name: &'static str,
+    pub sessions: u64,
+    pub raw: u64,
+    pub archivable: u64,
+    pub archivable_bytes: u64,
+    pub archived: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Overview {
+    pub sessions: u64,
+    pub devices: u64,
+    pub raw_bytes: u64,
+    pub local_bytes: u64,
+    pub stored_bytes: u64,
+    pub stored_raw: u64,
+    pub ratio: f64,
+    pub archivable: u64,
+    pub archivable_bytes: u64,
+    pub archived: u64,
+    pub archive_days: u32,
+    pub agents: Vec<AgentStat>,
+    pub last_backup: i64,
+    pub recovery_key_saved: bool,
+    pub destinations: Vec<DestStatus>,
+    pub pending_requests: usize,
+    pub device_name: String,
+    pub paused: bool,
+}
+
+#[derive(Debug, Default, Serialize, Clone)]
+pub struct DestStatus {
+    pub name: String,
+    pub kind: String,
+    pub last_sync: i64,
+    pub error: String,
+}
+
+impl Engine {
+    /// Open (and on first run, initialise) everything.
+    pub fn open() -> Result<Engine> {
+        Self::open_at(Paths::resolve()?)
+    }
+
+    pub fn open_at(paths: Paths) -> Result<Engine> {
+        std::fs::create_dir_all(&paths.data_dir)?;
+        let cfg = Config::load_or_init(&paths)?;
+        let keys = match Keys::load(&paths.identity_file())? {
+            Some(k) => k,
+            None => {
+                let k = Keys::generate();
+                k.save(&paths.identity_file())?;
+                k
+            }
+        };
+        let local: Box<dyn Backend> = Box::new(LocalBackend::new(paths.store_dir(), "本机"));
+        let mut remotes = vec![];
+        for d in &cfg.destinations {
+            match backend::open_destination(d) {
+                Ok(b) => remotes.push(b),
+                Err(e) => eprintln!("无法连接 {}：{e:#}", d.name),
+            }
+        }
+        let store = Store::new(local, remotes, keys, cfg.compression_level)?;
+        let index = Index::open(&paths.index_db())?;
+        index.upsert_device(&cfg.device_id, &cfg.device_name, std::env::consts::OS, now_ms())?;
+        Ok(Engine { paths, cfg, index, store })
+    }
+
+    /// Set up this computer with an existing recovery key (new computer / reinstall).
+    pub fn recover(paths: &Paths, recovery_key: &str) -> Result<()> {
+        let keys = Keys::from_recovery_key(recovery_key)?;
+        if let Some(existing) = Keys::load(&paths.identity_file())? {
+            if existing.public_key() == keys.public_key() {
+                return Ok(());
+            }
+            let store_has_data = paths.store_dir().join("hibernut.json").exists();
+            anyhow::ensure!(
+                !store_has_data || !paths.store_dir().join("packs").exists(),
+                "这台电脑已经有一份用另一把密钥加密的备份（{}）。先把它移走再恢复。",
+                paths.store_dir().display()
+            );
+            let _ = std::fs::remove_file(paths.store_dir().join("hibernut.json"));
+        }
+        std::fs::create_dir_all(&paths.data_dir)?;
+        keys.save(&paths.identity_file())?;
+        Ok(())
+    }
+
+    pub fn save_config(&self) -> Result<()> {
+        self.cfg.save(&self.paths)
+    }
+
+    pub fn roots(&self) -> Vec<Root> {
+        agents::roots(&self.cfg)
+    }
+
+    pub fn root(&self, label: &str) -> Option<Root> {
+        // Look up even if the agent is disabled, so restores still work.
+        let mut all = self.cfg.clone();
+        all.agents.claude = true;
+        all.agents.codex = true;
+        all.agents.agy = true;
+        agents::roots(&all).into_iter().find(|r| r.label == label)
+    }
+
+    fn device(&self) -> &str {
+        &self.cfg.device_id
+    }
+
+    // ------------------------------------------------------------------ scan
+
+    /// Look at every enabled root and refresh the session list.
+    pub fn scan(&mut self, progress: Progress) -> Result<ScanReport> {
+        let mut rep = ScanReport::default();
+        // Re-read titles etc. when the parsers improve.
+        if self.index.kv_get("meta_version")?.as_deref() != Some(META_VERSION) {
+            self.index.conn.execute("UPDATE sessions SET meta_fp=''", [])?;
+            self.index.kv_set("meta_version", META_VERSION)?;
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let device = self.device().to_string();
+        let roots = self.roots();
+        let mut all_found = vec![];
+        for root in &roots {
+            for f in agents::discover(root).unwrap_or_default() {
+                all_found.push((root.clone(), f));
+            }
+        }
+        let total = all_found.len();
+        let tx = self.index.conn.unchecked_transaction()?;
+        for (i, (root, f)) in all_found.iter().enumerate() {
+            let key = session_key(&f.root, &f.id);
+            seen.insert(key.clone());
+            let fp = f.fingerprint();
+            let need_meta = self.index.session_meta_fp(&key)?.as_deref() != Some(fp.as_str()) || !self.index.has_text(&key)?;
+            if need_meta {
+                progress("scan", i, total, &f.id);
+                let (meta, text) = agents::describe(root, f);
+                self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &fp)?;
+                self.index.set_text(&key, &meta.title, &text)?;
+                rep.changed += 1;
+            } else {
+                self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp)?;
+            }
+        }
+        rep.found = total;
+        // Sessions that were here but disappeared.
+        let enabled: HashSet<String> = roots.iter().map(|r| r.label.clone()).collect();
+        for key in self.index.local_keys(&device)? {
+            if seen.contains(&key) {
+                continue;
+            }
+            let Some(row) = self.index.session(&key)? else { continue };
+            if !enabled.contains(&row.root) {
+                continue;
+            }
+            if row.snapshot.is_empty() {
+                self.index.remove_session(&key)?;
+            } else {
+                self.index.set_state(&key, State::Gone)?;
+                rep.gone += 1;
+            }
+        }
+        tx.commit()?;
+        progress("scan", total, total, "");
+        Ok(rep)
+    }
+
+    /// Find one session on disk right now.
+    fn find_on_disk(&self, root: &Root, id: &str) -> Option<Found> {
+        agents::discover(root).ok()?.into_iter().find(|f| f.id == id)
+    }
+
+    // ---------------------------------------------------------------- backup
+
+    /// Back up sessions whose files changed since their last snapshot.
+    /// `only`: limit to these session keys.
+    pub fn backup(&mut self, only: Option<&[String]>, reason: &str, progress: Progress) -> Result<BackupReport> {
+        let _lock = self.lock()?;
+        self.scan(progress)?;
+        let mut rep = BackupReport::default();
+        let roots = self.roots();
+        let mut todo: Vec<(Root, Found)> = vec![];
+        for root in &roots {
+            for f in agents::discover(root).unwrap_or_default() {
+                let key = session_key(&f.root, &f.id);
+                if let Some(only) = only {
+                    if !only.contains(&key) {
+                        continue;
+                    }
+                }
+                let latest = self.index.latest_snapshot(&f.root, &f.id)?;
+                if latest.as_ref().map(|s| s.fingerprint == f.fingerprint()).unwrap_or(false) {
+                    rep.unchanged += 1;
+                    continue;
+                }
+                todo.push((root.clone(), f));
+            }
+        }
+        rep.sessions = todo.len();
+        let mut packer = Packer::new(self.device());
+        let mut pending: Vec<Manifest> = vec![];
+        let total = todo.len();
+        for (i, (root, f)) in todo.iter().enumerate() {
+            let key = session_key(&f.root, &f.id);
+            progress("backup", i, total, &key);
+            match self.snapshot_session(root, f, reason, &mut packer, &mut rep) {
+                Ok(Some(m)) => pending.push(m),
+                Ok(None) => rep.unchanged += 1,
+                Err(e) => rep.failed.push((key, format!("{e:#}"))),
+            }
+            if packer.is_full() {
+                self.flush(&mut packer, &mut pending, &mut rep)?;
+            }
+        }
+        self.flush(&mut packer, &mut pending, &mut rep)?;
+        self.store.write_device(&DeviceInfo {
+            id: self.cfg.device_id.clone(),
+            name: self.cfg.device_name.clone(),
+            os: std::env::consts::OS.into(),
+            updated: now_ms(),
+        })?;
+        self.index.kv_set("last_backup", &now_ms().to_string())?;
+        progress("backup", total, total, "");
+        Ok(rep)
+    }
+
+    /// Write the pack first, then the manifests that depend on it.
+    fn flush(&mut self, packer: &mut Packer, pending: &mut Vec<Manifest>, rep: &mut BackupReport) -> Result<()> {
+        flush_pack(&self.store, &self.index, packer, rep)?;
+        for m in pending.drain(..) {
+            self.store.write_manifest(&m)?;
+            let json = serde_json::to_string(&m)?;
+            self.index.add_snapshot(&snapshot_row(&m), &json)?;
+            let key = session_key(&m.root, &m.session_id);
+            self.index.set_backed_up(&key, &m.id, m.created)?;
+            rep.snapshots += 1;
+        }
+        Ok(())
+    }
+
+    fn snapshot_session(
+        &mut self,
+        root: &Root,
+        f: &Found,
+        reason: &str,
+        packer: &mut Packer,
+        rep: &mut BackupReport,
+    ) -> Result<Option<Manifest>> {
+        let key = session_key(&f.root, &f.id);
+        let prev = self.index.latest_snapshot(&f.root, &f.id)?;
+        let prev_manifest: Option<Manifest> = match &prev {
+            Some(p) => self.index.snapshot_manifest(&p.id)?.and_then(|j| serde_json::from_str(&j).ok()),
+            None => None,
+        };
+        let mut entries = vec![];
+        for stat in &f.files {
+            let path = root.path.join(&stat.rel);
+            let entry = self.read_into_packer(&path, stat, packer, rep)?;
+            entries.push(entry);
+        }
+        // Nothing actually changed (only touched)?
+        if let Some(pm) = &prev_manifest {
+            let same = pm.files.len() == entries.len()
+                && entries.iter().all(|e| pm.files.iter().any(|p| p.stat.rel == e.stat.rel && p.hash == e.hash));
+            if same {
+                // Only touched: remember the new fingerprint so we don't re-read it every time.
+                self.index.set_snapshot_fingerprint(&pm.id, &f.fingerprint())?;
+                self.index.set_backed_up(&key, &pm.id, now_ms())?;
+                return Ok(None);
+            }
+        }
+        let meta = self.index.session(&key)?.map(|r| r.meta).unwrap_or_default();
+        let mut reason = reason.to_string();
+        // Was a transcript rewritten rather than appended to (e.g. another tool edited it)?
+        if let Some(pm) = &prev_manifest {
+            let rewritten = pm.files.iter().filter(|p| p.stat.rel.ends_with(".jsonl")).any(|p| {
+                entries.iter().find(|e| e.stat.rel == p.stat.rel).map(|e| {
+                    e.stat.size < p.stat.size || (p.stat.size > 0 && !p.chunks.is_empty() && e.chunks.first() != p.chunks.first())
+                }).unwrap_or(false)
+            });
+            if rewritten {
+                self.index.set_pinned(&pm.id, true)?;
+                let mut pinned = pm.clone();
+                pinned.pinned = true;
+                self.store.write_manifest(&pinned)?;
+                reason = "external-change".into();
+            }
+        }
+        let m = Manifest {
+            id: uuid::Uuid::now_v7().simple().to_string(),
+            device: self.cfg.device_id.clone(),
+            device_name: self.cfg.device_name.clone(),
+            created: now_ms(),
+            agent: f.agent.slug().into(),
+            root: f.root.clone(),
+            session_id: f.id.clone(),
+            fingerprint: f.fingerprint(),
+            meta,
+            files: entries,
+            reason,
+            pinned: false,
+        };
+        Ok(Some(m))
+    }
+
+    fn read_into_packer(&self, path: &Path, stat: &FileStat, packer: &mut Packer, rep: &mut BackupReport) -> Result<FileEntry> {
+        let is_db = path.extension().map(|e| e == "db" || e == "db-wal").unwrap_or(false);
+        if !is_db {
+            // Stream: new chunks go straight into packs, so memory stays flat for huge files.
+            let file = std::fs::File::open(path).with_context(|| format!("读取失败：{}", path.display()))?;
+            let mut chunks = vec![];
+            let mut size = 0u64;
+            let hash = chunk_reader(std::io::BufReader::with_capacity(1 << 20, file), |h, data| {
+                size += data.len() as u64;
+                if !packer.has(&h) && !self.index.has_chunk(&h)? {
+                    rep.new_bytes += data.len() as u64;
+                    packer.add(h.clone(), &data);
+                    if packer.is_full() {
+                        flush_pack(&self.store, &self.index, packer, rep)?;
+                    }
+                }
+                chunks.push(h);
+                Ok(())
+            })?;
+            let after = std::fs::metadata(path)?;
+            return Ok(FileEntry {
+                stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after) },
+                hash,
+                chunks,
+                mode: file_mode(&after),
+            });
+        }
+        // SQLite files can change while we read them: read, check it didn't move, retry.
+        for attempt in 0..3 {
+            let before = std::fs::metadata(path).with_context(|| format!("读取失败：{}", path.display()))?;
+            let file = std::fs::File::open(path)?;
+            let mut chunks = vec![];
+            let mut size = 0u64;
+            let mut new_chunks: Vec<(String, Vec<u8>)> = vec![];
+            let mut seen = std::collections::HashSet::new();
+            let hash = chunk_reader(std::io::BufReader::new(file), |h, data| {
+                size += data.len() as u64;
+                if !packer.has(&h) && !self.index.has_chunk(&h)? && seen.insert(h.clone()) {
+                    new_chunks.push((h.clone(), data));
+                }
+                chunks.push(h);
+                Ok(())
+            })?;
+            let after = std::fs::metadata(path)?;
+            let stable = crate::util::mtime_ms(&before) == crate::util::mtime_ms(&after) && before.len() == after.len();
+            if stable || attempt == 2 {
+                for (h, data) in new_chunks {
+                    rep.new_bytes += data.len() as u64;
+                    packer.add(h, &data);
+                    if packer.is_full() {
+                        flush_pack(&self.store, &self.index, packer, rep)?;
+                    }
+                }
+                return Ok(FileEntry {
+                    stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after) },
+                    hash,
+                    chunks,
+                    mode: file_mode(&after),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        unreachable!()
+    }
+
+    // ------------------------------------------------------------- reading
+
+    /// Load a snapshot manifest (from the index, or the store).
+    pub fn manifest(&self, snapshot_id: &str) -> Result<Manifest> {
+        if let Some(j) = self.index.snapshot_manifest(snapshot_id)? {
+            return Ok(serde_json::from_str(&j)?);
+        }
+        let rows = self.index.all_snapshots()?;
+        let row = rows.iter().find(|r| r.id.starts_with(snapshot_id)).context("找不到这个版本")?;
+        Ok(serde_json::from_str(&self.index.snapshot_manifest(&row.id)?.unwrap_or_default())?)
+    }
+
+    /// Rebuild one file's bytes from the store, checking every chunk.
+    pub fn read_file(&self, e: &FileEntry) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut out = Vec::with_capacity(e.stat.size as usize);
+        self.file_reader(e).read_to_end(&mut out).map_err(|err| anyhow::anyhow!("{err}"))?;
+        Ok(out)
+    }
+
+    /// Stream one file out of the store; errors if any chunk or the whole file fails its hash.
+    pub fn file_reader<'a>(&'a self, e: &'a FileEntry) -> ChunkStream<'a> {
+        ChunkStream { engine: self, entry: e, next: 0, buf: Vec::new(), pos: 0, whole: blake3::Hasher::new(), done: false }
+    }
+
+
+    /// Resolve user input (id prefix or key) to exactly one session.
+    pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
+        let found = self.index.find_sessions(needle.trim())?;
+        match found.len() {
+            0 => bail!("找不到会话：{needle}"),
+            1 => Ok(found.into_iter().next().unwrap()),
+            _ => {
+                if let Some(exact) = found.iter().find(|r| r.session_id == needle || r.key == needle) {
+                    return Ok(exact.clone());
+                }
+                let list: Vec<String> = found.iter().take(5).map(|r| format!("{} {}", agents::short_id(&r.session_id), r.meta.title)).collect();
+                bail!("有多个会话匹配 {needle}，请多输几位：\n  {}", list.join("\n  "))
+            }
+        }
+    }
+
+    /// The conversation of a session, from disk if it's here, else from its backup.
+    pub fn transcript(&self, key: &str, snapshot: Option<&str>) -> Result<(SessionRow, Vec<crate::transcript::Turn>)> {
+        let row = self.index.session(key)?.context("找不到会话")?;
+        if row.state == State::Local && snapshot.is_none() {
+            if let Some(root) = self.root(&row.root) {
+                if let Some(found) = self.find_on_disk(&root, &row.session_id) {
+                    let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
+                    if let Some(p) = agents::primary_file(row.agent, &row.session_id, &rels) {
+                        let parsed = crate::transcript::parse_file(row.agent, &root.path.join(&p), crate::transcript::FULL_BUDGET)?;
+                        return Ok((row.clone(), parsed.turns));
+                    }
+                }
+            }
+        }
+        let snap = match snapshot {
+            Some(s) => s.to_string(),
+            None if !row.snapshot.is_empty() => row.snapshot.clone(),
+            None => self.index.latest_snapshot(&row.root, &row.session_id)?.context("这个会话还没有备份")?.id,
+        };
+        let m = self.manifest(&snap)?;
+        let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
+        let p = agents::primary_file(row.agent, &row.session_id, &rels).context("备份里没有对话内容")?;
+        let e = m.files.iter().find(|f| f.stat.rel == p).unwrap();
+        let parsed = crate::transcript::parse_reader(m_agent(&m), self.file_reader(e), crate::transcript::FULL_BUDGET);
+        Ok((row, parsed.turns))
+    }
+
+    // --------------------------------------------------------------- archive
+
+    /// Sessions that could be archived: on this computer, not opened for `idle_ms`.
+    pub fn archive_candidates(&self, idle_ms: i64) -> Result<Vec<SessionRow>> {
+        let f = Filter { states: vec![State::Local], device: Some(self.cfg.device_id.clone()), idle_ms: Some(idle_ms), ..Default::default() };
+        let in_use = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        Ok(self.index.list_sessions(&f)?.0.into_iter().filter(|r| r.mtime < in_use).collect())
+    }
+
+    /// Back up (if needed), verify, then remove the original files.
+    pub fn archive(&mut self, keys: &[String], dry_run: bool, progress: Progress) -> Result<ArchiveReport> {
+        let mut rep = ArchiveReport { dry_run, ..Default::default() };
+        // Decide from what's on disk right now, not a stale index.
+        self.scan(progress)?;
+        let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        let mut ok_keys = vec![];
+        for key in keys {
+            let Some(row) = self.index.session(key)? else {
+                rep.skipped_other.push((key.clone(), "找不到".into()));
+                continue;
+            };
+            if row.state != State::Local || row.device != self.cfg.device_id {
+                rep.skipped_other.push((key.clone(), "不在本机".into()));
+            } else if row.mtime >= in_use_cutoff {
+                rep.skipped_in_use.push(key.clone());
+            } else {
+                ok_keys.push(key.clone());
+            }
+        }
+        if dry_run {
+            for k in &ok_keys {
+                if let Some(r) = self.index.session(k)? {
+                    rep.freed += r.size;
+                }
+            }
+            rep.archived = ok_keys;
+            return Ok(rep);
+        }
+        self.backup(Some(&ok_keys), "archive", progress)?;
+        let _lock = self.lock()?;
+        let total = ok_keys.len();
+        for (i, key) in ok_keys.iter().enumerate() {
+            progress("archive", i, total, key);
+            match self.archive_one(key) {
+                Ok(freed) => {
+                    rep.freed += freed;
+                    rep.archived.push(key.clone());
+                }
+                Err(e) => rep.skipped_other.push((key.clone(), format!("{e:#}"))),
+            }
+        }
+        progress("archive", total, total, "");
+        Ok(rep)
+    }
+
+    fn archive_one(&mut self, key: &str) -> Result<u64> {
+        let row = self.index.session(key)?.context("找不到会话")?;
+        let root = self.root(&row.root).context("未知的会话位置")?;
+        let found = self.find_on_disk(&root, &row.session_id).context("原文件已经不在了")?;
+        // Last check right before deleting: still idle, and no open SQLite write-ahead log.
+        let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        anyhow::ensure!(found.mtime() < in_use_cutoff, "正在使用中，先跳过");
+        anyhow::ensure!(
+            !found.files.iter().any(|f| f.rel.ends_with("-wal") && f.size > 0),
+            "数据库还开着（有未合并的 -wal 文件），先跳过"
+        );
+        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.context("还没有备份，不能归档")?;
+        let m = self.manifest(&snap.id)?;
+        // Every file on disk must be in the snapshot, byte for byte, and restorable.
+        for stat in &found.files {
+            let e = m.files.iter().find(|e| e.stat.rel == stat.rel).with_context(|| format!("备份缺少 {}", stat.rel))?;
+            let disk = hash_file(&root.path.join(&stat.rel))?;
+            anyhow::ensure!(disk == e.hash, "{} 和备份不一致", stat.rel);
+            // Read the whole file back out of the backup; every chunk and the whole file are checked.
+            let n = std::io::copy(&mut self.file_reader(e), &mut std::io::sink()).with_context(|| format!("{} 还原校验失败", stat.rel))?;
+            anyhow::ensure!(n == e.stat.size, "{} 还原校验失败", stat.rel);
+        }
+        self.index.set_pinned(&snap.id, true)?;
+        let mut pinned = m.clone();
+        pinned.pinned = true;
+        self.store.write_manifest(&pinned)?;
+        let mut freed = 0;
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        for stat in &found.files {
+            let p = root.path.join(&stat.rel);
+            std::fs::remove_file(&p).with_context(|| format!("无法移走 {}", p.display()))?;
+            freed += stat.size;
+            let mut d = p.parent().map(Path::to_path_buf);
+            while let Some(dir) = d {
+                if dir == root.path || !dir.starts_with(&root.path) {
+                    break;
+                }
+                dirs.insert(dir.clone());
+                d = dir.parent().map(Path::to_path_buf);
+            }
+        }
+        // Remove now-empty session folders, deepest first; never the agent's top folders.
+        let keep: HashSet<PathBuf> = ["conversations", "brain", "annotations", "sessions", "archived_sessions"]
+            .iter()
+            .map(|d| root.path.join(d))
+            .collect();
+        let mut dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !keep.contains(d)).collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in dirs {
+            if is_session_dir(&root, &d, &row.session_id) {
+                let _ = std::fs::remove_dir(&d);
+            }
+        }
+        self.index.set_state(key, State::Archived)?;
+        Ok(freed)
+    }
+
+    // --------------------------------------------------------------- restore
+
+    pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
+        let _lock = self.lock()?;
+        let row = self.index.session(key)?.context("找不到会话")?;
+        let snap_id = match &opts.snapshot {
+            Some(s) => s.clone(),
+            None if !row.snapshot.is_empty() => row.snapshot.clone(),
+            None => self.index.latest_snapshot(&row.root, &row.session_id)?.context("这个会话没有备份")?.id,
+        };
+        let m = self.manifest(&snap_id)?;
+        let root = self.root(&m.root).context("这台电脑上没有对应的工具目录")?;
+        let agent = m_agent(&m);
+        if opts.as_new && agent == AgentKind::Agy {
+            bail!("Antigravity 的会话暂不支持另存为新会话。可以先导出 Markdown，或直接放回原会话。");
+        }
+        let new_id = if opts.as_new {
+            match agent {
+                AgentKind::Codex => uuid::Uuid::now_v7().to_string(),
+                _ => uuid::Uuid::new_v4().to_string(),
+            }
+        } else {
+            m.session_id.clone()
+        };
+        // Where does the project live on this computer?
+        let mut project = m.meta.project.clone();
+        if let Some((from, to)) = &opts.map {
+            if project.starts_with(from.as_str()) {
+                project = format!("{}{}", to, &project[from.len()..]);
+            }
+        }
+        if agent == AgentKind::Claude && !project.is_empty() && opts.map.is_none() && !Path::new(&project).exists() {
+            return Err(PathGone { project }.into());
+        }
+        let new_id_c = new_id.clone();
+        let mut rep = RestoreReport { key: session_key(&m.root, &new_id), session_id: new_id.clone(), project: project.clone(), dry_run: opts.dry_run, ..Default::default() };
+        let sid_old = m.session_id.clone();
+        let rewrite = move |line: &str, as_new: bool, map: &Option<(String, String)>| -> String {
+            let mut s = line.to_string();
+            if as_new {
+                s = s.replace(&sid_old, &new_id_c);
+            }
+            if let Some((from, to)) = map {
+                s = s.replace(&format!("\"cwd\":\"{from}"), &format!("\"cwd\":\"{to}"));
+            }
+            s
+        };
+        let as_new = opts.as_new;
+        let map = opts.map.clone();
+        let f = |line: &str| rewrite(line, as_new, &map);
+        // Produce one restored file into any writer (streamed, verified).
+        let produce = |eng: &Engine, e: &FileEntry, transform: bool, w: &mut dyn std::io::Write| -> Result<()> {
+            if transform {
+                transform_stream(eng.file_reader(e), w, &f)
+            } else {
+                std::io::copy(&mut eng.file_reader(e), w).map_err(|err| anyhow::anyhow!("{err}"))?;
+                Ok(())
+            }
+        };
+        let mut writes: Vec<(PathBuf, &FileEntry, bool)> = vec![];
+        for e in &m.files {
+            let mut rel = e.stat.rel.clone();
+            if opts.as_new {
+                rel = rel.replace(&m.session_id, &new_id);
+            }
+            if agent == AgentKind::Claude && opts.map.is_some() {
+                // First path component is the project folder name.
+                if let Some(pos) = rel.find('/') {
+                    rel = format!("{}{}", agents::claude::project_dir_name(&project), &rel[pos..]);
+                }
+            }
+            let text_like = rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst");
+            let transform = text_like && (opts.as_new || opts.map.is_some());
+            let target = root.path.join(&rel);
+            if target.exists() {
+                let want = if transform {
+                    let mut h = blake3::Hasher::new();
+                    produce(self, e, true, &mut h)?;
+                    h.finalize().to_hex().to_string()
+                } else {
+                    e.hash.clone()
+                };
+                if hash_file(&target)? == want {
+                    rep.skipped_same += 1;
+                    continue;
+                }
+                if !opts.force {
+                    bail!("本机已经有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会先备份）。", rel);
+                }
+            }
+            rep.bytes += e.stat.size;
+            writes.push((target, e, transform));
+        }
+        rep.files = writes.len();
+        rep.resume = agents::resume_command(agent, &new_id, &project);
+        if opts.dry_run {
+            return Ok(rep);
+        }
+        if opts.force && writes.iter().any(|(t, _, _)| t.exists()) {
+            drop(_lock);
+            self.backup(Some(&[key.to_string()]), "before-restore", &no_progress)?;
+        }
+        for (target, e, transform) in &writes {
+            let tmp = tmp_path(target);
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let res = (|| -> Result<()> {
+                let mut file = std::fs::File::create(&tmp)?;
+                produce(self, e, *transform, &mut file)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.context(format!("写入失败：{}", target.display())));
+            }
+            std::fs::rename(&tmp, target).with_context(|| format!("写入失败：{}", target.display()))?;
+            set_mode(target, e.mode);
+        }
+        // Refresh this session's row.
+        if let Some(found) = self.find_on_disk(&root, &new_id) {
+            let (meta, text) = agents::describe(&root, &found);
+            let k = session_key(&root.label, &new_id);
+            let dev = self.cfg.device_id.clone();
+            self.index.upsert_local(&root.label, agent, &new_id, &dev, Some(&meta), found.size(), found.mtime(), found.files.len() as u32, &found.fingerprint())?;
+            self.index.set_text(&k, &meta.title, &text)?;
+            if !opts.as_new {
+                self.index.set_backed_up(&k, &m.id, m.created)?;
+            }
+        }
+        Ok(rep)
+    }
+
+    // ------------------------------------------------------------------ sync
+
+    /// Push new objects to every destination and pull other devices' backups.
+    pub fn sync(&mut self, progress: Progress) -> Result<Vec<SyncReport>> {
+        let mut out = vec![];
+        for i in 0..self.store.remotes.len() {
+            let name = self.store.remotes[i].label();
+            let r = self.sync_one(i, progress);
+            let rep = match r {
+                Ok(rep) => {
+                    self.index.kv_set(&format!("sync:{name}"), &now_ms().to_string())?;
+                    self.index.kv_set(&format!("sync-error:{name}"), "")?;
+                    rep
+                }
+                Err(e) => {
+                    self.index.kv_set(&format!("sync-error:{name}"), &format!("{e:#}"))?;
+                    SyncReport { destination: name, error: Some(format!("{e:#}")), ..Default::default() }
+                }
+            };
+            out.push(rep);
+        }
+        Ok(out)
+    }
+
+    fn sync_one(&mut self, i: usize, progress: Progress) -> Result<SyncReport> {
+        let remote = &self.store.remotes[i];
+        let mut rep = SyncReport { destination: remote.label(), ..Default::default() };
+        progress("sync", 0, 1, &rep.destination);
+        // Same key on both sides?
+        if remote.exists("hibernut.json")? {
+            let info: crate::store::RepoInfo = serde_json::from_slice(&remote.get("hibernut.json")?)?;
+            anyhow::ensure!(
+                info.public_key == self.store.keys().public_key(),
+                "{} 里已有另一把密钥的备份。换一个文件夹，或用那把密钥恢复。",
+                rep.destination
+            );
+        } else {
+            remote.put("hibernut.json", &self.store.local.get("hibernut.json")?)?;
+        }
+        let remote_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
+            .iter()
+            .map(|p| remote.list(p))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let local_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
+            .iter()
+            .map(|p| self.store.local.list(p))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let me = self.cfg.device_id.clone();
+        let mine = |k: &str| -> bool {
+            k == format!("devices/{me}")
+                || k.starts_with(&format!("snapshots/{me}/"))
+                || k.rsplit('/').next().map(|n| n.starts_with(&format!("{me}-"))).unwrap_or(false)
+        };
+        // Upload what's missing (manifests last, so they never point at missing packs).
+        let mut uploads: Vec<&String> = local_keys.iter().filter(|k| !remote_keys.contains(*k)).collect();
+        uploads.sort_by_key(|k| (k.starts_with("snapshots/"), k.starts_with("index/"), (*k).clone()));
+        let total = uploads.len();
+        for (n, k) in uploads.iter().enumerate() {
+            progress("upload", n, total, k);
+            let data = self.store.local.get(k)?;
+            rep.uploaded_bytes += data.len() as u64;
+            remote.put(k, &data)?;
+            rep.uploaded += 1;
+        }
+        // Remove what this device deleted locally (prune), never other devices' data.
+        for k in remote_keys.iter().filter(|k| !local_keys.contains(*k) && mine(k)) {
+            if self.index.has_snapshot(k.rsplit('/').next().unwrap_or(""))? {
+                continue;
+            }
+            remote.delete(k)?;
+            rep.deleted += 1;
+        }
+        // Pull: pack indexes, manifests and devices we don't know yet.
+        let known_packs: HashSet<String> = self.index.packs()?.into_iter().map(|p| p.0).collect();
+        let mut new_index: Vec<&String> = remote_keys.iter().filter(|k| k.starts_with("index/")).collect();
+        new_index.retain(|k| !known_packs.contains(k.trim_start_matches("index/")));
+        for k in new_index {
+            let id = k.trim_start_matches("index/").to_string();
+            let data = self.store.keys().decrypt(&remote.get(k)?)?;
+            let idx: serde_json::Value = serde_json::from_slice(&data)?;
+            let entries: Vec<(String, u64, u64)> = serde_json::from_value(idx["chunks"].clone())?;
+            let raw = idx["raw"].as_u64().unwrap_or(0);
+            let dev = id.split('-').next().unwrap_or("").to_string();
+            self.index.add_pack(&id, 0, raw, &dev, &entries)?;
+            rep.imported_packs += 1;
+        }
+        let remote_snaps: Vec<&String> = remote_keys.iter().filter(|k| k.starts_with("snapshots/")).collect();
+        let total = remote_snaps.len();
+        for (n, k) in remote_snaps.iter().enumerate() {
+            let id = k.rsplit('/').next().unwrap_or("");
+            if self.index.has_snapshot(id)? {
+                continue;
+            }
+            progress("download", n, total, k);
+            let m: Manifest = serde_json::from_slice(&self.store.keys().decrypt(&remote.get(k)?)?)?;
+            self.import_manifest(&m)?;
+            rep.imported_snapshots += 1;
+        }
+        // Other devices' snapshots that were pruned remotely.
+        let remote_ids: HashSet<&str> = remote_snaps.iter().filter_map(|k| k.rsplit('/').next()).collect();
+        for s in self.index.all_snapshots()? {
+            if s.device != me && !remote_ids.contains(s.id.as_str()) {
+                self.index.remove_snapshot(&s.id)?;
+            }
+        }
+        for k in remote_keys.iter().filter(|k| k.starts_with("devices/")) {
+            if let Ok(plain) = self.store.keys().decrypt(&remote.get(k)?) {
+                if let Ok(d) = serde_json::from_slice::<DeviceInfo>(&plain) {
+                    self.index.upsert_device(&d.id, &d.name, &d.os, d.updated)?;
+                }
+            }
+        }
+        progress("sync", 1, 1, &rep.destination);
+        Ok(rep)
+    }
+
+    /// Record a manifest from elsewhere (another device, or this device before a reinstall).
+    pub fn import_manifest(&self, m: &Manifest) -> Result<()> {
+        let json = serde_json::to_string(m)?;
+        self.index.add_snapshot(&snapshot_row(m), &json)?;
+        let key = session_key(&m.root, &m.session_id);
+        let existing = self.index.session(&key)?;
+        let newer = existing.as_ref().map(|e| e.backed_up <= m.created).unwrap_or(true);
+        if let Some(e) = &existing {
+            if e.state == State::Local {
+                return Ok(());
+            }
+        }
+        if newer {
+            let state = if m.device == self.cfg.device_id { State::Gone } else { State::Remote };
+            self.index.upsert_from_snapshot(
+                &m.root, &m.agent, &m.session_id, &m.device, state, &m.meta, m.size(), m.mtime(), m.files.len() as u32, &m.fingerprint, &m.id, m.created,
+            )?;
+            if !self.index.has_text(&key)? {
+                self.index.set_text(&key, &m.meta.title, &format!("{}\n{}", m.meta.first_user, m.meta.last_reply))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the local index from the local store (e.g. after deleting index.db).
+    pub fn reindex(&mut self, progress: Progress) -> Result<usize> {
+        let ids: Vec<String> = self.store.local.list("index")?;
+        for k in &ids {
+            let id = k.trim_start_matches("index/");
+            if self.index.has_pack(id)? {
+                continue;
+            }
+            let (raw, entries) = self.store.read_pack_index(id)?;
+            let dev = id.split('-').next().unwrap_or("");
+            self.index.add_pack(id, 0, raw, dev, &entries)?;
+        }
+        let snaps = self.store.local.list("snapshots")?;
+        let total = snaps.len();
+        for (i, k) in snaps.iter().enumerate() {
+            progress("reindex", i, total, k);
+            let m: Manifest = serde_json::from_slice(&self.store.get_object(k)?)?;
+            self.import_manifest(&m)?;
+        }
+        self.scan(progress)?;
+        Ok(total)
+    }
+
+    // ----------------------------------------------------------------- prune
+
+    /// Thin out old versions per the retention policy, then reclaim space.
+    pub fn prune(&mut self, dry_run: bool, progress: Progress) -> Result<PruneReport> {
+        let _lock = self.lock()?;
+        let mut rep = PruneReport { dry_run, ..Default::default() };
+        let me = self.cfg.device_id.clone();
+        let mut by_session: HashMap<(String, String), Vec<SnapshotRow>> = HashMap::new();
+        for s in self.index.all_snapshots()? {
+            if s.device == me {
+                by_session.entry((s.root.clone(), s.session_id.clone())).or_default().push(s);
+            }
+        }
+        let protected: HashSet<String> = {
+            let (rows, _) = self.index.list_sessions(&Filter::default())?;
+            rows.into_iter().filter(|r| r.state != State::Local).map(|r| r.snapshot).collect()
+        };
+        let mut doomed = vec![];
+        for (_, mut snaps) in by_session {
+            snaps.sort_by_key(|s| std::cmp::Reverse(s.created));
+            let keep = retention_keep(&snaps, &self.cfg.retention);
+            for s in snaps {
+                if !keep.contains(&s.id) && !s.pinned && !protected.contains(&s.id) {
+                    doomed.push(s);
+                }
+            }
+        }
+        rep.snapshots_removed = doomed.len();
+        if !dry_run {
+            for s in &doomed {
+                self.store.delete_manifest(&s.device, &s.id)?;
+                self.index.remove_snapshot(&s.id)?;
+            }
+        }
+        // Which chunks are still used by any snapshot (any device)?
+        let mut live: HashSet<String> = HashSet::new();
+        let doomed_ids: HashSet<&str> = doomed.iter().map(|s| s.id.as_str()).collect();
+        for s in self.index.all_snapshots()? {
+            if dry_run && doomed_ids.contains(s.id.as_str()) {
+                continue;
+            }
+            if let Some(j) = self.index.snapshot_manifest(&s.id)? {
+                let m: Manifest = serde_json::from_str(&j)?;
+                for f in m.files {
+                    live.extend(f.chunks);
+                }
+            }
+        }
+        let packs: Vec<_> = self.index.packs()?.into_iter().filter(|p| p.3 == me).collect();
+        let total = packs.len();
+        let mut packer = Packer::new(&me);
+        let mut retired: Vec<String> = vec![];
+        for (n, (id, bytes, raw, _)) in packs.iter().enumerate() {
+            progress("prune", n, total, id);
+            let chunks = self.index.chunks_in_pack(id)?;
+            let live_bytes: u64 = chunks.iter().filter(|c| live.contains(&c.0)).map(|c| c.2).sum();
+            if live_bytes == 0 {
+                rep.packs_removed += 1;
+                rep.bytes_freed += bytes;
+                if !dry_run {
+                    self.store.delete_pack(id)?;
+                    self.index.remove_pack(id)?;
+                }
+            } else if (live_bytes as f64) < 0.3 * (*raw as f64) && *raw > 1_000_000 {
+                rep.packs_rewritten += 1;
+                if !dry_run {
+                    let data = self.store.read_pack(id)?;
+                    for (h, off, len) in chunks.iter().filter(|c| live.contains(&c.0)) {
+                        if !packer.has(h) {
+                            packer.add(h.clone(), &data[*off as usize..(*off + *len) as usize]);
+                        }
+                    }
+                    retired.push(id.clone());
+                    if packer.is_full() {
+                        self.repack_flush(&mut packer, &mut retired, &mut rep)?;
+                    }
+                }
+            }
+        }
+        if !dry_run {
+            self.repack_flush(&mut packer, &mut retired, &mut rep)?;
+        }
+        Ok(rep)
+    }
+
+    fn repack_flush(&mut self, packer: &mut Packer, retired: &mut Vec<String>, rep: &mut PruneReport) -> Result<()> {
+        if let Some(p) = packer.flush(&self.store)? {
+            // Move chunk rows to the new pack, then drop the old packs.
+            for old in retired.iter() {
+                let (bytes, _) = self.index.packs()?.into_iter().find(|x| &x.0 == old).map(|x| (x.1, x.2)).unwrap_or((0, 0));
+                rep.bytes_freed += bytes;
+                self.index.remove_pack(old)?;
+            }
+            self.index.add_pack(&p.id, p.stored, p.raw, &self.cfg.device_id, &p.entries)?;
+            rep.bytes_freed = rep.bytes_freed.saturating_sub(p.stored);
+            for old in retired.drain(..) {
+                self.store.delete_pack(&old)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- verify
+
+    pub fn verify(&self, deep: bool, progress: Progress) -> Result<VerifyReport> {
+        let mut rep = VerifyReport::default();
+        let snaps = self.index.all_snapshots()?;
+        rep.snapshots = snaps.len();
+        let mut checked: HashSet<String> = HashSet::new();
+        let total = snaps.len();
+        for (i, s) in snaps.iter().enumerate() {
+            progress("verify", i, total, &s.id);
+            let m = self.manifest(&s.id)?;
+            for f in &m.files {
+                for h in &f.chunks {
+                    if !checked.insert(h.clone()) {
+                        continue;
+                    }
+                    rep.chunks_checked += 1;
+                    match self.index.chunk(h)? {
+                        None => {
+                            rep.missing_chunks += 1;
+                            rep.problems.push(format!("{} / {} 缺少数据块", agents::short_id(&s.session_id), f.stat.rel));
+                        }
+                        Some((pack, off, len)) if deep => match self.store.read_pack(&pack) {
+                            Ok(raw) => {
+                                let ok = raw
+                                    .get(off as usize..(off + len) as usize)
+                                    .map(|d| blake3::hash(d).to_hex().as_str() == h)
+                                    .unwrap_or(false);
+                                if !ok {
+                                    rep.corrupt_chunks += 1;
+                                    rep.problems.push(format!("备份包 {pack} 校验失败"));
+                                }
+                            }
+                            Err(e) => {
+                                rep.corrupt_chunks += 1;
+                                rep.problems.push(format!("备份包 {pack}：{e:#}"));
+                            }
+                        },
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        rep.problems.dedup();
+        Ok(rep)
+    }
+
+    // -------------------------------------------------------------- overview
+
+    pub fn overview(&self) -> Result<Overview> {
+        let (rows, _) = self.index.list_sessions(&Filter::default())?;
+        let (stored, stored_raw) = self.index.store_totals()?;
+        let days = self.cfg.auto_archive_days.unwrap_or(7);
+        let cutoff = now_ms() - days as i64 * 86_400_000;
+        let in_use = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        let mut o = Overview {
+            sessions: rows.len() as u64,
+            devices: self.index.devices()?.len() as u64,
+            stored_bytes: stored,
+            stored_raw,
+            ratio: if stored > 0 { stored_raw as f64 / stored as f64 } else { 0.0 },
+            archive_days: days,
+            last_backup: self.index.kv_get("last_backup")?.and_then(|v| v.parse().ok()).unwrap_or(0),
+            recovery_key_saved: self.cfg.recovery_key_saved,
+            pending_requests: self.index.requests(true)?.len(),
+            device_name: self.cfg.device_name.clone(),
+            paused: self.cfg.paused,
+            ..Default::default()
+        };
+        let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
+        for r in &rows {
+            let a = per.entry(r.agent).or_insert_with(|| AgentStat { agent: r.agent, name: r.agent.name(), sessions: 0, raw: 0, archivable: 0, archivable_bytes: 0, archived: 0 });
+            a.sessions += 1;
+            a.raw += r.size;
+            o.raw_bytes += r.size;
+            match r.state {
+                State::Local if r.device == self.cfg.device_id => {
+                    o.local_bytes += r.size;
+                    if r.mtime < cutoff && r.mtime < in_use {
+                        a.archivable += 1;
+                        a.archivable_bytes += r.size;
+                        o.archivable += 1;
+                        o.archivable_bytes += r.size;
+                    }
+                }
+                State::Archived => {
+                    a.archived += 1;
+                    o.archived += 1;
+                }
+                _ => {}
+            }
+        }
+        for k in AgentKind::all() {
+            if let Some(a) = per.remove(&k) {
+                o.agents.push(a);
+            }
+        }
+        for d in &self.cfg.destinations {
+            o.destinations.push(DestStatus {
+                name: d.name.clone(),
+                kind: backend::kind_label(&d.kind).into(),
+                last_sync: self.index.kv_get(&format!("sync:{}", d.name))?.and_then(|v| v.parse().ok()).unwrap_or(0),
+                error: self.index.kv_get(&format!("sync-error:{}", d.name))?.unwrap_or_default(),
+            });
+        }
+        Ok(o)
+    }
+
+    /// Friendly account label ("Claude 订阅账号 3fa1", "DeepSeek API key").
+    pub fn account_label(&self, agent: AgentKind, meta: &Meta) -> String {
+        let id = format!("{}:{}", agent.slug(), meta.account);
+        if let Some(l) = self.cfg.account_labels.get(&id) {
+            return l.clone();
+        }
+        let short = &meta.account[..meta.account.len().min(4)];
+        match agent {
+            AgentKind::Claude => match meta.provider.as_str() {
+                "api_key" => "Claude API key".into(),
+                "" | "login" if !short.is_empty() => format!("Claude 账号 {short}"),
+                "" | "login" => "Claude 账号".into(),
+                p => format!("{p}（经代理）"),
+            },
+            AgentKind::Codex => match meta.provider.as_str() {
+                "openai" | "" if !short.is_empty() => format!("ChatGPT 账号 {short}"),
+                "openai" | "" => "ChatGPT 账号".into(),
+                p => format!("{p} API key"),
+            },
+            AgentKind::Agy => "Google 账号".into(),
+        }
+    }
+
+    pub fn device_label(&self, device: &str) -> String {
+        if device == self.cfg.device_id {
+            return format!("这台 {}", self.cfg.device_name);
+        }
+        self.index.device_name(device).ok().flatten().unwrap_or_else(|| format!("电脑 {}", &device[..device.len().min(6)]))
+    }
+
+    // ------------------------------------------------------------------ misc
+
+    /// Serialize mutating work across processes (CLI, daemon, desktop app).
+    pub fn lock(&self) -> Result<FileLock> {
+        FileLock::acquire(&self.paths.lock_file())
+    }
+}
+
+fn m_agent(m: &Manifest) -> AgentKind {
+    AgentKind::parse(&m.agent).or_else(|| agents::agent_of_label(&m.root)).unwrap_or(AgentKind::Claude)
+}
+
+fn snapshot_row(m: &Manifest) -> SnapshotRow {
+    SnapshotRow {
+        id: m.id.clone(),
+        device: m.device.clone(),
+        root: m.root.clone(),
+        agent: m.agent.clone(),
+        session_id: m.session_id.clone(),
+        created: m.created,
+        size: m.size(),
+        fingerprint: m.fingerprint.clone(),
+        reason: m.reason.clone(),
+        pinned: m.pinned,
+        turns: m.meta.turns,
+    }
+}
+
+/// Is `dir` a folder that belongs only to this session (safe to remove if empty)?
+fn is_session_dir(root: &Root, dir: &Path, id: &str) -> bool {
+    let Ok(rel) = dir.strip_prefix(&root.path) else { return false };
+    rel.components().any(|c| c.as_os_str().to_string_lossy().contains(id))
+}
+
+/// Write the packer's buffered chunks out as one pack and record it.
+fn flush_pack(store: &Store, index: &Index, packer: &mut Packer, rep: &mut BackupReport) -> Result<()> {
+    if let Some(p) = packer.flush(store)? {
+        index.add_pack(&p.id, p.stored, p.raw, &packer.device, &p.entries)?;
+        rep.stored_bytes += p.stored;
+    }
+    Ok(())
+}
+
+/// Reads a backed-up file chunk by chunk, verifying each chunk and, at the end, the whole file.
+pub struct ChunkStream<'a> {
+    engine: &'a Engine,
+    entry: &'a FileEntry,
+    next: usize,
+    buf: Vec<u8>,
+    pos: usize,
+    whole: blake3::Hasher,
+    done: bool,
+}
+
+impl std::io::Read for ChunkStream<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let err = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
+        while self.pos >= self.buf.len() {
+            if self.next >= self.entry.chunks.len() {
+                if !self.done {
+                    self.done = true;
+                    if self.whole.finalize().to_hex().as_str() != self.entry.hash {
+                        return Err(err(format!("文件 {} 校验失败", self.entry.stat.rel)));
+                    }
+                }
+                return Ok(0);
+            }
+            let h = &self.entry.chunks[self.next];
+            self.next += 1;
+            let (pack, off, len) = self
+                .engine
+                .index
+                .chunk(h)
+                .map_err(|e| err(e.to_string()))?
+                .ok_or_else(|| err(format!("备份里缺少数据块 {}", &h[..12])))?;
+            let raw = self.engine.store.read_pack(&pack).map_err(|e| err(format!("{e:#}")))?;
+            let data = raw.get(off as usize..(off + len) as usize).ok_or_else(|| err(format!("备份包 {pack} 不完整")))?;
+            if blake3::hash(data).to_hex().as_str() != h {
+                return Err(err(format!("数据块 {} 校验失败", &h[..12])));
+            }
+            self.whole.update(data);
+            self.buf.clear();
+            self.buf.extend_from_slice(data);
+            self.pos = 0;
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+fn tmp_path(target: &Path) -> PathBuf {
+    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    target.with_file_name(format!(".{name}.hibernut-tmp-{}", std::process::id()))
+}
+
+/// blake3 of a file on disk, streamed.
+fn hash_file(path: &Path) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    let mut f = std::fs::File::open(path).with_context(|| format!("读取失败：{}", path.display()))?;
+    std::io::copy(&mut f, &mut h)?;
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// Rewrite a JSON-lines file line by line (zstd in, zstd out), without holding it in memory.
+fn transform_stream(input: impl std::io::Read, out: impl std::io::Write, f: &dyn Fn(&str) -> String) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut input = BufReader::with_capacity(1 << 20, input);
+    let is_zst = input.fill_buf()?.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
+    let mut reader: Box<dyn BufRead> = if is_zst {
+        let mut d = zstd::stream::Decoder::with_buffer(input)?;
+        d.window_log_max(31)?;
+        Box::new(BufReader::with_capacity(1 << 20, d))
+    } else {
+        Box::new(input)
+    };
+    let mut writer: Box<dyn Write> = if is_zst {
+        Box::new(zstd::stream::Encoder::new(out, 3)?.auto_finish())
+    } else {
+        Box::new(std::io::BufWriter::with_capacity(1 << 20, out))
+    };
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        match std::str::from_utf8(&line) {
+            Ok(text) => writer.write_all(f(text).as_bytes())?,
+            Err(_) => writer.write_all(&line)?,
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+/// Keep the newest snapshot per day / ISO week / month, up to the configured counts.
+fn retention_keep(snaps_newest_first: &[SnapshotRow], r: &crate::config::Retention) -> HashSet<String> {
+    use chrono::{Datelike, TimeZone};
+    let mut keep = HashSet::new();
+    if let Some(first) = snaps_newest_first.first() {
+        keep.insert(first.id.clone());
+    }
+    let mut buckets = |n: u32, key: &dyn Fn(chrono::DateTime<chrono::Local>) -> String| {
+        let mut seen: Vec<String> = vec![];
+        for s in snaps_newest_first {
+            let Some(t) = chrono::Local.timestamp_millis_opt(s.created).single() else { continue };
+            let k = key(t);
+            if !seen.contains(&k) {
+                if seen.len() as u32 >= n {
+                    break;
+                }
+                seen.push(k);
+                keep.insert(s.id.clone());
+            }
+        }
+    };
+    buckets(r.daily, &|t| t.format("%Y-%m-%d").to_string());
+    buckets(r.weekly, &|t| format!("{}-W{}", t.iso_week().year(), t.iso_week().week()));
+    buckets(r.monthly, &|t| t.format("%Y-%m").to_string());
+    keep
+}
+
+fn file_mode(m: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
+}
+
+fn set_mode(p: &Path, mode: u32) {
+    #[cfg(unix)]
+    if mode != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = (p, mode);
+}
+
+/// A simple cross-process lock file holding our pid.
+pub struct FileLock {
+    path: PathBuf,
+}
+
+impl FileLock {
+    pub fn acquire(path: &Path) -> Result<FileLock> {
+        for _ in 0..600 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(FileLock { path: path.to_path_buf() });
+                }
+                Err(_) => {
+                    let pid: Option<u32> = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok());
+                    if pid == Some(std::process::id()) {
+                        // Re-entrant use within this process: share it.
+                        return Ok(FileLock { path: PathBuf::new() });
+                    }
+                    if pid.map(|p| !pid_alive(p)).unwrap_or(true) {
+                        let _ = std::fs::remove_file(path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            }
+        }
+        bail!("另一个 hibernut 进程正在工作，请稍后再试")
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}

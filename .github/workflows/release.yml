@@ -1,0 +1,46 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, tray: true }
+          - { os: macos-13, target: x86_64-apple-darwin, tray: true }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, tray: false }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, tray: false }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, tray: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }} -p hibernut
+      - if: matrix.tray
+        run: cargo build --release --target ${{ matrix.target }} -p hibernut-tray
+      - name: Package
+        shell: bash
+        run: |
+          name=hibernut-${{ github.ref_name }}-${{ matrix.target }}
+          mkdir -p dist/$name
+          cp README.md LICENSE-MIT LICENSE-APACHE dist/$name/
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp target/${{ matrix.target }}/release/hibernut.exe dist/$name/
+            cp target/${{ matrix.target }}/release/hibernut-tray.exe dist/$name/ || true
+            (cd dist && 7z a $name.zip $name)
+          else
+            cp target/${{ matrix.target }}/release/hibernut dist/$name/
+            cp target/${{ matrix.target }}/release/hibernut-tray dist/$name/ 2>/dev/null || true
+            tar -C dist -czf dist/$name.tar.gz $name
+          fi
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip

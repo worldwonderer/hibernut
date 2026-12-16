@@ -1,0 +1,305 @@
+//! Settings and file locations.
+//!
+//! Everything lives under one "home": `~/.config/hibernut` for settings and
+//! `~/.local/share/hibernut` for data, or `$HIBERNUT_HOME/{config.toml,data}`
+//! when that variable is set (handy for tests and portable installs).
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub config_file: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+impl Paths {
+    pub fn resolve() -> Result<Self> {
+        if let Ok(h) = std::env::var("HIBERNUT_HOME") {
+            let h = PathBuf::from(h);
+            return Ok(Paths { config_file: h.join("config.toml"), data_dir: h.join("data") });
+        }
+        let home = dirs::home_dir().context("找不到用户主目录")?;
+        Ok(Paths {
+            config_file: home.join(".config/hibernut/config.toml"),
+            data_dir: home.join(".local/share/hibernut"),
+        })
+    }
+    pub fn index_db(&self) -> PathBuf {
+        self.data_dir.join("index.db")
+    }
+    pub fn identity_file(&self) -> PathBuf {
+        self.data_dir.join("identity.txt")
+    }
+    pub fn store_dir(&self) -> PathBuf {
+        self.data_dir.join("store")
+    }
+    pub fn lock_file(&self) -> PathBuf {
+        self.data_dir.join("hibernut.lock")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Stable id of this computer, generated on first run.
+    pub device_id: String,
+    /// Friendly name shown in the UI ("这台 MacBook Pro").
+    pub device_name: String,
+    /// Back up new sessions automatically (daemon / desktop app).
+    pub auto_backup: bool,
+    /// Minutes between automatic backups.
+    pub backup_interval_min: u64,
+    /// Automatically archive sessions not opened for this many days. None = manual only.
+    pub auto_archive_days: Option<u32>,
+    /// Sessions modified within this many minutes count as "in use" and are never archived.
+    pub in_use_minutes: u64,
+    /// zstd level for packs (1-19). 9 = balanced.
+    pub compression_level: i32,
+    pub retention: Retention,
+    pub agents: AgentSettings,
+    pub ai: AiSettings,
+    pub web: WebSettings,
+    /// Extra backup destinations (cloud). The local store is always on.
+    pub destinations: Vec<Destination>,
+    /// Friendly labels for account ids, e.g. {"claude:3fa1…" = "Claude Max 个人账号"}.
+    pub account_labels: BTreeMap<String, String>,
+    /// Pause automatic work (set from the tray / settings).
+    pub paused: bool,
+    /// The recovery key was exported (copied, downloaded or saved) at least once.
+    pub recovery_key_saved: bool,
+    pub language: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Retention {
+    pub daily: u32,
+    pub weekly: u32,
+    pub monthly: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentSettings {
+    pub claude: bool,
+    pub codex: bool,
+    pub agy: bool,
+    /// Override locations (otherwise ~/.claude/projects, ~/.codex, ~/.gemini/antigravity-cli and ~/.gemini/antigravity).
+    pub claude_dir: Option<PathBuf>,
+    pub codex_dir: Option<PathBuf>,
+    pub agy_cli_dir: Option<PathBuf>,
+    pub agy_ide_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    /// Allow AI agents (over MCP) to search and read sessions.
+    pub enabled: bool,
+    /// Mask API keys, tokens and passwords before handing text to an AI.
+    pub mask_secrets: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSettings {
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Destination {
+    /// Short name, e.g. "gdrive", "jianguoyun", "nas".
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: DestinationKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum DestinationKind {
+    /// Another folder (external disk, NAS mount, Dropbox/iCloud/Syncthing folder).
+    Folder { path: PathBuf },
+    /// WebDAV, e.g. 坚果云 https://dav.jianguoyun.com/dav/
+    Webdav { endpoint: String, username: String, password: String, root: String },
+    /// S3-compatible: AWS, R2, 腾讯云 COS, 阿里云 OSS, MinIO…
+    S3 {
+        endpoint: String,
+        bucket: String,
+        region: String,
+        access_key_id: String,
+        secret_access_key: String,
+        root: String,
+    },
+    /// Google Drive (drive.file scope: only sees files hibernut created).
+    Gdrive { refresh_token: String, client_id: String, client_secret: String, root: String },
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Retention { daily: 7, weekly: 4, monthly: 12 }
+    }
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        AiSettings { enabled: true, mask_secrets: true }
+    }
+}
+
+impl Default for WebSettings {
+    fn default() -> Self {
+        WebSettings { port: 7878 }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            device_id: String::new(),
+            device_name: String::new(),
+            auto_backup: true,
+            backup_interval_min: 10,
+            auto_archive_days: None,
+            in_use_minutes: 30,
+            compression_level: 9,
+            retention: Retention::default(),
+            agents: AgentSettings { claude: true, codex: true, agy: true, ..Default::default() },
+            ai: AiSettings::default(),
+            web: WebSettings::default(),
+            destinations: vec![],
+            account_labels: BTreeMap::new(),
+            paused: false,
+            recovery_key_saved: false,
+            language: "zh-CN".into(),
+        }
+    }
+}
+
+impl Config {
+    /// Load the config, creating it (with a new device id) on first run.
+    pub fn load_or_init(paths: &Paths) -> Result<Config> {
+        let mut cfg = if paths.config_file.exists() {
+            let text = std::fs::read_to_string(&paths.config_file)
+                .with_context(|| format!("读取配置失败：{}", paths.config_file.display()))?;
+            toml::from_str::<Config>(&text).with_context(|| format!("配置文件格式有误：{}", paths.config_file.display()))?
+        } else {
+            Config::default()
+        };
+        let mut dirty = !paths.config_file.exists();
+        if cfg.device_id.is_empty() {
+            cfg.device_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+            dirty = true;
+        }
+        if cfg.device_name.is_empty() {
+            cfg.device_name = default_device_name();
+            dirty = true;
+        }
+        if dirty {
+            cfg.save(paths)?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        crate::util::write_atomic(&paths.config_file, text.as_bytes())?;
+        restrict_permissions(&paths.config_file);
+        Ok(())
+    }
+
+    /// Set a setting by dotted key (used by `hibernut settings set` and the web UI).
+    pub fn set_key(&mut self, key: &str, value: &str) -> Result<()> {
+        let b = || -> Result<bool> {
+            match value {
+                "on" | "true" | "yes" | "1" | "开" => Ok(true),
+                "off" | "false" | "no" | "0" | "关" => Ok(false),
+                _ => anyhow::bail!("请用 on 或 off"),
+            }
+        };
+        match key {
+            "device-name" => self.device_name = value.to_string(),
+            "auto-backup" => self.auto_backup = b()?,
+            "backup-interval" => {
+                self.backup_interval_min = (crate::util::parse_duration_ms(value)? / 60_000).max(1) as u64
+            }
+            "auto-archive" => {
+                self.auto_archive_days = match value {
+                    "off" | "manual" | "关" => None,
+                    v => Some((crate::util::parse_duration_ms(v)? / 86_400_000).max(1) as u32),
+                }
+            }
+            "compression" => {
+                self.compression_level = match value {
+                    "fast" => 3,
+                    "balanced" => 9,
+                    "max" => 19,
+                    v => v.parse::<i32>()?.clamp(1, 22),
+                }
+            }
+            "retention" => {
+                // e.g. "7,4,12"
+                let parts: Vec<u32> = value.split(',').map(|p| p.trim().parse()).collect::<Result<_, _>>()?;
+                anyhow::ensure!(parts.len() == 3, "格式：日,周,月，例如 7,4,12");
+                self.retention = Retention { daily: parts[0], weekly: parts[1], monthly: parts[2] };
+            }
+            "ai" => self.ai.enabled = b()?,
+            "ai-mask" => self.ai.mask_secrets = b()?,
+            "agent.claude" => self.agents.claude = b()?,
+            "agent.codex" => self.agents.codex = b()?,
+            "agent.agy" => self.agents.agy = b()?,
+            "web-port" => self.web.port = value.parse()?,
+            "paused" => self.paused = b()?,
+            "language" => self.language = value.to_string(),
+            _ => anyhow::bail!(
+                "未知设置：{key}。可用：device-name auto-backup backup-interval auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language"
+            ),
+        }
+        Ok(())
+    }
+}
+
+fn default_device_name() -> String {
+    let host = hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| "这台电脑".into());
+    host.trim_end_matches(".local").replace('-', " ")
+}
+
+/// chmod 600 on Unix; settings may hold cloud credentials.
+pub fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn set_keys() {
+        let mut c = Config::default();
+        c.set_key("auto-archive", "7d").unwrap();
+        assert_eq!(c.auto_archive_days, Some(7));
+        c.set_key("auto-archive", "off").unwrap();
+        assert_eq!(c.auto_archive_days, None);
+        c.set_key("retention", "3,2,1").unwrap();
+        assert_eq!(c.retention.monthly, 1);
+        assert!(c.set_key("nope", "1").is_err());
+    }
+    #[test]
+    fn roundtrip() {
+        let mut c = Config::default();
+        c.destinations.push(Destination {
+            name: "nas".into(),
+            kind: DestinationKind::Folder { path: "/mnt/nas".into() },
+        });
+        let t = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&t).unwrap();
+        assert_eq!(back.destinations.len(), 1);
+    }
+}

@@ -1,0 +1,25 @@
+//! hibernut — compress, back up and archive AI coding sessions.
+//!
+//! One core (this library) with several front ends that all talk to it:
+//! the CLI, the local web UI (`hibernut web`), the MCP server (`hibernut mcp`),
+//! the TUI and the desktop tray app.
+
+#![allow(clippy::type_complexity)]
+
+pub mod agents;
+pub mod backend;
+pub mod config;
+pub mod crypto;
+pub mod engine;
+pub mod index;
+pub mod mcp;
+pub mod redact;
+pub mod store;
+pub mod transcript;
+pub mod util;
+pub mod web;
+
+#[cfg(feature = "tui")]
+pub mod tui;
+
+pub use engine::Engine;

@@ -1,0 +1,256 @@
+//! Finding sessions on disk.
+//!
+//! Each agent keeps sessions in its own layout. A *root* is one folder we scan
+//! (e.g. `~/.claude/projects`); a session is a set of files under that root,
+//! always stored with paths relative to it. Relative paths are what make
+//! restoring onto another computer work: the same root label resolves to that
+//! computer's own folder.
+
+pub mod agy;
+pub mod claude;
+pub mod codex;
+
+use crate::config::Config;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl AgentKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "Claude Code",
+            AgentKind::Codex => "Codex",
+            AgentKind::Agy => "Antigravity",
+        }
+    }
+    pub fn slug(self) -> &'static str {
+        match self {
+            AgentKind::Claude => "claude",
+            AgentKind::Codex => "codex",
+            AgentKind::Agy => "agy",
+        }
+    }
+    pub fn parse(s: &str) -> Option<AgentKind> {
+        match s.to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" | "claudecode" | "cc" => Some(AgentKind::Claude),
+            "codex" => Some(AgentKind::Codex),
+            "agy" | "antigravity" | "gemini" => Some(AgentKind::Agy),
+            _ => None,
+        }
+    }
+    pub fn all() -> [AgentKind; 3] {
+        [AgentKind::Claude, AgentKind::Codex, AgentKind::Agy]
+    }
+}
+
+/// One folder that holds sessions of one agent.
+#[derive(Debug, Clone)]
+pub struct Root {
+    /// Stable label stored in backups: "claude", "codex", "agy-cli", "agy-ide".
+    pub label: String,
+    pub agent: AgentKind,
+    pub path: PathBuf,
+}
+
+/// Map a stored root label to the agent it belongs to.
+pub fn agent_of_label(label: &str) -> Option<AgentKind> {
+    match label {
+        "claude" => Some(AgentKind::Claude),
+        "codex" => Some(AgentKind::Codex),
+        l if l.starts_with("agy") => Some(AgentKind::Agy),
+        _ => None,
+    }
+}
+
+/// All roots enabled in settings, with env overrides
+/// (`HIBERNUT_CLAUDE_DIR`, `HIBERNUT_CODEX_DIR`, `HIBERNUT_AGY_CLI_DIR`, `HIBERNUT_AGY_IDE_DIR`).
+pub fn roots(cfg: &Config) -> Vec<Root> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let pick = |env: &str, set: &Option<PathBuf>, default: PathBuf| -> PathBuf {
+        std::env::var_os(env).map(PathBuf::from).or_else(|| set.clone()).unwrap_or(default)
+    };
+    let mut out = vec![];
+    if cfg.agents.claude {
+        out.push(Root {
+            label: "claude".into(),
+            agent: AgentKind::Claude,
+            path: pick("HIBERNUT_CLAUDE_DIR", &cfg.agents.claude_dir, home.join(".claude/projects")),
+        });
+    }
+    if cfg.agents.codex {
+        out.push(Root {
+            label: "codex".into(),
+            agent: AgentKind::Codex,
+            path: pick("HIBERNUT_CODEX_DIR", &cfg.agents.codex_dir, home.join(".codex")),
+        });
+    }
+    if cfg.agents.agy {
+        out.push(Root {
+            label: "agy-cli".into(),
+            agent: AgentKind::Agy,
+            path: pick("HIBERNUT_AGY_CLI_DIR", &cfg.agents.agy_cli_dir, home.join(".gemini/antigravity-cli")),
+        });
+        out.push(Root {
+            label: "agy-ide".into(),
+            agent: AgentKind::Agy,
+            path: pick("HIBERNUT_AGY_IDE_DIR", &cfg.agents.agy_ide_dir, home.join(".gemini/antigravity")),
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileStat {
+    /// Path relative to the root, with `/` separators.
+    pub rel: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// A session found on disk.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub agent: AgentKind,
+    pub root: String,
+    pub id: String,
+    pub files: Vec<FileStat>,
+}
+
+impl Found {
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    pub fn mtime(&self) -> i64 {
+        self.files.iter().map(|f| f.mtime).max().unwrap_or(0)
+    }
+    /// Changes whenever any file is added, removed, resized or touched.
+    pub fn fingerprint(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        let mut files = self.files.clone();
+        files.sort_by(|a, b| a.rel.cmp(&b.rel));
+        for f in files {
+            h.update(f.rel.as_bytes());
+            h.update(&f.size.to_le_bytes());
+            h.update(&f.mtime.to_le_bytes());
+        }
+        h.finalize().to_hex()[..32].to_string()
+    }
+}
+
+/// What we know about a session (shown in lists, searched, kept in backups).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    pub title: String,
+    /// Working directory of the session (project).
+    pub project: String,
+    pub model: String,
+    /// Opaque account id from the session (never an email).
+    pub account: String,
+    /// "login", "api_key", or a provider name (e.g. "deepseek").
+    pub provider: String,
+    /// Where it ran: "claude-desktop", "cli", "Codex Desktop"…
+    pub origin: String,
+    pub turns: u32,
+    pub first_user: String,
+    pub last_reply: String,
+    pub started: i64,
+}
+
+impl Meta {
+    /// Short project name for display ("payments-api").
+    pub fn project_name(&self) -> String {
+        let p = self.project.trim_end_matches('/');
+        p.rsplit('/').next().unwrap_or(p).to_string()
+    }
+}
+
+pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    if !root.path.is_dir() {
+        return Ok(vec![]);
+    }
+    match root.agent {
+        AgentKind::Claude => claude::discover(root),
+        AgentKind::Codex => codex::discover(root),
+        AgentKind::Agy => agy::discover(root),
+    }
+}
+
+/// Read a session's files from disk and work out its metadata and text.
+pub fn describe(root: &Root, found: &Found) -> (Meta, String) {
+    let parsed = match root.agent {
+        AgentKind::Claude => claude::describe(root, found),
+        AgentKind::Codex => codex::describe(root, found),
+        AgentKind::Agy => agy::describe(root, found),
+    };
+    let fallback = || format!("{} 会话 {}", root.agent.name(), short_id(&found.id));
+    match parsed {
+        Ok((mut m, t)) => {
+            if m.title.trim().is_empty() {
+                m.title = if m.last_reply.is_empty() { fallback() } else { crate::util::one_line(&m.last_reply, 40) };
+            }
+            (m, t)
+        }
+        Err(_) => (Meta { title: fallback(), ..Default::default() }, String::new()),
+    }
+}
+
+/// The file that holds the conversation itself (for transcripts).
+pub fn primary_file(agent: AgentKind, id: &str, files: &[String]) -> Option<String> {
+    match agent {
+        AgentKind::Claude => files.iter().find(|f| f.ends_with(&format!("{id}.jsonl"))).cloned(),
+        AgentKind::Codex => files.first().cloned(),
+        AgentKind::Agy => files.iter().find(|f| f.ends_with("transcript_full.jsonl")).cloned(),
+    }
+}
+
+/// Command to continue a session in its own tool, if it has one.
+pub fn resume_command(agent: AgentKind, id: &str, project: &str) -> Option<String> {
+    match agent {
+        AgentKind::Claude if !project.is_empty() => Some(format!("cd {} && claude --resume {}", shell_quote(project), id)),
+        AgentKind::Claude => Some(format!("claude --resume {id}")),
+        AgentKind::Codex => Some(format!("codex resume {id}")),
+        AgentKind::Agy => None,
+    }
+}
+
+pub fn short_id(id: &str) -> &str {
+    &id[..id.len().min(8)]
+}
+
+pub fn shell_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Stat a file into a FileStat relative to `root`.
+pub(crate) fn stat(root: &Path, path: &Path) -> Option<FileStat> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let rel = path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+    Some(FileStat { rel, size: meta.len(), mtime: crate::util::mtime_ms(&meta) })
+}
+
+/// All regular files under `dir` (recursively), relative to `root`.
+pub(crate) fn walk_files(root: &Path, dir: &Path, out: &mut Vec<FileStat>) {
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            if let Some(s) = stat(root, entry.path()) {
+                out.push(s);
+            }
+        }
+    }
+}

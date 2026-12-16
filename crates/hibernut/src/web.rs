@@ -1,0 +1,913 @@
+//! Local web UI + background scheduler.
+//!
+//! Listens on 127.0.0.1 only. Every request must carry the per-install token
+//! (cookie set by opening the URL `hibernut web` prints), and the Host header
+//! must be the loopback address, which blocks DNS-rebinding pages.
+
+use crate::agents::{self, AgentKind};
+use crate::config::{Config, Destination, DestinationKind, Paths};
+use crate::engine::{Engine, PathGone, RestoreOpts};
+use crate::index::{Filter, State};
+use crate::util::now_ms;
+use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    extract::{Path as AxPath, Query, Request, State as AxState},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Redirect, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const APP_JS: &str = include_str!("../ui/app.js");
+const APP_CSS: &str = include_str!("../ui/app.css");
+
+#[derive(Default, Clone, serde::Serialize)]
+pub struct Job {
+    pub running: bool,
+    pub kind: String,
+    pub stage: String,
+    pub done: usize,
+    pub total: usize,
+    pub detail: String,
+    pub started: i64,
+    pub finished: i64,
+    pub result: Value,
+    pub error: String,
+}
+
+pub struct App {
+    reader: Mutex<Engine>,
+    job: Mutex<Job>,
+    token: String,
+    port: u16,
+}
+
+type Shared = Arc<App>;
+
+fn token_file(paths: &Paths) -> std::path::PathBuf {
+    paths.data_dir.join("web-token")
+}
+
+pub fn load_token(paths: &Paths) -> Result<String> {
+    let f = token_file(paths);
+    if let Ok(t) = std::fs::read_to_string(&f) {
+        if t.trim().len() >= 32 {
+            return Ok(t.trim().to_string());
+        }
+    }
+    let t = hex::encode(rand::random::<[u8; 24]>());
+    crate::util::write_atomic(&f, t.as_bytes())?;
+    crate::config::restrict_permissions(&f);
+    Ok(t)
+}
+
+pub fn ui_url(port: u16, token: &str) -> String {
+    format!("http://127.0.0.1:{port}/?token={token}")
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+}
+
+fn daemon_alive(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), std::time::Duration::from_millis(300)).is_ok()
+}
+
+/// `hibernut web`: reuse the running daemon if there is one, else serve here.
+pub fn run_foreground(open: bool) -> Result<()> {
+    let paths = Paths::resolve()?;
+    let cfg = Config::load_or_init(&paths)?;
+    let token = load_token(&paths)?;
+    let url = ui_url(cfg.web.port, &token);
+    if daemon_alive(cfg.web.port) {
+        println!("hibernut 已在后台运行：{url}");
+        if open {
+            open_browser(&url);
+        }
+        return Ok(());
+    }
+    println!("界面地址：{url}\n（按 Ctrl+C 关闭）");
+    serve(paths, cfg.web.port, token, false, if open { Some(url) } else { None })
+}
+
+/// `hibernut daemon`: web UI + scheduled backup / sync / archive / prune.
+pub fn run_daemon() -> Result<()> {
+    let paths = Paths::resolve()?;
+    let cfg = Config::load_or_init(&paths)?;
+    let token = load_token(&paths)?;
+    eprintln!("[{}] hibernut daemon on {}", chrono::Local::now().format("%F %T"), ui_url(cfg.web.port, "…"));
+    serve(paths, cfg.web.port, token, true, None)
+}
+
+fn serve(paths: Paths, port: u16, token: String, scheduler: bool, open: Option<String>) -> Result<()> {
+    let engine = Engine::open_at(paths)?;
+    let app: Shared = Arc::new(App { reader: Mutex::new(engine), job: Mutex::new(Job::default()), token, port });
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .with_context(|| format!("端口 {port} 被占用。可以用 `hibernut settings web-port 7879` 换一个"))?;
+        if scheduler {
+            let a = app.clone();
+            std::thread::spawn(move || scheduler_loop(a));
+        }
+        if let Some(url) = open {
+            open_browser(&url);
+        }
+        axum::serve(listener, router(app)).await?;
+        Ok(())
+    })
+}
+
+pub fn router(app: Shared) -> Router {
+    let api = Router::new()
+        .route("/api/ping", get(|| async { "ok" }))
+        .route("/api/overview", get(overview))
+        .route("/api/sessions", get(sessions))
+        .route("/api/session/:key", get(session_detail))
+        .route("/api/session/:key/transcript", get(transcript))
+        .route("/api/session/:key/export", get(export_md))
+        .route("/api/job", get(job_status))
+        .route("/api/backup", post(start_backup))
+        .route("/api/archive", post(start_archive))
+        .route("/api/archive/preview", post(archive_preview))
+        .route("/api/restore", post(start_restore))
+        .route("/api/sync", post(start_sync))
+        .route("/api/prune", post(start_prune))
+        .route("/api/verify", post(start_verify))
+        .route("/api/settings", get(get_settings).post(set_setting))
+        .route("/api/destinations", get(list_dest).post(add_dest))
+        .route("/api/destinations/:name", delete(remove_dest))
+        .route("/api/key", get(get_key))
+        .route("/api/key/saved", post(key_saved))
+        .route("/api/requests", get(list_requests))
+        .route("/api/requests/:id/:action", post(decide_request))
+        .route("/api/devices", get(devices))
+        .route("/api/mcp/install", post(mcp_install));
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
+        .route("/app.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], APP_CSS) }))
+        .merge(api)
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+fn cookie_token(h: &HeaderMap) -> Option<String> {
+    let c = h.get(header::COOKIE)?.to_str().ok()?;
+    c.split(';').map(str::trim).find_map(|kv| kv.strip_prefix("hibernut=")).map(str::to_string)
+}
+
+async fn guard(AxState(app): AxState<Shared>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    let host = h.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ok_host = host == format!("127.0.0.1:{}", app.port) || host == format!("localhost:{}", app.port);
+    if !ok_host {
+        return (StatusCode::FORBIDDEN, "bad host").into_response();
+    }
+    if let Some(origin) = h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if origin != format!("http://127.0.0.1:{}", app.port) && origin != format!("http://localhost:{}", app.port) {
+            return (StatusCode::FORBIDDEN, "bad origin").into_response();
+        }
+    }
+    let path = req.uri().path().to_string();
+    let query_token = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token="))).map(str::to_string);
+    if path == "/" {
+        if let Some(t) = query_token {
+            if t == app.token {
+                let mut r = Redirect::to("/").into_response();
+                r.headers_mut().insert(
+                    header::SET_COOKIE,
+                    format!("hibernut={}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000", app.token).parse().unwrap(),
+                );
+                return r;
+            }
+        }
+    }
+    let authed = cookie_token(h).as_deref() == Some(app.token.as_str())
+        || h.get("x-hibernut-token").and_then(|v| v.to_str().ok()) == Some(app.token.as_str());
+    if !authed {
+        if path == "/" {
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                "<p style='font:15px -apple-system,sans-serif;padding:40px'>请在终端运行 <code>hibernut web</code> 打开界面。</p>",
+            )
+                .into_response();
+        }
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let mut r = next.run(req).await;
+    r.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    r.headers_mut().insert("x-frame-options", "DENY".parse().unwrap());
+    r
+}
+
+async fn index() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"),
+        ],
+        INDEX_HTML,
+    )
+}
+
+// ---------------------------------------------------------------- helpers
+
+struct ApiError(StatusCode, String);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        if let Some(g) = e.downcast_ref::<PathGone>() {
+            return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string());
+        }
+        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+    }
+}
+type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+/// Run a read against the shared engine on a blocking thread.
+async fn read<F>(app: &Shared, f: F) -> ApiResult
+where
+    F: FnOnce(&mut Engine) -> Result<Value> + Send + 'static,
+{
+    let app = app.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let mut e = app.reader.lock().unwrap();
+        // Pick up config changes made by the CLI or a finished job.
+        if let Ok(cfg) = Config::load_or_init(&e.paths) {
+            e.cfg = cfg;
+        }
+        f(&mut e)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(r?))
+}
+
+/// Start a long-running job on its own engine; only one at a time.
+fn start_job<F>(app: &Shared, kind: &str, f: F) -> ApiResult
+where
+    F: FnOnce(&mut Engine, &(dyn Fn(&str, usize, usize, &str) + Sync)) -> Result<Value> + Send + 'static,
+{
+    {
+        let mut j = app.job.lock().unwrap();
+        if j.running {
+            return Err(ApiError(StatusCode::CONFLICT, format!("正在{}，请稍等", job_label(&j.kind))));
+        }
+        *j = Job { running: true, kind: kind.into(), started: now_ms(), ..Default::default() };
+    }
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let paths = app2.reader.lock().unwrap().paths.clone();
+        let progress = |stage: &str, done: usize, total: usize, detail: &str| {
+            let mut j = app2.job.lock().unwrap();
+            j.stage = stage.into();
+            j.done = done;
+            j.total = total;
+            j.detail = detail.into();
+        };
+        let res = Engine::open_at(paths).and_then(|mut e| f(&mut e, &progress));
+        let mut j = app2.job.lock().unwrap();
+        j.running = false;
+        j.finished = now_ms();
+        match res {
+            Ok(v) => j.result = v,
+            Err(e) => {
+                j.error = match e.downcast_ref::<PathGone>() {
+                    Some(g) => json!({"path_gone": g.project}).to_string(),
+                    None => format!("{e:#}"),
+                }
+            }
+        }
+    });
+    Ok(Json(json!({"started": kind})))
+}
+
+fn job_label(k: &str) -> &'static str {
+    match k {
+        "backup" => "备份",
+        "archive" => "归档",
+        "restore" => "放回",
+        "sync" => "同步",
+        "prune" => "清理",
+        "verify" => "校验",
+        _ => "工作",
+    }
+}
+
+// --------------------------------------------------------------- handlers
+
+async fn overview(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| {
+        if e.index.kv_get("last_scan")?.and_then(|v| v.parse::<i64>().ok()).map(|t| now_ms() - t > 300_000).unwrap_or(true) {
+            e.scan(&crate::engine::no_progress)?;
+            e.index.kv_set("last_scan", &now_ms().to_string())?;
+        }
+        let o = e.overview()?;
+        let mut v = serde_json::to_value(&o)?;
+        v["device_id"] = json!(e.cfg.device_id);
+        v["store_dir"] = json!(e.paths.store_dir());
+        Ok(v)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SessQ {
+    agent: Option<String>,
+    state: Option<String>,
+    q: Option<String>,
+    device: Option<String>,
+    account: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    sort: Option<String>,
+    idle_days: Option<i64>,
+}
+
+async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiResult {
+    read(&app, move |e| {
+        let states = match p.state.as_deref() {
+            Some("archived") => vec![State::Archived],
+            Some("local") => vec![State::Local],
+            Some("remote") => vec![State::Remote],
+            Some("backup") => vec![State::Archived, State::Gone, State::Remote],
+            _ => vec![],
+        };
+        let f = Filter {
+            agent: p.agent.as_deref().and_then(AgentKind::parse),
+            states,
+            device: p.device.filter(|s| !s.is_empty()),
+            account: p.account.filter(|s| !s.is_empty()),
+            query: p.q.clone().filter(|s| !s.trim().is_empty()),
+            idle_ms: p.idle_days.map(|d| d * 86_400_000),
+            limit: Some(p.limit.unwrap_or(100).min(500)),
+            offset: p.offset.unwrap_or(0),
+            sort_size: p.sort.as_deref() == Some("size"),
+        };
+        let (rows, total) = e.index.list_sessions(&f)?;
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let mut v = serde_json::to_value(r).unwrap_or_default();
+                v["account_label"] = json!(e.account_label(r.agent, &r.meta));
+                v["device_label"] = json!(e.device_label(&r.device));
+                v["here"] = json!(r.device == e.cfg.device_id);
+                if let Some(q) = &p.q {
+                    if !q.trim().is_empty() {
+                        v["snippet"] = json!(e.index.snippet(&r.key, q.trim()).unwrap_or_default());
+                    }
+                }
+                v
+            })
+            .collect();
+        Ok(json!({"total": total, "items": items}))
+    })
+    .await
+}
+
+async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
+    read(&app, move |e| {
+        let r = e.index.session(&key)?.context("找不到会话")?;
+        let versions = e.index.snapshots_of(&r.root, &r.session_id)?;
+        let mut v = serde_json::to_value(&r)?;
+        v["account_label"] = json!(e.account_label(r.agent, &r.meta));
+        v["device_label"] = json!(e.device_label(&r.device));
+        v["here"] = json!(r.device == e.cfg.device_id);
+        v["versions"] = serde_json::to_value(versions)?;
+        v["resume"] = json!(agents::resume_command(r.agent, &r.session_id, &r.meta.project));
+        v["project_exists"] = json!(!r.meta.project.is_empty() && std::path::Path::new(&r.meta.project).exists());
+        Ok(v)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TrQ {
+    version: Option<String>,
+    tools: Option<bool>,
+}
+
+async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<TrQ>) -> ApiResult {
+    read(&app, move |e| {
+        let (_, turns) = e.transcript(&key, q.version.as_deref())?;
+        let tools = q.tools.unwrap_or(false);
+        let turns: Vec<Value> = turns
+            .into_iter()
+            .filter(|t| tools || t.role != crate::transcript::Role::Tool)
+            .map(|t| json!({"role": t.role, "text": crate::redact::strip_blobs(&crate::util::clip(&t.text, 20_000)), "ts": t.ts}))
+            .collect();
+        Ok(json!({"turns": turns}))
+    })
+    .await
+}
+
+async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> Response {
+    let app2 = app.clone();
+    let r = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+        let e = app2.reader.lock().unwrap();
+        let (row, turns) = e.transcript(&key, None)?;
+        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0 });
+        Ok((agents::short_id(&row.session_id).to_string(), crate::redact::mask(&crate::redact::strip_blobs(&md))))
+    })
+    .await;
+    match r {
+        Ok(Ok((id, md))) => (
+            [
+                (header::CONTENT_TYPE, "text/markdown; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"session-{id}.md\"")),
+            ],
+            Body::from(md),
+        )
+            .into_response(),
+        Ok(Err(e)) => ApiError::from(e).into_response(),
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn job_status(AxState(app): AxState<Shared>) -> Json<Value> {
+    Json(serde_json::to_value(app.job.lock().unwrap().clone()).unwrap_or_default())
+}
+
+async fn start_backup(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "backup", |e, p| {
+        let rep = e.backup(None, "manual", p)?;
+        let sync = if e.cfg.destinations.is_empty() { vec![] } else { e.sync(p)? };
+        Ok(json!({"backup": rep, "sync": sync}))
+    })
+}
+
+#[derive(Deserialize)]
+struct ArchiveReq {
+    keys: Option<Vec<String>>,
+    older_than_days: Option<i64>,
+    agent: Option<String>,
+}
+
+fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
+    if let Some(k) = r.keys.as_ref().filter(|k| !k.is_empty()) {
+        return Ok(k.clone());
+    }
+    let days = r.older_than_days.unwrap_or(e.cfg.auto_archive_days.unwrap_or(7) as i64);
+    let agent = r.agent.as_deref().and_then(AgentKind::parse);
+    Ok(e.archive_candidates(days * 86_400_000)?.into_iter().filter(|s| agent.map(|a| a == s.agent).unwrap_or(true)).map(|s| s.key).collect())
+}
+
+async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
+    read(&app, move |e| {
+        let keys = archive_keys(e, &r)?;
+        let rep = e.archive(&keys, true, &crate::engine::no_progress)?;
+        Ok(serde_json::to_value(rep)?)
+    })
+    .await
+}
+
+async fn start_archive(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
+    start_job(&app, "archive", move |e, p| {
+        let keys = archive_keys(e, &r)?;
+        let rep = e.archive(&keys, false, p)?;
+        if !e.cfg.destinations.is_empty() {
+            let _ = e.sync(p);
+        }
+        Ok(serde_json::to_value(rep)?)
+    })
+}
+
+#[derive(Deserialize)]
+struct RestoreReq {
+    key: String,
+    version: Option<String>,
+    as_new: Option<bool>,
+    project_dir: Option<String>,
+    force: Option<bool>,
+}
+
+async fn start_restore(AxState(app): AxState<Shared>, Json(r): Json<RestoreReq>) -> ApiResult {
+    start_job(&app, "restore", move |e, _| {
+        let row = e.index.session(&r.key)?.context("找不到会话")?;
+        let map = r.project_dir.filter(|d| !d.is_empty()).map(|d| (row.meta.project.clone(), d));
+        let opts = RestoreOpts {
+            snapshot: r.version,
+            map,
+            as_new: r.as_new.unwrap_or(false),
+            force: r.force.unwrap_or(false),
+            dry_run: false,
+        };
+        Ok(serde_json::to_value(e.restore(&r.key, &opts)?)?)
+    })
+}
+
+async fn start_sync(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "sync", |e, p| Ok(serde_json::to_value(e.sync(p)?)?))
+}
+
+async fn start_prune(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "prune", |e, p| {
+        let rep = e.prune(false, p)?;
+        if !e.cfg.destinations.is_empty() {
+            let _ = e.sync(p);
+        }
+        Ok(serde_json::to_value(rep)?)
+    })
+}
+
+async fn start_verify(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "verify", |e, p| Ok(serde_json::to_value(e.verify(true, p)?)?))
+}
+
+async fn get_settings(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| {
+        let mut v = serde_json::to_value(&e.cfg)?;
+        // Never send secrets to the page.
+        if let Some(ds) = v.get_mut("destinations").and_then(|d| d.as_array_mut()) {
+            for d in ds {
+                for k in ["password", "secret_access_key", "refresh_token", "client_secret"] {
+                    if d.get(k).is_some() {
+                        d[k] = json!("••••");
+                    }
+                }
+            }
+        }
+        v["paths"] = json!({"config": e.paths.config_file, "data": e.paths.data_dir});
+        v["roots"] = json!(e.roots().iter().map(|r| json!({"label": r.label, "agent": r.agent, "path": r.path, "exists": r.path.exists()})).collect::<Vec<_>>());
+        Ok(v)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SetReq {
+    key: String,
+    value: String,
+}
+
+async fn set_setting(AxState(app): AxState<Shared>, Json(r): Json<SetReq>) -> ApiResult {
+    read(&app, move |e| {
+        e.cfg.set_key(&r.key, &r.value)?;
+        e.save_config()?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn list_dest(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| Ok(serde_json::to_value(e.overview()?.destinations)?)).await
+}
+
+#[derive(Deserialize)]
+struct DestReq {
+    #[serde(rename = "type")]
+    kind: String,
+    name: Option<String>,
+    path: Option<String>,
+    endpoint: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    bucket: Option<String>,
+    region: Option<String>,
+    access_key_id: Option<String>,
+    secret_access_key: Option<String>,
+    root: Option<String>,
+}
+
+async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiResult {
+    read(&app, move |e| {
+        let s = |o: &Option<String>| o.clone().unwrap_or_default();
+        let (default_name, kind) = match r.kind.as_str() {
+            "folder" => {
+                let p = std::path::PathBuf::from(s(&r.path));
+                anyhow::ensure!(p.is_absolute(), "请填写完整的文件夹路径");
+                std::fs::create_dir_all(&p)?;
+                (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("文件夹".into()), DestinationKind::Folder { path: p })
+            }
+            "webdav" => (
+                "WebDAV".into(),
+                DestinationKind::Webdav { endpoint: s(&r.endpoint), username: s(&r.username), password: s(&r.password), root: s(&r.root) },
+            ),
+            "s3" => (
+                "对象存储".into(),
+                DestinationKind::S3 {
+                    endpoint: s(&r.endpoint),
+                    bucket: s(&r.bucket),
+                    region: s(&r.region),
+                    access_key_id: s(&r.access_key_id),
+                    secret_access_key: s(&r.secret_access_key),
+                    root: s(&r.root),
+                },
+            ),
+            "gdrive" => anyhow::bail!("Google Drive 目前请在终端添加：hibernut dest add gdrive --client-id … --client-secret …"),
+            k => anyhow::bail!("不支持的类型 {k}"),
+        };
+        let name = r.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or(default_name);
+        anyhow::ensure!(!e.cfg.destinations.iter().any(|d| d.name == name), "已经有叫 {name} 的目的地");
+        let d = Destination { name: name.clone(), kind };
+        let b = crate::backend::open_destination(&d)?;
+        b.put("hibernut-check", b"ok").context("写入测试失败，请检查地址和账号")?;
+        b.delete("hibernut-check")?;
+        e.cfg.destinations.push(d);
+        e.save_config()?;
+        Ok(json!({"ok": true, "name": name}))
+    })
+    .await
+}
+
+async fn remove_dest(AxState(app): AxState<Shared>, AxPath(name): AxPath<String>) -> ApiResult {
+    read(&app, move |e| {
+        e.cfg.destinations.retain(|d| d.name != name);
+        e.save_config()?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn get_key(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| Ok(json!({"key": crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()), "saved": e.cfg.recovery_key_saved})))
+        .await
+}
+
+async fn key_saved(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| {
+        e.cfg.recovery_key_saved = true;
+        e.save_config()?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn list_requests(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| Ok(serde_json::to_value(e.index.requests(false)?)?)).await
+}
+
+async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxPath<(String, String)>) -> ApiResult {
+    if action == "deny" {
+        return read(&app, move |e| {
+            e.index.set_request(&id, "denied", "")?;
+            Ok(json!({"ok": true}))
+        })
+        .await;
+    }
+    start_job(&app, "request", move |e, _| Ok(json!({"result": crate::mcp::execute_request(e, &id)?})))
+}
+
+async fn devices(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| {
+        let me = e.cfg.device_id.clone();
+        Ok(json!(e
+            .index
+            .devices()?
+            .into_iter()
+            .map(|(id, name, os, updated, n)| json!({"id": id, "name": name, "os": os, "updated": updated, "sessions": n, "me": id == me}))
+            .collect::<Vec<_>>()))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct McpReq {
+    targets: Vec<String>,
+}
+
+async fn mcp_install(AxState(app): AxState<Shared>, Json(r): Json<McpReq>) -> ApiResult {
+    read(&app, move |_| Ok(json!({"lines": crate::mcp::install(&r.targets, false)?}))).await
+}
+
+// -------------------------------------------------------------- scheduler
+
+fn scheduler_loop(app: Shared) {
+    let mut last_backup = 0i64;
+    let mut last_prune = 0i64;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let paths = app.reader.lock().unwrap().paths.clone();
+        let Ok(cfg) = Config::load_or_init(&paths) else { continue };
+        if cfg.paused || !cfg.auto_backup {
+            continue;
+        }
+        if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
+            continue;
+        }
+        if app.job.lock().unwrap().running {
+            continue;
+        }
+        last_backup = now_ms();
+        let do_prune = now_ms() - last_prune > 86_400_000;
+        if do_prune {
+            last_prune = now_ms();
+        }
+        let r = start_job(&app, "backup", move |e, p| {
+            let mut out = json!({"backup": e.backup(None, "auto", p)?});
+            if let Some(days) = e.cfg.auto_archive_days {
+                let keys: Vec<String> = e.archive_candidates(days as i64 * 86_400_000)?.into_iter().map(|r| r.key).collect();
+                if !keys.is_empty() {
+                    out["archive"] = serde_json::to_value(e.archive(&keys, false, p)?)?;
+                }
+            }
+            if do_prune {
+                out["prune"] = serde_json::to_value(e.prune(false, p)?)?;
+            }
+            if !e.cfg.destinations.is_empty() {
+                out["sync"] = serde_json::to_value(e.sync(p)?)?;
+            }
+            Ok(out)
+        });
+        if r.is_err() {
+            continue;
+        }
+        // Wait for it so the log line has the result.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let j = app.job.lock().unwrap().clone();
+            if !j.running {
+                let summary = if j.error.is_empty() {
+                    let b = &j.result["backup"];
+                    format!("backup ok: {} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0)))
+                } else {
+                    format!("error: {}", j.error)
+                };
+                eprintln!("[{}] {summary}", chrono::Local::now().format("%F %T"));
+                break;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------- Google Drive OAuth
+
+/// Loopback OAuth for Google Drive with the user's own OAuth client.
+/// Returns a refresh token. Scope: only files hibernut itself creates.
+#[cfg(feature = "remote")]
+pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let redirect = format!("http://127.0.0.1:{port}");
+    let state = hex::encode(rand::random::<[u8; 12]>());
+    let verifier = hex::encode(rand::random::<[u8; 32]>());
+    let challenge = base64_url_nopad(&sha256(verifier.as_bytes()));
+    let url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={}&code_challenge={}&code_challenge_method=S256",
+        urlenc(client_id),
+        urlenc(&redirect),
+        urlenc("https://www.googleapis.com/auth/drive.file"),
+        state,
+        challenge
+    );
+    println!("在浏览器里登录 Google 并允许 hibernut 访问它自己创建的文件：\n{url}");
+    open_browser(&url);
+    let (mut stream, _) = listener.accept()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line)?;
+    let path = line.split_whitespace().nth(1).unwrap_or("");
+    let params: HashMap<String, String> = path
+        .split_once('?')
+        .map(|(_, q)| q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), urldec(v))).collect())
+        .unwrap_or_default();
+    let ok = params.get("state") == Some(&state) && params.contains_key("code");
+    let body = if ok { "已连接 Google Drive，可以关闭这个页面。" } else { "授权失败，请回到终端重试。" };
+    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<p style='font:16px sans-serif;padding:40px'>{body}</p>");
+    anyhow::ensure!(ok, "授权被取消或无效");
+    let code = &params["code"];
+    let client = reqwest::blocking::Client::new();
+    let resp: Value = client
+        .post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("code", code.as_str()),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("redirect_uri", redirect.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .send()?
+        .json()?;
+    resp["refresh_token"].as_str().map(str::to_string).with_context(|| format!("Google 没有返回 refresh token：{}", resp["error_description"].as_str().unwrap_or("")))
+}
+
+#[cfg(not(feature = "remote"))]
+pub fn google_oauth(_: &str, _: &str) -> Result<String> {
+    anyhow::bail!("这个版本没有编译云端支持")
+}
+
+#[cfg(feature = "remote")]
+fn sha256(data: &[u8]) -> Vec<u8> {
+    // Small self-contained SHA-256 (for PKCE only).
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    h.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+
+#[cfg(feature = "remote")]
+fn base64_url_nopad(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        let chars = [(n >> 18) & 63, (n >> 12) & 63, (n >> 6) & 63, n & 63];
+        for (i, ch) in chars.iter().enumerate() {
+            if i <= c.len() {
+                out.push(T[*ch as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn urlenc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn urldec(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "remote")]
+    #[test]
+    fn pkce_helpers() {
+        assert_eq!(hex::encode(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(base64_url_nopad(&[0xfb, 0xff]), "-_8");
+    }
+    #[test]
+    fn url_codec() {
+        assert_eq!(urldec("4%2F0Ab+c"), "4/0Ab c");
+        assert_eq!(urlenc("a b/c"), "a%20b%2Fc");
+    }
+}

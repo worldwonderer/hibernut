@@ -1,0 +1,340 @@
+//! End-to-end: synthetic Claude Code / Codex / Antigravity sessions go
+//! through backup → archive → restore → versions → sync to a second
+//! computer → prune → reindex → MCP, checking bytes at every step.
+
+use hibernut::config::{Config, Destination, DestinationKind, Paths};
+use hibernut::engine::{no_progress, Engine, RestoreOpts};
+use hibernut::index::{Filter, State};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+const CLAUDE_ID: &str = "2c81d0e4-1111-4222-8333-944455556666";
+const CODEX_ID: &str = "019a0000-aaaa-7bbb-8ccc-dddddddddddd";
+const CODEX_OLD: &str = "019a0000-eeee-7fff-8000-111111111111";
+const AGY_ID: &str = "8f0c2a7e-5b1d-4c3e-9a6f-0123456789ab";
+const SECRET: &str = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWX";
+
+struct World {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    project: PathBuf,
+}
+
+impl World {
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        let project = base.join("work/data-pipeline");
+        std::fs::create_dir_all(&project).unwrap();
+        World { _tmp: tmp, base, project }
+    }
+
+    fn agent_dirs(&self, who: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let a = self.base.join(who);
+        (a.join("claude/projects"), a.join("codex"), a.join("agy-cli"), a.join("agy-ide"))
+    }
+
+    fn engine(&self, who: &str) -> Engine {
+        let paths = Paths { config_file: self.base.join(format!("{who}-home/config.toml")), data_dir: self.base.join(format!("{who}-home/data")) };
+        let mut cfg = Config::load_or_init(&paths).unwrap();
+        let (c, x, ac, ai) = self.agent_dirs(who);
+        cfg.agents.claude_dir = Some(c);
+        cfg.agents.codex_dir = Some(x);
+        cfg.agents.agy_cli_dir = Some(ac);
+        cfg.agents.agy_ide_dir = Some(ai);
+        cfg.compression_level = 3;
+        cfg.save(&paths).unwrap();
+        Engine::open_at(paths).unwrap()
+    }
+
+    fn paths(&self, who: &str) -> Paths {
+        Paths { config_file: self.base.join(format!("{who}-home/config.toml")), data_dir: self.base.join(format!("{who}-home/data")) }
+    }
+
+    /// Create one session of each kind for device "a"; returns every file written.
+    fn seed(&self) -> Vec<PathBuf> {
+        let (claude, codex, agy, _) = self.agent_dirs("a");
+        let mut files = vec![];
+        let cwd = self.project.to_string_lossy().to_string();
+        let pdir = claude.join(hibernut::agents::claude::project_dir_name(&cwd));
+        let mut lines = vec![
+            json!({"type":"user","cwd":cwd,"sessionId":CLAUDE_ID,"timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"帮我写数据迁移脚本，用批次加检查点"}}),
+            json!({"type":"assistant","cwd":cwd,"sessionId":CLAUDE_ID,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":format!("好的，先读配置。token 是 {SECRET}")}]}}),
+        ];
+        // Make it big enough to span several chunks.
+        for i in 0..400 {
+            lines.push(json!({"type":"assistant","cwd":cwd,"sessionId":CLAUDE_ID,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":format!("第 {i} 批：迁移 orders 表 {}", "数据".repeat(200))}]}}));
+        }
+        let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+        files.push(write(&pdir.join(format!("{CLAUDE_ID}.jsonl")), body.as_bytes()));
+        files.push(write(&pdir.join(CLAUDE_ID).join("tool-results/r1.txt"), b"tool output"));
+        files.push(write(&pdir.join(CLAUDE_ID).join("custom-title.json"), r#"{"customTitle":"写数据迁移脚本"}"#.as_bytes()));
+
+        let rollout = [
+            json!({"timestamp":"2026-11-02T09:00:00Z","type":"session_meta","payload":{"id":CODEX_ID,"cwd":"/w/cli","model_provider":"openai","creator_account_id":"acct-1"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-5.5-codex","cwd":"/w/cli"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"修复路径被截断的问题"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已修复 truncate_path"}]}}),
+        ]
+        .iter()
+        .map(|l| l.to_string() + "\n")
+        .collect::<String>();
+        files.push(write(&codex.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl")), rollout.as_bytes()));
+        let old = rollout.replace(CODEX_ID, CODEX_OLD).replace("路径被截断", "旧的归档会话");
+        files.push(write(
+            &codex.join(format!("archived_sessions/rollout-2026-10-01T09-00-00-{CODEX_OLD}.jsonl.zst")),
+            &zstd::encode_all(old.as_bytes(), 3).unwrap(),
+        ));
+        write(&codex.join("session_index.jsonl"), format!("{}\n", json!({"id":CODEX_ID,"thread_name":"路径截断修复"})).as_bytes());
+
+        // Antigravity: a real SQLite db, brain folder, annotation, summaries db.
+        let db = agy.join(format!("conversations/{AGY_ID}.db"));
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE steps(i INTEGER, data BLOB);").unwrap();
+            for i in 0..50 {
+                c.execute("INSERT INTO steps VALUES(?, ?)", rusqlite::params![i, vec![i as u8; 4000]]).unwrap();
+            }
+        }
+        files.push(db);
+        let tr = [
+            json!({"type":"USER_INPUT","content":"写发布说明","created_at":"2026-11-03T08:00:00Z"}),
+            json!({"type":"PLANNER_RESPONSE","model":"gemini-4","content":"好的，这是 v0.9 的发布说明"}),
+        ]
+        .iter()
+        .map(|l| l.to_string() + "\n")
+        .collect::<String>();
+        files.push(write(&agy.join(format!("brain/{AGY_ID}/.system_generated/logs/transcript_full.jsonl")), tr.as_bytes()));
+        files.push(write(&agy.join(format!("brain/{AGY_ID}/steps/1/output.txt")), b"step output"));
+        files.push(write(&agy.join(format!("annotations/{AGY_ID}.pbtxt")), b"annotation"));
+        {
+            let c = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
+            c.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time INTEGER, workspace_uris TEXT, last_user_input_time INTEGER);").unwrap();
+            c.execute(
+                "INSERT INTO conversation_summaries VALUES(?, '发布说明', '写发布说明', 2, 0, '[\"file:///w/site\"]', 0)",
+                [AGY_ID],
+            )
+            .unwrap();
+        }
+        for f in &files {
+            age_file(f, 10);
+        }
+        files
+    }
+}
+
+fn write(p: &Path, data: &[u8]) -> PathBuf {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, data).unwrap();
+    p.to_path_buf()
+}
+
+fn age_file(p: &Path, days: u64) {
+    let t = SystemTime::now() - Duration::from_secs(days * 86_400);
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+}
+
+fn snapshot_bytes(files: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
+    files.iter().map(|f| (f.clone(), std::fs::read(f).unwrap())).collect()
+}
+
+#[test]
+fn full_lifecycle() {
+    let w = World::new();
+    let files = w.seed();
+    let originals = snapshot_bytes(&files);
+    let mut a = w.engine("a");
+
+    // ---- scan + backup
+    let rep = a.backup(None, "manual", &no_progress).unwrap();
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    assert_eq!(rep.snapshots, 4, "claude + 2 codex + agy");
+    assert!(rep.stored_bytes < rep.new_bytes, "compressed");
+    let again = a.backup(None, "manual", &no_progress).unwrap();
+    assert_eq!(again.snapshots, 0, "nothing changed");
+
+    let o = a.overview().unwrap();
+    assert_eq!(o.sessions, 4);
+    assert_eq!(o.archivable, 4);
+
+    let claude_key = format!("claude:{CLAUDE_ID}");
+    let row = a.index.session(&claude_key).unwrap().unwrap();
+    assert_eq!(row.meta.title, "写数据迁移脚本");
+    assert_eq!(row.meta.model, "claude-opus-5-5");
+    let agy_row = a.index.session(&format!("agy-cli:{AGY_ID}")).unwrap().unwrap();
+    assert_eq!(agy_row.meta.title, "发布说明");
+    assert_eq!(agy_row.meta.project, "/w/site");
+    let codex_row = a.index.session(&format!("codex:{CODEX_ID}")).unwrap().unwrap();
+    assert_eq!(codex_row.meta.title, "路径截断修复");
+
+    // ---- search
+    let f = Filter { query: Some("检查点".into()), ..Default::default() };
+    assert_eq!(a.index.list_sessions(&f).unwrap().1, 1);
+    assert_eq!(a.resolve("2c81").unwrap().key, claude_key);
+
+    // ---- archive everything older than 7 days
+    let keys: Vec<String> = a.archive_candidates(7 * 86_400_000).unwrap().into_iter().map(|r| r.key).collect();
+    assert_eq!(keys.len(), 4);
+    let ar = a.archive(&keys, false, &no_progress).unwrap();
+    assert_eq!(ar.archived.len(), 4, "{:?}", ar.skipped_other);
+    for f in &files {
+        assert!(!f.exists(), "{} should be gone", f.display());
+    }
+    let (claude_dir, codex_dir, agy_dir, _) = w.agent_dirs("a");
+    assert!(claude_dir.exists() && agy_dir.join("conversations").exists() && codex_dir.join("sessions").exists());
+    assert!(agy_dir.join("conversation_summaries.db").exists(), "agy's own db untouched");
+    assert!(ar.freed > 0);
+    // Rescan keeps them as archived (not "gone").
+    a.scan(&no_progress).unwrap();
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Archived);
+
+    // Archived sessions are still readable.
+    let (_, turns) = a.transcript(&claude_key, None).unwrap();
+    assert!(turns.iter().any(|t| t.text.contains("检查点")));
+
+    let v = a.verify(true, &no_progress).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+
+    // ---- restore all, byte for byte
+    for k in &keys {
+        let r = a.restore(k, &RestoreOpts::default()).unwrap();
+        assert!(r.files > 0);
+    }
+    for (p, bytes) in &originals {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} restored exactly", p.display());
+    }
+    let r = a.restore(&claude_key, &RestoreOpts::default()).unwrap();
+    assert_eq!(r.files, 0, "already identical");
+    assert!(r.resume.unwrap().contains(&format!("claude --resume {CLAUDE_ID}")));
+
+    // ---- restore as a new session
+    let r = a.restore(&format!("codex:{CODEX_ID}"), &RestoreOpts { as_new: true, ..Default::default() }).unwrap();
+    assert_ne!(r.session_id, CODEX_ID);
+    let new_file = codex_dir.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{}.jsonl", r.session_id));
+    let txt = std::fs::read_to_string(&new_file).unwrap();
+    assert!(txt.contains(&r.session_id) && !txt.contains(CODEX_ID));
+    assert!(a.restore(&format!("agy-cli:{AGY_ID}"), &RestoreOpts { as_new: true, ..Default::default() }).is_err());
+
+    // ---- restore into a moved project folder
+    let moved = w.base.join("elsewhere/data-pipeline");
+    std::fs::create_dir_all(&moved).unwrap();
+    let r = a
+        .restore(
+            &claude_key,
+            &RestoreOpts { as_new: true, map: Some((w.project.to_string_lossy().into(), moved.to_string_lossy().into())), ..Default::default() },
+        )
+        .unwrap();
+    let moved_file = claude_dir.join(hibernut::agents::claude::project_dir_name(&moved.to_string_lossy())).join(format!("{}.jsonl", r.session_id));
+    let txt = std::fs::read_to_string(&moved_file).unwrap();
+    assert!(txt.contains(&format!("\"cwd\":\"{}\"", moved.display())));
+
+    // ---- versions: append, then an external rewrite
+    let main = &files[0];
+    let v1 = std::fs::read(main).unwrap();
+    let mut appended = v1.clone();
+    appended.extend_from_slice(format!("{}\n", json!({"type":"user","message":{"content":"再加一个回滚开关"}})).as_bytes());
+    std::fs::write(main, &appended).unwrap();
+    a.backup(None, "auto", &no_progress).unwrap();
+    std::fs::write(main, &v1[..v1.len() / 3]).unwrap(); // something truncated it
+    a.backup(None, "auto", &no_progress).unwrap();
+    let versions = a.index.snapshots_of("claude", CLAUDE_ID).unwrap();
+    assert!(versions.len() >= 3);
+    assert_eq!(versions[0].reason, "external-change");
+    assert!(versions[1].pinned, "the version before the rewrite is protected");
+    // Put the appended version back over the truncated file.
+    assert!(a.restore(&claude_key, &RestoreOpts { snapshot: Some(versions[1].id.clone()), ..Default::default() }).is_err());
+    a.restore(&claude_key, &RestoreOpts { snapshot: Some(versions[1].id.clone()), force: true, ..Default::default() }).unwrap();
+    assert_eq!(std::fs::read(main).unwrap(), appended);
+
+    // ---- in-use sessions are never archived
+    let ar = a.archive(std::slice::from_ref(&claude_key), false, &no_progress).unwrap();
+    assert_eq!(ar.skipped_in_use, vec![claude_key.clone()]);
+    assert!(main.exists());
+
+    // ---- MCP
+    let out = hibernut::mcp::call(&mut a, "search_sessions", &json!({"query": "迁移"})).unwrap();
+    assert!(out.contains(CLAUDE_ID));
+    let out = hibernut::mcp::call(&mut a, "read_session", &json!({"id": "2c81d0e4"})).unwrap();
+    assert!(out.contains("检查点") && !out.contains(SECRET), "secrets masked");
+    let out = hibernut::mcp::call(&mut a, "session_stats", &json!({})).unwrap();
+    assert!(out.contains("Claude Code"));
+    // Restored files count as just used; pretend a week has passed.
+    age_file(&files[4], 8);
+    a.scan(&no_progress).unwrap();
+    let out = hibernut::mcp::call(&mut a, "archive_sessions", &json!({"ids": [CODEX_OLD]})).unwrap();
+    let req = a.index.requests(true).unwrap();
+    assert_eq!(req.len(), 1, "{out}");
+    hibernut::mcp::execute_request(&mut a, &req[0].id).unwrap();
+    assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Archived);
+    let out = hibernut::mcp::call(&mut a, "check_request", &json!({"request_id": req[0].id})).unwrap();
+    assert!(out.contains("已归档"));
+
+    // ---- sync to a folder, then a second computer reads it
+    let shared = w.base.join("nas");
+    let mut cfg = Config::load_or_init(&w.paths("a")).unwrap();
+    cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: shared.clone() } });
+    cfg.save(&w.paths("a")).unwrap();
+    drop(a);
+    let mut a = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    let s = a.sync(&no_progress).unwrap();
+    assert!(s[0].error.is_none(), "{:?}", s[0].error);
+    assert!(s[0].uploaded > 0);
+    let s2 = a.sync(&no_progress).unwrap();
+    assert_eq!(s2[0].uploaded, 0, "idempotent");
+
+    let key = a.store.keys().recovery_key();
+    Engine::recover(&w.paths("b"), &key).unwrap();
+    let mut cfg_b = Config::load_or_init(&w.paths("b")).unwrap();
+    cfg_b.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: shared.clone() } });
+    cfg_b.save(&w.paths("b")).unwrap();
+    let mut b = w.engine("b");
+    let s = b.sync(&no_progress).unwrap();
+    assert!(s[0].error.is_none(), "{:?}", s[0].error);
+    assert!(s[0].imported_snapshots >= 5);
+    let rb = b.index.session(&claude_key).unwrap().unwrap();
+    assert_eq!(rb.state, State::Remote);
+    assert!(b.device_label(&rb.device).contains(&a.cfg.device_name) || !b.device_label(&rb.device).is_empty());
+    let (_, turns) = b.transcript(&claude_key, None).unwrap();
+    assert!(turns.iter().any(|t| t.text.contains("回滚开关")), "latest version visible on b");
+    b.restore(&format!("codex:{CODEX_ID}"), &RestoreOpts::default()).unwrap();
+    let (_, codex_b, _, _) = w.agent_dirs("b");
+    assert_eq!(
+        std::fs::read(codex_b.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl"))).unwrap(),
+        originals[3].1
+    );
+    // A wrong key can't use the folder.
+    let c_paths = w.paths("c");
+    let mut cfg_c = Config::load_or_init(&c_paths).unwrap();
+    cfg_c.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: shared.clone() } });
+    cfg_c.save(&c_paths).unwrap();
+    let mut c = w.engine("c");
+    assert!(c.sync(&no_progress).unwrap()[0].error.is_some());
+
+    // ---- prune keeps what's needed
+    let before = a.index.all_snapshots().unwrap().len();
+    let p = a.prune(false, &no_progress).unwrap();
+    assert!(a.index.all_snapshots().unwrap().len() <= before);
+    let _ = p;
+    let v = a.verify(true, &no_progress).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+    // Archived sessions keep their snapshot.
+    let (_, turns) = a.transcript(&format!("codex:{CODEX_OLD}"), None).unwrap();
+    assert!(turns.iter().any(|t| t.text.contains("旧的归档会话")));
+
+    // ---- rebuild the index from the store
+    let n_snaps = a.index.all_snapshots().unwrap().len();
+    let paths = a.paths.clone();
+    drop(a);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(paths.data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    a.reindex(&no_progress).unwrap();
+    assert_eq!(a.index.all_snapshots().unwrap().len(), n_snaps);
+    assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Gone);
+    let v = a.verify(true, &no_progress).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+}
