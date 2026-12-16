@@ -192,7 +192,7 @@ impl Config {
         let mut cfg = if paths.config_file.exists() {
             let text = std::fs::read_to_string(&paths.config_file)
                 .with_context(|| crate::t!("读取配置失败：{}", "Couldn't read settings: {}", paths.config_file.display()))?;
-            toml::from_str::<Config>(&text).with_context(|| crate::t!("配置文件格式有误：{}", "The settings file is malformed: {}", paths.config_file.display()))?
+            toml::from_str::<Config>(&text).with_context(|| crate::t!("配置文件格式有误，请检查后重试：{}", "Settings file is invalid — check its format: {}", paths.config_file.display()))?
         } else {
             Config::default()
         };

@@ -24,7 +24,7 @@ impl Keys {
     pub fn from_recovery_key(s: &str) -> Result<Keys> {
         let cleaned: String = s.split_whitespace().collect::<String>().to_ascii_uppercase();
         let identity: age::x25519::Identity =
-            cleaned.parse().map_err(|e: &str| anyhow::anyhow!("{}", crate::t!("恢复密钥无效：{e}", "Invalid recovery key: {e}")))?;
+            cleaned.parse().map_err(|e: &str| anyhow::anyhow!("{}", crate::t!("恢复密钥无效，请检查是否完整复制：{e}", "Invalid recovery key — make sure it was copied in full: {e}")))?;
         let recipient = identity.to_public();
         Ok(Keys { identity, recipient })
     }
@@ -42,7 +42,7 @@ impl Keys {
     }
 
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        age::decrypt(&self.identity, ciphertext).with_context(|| crate::t!("解密失败：恢复密钥和这份备份不匹配，或文件已损坏", "Decryption failed: the recovery key doesn't match this backup, or the file is damaged"))
+        age::decrypt(&self.identity, ciphertext).with_context(|| crate::t!("解密失败：恢复密钥不匹配，或备份文件已损坏。请核对恢复密钥。", "Decryption failed. Check your recovery key — it doesn't match this backup, or the file is corrupted."))
     }
 
     pub fn load(path: &Path) -> Result<Option<Keys>> {

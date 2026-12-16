@@ -169,7 +169,7 @@ fn serve(paths: Paths, port: u16, token: String, scheduler: bool, open: Option<S
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .with_context(|| crate::t!("端口 {port} 被占用。可以用 `hibernut settings web-port 7879` 换一个", "Port {port} is in use. Pick another with `hibernut settings web-port 7879`"))?;
+            .with_context(|| crate::t!("端口 {port} 已被占用，可运行 `hibernut settings web-port 7879` 更换端口", "Port {port} is already in use. Switch ports with `hibernut settings web-port 7879`."))?;
         if scheduler {
             let a = app.clone();
             std::thread::spawn(move || scheduler_loop(a));
@@ -694,17 +694,17 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
                     "For now, add Google Drive in a terminal: hibernut dest add gdrive --client-id … --client-secret …"
                 )
             ),
-            k => anyhow::bail!("{}", crate::t!("不支持的类型 {k}", "Unsupported type {k}")),
+            k => anyhow::bail!("{}", crate::t!("不支持的类型 {k}（可选 folder / webdav / s3 / gdrive）", "Unsupported type {k} (choose folder / webdav / s3 / gdrive)")),
         };
         let name = r.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or(default_name);
         anyhow::ensure!(
             !e.cfg.destinations.iter().any(|d| d.name == name),
             "{}",
-            crate::t!("已经有叫 {name} 的备份位置", "There's already a backup location called {name}")
+            crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name.")
         );
         let d = Destination { name: name.clone(), kind };
         let b = crate::backend::open_destination(&d)?;
-        b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址和账号", "Test write failed; check the address and account"))?;
+        b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址、账号和权限", "Write test failed. Check address, credentials, and permissions."))?;
         b.delete("hibernut-check")?;
         let joined = e.adopt_key_from(b.as_ref())?;
         e.cfg.destinations.push(d);
@@ -857,7 +857,7 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
         state,
         challenge
     );
-    println!("{}", crate::t!("在浏览器里登录 Google 并允许 hibernut 访问它自己创建的文件：\n{url}", "Sign in to Google in your browser and let hibernut access the files it creates:\n{url}"));
+    println!("{}", crate::t!("请在浏览器登录 Google，允许 hibernut 访问它自己创建的文件：\n{url}", "Open this link in your browser to sign in to Google and let hibernut access its own files:\n{url}"));
     open_browser(&url);
     let (mut stream, _) = listener.accept()?;
     let mut line = String::new();
@@ -889,12 +889,12 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
         ])
         .send()?
         .json()?;
-    resp["refresh_token"].as_str().map(str::to_string).with_context(|| crate::t!("Google 没有返回 refresh token：{}", "Google didn't return a refresh token: {}", resp["error_description"].as_str().unwrap_or("")))
+    resp["refresh_token"].as_str().map(str::to_string).with_context(|| crate::t!("Google 没有返回 refresh token，请重新授权再试：{}", "Google didn't return a refresh token. Re-authorize and retry: {}", resp["error_description"].as_str().unwrap_or("")))
 }
 
 #[cfg(not(feature = "remote"))]
 pub fn google_oauth(_: &str, _: &str) -> Result<String> {
-    anyhow::bail!("{}", s("这个版本没有编译云端支持", "This build doesn't include cloud support"))
+    anyhow::bail!("{}", s("这个版本不支持云端备份，请改用本地文件夹或安装完整版", "No cloud support in this build. Use a local folder or install a full build."))
 }
 
 #[cfg(feature = "remote")]

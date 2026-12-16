@@ -559,8 +559,8 @@ fn run(cli: Cli) -> Result<()> {
             println!(
                 "{}",
                 t!(
-                    "✓ 备份完成：{} 个会话有变化，新数据 {}，压缩加密后 {}",
-                    "✓ Backup done: {} sessions changed, {} of new data, {} after compression and encryption",
+                    "✓ 备份完成：{} 个会话有变化，新增 {}，压缩加密后 {}",
+                    "✓ Backed up {} changed sessions: {} new, {} compressed & encrypted",
                     rep.snapshots,
                     human_bytes(rep.new_bytes),
                     human_bytes(rep.stored_bytes)
@@ -661,9 +661,9 @@ fn run(cli: Cli) -> Result<()> {
             let plan = e.archive(&keys, mode, true, &progress)?;
             let (n, freed) = (plan.archived.len(), human_bytes(plan.freed));
             if move_away {
-                println!("{}", t!("将移走 {n} 个会话，本机约省 {freed}。", "Will move out {n} sessions, freeing about {freed} here."));
+                println!("{}", t!("将移走 {n} 个会话，本机约省 {freed}。", "Will move out {n} sessions, freeing about {freed} locally."));
             } else {
-                println!("{}", t!("将收起 {n} 个会话，本机约省 {freed}。", "Will hibernate {n} sessions, freeing about {freed} here."));
+                println!("{}", t!("将收起 {n} 个会话，本机约省 {freed}。", "Will hibernate {n} sessions, freeing about {freed} locally."));
             }
             for k in &plan.skipped_in_use {
                 println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
@@ -673,8 +673,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !yes
                 && !confirm(s(
-                    "先备份并校验，确认无误后才会删掉原文件。继续？",
-                    "Everything is backed up and verified before the originals are removed. Continue?",
+                    "会先备份并校验，确认完整后才删原文件。继续？",
+                    "Sessions will be backed up and verified before originals are removed. Continue?",
                 ))
             {
                 return Ok(());
@@ -682,9 +682,9 @@ fn run(cli: Cli) -> Result<()> {
             let rep = e.archive(&plan.archived, mode, false, &progress)?;
             let (n, freed) = (rep.archived.len(), human_bytes(rep.freed));
             if move_away {
-                println!("{}", t!("✓ 已移走 {n} 个会话，本机省出 {freed}", "✓ Moved out {n} sessions, freed {freed} here"));
+                println!("{}", t!("✓ 已移走 {n} 个会话，本机省出 {freed}", "✓ Moved out {n} sessions, freeing {freed} locally"));
             } else {
-                println!("{}", t!("✓ 已收起 {n} 个会话，本机省出 {freed}", "✓ Hibernated {n} sessions, freed {freed} here"));
+                println!("{}", t!("✓ 已收起 {n} 个会话，本机省出 {freed}", "✓ Hibernated {n} sessions, freeing {freed} locally"));
             }
             for (k, why) in &rep.skipped_other {
                 println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
@@ -702,8 +702,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !yes
                 && !confirm(&t!(
-                    "彻底删除这 {} 个会话？原文件和所有备份版本都会删掉，无法找回。",
-                    "Delete these {} sessions for good? The originals and every backed-up version will be gone, with no way back.",
+                    "彻底删除这 {} 个会话？原文件和所有备份都会删掉，找不回来。",
+                    "Delete these {} sessions permanently? Originals and all backups will be removed. This can't be undone.",
                     rows.len()
                 ))
             {
@@ -713,7 +713,7 @@ fn run(cli: Cli) -> Result<()> {
             let rep = e.delete(&keys, &progress)?;
             println!(
                 "{}",
-                t!("✓ 已删除 {} 个会话，本机省出 {}", "✓ Deleted {} sessions, freed {} here", rep.deleted.len(), human_bytes(rep.freed))
+                t!("✓ 已删除 {} 个会话，本机省出 {}", "✓ Deleted {} sessions, freeing {} locally", rep.deleted.len(), human_bytes(rep.freed))
             );
             for k in &rep.skipped_in_use {
                 println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
@@ -741,8 +741,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!(
                     "{}",
                     t!(
-                        "将写回 {} 个文件（{}），{} 个已是最新。",
-                        "Would write back {} files ({}); {} already up to date.",
+                        "将写入 {} 个文件（{}），{} 个已是最新。",
+                        "Would restore {} files ({}), {} already up to date.",
                         rep.files,
                         human_bytes(rep.bytes),
                         rep.skipped_same
@@ -755,7 +755,7 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             if let Some(cmd) = rep.resume {
-                println!("{}", t!("  继续对话：{cmd}", "  Pick up where you left off: {cmd}"));
+                println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
             }
             Ok(())
         }
@@ -841,7 +841,7 @@ fn run(cli: Cli) -> Result<()> {
                     "{}",
                     t!(
                         "将删除 {snaps} 个旧版本，移除 {packs} 个备份包，重写 {rewritten} 个，回收 {freed}",
-                        "Would delete {snaps} old versions, remove {packs} packs and rewrite {rewritten}, freeing {freed}"
+                        "Would delete {snaps} old versions, remove {packs} packs, and rewrite {rewritten}, freeing {freed}"
                     )
                 );
             } else {
@@ -849,7 +849,7 @@ fn run(cli: Cli) -> Result<()> {
                     "{}",
                     t!(
                         "✓ 已删除 {snaps} 个旧版本，移除 {packs} 个备份包，重写 {rewritten} 个，回收 {freed}",
-                        "✓ Deleted {snaps} old versions, removed {packs} packs and rewrote {rewritten}, freeing {freed}"
+                        "✓ Deleted {snaps} old versions, removed {packs} packs, and rewrote {rewritten}, freeing {freed}"
                     )
                 );
             }
@@ -868,7 +868,7 @@ fn run(cli: Cli) -> Result<()> {
                     t!("✓ {} 个版本、{} 个数据块全部完好{how}", "✓ All {} versions and {} chunks are intact{how}", rep.snapshots, rep.chunks_checked)
                 );
             } else {
-                println!("{}", t!("✗ 发现 {} 个问题：", "✗ Found {} problems:", rep.problems.len()));
+                println!("{}", t!("✗ 发现 {} 个问题：", "✗ Found {} issues:", rep.problems.len()));
                 for p in rep.problems.iter().take(30) {
                     println!("  {p}");
                 }
@@ -879,7 +879,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Reindex => {
             let mut e = Engine::open()?;
             let n = e.reindex(&progress)?;
-            println!("{}", t!("✓ 已从备份读回 {n} 个版本", "✓ Read back {n} versions from the backups"));
+            println!("{}", t!("✓ 已从备份读取 {n} 个版本", "✓ Loaded {n} versions from backup"));
             Ok(())
         }
         Cmd::Key { cmd } => {
@@ -894,7 +894,7 @@ fn run(cli: Cli) -> Result<()> {
                     hibernut::config::restrict_permissions(&file);
                     e.cfg.recovery_key_saved = true;
                     e.save_config()?;
-                    println!("{}", t!("✓ 已写入 {}（请移到安全的地方）", "✓ Written to {} (move it somewhere safe)", file.display()));
+                    println!("{}", t!("✓ 已保存到 {}（请存到安全的地方）", "✓ Saved to {} (store it somewhere safe)", file.display()));
                 }
                 KeyCmd::Saved => {
                     e.cfg.recovery_key_saved = true;
@@ -940,7 +940,7 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "tui")]
         Cmd::Tui => hibernut::tui::run(),
         #[cfg(not(feature = "tui"))]
-        Cmd::Tui => bail!(s("这个版本没有编译终端界面", "This build doesn't include the terminal UI")),
+        Cmd::Tui => bail!(s("这个版本没有终端界面，可以用 hibernut web 打开网页界面", "This build doesn't include the terminal UI. Use hibernut web instead.")),
         Cmd::Approve { id } => {
             let mut e = Engine::open()?;
             let pending = e.index.requests(true)?;
@@ -1001,13 +1001,13 @@ fn resolve_version(e: &Engine, row: &hibernut::index::SessionRow, v: &str) -> Re
         .iter()
         .find(|s| s.id.starts_with(v))
         .map(|s| s.id.clone())
-        .context(s("找不到这个版本，用 `hibernut versions` 查看", "No such version; see `hibernut versions`"))
+        .context(s("找不到这个版本，运行 `hibernut versions` 查看可用版本", "Version not found. Run `hibernut versions` to list them."))
 }
 
 fn recovery_key_intro() -> &'static str {
     s(
-        "恢复密钥（已经和备份存在一起：换电脑时添加同一个备份位置就会自动用上，不用手动输入）：",
-        "Recovery key (it's stored with your backups: on a new computer, add the same backup location and it's used automatically):",
+        "恢复密钥（已和备份存在一起，换电脑时添加同一个备份位置就会自动用上，不用手动输入）：",
+        "Recovery key (stored with your backups — on a new computer, add the same backup location to pick it up automatically):",
     )
 }
 
@@ -1025,8 +1025,8 @@ fn init(recover: bool) -> Result<()> {
         println!(
             "{}",
             hibernut::i18n::s(
-                "✓ 密钥已恢复。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
-                "✓ Key recovered. Now add your backup location again (hibernut dest add …) to see all your sessions."
+                "✓ 恢复密钥已就绪。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
+                "✓ Recovery key restored. Add your backup location (hibernut dest add …) to see your sessions."
             )
         );
         return Ok(());
@@ -1035,14 +1035,14 @@ fn init(recover: bool) -> Result<()> {
     println!("{}", t!("hibernut 已就绪（{}）。", "hibernut is ready ({}).", e.cfg.device_name));
     let rep = e.scan(&progress)?;
     let o = e.overview()?;
-    println!("{}", t!("找到 {} 个会话，共 {}。", "Found {} sessions, {} in all.", rep.found, human_bytes(o.raw_bytes)));
+    println!("{}", t!("找到 {} 个会话，共 {}。", "Found {} sessions ({} total).", rep.found, human_bytes(o.raw_bytes)));
     for a in &o.agents {
         println!("{}", t!("  {} {}：{} 个，{}", "  {} {}: {}, {}", agent_mark(a.agent), a.name, a.sessions, human_bytes(a.raw)));
     }
     println!("\n{}", s("下一步：", "Next:"));
     println!("{}", s("  hibernut dest add folder <路径>   添加备份位置（移动硬盘、NAS…）", "  hibernut dest add folder <path>   add a backup location (external drive, NAS…)"));
     println!("{}", s("  hibernut backup                  立刻备份一次", "  hibernut backup                   back up now"));
-    println!("{}", s("  hibernut service install         开机后自动在后台备份", "  hibernut service install          back up in the background from login"));
+    println!("{}", s("  hibernut service install         开机自动在后台备份", "  hibernut service install          back up in the background at login"));
     println!("{}", s("  hibernut web                     打开界面", "  hibernut web                      open the web UI"));
     e.save_config()?;
     Ok(())
@@ -1075,7 +1075,7 @@ fn status(json: bool) -> Result<()> {
             "{}",
             t!(
                 "  {} {:<12} {:>4} 个  {:>9}  {} 个超过 {} 天没打开{put_away}",
-                "  {} {:<12} {:>4}  {:>9}  {} not opened for {} days{put_away}",
+                "  {} {:<12} {:>4}  {:>9}  {} unopened for {} days{put_away}",
                 agent_mark(a.agent),
                 a.name,
                 a.here,
@@ -1096,7 +1096,7 @@ fn status(json: bool) -> Result<()> {
         println!(
             "{}",
             s(
-                "\n  ! 还没有备份位置：hibernut dest add folder /Volumes/备份盘（也可以 webdav、s3、gdrive）",
+                "\n  ! 还没有备份位置：hibernut dest add folder /Volumes/备份盘（也支持 webdav、s3、gdrive）",
                 "\n  ! No backup location yet: hibernut dest add folder /Volumes/Backup (or webdav, s3, gdrive)"
             )
         );
@@ -1104,7 +1104,7 @@ fn status(json: bool) -> Result<()> {
     if o.pending_requests > 0 {
         println!(
             "{}",
-            t!("\n  ! 有 {} 个 AI 请求等你确认：hibernut approve", "\n  ! {} AI requests are waiting for you: hibernut approve", o.pending_requests)
+            t!("\n  ! 有 {} 个 AI 请求等你确认：hibernut approve", "\n  ! {} AI requests waiting for approval: hibernut approve", o.pending_requests)
         );
     }
     if o.archivable > 0 {
@@ -1113,15 +1113,15 @@ fn status(json: bool) -> Result<()> {
         let keep = if r > 1.0 { (raw as f64 * (1.0 - 1.0 / r)) as u64 } else { 0 };
         let (n, days, size) = (o.archivable, o.archive_days, human_bytes(raw));
         let sn = pl(n);
-        println!("{}", t!("\n  {n} 个会话超过 {days} 天没打开，占 {size}：", "\n  {n} session{sn} not opened for {days} days, using {size}:"));
+        println!("{}", t!("\n  {n} 个会话超过 {days} 天没打开，占 {size}：", "\n  {n} session{sn} unopened for {days} days, using {size}:"));
         let line = |cmd: &str, what: String| println!("    {cmd:<26}{what}");
-        line("hibernut archive", t!("收起：压缩后留在本机，约省 {}", "Hibernate: compressed, kept here, saves about {}", human_bytes(keep)));
+        line("hibernut archive", t!("收起：压缩后留在本机，约省 {}", "Hibernate: compressed locally, saves about {}", human_bytes(keep)));
         if o.destinations.is_empty() {
-            line("hibernut archive --move", s("移走：只留在备份位置（先添加备份位置）", "Move out: only in your backup location (add one first)").into());
+            line("hibernut archive --move", s("移走：只存在备份位置，本机不留（要先添加备份位置）", "Move out: keep only in your backup location (add one first)").into());
         } else {
-            line("hibernut archive --move", t!("移走：只留在备份位置，省 {size}", "Move out: only in your backup location, frees {size}"));
+            line("hibernut archive --move", t!("移走：只存在备份位置，省 {size}", "Move out: keep only in your backup location, freeing {size}"));
         }
-        line("hibernut delete <id…>", s("删除：彻底删除，原文件和备份都不留", "Delete: gone for good, files and backups").into());
+        line("hibernut delete <id…>", s("删除：删掉原文件和所有备份，找不回来", "Delete: remove originals and all backups permanently").into());
     }
     Ok(())
 }
@@ -1133,8 +1133,8 @@ fn sync_print(e: &mut Engine) -> Result<()> {
             None => println!(
                 "{}",
                 t!(
-                    "  ✓ {}：上传 {} 个（{}），收到 {} 个版本",
-                    "  ✓ {}: uploaded {} ({}), received {} versions",
+                    "  ✓ {}：上传 {} 个（{}），获取 {} 个版本",
+                    "  ✓ {}: uploaded {} ({}), fetched {} versions",
                     r.destination,
                     r.uploaded,
                     human_bytes(r.uploaded_bytes),
@@ -1153,7 +1153,7 @@ fn print_settings(e: &Engine) {
     println!("{}", t!("auto-backup      {}（每 {} 分钟）", "auto-backup      {} (every {} min)", onoff(c.auto_backup), c.backup_interval_min));
     println!(
         "auto-archive     {}",
-        c.auto_archive_days.map(|d| t!("{d} 天没打开就收起", "hibernate after {d} days unopened")).unwrap_or(s("手动", "manual").into())
+        c.auto_archive_days.map(|d| t!("超过 {d} 天没打开自动收起", "hibernate after {d} days unopened")).unwrap_or(s("手动", "manual").into())
     );
     println!("compression      {}", c.compression_level);
     println!(
@@ -1177,8 +1177,8 @@ fn print_settings(e: &Engine) {
     println!(
         "{}",
         s(
-            "\n修改：hibernut settings <名称> <值>，例如 hibernut settings auto-archive 14d",
-            "\nTo change one: hibernut settings <name> <value>, e.g. hibernut settings auto-archive 14d"
+            "\n修改设置：hibernut settings <名称> <值>，例如 hibernut settings auto-archive 14d",
+            "\nChange a setting: hibernut settings <name> <value>, e.g. hibernut settings auto-archive 14d"
         )
     );
 }
@@ -1192,7 +1192,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
                     "{}",
                     s(
                         "还没有备份位置。用 `hibernut dest add folder <路径>` 添加（移动硬盘、NAS 都可以）。",
-                        "No backup locations yet. Add one with `hibernut dest add folder <path>` (an external drive or NAS works)."
+                        "No backup locations yet. Add one with `hibernut dest add folder <path>` (external drive or NAS works too)."
                     )
                 );
             }
@@ -1208,7 +1208,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
         }
         DestCmd::Remove { name } => {
             e.remove_destination(&name)?;
-            println!("{}", t!("✓ 已移除 {name}（那里已有的备份文件不会被删除）", "✓ Removed {name} (backups already there are left in place)"));
+            println!("{}", t!("✓ 已移除 {name}（已有的备份文件会保留）", "✓ Removed {name} (existing backups are kept intact)"));
         }
         DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret } => {
             let arg = |i: usize, missing: &'static str| args.get(i).cloned().context(missing);
@@ -1223,7 +1223,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
                 "webdav" => (
                     "WebDAV".to_string(),
                     DestinationKind::Webdav {
-                        endpoint: arg(0, s("缺少 WebDAV 地址", "Missing the WebDAV URL"))?,
+                        endpoint: arg(0, s("缺少 WebDAV 地址，请提供 URL", "Missing WebDAV URL — provide the server URL"))?,
                         username: username.unwrap_or_default(),
                         password: password.unwrap_or_default(),
                         root: root.clone(),
@@ -1232,21 +1232,21 @@ fn dest(cmd: DestCmd) -> Result<()> {
                 "s3" | "r2" | "oss" | "cos" => (
                     s("对象存储", "Object storage").to_string(),
                     DestinationKind::S3 {
-                        endpoint: arg(0, s("缺少 endpoint", "Missing the endpoint"))?,
+                        endpoint: arg(0, s("缺少 endpoint，请提供服务地址", "Missing endpoint — provide the storage URL"))?,
                         bucket: arg(1, s("缺少 bucket", "Missing the bucket"))?,
                         region: region.unwrap_or_default(),
                         access_key_id: access_key_id.context(s("缺少 --access-key-id", "Missing --access-key-id"))?,
                         secret_access_key: secret_access_key.context(s(
                             "缺少 --secret-access-key（或环境变量 HIBERNUT_S3_SECRET）",
-                            "Missing --secret-access-key (or the HIBERNUT_S3_SECRET environment variable)",
+                            "Missing --secret-access-key (or set HIBERNUT_S3_SECRET)",
                         ))?,
                         root: root.clone(),
                     },
                 ),
                 "gdrive" | "google-drive" | "drive" => {
                     let cid = client_id.context(s(
-                        "Google Drive 需要你自己的 OAuth 客户端：--client-id 和 --client-secret（见 README）",
-                        "Google Drive needs your own OAuth client: --client-id and --client-secret (see the README)",
+                        "Google Drive 需要你自己的 OAuth 客户端：请传入 --client-id 和 --client-secret（见 README）",
+                        "Google Drive needs your own OAuth client: pass --client-id and --client-secret (see README)",
                     ))?;
                     let secret = client_secret.context(s("缺少 --client-secret", "Missing --client-secret"))?;
                     let token = hibernut::web::google_oauth(&cid, &secret)?;
@@ -1257,7 +1257,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
             let name = name.unwrap_or(default_name);
             anyhow::ensure!(
                 !e.cfg.destinations.iter().any(|d| d.name == name),
-                t!("已经有叫 {name} 的备份位置，用 --name 换个名字", "There's already a backup location called {name}; pick another with --name")
+                t!("已有叫 {name} 的备份位置，请用 --name 换个名字", "Backup location {name} already exists. Use --name to pick another.")
             );
             let d = Destination { name: name.clone(), kind: k };
             // Check it works before saving.
@@ -1269,9 +1269,9 @@ fn dest(cmd: DestCmd) -> Result<()> {
             e.cfg.destinations.push(d);
             e.save_config()?;
             if joined {
-                println!("{}", t!("✓ 已添加 {name}，里面有原来的备份，正在读回…", "✓ Added {name}. It holds your earlier backups; reading them back…"));
+                println!("{}", t!("✓ 已添加 {name}，发现之前的备份，正在读取…", "✓ Added {name}. Found existing backups — loading them…"));
             } else {
-                println!("{}", t!("✓ 已添加 {name}。正在第一次同步…", "✓ Added {name}. Running the first sync…"));
+                println!("{}", t!("✓ 已添加 {name}，正在首次同步…", "✓ Added {name}. Starting initial sync…"));
             }
             let mut e = Engine::open()?;
             sync_print(&mut e)?;
@@ -1316,8 +1316,8 @@ fn service(cmd: ServiceCmd) -> Result<()> {
                 hibernut::util::write_atomic(&plist, body.as_bytes())?;
                 let _ = std::process::Command::new("launchctl").args(["unload", &plist.to_string_lossy()]).output();
                 let st = std::process::Command::new("launchctl").args(["load", "-w", &plist.to_string_lossy()]).status()?;
-                anyhow::ensure!(st.success(), s("launchctl load 失败", "launchctl load failed"));
-                println!("{}", t!("✓ 已设置开机自动运行（{}）", "✓ hibernut now runs in the background from login ({})", plist.display()));
+                anyhow::ensure!(st.success(), s("launchctl load 失败，请检查系统日志或重试", "launchctl load failed — check system logs and retry"));
+                println!("{}", t!("✓ 已设置开机自动运行（{}）", "✓ hibernut will now run in the background at login ({})", plist.display()));
             }
             ServiceCmd::Uninstall => {
                 let _ = std::process::Command::new("launchctl").args(["unload", "-w", &plist.to_string_lossy()]).status();
@@ -1347,8 +1347,8 @@ fn service(cmd: ServiceCmd) -> Result<()> {
                 hibernut::util::write_atomic(&unit, body.as_bytes())?;
                 let _ = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status();
                 let st = std::process::Command::new("systemctl").args(["--user", "enable", "--now", "hibernut.service"]).status()?;
-                anyhow::ensure!(st.success(), s("systemctl --user enable 失败", "systemctl --user enable failed"));
-                println!("{}", t!("✓ 已设置开机自动运行（{}）", "✓ hibernut now runs in the background from login ({})", unit.display()));
+                anyhow::ensure!(st.success(), s("systemctl --user enable 失败，请确认 systemd 用户服务可用", "systemctl --user enable failed — check systemd user services"));
+                println!("{}", t!("✓ 已设置开机自动运行（{}）", "✓ hibernut will now run in the background at login ({})", unit.display()));
             }
             ServiceCmd::Uninstall => {
                 let _ = std::process::Command::new("systemctl").args(["--user", "disable", "--now", "hibernut.service"]).status();
@@ -1365,6 +1365,6 @@ fn service(cmd: ServiceCmd) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (cmd, exe, home);
-        bail!(s("这个系统上请用任务计划程序运行 `hibernut daemon`", "On this system, use Task Scheduler to run `hibernut daemon`"))
+        bail!(s("这个系统请通过任务计划程序运行 `hibernut daemon`", "On this system, use Task Scheduler to run `hibernut daemon`"))
     }
 }

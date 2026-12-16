@@ -51,13 +51,13 @@ pub fn ago(ms: i64) -> String {
 pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: i64 = num.parse().map_err(|_| anyhow::anyhow!("{}", crate::t!("无法识别的时长：{s}（例如 7d、12h）", "Unrecognized duration: {s} (e.g. 7d, 12h)")))?;
+    let n: i64 = num.parse().map_err(|_| anyhow::anyhow!("{}", crate::t!("无法识别时长 {s}，请用类似 7d、12h 的格式", "Invalid duration: {s}. Use a format like 7d or 12h.")))?;
     let mult = match unit {
         "" | "d" => 86_400_000,
         "h" => 3_600_000,
         "m" => 60_000,
         "w" => 7 * 86_400_000,
-        _ => anyhow::bail!("{}", crate::t!("无法识别的时长单位：{unit}（可用 m、h、d、w）", "Unrecognized duration unit: {unit} (use m, h, d or w)")),
+        _ => anyhow::bail!("{}", crate::t!("不支持时长单位 {unit}，可用 m、h、d、w", "Invalid duration unit: {unit}. Use m, h, d, or w.")),
     };
     Ok(n * mult)
 }

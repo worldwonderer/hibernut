@@ -93,10 +93,10 @@ function ago(ms) {
   if (!ms) return L("从未", "never");
   const d = (Date.now() - ms) / 1000;
   if (d < 60) return L("刚刚", "just now");
-  if (d < 3600) return L(`${Math.floor(d / 60)} 分钟前`, `${Math.floor(d / 60)} min ago`);
-  if (d < 86400) return L(`${Math.floor(d / 3600)} 小时前`, `${Math.floor(d / 3600)} h ago`);
+  if (d < 3600) return L(`${Math.floor(d / 60)} 分钟前`, `${Math.floor(d / 60)}m ago`);
+  if (d < 86400) return L(`${Math.floor(d / 3600)} 小时前`, `${Math.floor(d / 3600)}h ago`);
   if (d < 172800) return L("昨天", "yesterday");
-  return L(`${Math.floor(d / 86400)} 天前`, `${Math.floor(d / 86400)} days ago`);
+  return L(`${Math.floor(d / 86400)} 天前`, `${Math.floor(d / 86400)}d ago`);
 }
 function when(ms) {
   const d = new Date(ms);
@@ -192,7 +192,7 @@ function paintRun() {
     txt.textContent = j.total > 0 ? `${label} ${j.done} / ${j.total}` : label + "…";
   } else if (o && o.scanning && o.scanning.running) {
     dot.className = "dot orange";
-    txt.textContent = o.scanning.total > 0 ? L(`正在读取会话 ${o.scanning.done} / ${o.scanning.total}`, `Reading sessions ${o.scanning.done} / ${o.scanning.total}`) : L("正在读取会话…", "Reading sessions…");
+    txt.textContent = o.scanning.total > 0 ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`) : L("正在读取会话…", "Reading sessions…");
   } else if (o && o.paused) {
     dot.className = "dot gray";
     txt.textContent = L("已暂停", "Paused");
@@ -215,17 +215,17 @@ function home() {
   const tools = o.agents.length;
   if (o.sessions === 0) out.push(h("p", { class: "lead" },
     scanning
-      ? L("正在读取这台电脑上的会话，第一次会久一点，读到的会陆续出现在这里。", "Reading the sessions on this computer. The first time takes a little while; they'll show up here as they're found.")
+      ? L("正在扫描这台电脑上的会话。第一次会久一点，找到的会陆续显示。", "Scanning sessions on this computer. The first time takes a bit — they'll appear here as they're found.")
       : o.sessions === 0
-        ? L("还没有找到会话。装了 Claude Code、Codex 或 Antigravity 并用过之后，会话会出现在这里。", "No sessions yet. Once you've used Claude Code, Codex or Antigravity, they'll show up here.")
+        ? L("还没有会话。用过 Claude Code、Codex 或 Antigravity 后，记录会出现在这里。", "No sessions yet. Use Claude Code, Codex, or Antigravity and your sessions will appear here.")
         : null));
 
   const backupTile = !o.destinations.length
-    ? tile(L("未设置", "Off"), L("备份", "Backup"), L("加一个移动硬盘、NAS 或网盘", "Add a drive, NAS or cloud folder"), false, true)
+    ? tile(L("未设置", "Off"), L("备份", "Backup"), L("添加移动硬盘、NAS 或网盘", "Add a drive, NAS, or cloud storage"), false, true)
     : tile(o.last_backup ? ago(o.last_backup) : "—", L("备份", "Backup"), L(`到 ${destName()}`, `to ${destName()}`), false, true);
   const hibernating = o.archived + o.moved;
   out.push(h("section", { class: "card tiles" },
-    tile(n(o.here), L("会话在本机", "Sessions here"), hibernating ? L(`另有 ${hibernating} 个已收起或移走`, `+ ${hibernating} hibernating or moved`) : tools ? L(`来自 ${tools} 个工具`, `from ${tools} tool${tools === 1 ? "" : "s"}`) : ""),
+    tile(n(o.here), L("会话在本机", "Sessions here"), hibernating ? L(`另有 ${hibernating} 个已收起或移走`, `+ ${hibernating} hibernating or moved out`) : tools ? L(`来自 ${tools} 个工具`, `from ${tools} tool${tools === 1 ? "" : "s"}`) : ""),
     tile(bytes(o.local_bytes), L("占用空间", "Space used"),
       o.store_local_bytes ? L(`收起的另占 ${bytes(o.store_local_bytes)}`, `+ ${bytes(o.store_local_bytes)} hibernating`) : L(`磁盘还剩 ${bytes(o.free_bytes)}`, `${bytes(o.free_bytes)} free on disk`)),
     backupTile));
@@ -254,14 +254,14 @@ function home() {
       h("span", { class: "grow" },
         h("span", { class: "t" }, d.name),
         h("span", { class: "sub" }, h("span", { class: d.error ? "dot red" : d.last_sync ? "dot" : "dot gray" }),
-          d.error ? L("出错：", "Error: ") + d.error.slice(0, 90) : d.last_sync ? L(`${kindLabel(d.kind)} · ${ago(d.last_sync)}同步 · 加密`, `${kindLabel(d.kind)} · synced ${ago(d.last_sync)} · encrypted`) : L(`${kindLabel(d.kind)} · 还没同步`, `${kindLabel(d.kind)} · not synced yet`))),
+          d.error ? L("出错：", "Error: ") + d.error.slice(0, 90) : d.last_sync ? L(`${kindLabel(d.kind)} · ${ago(d.last_sync)}同步 · 已加密`, `${kindLabel(d.kind)} · synced ${ago(d.last_sync)} · encrypted`) : L(`${kindLabel(d.kind)} · 还没同步`, `${kindLabel(d.kind)} · not synced yet`))),
       h("a", { class: "right", onclick: () => go("settings") }, L("管理 ›", "Manage ›"))));
   }
   if (!o.destinations.length) {
     rows.push(h("div", { class: "row" },
       h("span", { class: "grow" },
         h("span", { class: "t" }, L("还没有备份位置", "No backup location yet")),
-        h("span", { class: "sub wrap" }, L("备份会直接存到移动硬盘、NAS 或网盘，加密后上传，不占这台电脑的空间。", "Backups go straight to a drive, NAS or cloud folder, encrypted, without using space on this computer."))),
+        h("span", { class: "sub wrap" }, L("备份加密后直接存到移动硬盘、NAS 或网盘，不占本机空间。", "Encrypted backups go straight to a drive, NAS, or cloud storage, using no space on this computer."))),
       h("button", { class: "btn sm", onclick: () => go("settings", { addDest: "folder" }) }, L("添加", "Add"))));
   }
   out.push(h("section", { class: "card" }, rows));
@@ -282,7 +282,7 @@ function oldCard(o) {
     return h("section", { class: "card" }, h("div", { class: "free" },
       h("span", { class: "grow" },
         h("span", { class: "t" }, L(`正在${verb(f.action || "keep")}…`, `${verb(f.action || "keep")} in progress…`)),
-        h("span", { class: "sub" }, f.action === "delete" ? L("正在删除原文件和备份", "Removing the files and their backups") : L("逐个压缩、校验，确认无误才删原文件", "Compressing and checking each one; originals are removed only after that")),
+        h("span", { class: "sub" }, f.action === "delete" ? L("正在删除原文件和备份", "Removing the files and their backups") : L("逐个压缩并校验，确认完整后才删原文件", "Compressing and verifying each session before removing the originals")),
         h("div", { class: "bar" }, h("span", { id: "free-bar", style: `width:${pct}%` })))));
   }
   if (f.stage === "done" && f.result) {
@@ -291,11 +291,11 @@ function oldCard(o) {
     const skipped = (r.skipped_in_use || []).length;
     const other = (r.skipped_other || []).length;
     const what = f.action === "keep"
-      ? L(`已收起 ${count} 个会话，本机省出 ${bytes(r.freed)}。在「会话」里随时能放回。`, `${count} sessions are hibernating; ${bytes(r.freed)} freed. Wake them anytime from Sessions.`)
+      ? L(`已收起 ${count} 个会话，本机省出 ${bytes(r.freed)}。随时能在「会话」里放回。`, `Hibernated ${count} sessions, freeing ${bytes(r.freed)}. Wake them anytime from Sessions.`)
       : f.action === "move"
-        ? L(`已把 ${count} 个会话移到 ${destName()}，本机省出 ${bytes(r.freed)}。`, `Moved ${count} sessions to ${destName()}; ${bytes(r.freed)} freed.`)
-        : L(`已删除 ${count} 个会话，省出 ${bytes(r.freed)}。`, `Deleted ${count} sessions; ${bytes(r.freed)} freed.`);
-    const extra = [skipped ? L(`${skipped} 个正在用，跳过了`, `${skipped} in use, skipped`) : null, other ? L(`${other} 个没处理：${r.skipped_other[0][1]}`, `${other} not done: ${r.skipped_other[0][1]}`) : null].filter(Boolean).join(L("；", "; "));
+        ? L(`已把 ${count} 个会话移到 ${destName()}，本机省出 ${bytes(r.freed)}。`, `Moved ${count} sessions to ${destName()}, freeing ${bytes(r.freed)}.`)
+        : L(`已删除 ${count} 个会话，省出 ${bytes(r.freed)}。`, `Deleted ${count} sessions, freeing ${bytes(r.freed)}.`);
+    const extra = [skipped ? L(`${skipped} 个正在使用，已跳过`, `Skipped ${skipped} in use`) : null, other ? L(`${other} 个没处理：${r.skipped_other[0][1]}`, `${other} skipped: ${r.skipped_other[0][1]}`) : null].filter(Boolean).join(L("；", "; "));
     return h("section", { class: "card" }, h("div", { class: "free" },
       h("span", { class: "grow" }, h("span", { class: "t" }, what), extra ? h("span", { class: "sub" }, extra) : null),
       f.action !== "delete" ? h("button", { class: "btn ghost", onclick: () => go("sessions", { seg: f.action === "keep" ? "archived" : "moved", agent: "" }) }, L("查看", "View")) : null,
@@ -305,19 +305,19 @@ function oldCard(o) {
     return h("section", { class: "card" }, h("div", { class: "free" },
       h("span", { class: "grow" },
         h("span", { class: "t" }, L("没有旧会话", "No old sessions")),
-        h("span", { class: "sub" }, L(`超过 ${days} 天没打开的会话会出现在这里，可以收起、移走或删除`, `Sessions not opened for ${days} days show up here, ready to hibernate, move out or delete`)))));
+        h("span", { class: "sub" }, L(`超过 ${days} 天没打开的旧会话会出现在这里，可以收起、移走或删除`, `Sessions unopened for ${days} days appear here so you can hibernate, move out, or delete them`)))));
   }
   if (f.stage === "confirm" && f.preview) {
     const p = f.preview;
     const text = {
-      keep: L(`收起 ${sessionsN(p.sessions)}？压缩后存在这台电脑${p.keep_freed ? `，约省 ${bytes(p.keep_freed)}` : ""}。逐个校验无误才删原文件，随时能放回。`,
-              `Hibernate ${sessionsN(p.sessions)}? They're compressed and kept on this computer${p.keep_freed ? `, saving about ${bytes(p.keep_freed)}` : ""}. Originals are removed only after each is checked; wake them anytime.`),
-      move: L(`把 ${sessionsN(p.sessions)}移到 ${destName()}？这台电脑不留副本，省 ${bytes(p.move_freed || p.raw)}。先确认那边完整可读，才删原文件；放回时从那里取。`,
-              `Move ${sessionsN(p.sessions)} to ${destName()}? Nothing stays on this computer, freeing ${bytes(p.move_freed || p.raw)}. Originals are removed only after the copy there is checked; they come back from there.`),
+      keep: L(`收起 ${sessionsN(p.sessions)}？压缩后留在本机${p.keep_freed ? `，约省 ${bytes(p.keep_freed)}` : ""}。每个都校验过才删原文件，随时能放回。`,
+              `Hibernate ${sessionsN(p.sessions)}? They're compressed and kept here${p.keep_freed ? `, saving about ${bytes(p.keep_freed)}` : ""}. Each one is verified before the original is removed. Wake them anytime.`),
+      move: L(`把 ${sessionsN(p.sessions)}移到 ${destName()}？本机不留副本，可省 ${bytes(p.move_freed || p.raw)}。确认备份完整后才删原文件，放回时再从备份位置取回。`,
+              `Move ${sessionsN(p.sessions)} to ${destName()}? Nothing stays locally, freeing ${bytes(p.move_freed || p.raw)}. Originals are deleted only after the backup checks out, and you can wake them back from there.`),
       delete: L(`彻底删除 ${sessionsN(p.sessions)}（${bytes(p.raw)}）？原文件和所有备份都会删掉，找不回来。`,
-                `Delete ${sessionsN(p.sessions)} (${bytes(p.raw)}) for good? The files and every backup of them are removed. This can't be undone.`),
+                `Delete ${sessionsN(p.sessions)} (${bytes(p.raw)}) permanently? Originals and all backups will be removed. This can't be undone.`),
     }[f.action];
-    const skip = p.skipped_in_use.length ? L(` ${p.skipped_in_use.length} 个正在用的会跳过。`, ` ${p.skipped_in_use.length} in use will be skipped.`) : "";
+    const skip = p.skipped_in_use.length ? L(` ${p.skipped_in_use.length} 个正在使用，会自动跳过。`, ` ${p.skipped_in_use.length} in use will be skipped.`) : "";
     return h("section", { class: "card" }, h("div", { class: "free confirm" },
       h("span", { class: "grow" }, h("span", { class: "t" + (f.action === "delete" ? " danger-text" : "") }, text + skip)),
       h("button", { class: "btn" + (f.action === "delete" ? " danger" : ""), onclick: () => doOld(f.action, p.keys) }, L(`确认${verb(f.action)}`, verb(f.action))),
@@ -332,22 +332,22 @@ function oldCard(o) {
   return h("section", { class: "card" },
     h("div", { class: "free head" },
       h("span", { class: "grow" },
-        h("span", { class: "t" }, L(`${sessionsN(o.archivable)}超过 ${days} 天没打开，占 ${bytes(raw)}`, `${sessionsN(o.archivable)} not opened for ${days} days, using ${bytes(raw)}`)),
-        h("span", { class: "sub" }, L("挑一种处理方式。正在用的会话不会被动。", "Pick what to do with them. Sessions in use are never touched."))),
+        h("span", { class: "t" }, L(`${sessionsN(o.archivable)}超过 ${days} 天没打开，占 ${bytes(raw)}`, `${sessionsN(o.archivable)} unopened for ${days} days, using ${bytes(raw)}`)),
+        h("span", { class: "sub" }, L("选一种处理方式。正在使用的会话会自动跳过。", "Choose what to do with them. Sessions in use are skipped."))),
       h("a", { class: "right link", onclick: () => go("sessions", { seg: "old", agent: "" }) }, L("看看是哪些", "See which"))),
     choice("keep", L("收起", "Hibernate"),
-      L(`压缩后存在这台电脑${keep ? `，约省 ${bytes(keep)}` : ""}。工具里暂时看不到，随时一键放回。`, `Compressed and kept on this computer${keep ? `, saving about ${bytes(keep)}` : ""}. Hidden from the tool until you wake it.`)),
+      L(`压缩后留在本机${keep ? `，约省 ${bytes(keep)}` : ""}。工具里先看不到，想用时点一下就回来。`, `Compressed and kept here${keep ? `, saving about ${bytes(keep)}` : ""}. Out of the tool's list until you wake it.`)),
     choice("move", L("移走", "Move out"),
-      hasDest() ? L(`只存在 ${destName()}，这台电脑不留，省 ${bytes(raw)}。放回时从那里取。`, `Kept only in ${destName()}, nothing left here: frees ${bytes(raw)}. Comes back from there.`)
-                : L("只存在移动硬盘、NAS 或网盘，这台电脑不留。需要先添加备份位置。", "Kept only on a drive, NAS or cloud folder, nothing left here. Add a backup location first."),
+      hasDest() ? L(`只存在 ${destName()}，本机不留，可省 ${bytes(raw)}。放回时从备份位置取。`, `Stored only in ${destName()}, freeing ${bytes(raw)} locally. Wake them anytime from there.`)
+                : L("只存在移动硬盘、NAS 或网盘，本机不留。请先添加备份位置。", "Stored only on a drive, NAS, or cloud storage, nothing kept locally. Add a backup location first."),
       hasDest() ? null : h("button", { class: "btn wide ghost", onclick: () => go("settings", { addDest: "folder" }) }, L("添加备份位置", "Add a location"))),
     choice("delete", L("删除", "Delete"),
-      L(`彻底删除，原文件和备份都不留，省 ${bytes(raw)}。找不回来。`, `Gone for good, files and backups, freeing ${bytes(raw)}. Can't be undone.`), null, "ghost danger"));
+      L(`删除原文件和所有备份，可省 ${bytes(raw)}，找不回来。`, `Removes originals and all backups, freeing ${bytes(raw)}. Can't be undone.`), null, "ghost danger"));
 }
 async function confirmOld(action) {
   try {
     const p = await api("/api/archive/preview", { body: { older_than_days: S.ov.archive_days } });
-    if (!p.sessions) { toast(L("这些会话都正在使用，先不处理", "They're all in use right now")); return; }
+    if (!p.sessions) { toast(L("这些会话都在使用，关闭后再处理", "All sessions are in use. Close them first.")); return; }
     S.free = { stage: "confirm", action, preview: p };
     paint();
   } catch (e) { toast(e.message); }
@@ -448,7 +448,7 @@ function paintRows() {
   const o = S.ov;
   if (S.seg === "old" && o && o.archivable && !S.agent && !S.q) {
     card.append(h("div", { class: "bulk" },
-      h("span", {}, L(`${sessionsN(o.archivable)}超过 ${o.archive_days} 天没打开，共 ${bytes(o.archivable_bytes)}`, `${sessionsN(o.archivable)} not opened for ${o.archive_days} days, ${bytes(o.archivable_bytes)}`)),
+      h("span", {}, L(`${sessionsN(o.archivable)}超过 ${o.archive_days} 天没打开，共 ${bytes(o.archivable_bytes)}`, `${sessionsN(o.archivable)} unopened for ${o.archive_days} days (${bytes(o.archivable_bytes)})`)),
       h("button", { class: "btn sm", onclick: () => { go("home"); confirmOld("keep"); } }, L("全部收起", "Hibernate all")),
       hasDest() ? h("button", { class: "btn ghost sm", onclick: () => { go("home"); confirmOld("move"); } }, L("全部移走", "Move all out")) : null,
       h("button", { class: "btn ghost sm danger", onclick: () => { go("home"); confirmOld("delete"); } }, L("全部删除", "Delete all"))));
@@ -503,9 +503,9 @@ function detail(r) {
   const where = {
     local: L("原文件在本机", "The files are on this computer"),
     archived: L("已收起：压缩存在这台电脑", "Hibernating: compressed on this computer"),
-    moved: L(`已移走：只在 ${destName() || "备份位置"}`, `Moved out: only in ${destName() || "the backup location"}`),
-    gone: L("原文件已被工具删除，备份还在", "The tool deleted it; the backup is still here"),
-    remote: L(`原文件在 ${r.device_label}`, `The files are on ${r.device_label}`),
+    moved: L(`已移走 · 只存在 ${destName() || "备份位置"}`, `Moved out · only in ${destName() || "the backup location"}`),
+    gone: L("原文件已被工具删除，但备份还在", "Deleted by the tool, but the backup is safe"),
+    remote: L(`原文件在 ${r.device_label}`, `Originals are on ${r.device_label}`),
   }[st];
   box.append(h("span", { class: "meta" }, [a.name, r.meta.model, r.account_label, r.meta.turns ? L(`${r.meta.turns} 轮`, `${r.meta.turns} turns`) : null, where].filter(Boolean).join(" · ")));
   if (r.meta.project) box.append(h("span", { class: "meta mono" }, r.meta.project));
@@ -524,15 +524,15 @@ function detail(r) {
     const act = S.mode.slice(8);
     const ks = keepSaves(r.size);
     const text = {
-      keep: L(`压缩后存在这台电脑，原文件删掉${ks ? `，约省 ${bytes(ks)}` : ""}。随时能放回。`, `Compressed and kept here; the original files are removed${ks ? `, saving about ${bytes(ks)}` : ""}. Wake it anytime.`),
-      move: L(`只存在 ${destName()}，这台电脑不留，省 ${bytes(r.size)}。`, `Kept only in ${destName()}; frees ${bytes(r.size)} here.`),
-      delete: L("原文件和所有备份版本都删掉，找不回来。", "The files and every backed-up version are removed. This can't be undone."),
-      restore: st === "remote" ? L(`复制一份到这台的 ${a.name}，${r.device_label}上的那份不动。`, `Copy it into ${a.name} on this computer; the one on ${r.device_label} stays.`) : L(`放回 ${a.name} 的会话列表，本机重新占用 ${bytes(r.size)}。`, `Put it back in ${a.name}; uses ${bytes(r.size)} here again.`),
+      keep: L(`压缩后留在本机${ks ? `，约省 ${bytes(ks)}` : ""}。随时能放回。`, `Compressed and kept here${ks ? `, saving about ${bytes(ks)}` : ""}. Wake it anytime.`),
+      move: L(`只存在 ${destName()}，本机不留，可省 ${bytes(r.size)}。`, `Stored only in ${destName()}, freeing ${bytes(r.size)} locally.`),
+      delete: L("原文件和所有备份都会删掉，找不回来。", "Removes the originals and all backup versions. Can't be undone."),
+      restore: st === "remote" ? L(`复制一份到这台电脑的 ${a.name}，${r.device_label} 上的原文件不动。`, `Copies it to ${a.name} on this computer. The copy on ${r.device_label} stays untouched.`) : L(`放回 ${a.name} 的会话列表，本机重新占用 ${bytes(r.size)}。`, `Wakes it back into ${a.name}, using ${bytes(r.size)} locally.`),
     }[act];
     box.append(h("span", { class: act === "delete" ? "danger-text" : "", style: "font-size:14px" }, text));
     if (S.pathAsk) {
       const inp = h("input", { value: S.pathAsk.suggest || "", style: "height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--ctl);background:var(--card);width:100%", placeholder: "/Users/me/work/project" });
-      box.append(h("span", { class: "warn" }, L(`原项目目录已不在（${S.pathAsk.old}）。这个会话要关联到哪个目录？只用来认项目，不往里写文件。`, `The project folder is gone (${S.pathAsk.old}). Which folder should this session belong to? It's only used to find the project; nothing is written there.`)), inp);
+      box.append(h("span", { class: "warn" }, L(`原来的项目目录不见了（${S.pathAsk.old}）。这个会话要关联到哪个目录？只用来定位项目，不会往里写文件。`, `The original project folder is missing (${S.pathAsk.old}). Pick a folder to link this session to — nothing will be written there.`)), inp);
       S.pathAsk.input = inp;
     }
     const label = { keep: L("收起", "Hibernate"), move: L("移走", "Move out"), delete: L("确认删除", "Delete"), restore: st === "remote" ? L("取过来", "Copy here") : L("放回", "Wake up") }[act];
@@ -548,7 +548,7 @@ function detail(r) {
       h("button", { type: "button", class: S.ver === v.id ? "on" : "", onclick: stop(() => { S.ver = v.id; paintRows(); }) },
         `${when(v.created)} · ${v.turns || "?"} ${L("轮", "turns")}` + (v.pinned ? " · 📌" : "")))));
     const asNew = r.agent !== "agy";
-    box.append(h("span", { class: "muted", style: "font-size:14px" }, asNew ? L("会另存成一个新会话，现在这份不动。", "Saved as a new session; the current one isn't touched.") : L("Antigravity 不支持另存，会覆盖现在这份（覆盖前先自动备份）。", "Antigravity can't save a copy, so this replaces the current one (it's backed up first).")));
+    box.append(h("span", { class: "muted", style: "font-size:14px" }, asNew ? L("会另存为新会话，当前这份不动。", "Saves as a new session without touching the current one.") : L("Antigravity 不支持另存，会覆盖当前会话（覆盖前会自动备份）。", "Antigravity can't save a copy, so this replaces the current session (backed up first).")));
     box.append(h("div", { class: "actions" },
       h("button", { class: "btn", disabled: busy || !S.ver, onclick: stop(() => doVersion(r, asNew)) }, asNew ? L("另存这个版本", "Save this version as new") : L("恢复这个版本", "Restore this version")),
       h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "idle"; paintRows(); }) }, L("取消", "Cancel"))));
@@ -577,20 +577,20 @@ function doAction(r, act) {
       const err = jobError(j);
       if (err) return fail(err.msg);
       const res = j.result;
-      if (res.skipped_in_use.length) return fail(L("这个会话正在使用中，先不动它", "This session is in use, so it was left alone"));
+      if (res.skipped_in_use.length) return fail(L("这个会话正在使用，请先关闭再试", "This session is in use. Close it first, then try again."));
       if (res.skipped_other.length) return fail(res.skipped_other[0][1]);
       S.mode = "done";
-      S.done = { title: act === "keep" ? L(`已收起，本机省出 ${bytes(res.freed)}`, `Hibernating; ${bytes(res.freed)} freed`) : L(`已移到 ${destName()}，本机省出 ${bytes(res.freed)}`, `Moved to ${destName()}; ${bytes(res.freed)} freed`) };
+      S.done = { title: act === "keep" ? L(`已收起，本机省出 ${bytes(res.freed)}`, `Hibernated, freeing ${bytes(res.freed)}`) : L(`已移到 ${destName()}，本机省出 ${bytes(res.freed)}`, `Moved to ${destName()}, freeing ${bytes(res.freed)}`) };
     });
   } else if (act === "delete") {
     runJob("/api/delete", { keys: [r.key] }, (j) => {
       const err = jobError(j);
       if (err) return fail(err.msg);
       const res = j.result;
-      if (res.skipped_in_use.length) return fail(L("这个会话正在使用中，先不删", "This session is in use, so it wasn't deleted"));
+      if (res.skipped_in_use.length) return fail(L("这个会话正在使用，请先关闭再删", "This session is in use. Close it first before deleting."));
       if (res.skipped_other.length) return fail(res.skipped_other[0][1]);
       S.open = "";
-      toast(L(`已删除，省出 ${bytes(res.freed)}`, `Deleted; ${bytes(res.freed)} freed`));
+      toast(L(`已删除，省出 ${bytes(res.freed)}`, `Deleted, freeing ${bytes(res.freed)}`));
     });
   } else {
     const body = { key: r.key };
@@ -606,7 +606,7 @@ function doAction(r, act) {
       S.mode = "done";
       S.pathAsk = null;
       const cmd = j.result.resume;
-      S.done = { title: cmd ? L("已放好，接着聊：", "Back in place. Continue with:") : L(`已放好。打开 ${a.name}，在会话列表里接着聊`, `Back in place. Open ${a.name} and pick it from the list`), cmd };
+      S.done = { title: cmd ? L("已放好，接着聊：", "Back in place. Continue with:") : L(`已放回。打开 ${a.name}，在会话列表里就能接着聊`, `Woken up. Open ${a.name} to resume it from your session list`), cmd };
     });
   }
   paintRows();
@@ -614,9 +614,9 @@ function doAction(r, act) {
 function doVersion(r, asNew) {
   runJob("/api/restore", { key: r.key, version: S.ver, as_new: asNew, force: !asNew }, (j) => {
     const err = jobError(j);
-    if (err) { toast(err.pathGone ? L("原项目目录已不在，请在终端用 hibernut restore --map 指定", "The project folder is gone; use hibernut restore --map in a terminal") : err.msg); S.mode = "idle"; return; }
+    if (err) { toast(err.pathGone ? L("原项目目录不见了，请在终端运行 hibernut restore --map 指定", "Project folder is missing. Run hibernut restore --map in a terminal") : err.msg); S.mode = "idle"; return; }
     S.mode = "done";
-    S.done = { title: asNew ? L("已另存为新会话，原会话没动", "Saved as a new session; the original is untouched") : L("已恢复这个版本", "Restored this version"), cmd: j.result.resume };
+    S.done = { title: asNew ? L("已另存为新会话，原会话没动", "Saved as a new session. The original is untouched.") : L("已恢复这个版本", "Restored this version"), cmd: j.result.resume };
   });
   paintRows();
 }
@@ -663,47 +663,47 @@ function settings() {
         h("button", { class: "btn ghost sm", onclick: () => removeDest(d.name) }, L("移除", "Remove")))));
   }
   dests.push(row(c.destinations.length ? L("再加一个备份位置", "Add another location") : L("添加备份位置", "Add a backup location"),
-    L("移动硬盘、NAS、WebDAV 网盘、对象存储（S3 / R2 / OSS / COS）。上传前加密。", "External drive, NAS, WebDAV, object storage (S3 / R2 / OSS / COS). Encrypted before upload."),
+    L("支持移动硬盘、NAS、WebDAV 网盘和对象存储（S3 / R2 / OSS / COS），上传前会在本地加密。", "External drive, NAS, WebDAV, or object storage (S3 / R2 / OSS / COS). Encrypted before upload."),
     S.addDest ? null : h("button", { class: c.destinations.length ? "btn ghost sm" : "btn sm", onclick: () => { S.addDest = "folder"; paint(); } }, L("添加", "Add"))));
   if (S.addDest) dests.push(destForm());
   dests.push(row(L("自动备份", "Automatic backup"),
-    c.destinations.length ? L(`每 ${c.backup_interval_min} 分钟把有变化的会话备份过去`, `Every ${c.backup_interval_min} minutes, changed sessions are backed up there`) : L("添加备份位置后才会开始", "Starts once there's a backup location"),
+    c.destinations.length ? L(`每 ${c.backup_interval_min} 分钟自动备份有变化的会话`, `Back up changed sessions every ${c.backup_interval_min} minutes`) : L("添加备份位置后才会开始", "Starts once there's a backup location"),
     toggle("auto-backup", c.auto_backup && c.destinations.length > 0, !c.destinations.length)));
   const keyRow = S.keyShown && S.keyShown !== "load"
     ? h("div", { class: "row", style: "flex-direction:column;align-items:stretch;gap:10px" },
         h("span", { class: "t" }, L("恢复密钥", "Recovery key")),
-        h("span", { class: "sub wrap" }, L("它已经和备份存在一起。换电脑时，添加同一个备份位置就会自动用上，不用手动输入。", "It's stored with your backups. On a new computer, add the same backup location and it's used automatically; nothing to type.")),
+        h("span", { class: "sub wrap" }, L("已和备份存在一起。换电脑时添加同一个备份位置就会自动用上，不用手动输入。", "Stored with your backups. On a new computer, add the same backup location and it's picked up automatically.")),
         h("div", { class: "keybox mono" }, S.keyShown),
         h("div", { class: "actions" },
           h("button", { class: "btn ghost", onclick: () => copy(S.keyShown.replace(/\s+/g, "")) }, L("复制", "Copy")),
           h("button", { class: "btn ghost", onclick: () => { S.keyShown = null; paint(); } }, L("收起", "Hide"))))
-    : row(L("恢复密钥", "Recovery key"), c.destinations.length ? L("已和备份存在一起，换电脑时自动用上", "Stored with your backups; a new computer picks it up on its own") : L("添加备份位置后，会和备份存在一起", "Stored with your backups once you add a location"),
+    : row(L("恢复密钥", "Recovery key"), c.destinations.length ? L("已和备份存在一起，换电脑时自动用上", "Stored with your backups — picked up automatically on a new computer") : L("添加备份位置后，会和备份存在一起", "Saved with your backups once you add a backup location"),
         h("button", { class: "btn ghost sm", onclick: showKey }, L("查看", "Show")));
   dests.push(keyRow);
   out.push(...group(L("备份", "Backup"), dests));
 
   // Old sessions
   out.push(...group(L("旧会话", "Old sessions"), [
-    row(L("多久算旧", "Old after"), L("没打开超过这个时间的会话，会在概览里提示收起、移走或删除", "Sessions not opened for this long show up on the overview"),
+    row(L("多久算旧", "Old after"), L("超过这个时间没打开的会话，会在概览里提示收起、移走或删除", "Sessions unopened for this long appear on Overview as old sessions"),
       select("old-after", String(c.old_after_days || 7), [["7", L("7 天", "7 days")], ["14", L("14 天", "14 days")], ["30", L("30 天", "30 days")], ["90", L("90 天", "90 days")]])),
-    row(L("自动收起", "Hibernate automatically"), L("旧会话自动收起（压缩存在本机，随时放回）", "Old sessions are hibernated on their own (compressed here, wake anytime)"),
+    row(L("自动收起", "Hibernate automatically"), L("自动收起旧会话（压缩后留在本机，随时放回）", "Auto-hibernate old sessions (compressed locally, wake anytime)"),
       toggle("auto-archive", !!c.auto_archive_days)),
   ]));
 
   // Devices
   if (S.devices.length > 1) {
     out.push(...group(L("电脑", "Computers"), S.devices.map((d) => row(d.me ? L(`这台 ${d.name}`, `This ${d.name}`) : d.name,
-      `${d.os} · ${sessionsN(d.sessions)}` + (d.me ? "" : L(" · 只同步会话，登录信息各自保管", " · only sessions sync, sign-ins stay put")),
+      `${d.os} · ${sessionsN(d.sessions)}` + (d.me ? "" : L(" · 只同步会话，登录信息留在各自电脑", " · sessions only, logins stay local")),
       h("span", { class: "value" + (d.me ? " good" : "") }, d.me ? L("当前", "Current") : ago(d.updated))))));
   }
 
   // AI
   out.push(...group(L("让 AI 帮你查会话", "Let AI look things up"), [
-    row(L("允许 AI 搜索和阅读会话", "Let AI search and read sessions"), L("AI 只能读；放回、收起要你在这里点同意", "Read only; anything else needs your OK here"), toggle("ai", c.ai.enabled)),
-    row(L("接入 AI 工具", "Connect AI tools"), L("在 Claude Code、Codex 里注册 hibernut 的 MCP 服务", "Register hibernut's MCP server in Claude Code or Codex"), h("span", { class: "actions" },
+    row(L("允许 AI 搜索和阅读会话", "Let AI search and read sessions"), L("AI 只能读，放回或收起要你在这里确认", "Read-only. Waking or hibernating asks for your OK here."), toggle("ai", c.ai.enabled)),
+    row(L("接入 AI 工具", "Connect AI tools"), L("在 Claude Code 或 Codex 里添加 hibernut 的 MCP 服务", "Add hibernut's MCP server to Claude Code or Codex"), h("span", { class: "actions" },
       h("button", { class: "btn ghost sm", onclick: () => mcpInstall(["claude"]) }, "Claude Code"),
       h("button", { class: "btn ghost sm", onclick: () => mcpInstall(["codex"]) }, "Codex"))),
-    row(L("发给 AI 前遮掉密钥", "Mask secrets for AI"), L("API key、token、密码换成 ***", "API keys, tokens and passwords become ***"), toggle("ai-mask", c.ai.mask_secrets)),
+    row(L("发给 AI 前遮掉密钥", "Mask secrets for AI"), L("把 API key、token 和密码替换成 ***", "Replace API keys, tokens, and passwords with ***"), toggle("ai-mask", c.ai.mask_secrets)),
   ]));
 
   // General
@@ -713,7 +713,7 @@ function settings() {
     row(L("暂停", "Pause"), L("暂停所有自动备份和同步", "Pause all automatic backup and sync"), toggle("paused", c.paused)),
     row(L("会话在哪", "Where sessions are"), roots.length
       ? h("div", { class: "paths" }, roots.flatMap((x) => [h("span", { class: "k" }, rootLabel(x)), h("span", { class: "p mono", title: x.path }, tilde(x.path))]))
-      : h("span", { class: "sub" }, L("没找到 Claude Code、Codex 或 Antigravity 的会话目录", "No Claude Code, Codex or Antigravity folders found")), null),
+      : h("span", { class: "sub" }, L("没找到 Claude Code、Codex 或 Antigravity 的会话目录", "No Claude Code, Codex, or Antigravity session folders found")), null),
   ]));
 
   out.push(h("section", { class: "card" }, h("div", { class: "row click", onclick: () => { S.adv = !S.adv; paint(); } },
@@ -727,8 +727,8 @@ function settings() {
       row("Claude Code", L("管理 Claude Code 的会话", "Manage Claude Code sessions"), toggle("agent.claude", c.agents.claude)),
       row("Codex", L("管理 Codex 的会话", "Manage Codex sessions"), toggle("agent.codex", c.agents.codex)),
       row("Antigravity", L("管理 Antigravity 命令行和应用的会话", "Manage Antigravity CLI and app sessions"), toggle("agent.agy", c.agents.agy)),
-      row(L("清理旧版本", "Clean up old versions"), L("按上面的保留规则删掉多余的历史版本", "Remove versions the rule above doesn't keep"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/prune", {}, (j) => toast(j.error || L(`回收了 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`))) }, L("清理", "Clean up"))),
-      row(L("完整校验", "Full check"), L("逐块解密核对所有备份", "Decrypt and check every piece of every backup"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/verify", {}, (j) => toast(j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `${j.result.problems.length} problems found`) : L(`${j.result.snapshots} 个版本全部完好`, `All ${j.result.snapshots} versions are fine`)))) }, L("校验", "Check"))),
+      row(L("清理旧版本", "Clean up old versions"), L("按上面的规则清理多余的历史版本", "Remove older versions outside the rules above"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/prune", {}, (j) => toast(j.error || L(`已回收 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`))) }, L("清理", "Clean up"))),
+      row(L("完整校验", "Full check"), L("逐块解密核对所有备份", "Decrypt and check every piece of every backup"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/verify", {}, (j) => toast(j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${j.result.problems.length} issues`) : L(`${j.result.snapshots} 个版本全部完好`, `All ${j.result.snapshots} versions intact`)))) }, L("校验", "Check"))),
       row(L("数据位置", "Data folder"), h("span", { class: "sub mono", title: c.paths.data }, tilde(c.paths.data)), null),
     ]));
   }
@@ -749,7 +749,7 @@ async function setKey(key, value) {
   } catch (e) { toast(e.message); }
 }
 async function removeDest(name) {
-  if (!confirm(L(`不再备份到「${name}」？那里已有的备份文件不会被删除。已移走的会话要先放回。`, `Stop backing up to "${name}"? Backups already there aren't deleted. Wake moved-out sessions first.`))) return;
+  if (!confirm(L(`不再备份到「${name}」？已有的备份文件会保留。如果有已移走的会话，要先放回。`, `Stop backing up to "${name}"? Existing backups won't be deleted. Wake any moved-out sessions first.`))) return;
   try {
     await api("/api/destinations/" + encodeURIComponent(name), { method: "DELETE" });
   } catch (e) { toast(e.message); }
@@ -783,7 +783,7 @@ function destForm() {
     try {
       const r = await api("/api/destinations", { body });
       S.addDest = "";
-      toast(r.joined ? L("找到了原来的备份，正在读回…", "Found your earlier backups. Reading them back…") : L("已添加，正在第一次备份…", "Added. Running the first backup…"));
+      toast(r.joined ? L("找到之前的备份，正在读取…", "Found existing backups. Loading them…") : L("已添加，正在第一次备份…", "Added. Running the first backup…"));
       runJob("/api/backup", {}, (j) => toast(j.error ? L("备份出错：", "Backup failed: ") + j.error : L("第一次备份完成", "First backup done")));
     } catch (err) {
       toast(err.message);
@@ -794,7 +794,7 @@ function destForm() {
     h("label", { class: "field" }, L("类型", "Type"), kindSel),
     h("label", { class: "field" }, L("名称", "Name"), name),
     fields,
-    h("span", { class: "full muted small" }, L("上传前已经加密，存储服务看不到内容。Google Drive 请在终端添加：hibernut dest add gdrive", "Everything is encrypted before upload. For Google Drive, run in a terminal: hibernut dest add gdrive")),
+    h("span", { class: "full muted small" }, L("上传前已在本地加密，云端看不到内容。Google Drive 请在终端添加：hibernut dest add gdrive", "Encrypted locally before upload. For Google Drive, run: hibernut dest add gdrive")),
     h("div", { class: "full actions" }, h("button", { class: "btn", onclick: save }, L("测试并添加", "Test and add")), h("button", { class: "btn ghost", onclick: () => { S.addDest = ""; paint(); } }, L("取消", "Cancel"))));
 }
 
@@ -824,7 +824,7 @@ async function refresh() {
   try {
     [S.ov, S.requests, S.devices] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices")]);
   } catch (e) {
-    $("main").replaceChildren(h("p", { class: "lead" }, L("连不上 hibernut：", "Can't reach hibernut: ") + e.message));
+    $("main").replaceChildren(h("p", { class: "lead" }, L("连不上 hibernut（请确认在运行）：", "Can't reach hibernut (is it running?): ") + e.message));
     return;
   }
   if (S.ov.lang) S.lang = S.ov.lang;
@@ -841,7 +841,7 @@ $("tabs").addEventListener("click", (e) => { const b = e.target.closest("button"
 $("backup-now").addEventListener("click", () => runJob("/api/backup", {}, (j) => {
   if (j.error) return toast(L("备份出错：", "Backup failed: ") + j.error);
   const b = j.result.backup;
-  toast(b.snapshots ? L(`备份了 ${b.snapshots} 个有变化的会话，新数据 ${bytes(b.new_bytes)}`, `Backed up ${b.snapshots} changed sessions, ${bytes(b.new_bytes)} of new data`) : L("都已经是最新的", "Everything is up to date"));
+  toast(b.snapshots ? L(`已备份 ${b.snapshots} 个有变化的会话，新增 ${bytes(b.new_bytes)}`, `Backed up ${b.snapshots} changed sessions (${bytes(b.new_bytes)} new)`) : L("都已经是最新的", "Everything is up to date"));
 }));
 window.addEventListener("hashchange", () => { const p = location.hash.slice(1) || "home"; if (p !== S.page) go(p); });
 $("drawer-close").addEventListener("click", () => ($("drawer").hidden = true));

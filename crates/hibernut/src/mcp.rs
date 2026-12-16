@@ -45,19 +45,19 @@ pub fn serve() -> Result<()> {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "hibernut", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": s(
-                    "hibernut 保存着用户过去的 AI 编程会话（Claude Code、Codex、Antigravity）的备份。\
-                     用 search_sessions 找相关会话，用 read_session 读其中一个。\
-                     restore_session / archive_sessions 只会创建请求，需要用户在 hibernut 里确认。",
-                    "hibernut keeps backups of the user's past AI coding sessions (Claude Code, Codex, Antigravity). \
-                     Use search_sessions to find relevant sessions, read_session to read one. \
-                     restore_session / archive_sessions only create a request the user must approve in hibernut."
+                    "hibernut 备份了用户过去的 AI 编程会话（Claude Code、Codex、Antigravity）。\
+                     用 search_sessions 搜索相关会话，用 read_session 读取内容。\
+                     restore_session 和 archive_sessions 只会发起请求，需要用户在 hibernut 里确认。",
+                    "hibernut backs up the user's past AI coding sessions (Claude Code, Codex, Antigravity). \
+                     Use search_sessions to find relevant sessions and read_session to read one. \
+                     restore_session and archive_sessions only create requests that the user must approve in hibernut."
                 )
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tools()})),
             "tools/call" => {
                 if !engine.cfg.ai.enabled {
-                    Ok(tool_text(s("AI 访问已在 hibernut 设置里关闭。", "AI access is turned off in hibernut's settings."), true))
+                    Ok(tool_text(s("AI 访问已在 hibernut 设置里关闭，开启后再试。", "AI access is off in hibernut settings. Turn it on to use this."), true))
                 } else {
                     if now_ms() - scanned_at > 5 * 60_000 {
                         let _ = engine.scan(&no_progress);
@@ -99,13 +99,13 @@ fn tools() -> Value {
         {
             "name": "search_sessions",
             "description": s(
-                "按关键词搜索用户过去的 AI 编程会话（Claude Code、Codex、Antigravity），包括已收起的和其他电脑上的。返回 id、标题、项目、日期和匹配片段。",
-                "Search the user's past AI coding sessions (Claude Code, Codex, Antigravity) by keyword, including hibernating ones and ones from other computers. Returns id, title, project, date and a matching snippet."
+                "按关键词搜索过去的 AI 编程会话（Claude Code、Codex、Antigravity），包括已收起和其他电脑上的。返回 id、标题、项目、日期和匹配片段。",
+                "Search past AI coding sessions (Claude Code, Codex, Antigravity) by keyword, including hibernating sessions and those from other computers. Returns id, title, project, date, and a matching snippet."
             ),
             "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string", "description": s("在标题和对话内容里查找的词。留空则列出最近的会话。", "Words to look for in titles and conversation text. Empty lists recent sessions.")},
+                "query": {"type": "string", "description": s("要在标题和对话中搜索的关键词。留空则列出最近的会话。", "Keywords to search in titles and conversations. Leave empty to list recent sessions.")},
                 "agent": {"type": "string", "enum": ["claude", "codex", "agy"]},
-                "project": {"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Only sessions whose project path contains this.")},
+                "project": {"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Filter to sessions whose project path contains this text.")},
                 "since_days": {"type": "integer", "description": s("只看最近 N 天内有活动的会话。", "Only sessions active in the last N days.")},
                 "limit": {"type": "integer", "default": 10}
             }}
@@ -113,11 +113,11 @@ fn tools() -> Value {
         {
             "name": "read_session",
             "description": s(
-                "以 Markdown 读取一个会话的对话（密钥已遮盖）。已收起的会话也能读。长会话用 offset/limit 分页。",
-                "Read one session's conversation as markdown (secrets masked). Works for hibernating sessions too. Use offset/limit to page through long sessions."
+                "以 Markdown 读取会话对话（敏感信息已隐藏），已收起的也能读。长会话可用 offset/limit 分页。",
+                "Read a session's conversation as Markdown (secrets masked), including hibernating sessions. Use offset/limit to paginate long sessions."
             ),
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
-                "id": {"type": "string", "description": s("会话 id 或它的前 8 位以上。", "Session id or its first 8+ characters.")},
+                "id": {"type": "string", "description": s("完整会话 id，或至少前 8 位。", "Full session ID, or at least its first 8 characters.")},
                 "include_tools": {"type": "boolean", "default": false, "description": s("包含工具调用和输出。", "Include tool calls and outputs.")},
                 "offset": {"type": "integer", "default": 0, "description": s("跳过这么多轮。", "Skip this many turns.")},
                 "limit": {"type": "integer", "default": 60, "description": s("最多返回多少轮。", "Max turns to return.")}
@@ -126,39 +126,39 @@ fn tools() -> Value {
         {
             "name": "session_stats",
             "description": s(
-                "使用统计：按工具、月份、模型和项目统计的会话数，磁盘占用和备份。",
-                "Usage statistics: sessions per tool, per month, per model and per project, disk use and backups."
+                "使用统计：按工具、月份、模型和项目查看会话数、磁盘占用和备份情况。",
+                "Usage stats: session counts by tool, month, model, and project, plus disk usage and backups."
             ),
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "restore_session",
             "description": s(
-                "请求把已收起（或其他电脑上）的会话放回来，以便继续对话。会创建一个需要用户在 hibernut 里确认的请求；返回请求 id，可用 check_request 查看。",
-                "Ask to wake a hibernating (or other-computer) session so it can be resumed. Creates a request the user approves in hibernut; returns a request id to check with check_request."
+                "请求放回已收起或其他电脑上的会话，以便继续对话。需要用户在 hibernut 里确认，可用返回的请求 id 调用 check_request 查看结果。",
+                "Request to wake a hibernating session (or one on another computer) to resume it. Creates a request to approve in hibernut and returns an id for check_request."
             ),
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
                 "id": {"type": "string"},
-                "as_new": {"type": "boolean", "default": false, "description": s("另存为新会话，而不是用原来的 id。", "Save as a new session instead of the original id.")},
-                "project_dir": {"type": "string", "description": s("项目在这台电脑上的位置（如果不一样）。", "Where the project lives on this computer, if different.")}
+                "as_new": {"type": "boolean", "default": false, "description": s("另存为新会话，不复用原来的 id。", "Save as a new session instead of reusing the original ID.")},
+                "project_dir": {"type": "string", "description": s("项目在这台电脑上的路径（如果路径不一样）。", "Where the project lives on this computer, if different.")}
             }}
         },
         {
             "name": "archive_sessions",
             "description": s(
-                "请求收起一段时间没打开的会话（压缩后留在本机，省出磁盘空间，随时可以放回）。会创建一个需要用户在 hibernut 里确认的请求。",
-                "Ask to hibernate sessions not opened for a while (compressed and kept on this computer to free disk space; can be woken anytime). Creates a request the user approves in hibernut."
+                "请求收起旧会话（压缩后留在本机，随时可以放回）。需要用户在 hibernut 里确认。",
+                "Request to hibernate old sessions (compressed locally, wake anytime). Creates a request the user must approve in hibernut."
             ),
             "inputSchema": {"type": "object", "properties": {
                 "older_than_days": {"type": "integer", "default": 7},
-                "ids": {"type": "array", "items": {"type": "string"}, "description": s("指定要收起的会话，而不是所有旧会话。", "Specific sessions instead of all old ones.")}
+                "ids": {"type": "array", "items": {"type": "string"}, "description": s("指定要收起的会话，而不是所有旧会话。", "Specific sessions instead of all old sessions.")}
             }}
         },
         {
             "name": "check_request",
             "description": s(
-                "查看用户是否同意了放回 / 收起请求，以及结果。",
-                "Check whether the user approved a wake/hibernate request, and its result."
+                "查看用户是否同意了放回或收起请求，以及结果。",
+                "Check whether the user approved a wake or hibernate request, and view the result."
             ),
             "inputSchema": {"type": "object", "required": ["request_id"], "properties": {"request_id": {"type": "string"}}}
         }
@@ -173,7 +173,7 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
         "restore_session" => {
             let row = engine.resolve(a["id"].as_str().context(s("缺少 id", "Missing id"))?)?;
             if row.state == State::Local && !a["as_new"].as_bool().unwrap_or(false) {
-                return Ok(crate::t!("会话 {} 已经在这台电脑上，不需要放回。", "Session {} is already on this computer; nothing to wake.", row.session_id));
+                return Ok(crate::t!("会话 {} 已经在这台电脑上，不需要放回。", "Session {} is already on this computer — no need to wake it.", row.session_id));
             }
             let payload = json!({"key": row.key, "as_new": a["as_new"], "project_dir": a["project_dir"]});
             let summary = crate::t!("放回会话「{}」（{}）", "Wake session \"{}\" ({})", row.meta.title, row.agent.name());
@@ -193,15 +193,15 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
                 return Ok(s("没有可以收起的会话。", "No sessions to hibernate.").into());
             }
             let bytes: u64 = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).map(|r| r.size).sum();
-            let summary = crate::t!("收起 {} 个会话，本机约省 {}", "Hibernate {} sessions, saving about {} here", keys.len(), human_bytes(bytes));
+            let summary = crate::t!("收起 {} 个会话，本机约省 {}", "Hibernate {} sessions, saving about {} locally", keys.len(), human_bytes(bytes));
             new_request(engine, "archive", &json!({"keys": keys}), &summary)
         }
         "check_request" => {
             let id = a["request_id"].as_str().context(s("缺少 request_id", "Missing request_id"))?;
             let r = engine.index.request(id)?.context(s("找不到这个请求", "No such request"))?;
             Ok(match r.status.as_str() {
-                "pending" => crate::t!("请求 {} 还在等用户确认：{}", "Request {} is waiting for the user to approve: {}", r.id, r.summary),
-                "approved" => crate::t!("用户已同意，已完成。{}", "The user approved it, and it's done. {}", r.result),
+                "pending" => crate::t!("请求 {} 还在等用户确认：{}", "Request {} is waiting for user approval: {}", r.id, r.summary),
+                "approved" => crate::t!("用户已同意并完成。{}", "Approved and done. {}", r.result),
                 "denied" => s("用户拒绝了这个请求。", "The user declined this request.").to_string(),
                 "failed" => crate::t!("执行失败：{}", "It failed: {}", r.result),
                 s => s.to_string(),
@@ -216,7 +216,7 @@ fn new_request(engine: &Engine, kind: &str, payload: &Value, summary: &str) -> R
     engine.index.add_request(&id, kind, &payload.to_string(), summary)?;
     Ok(crate::t!(
         "已创建请求 {id}：{summary}。\n需要用户在 hibernut 里确认（网页界面会提示，或运行 `hibernut approve {id}`）。之后可以用 check_request 查看结果。",
-        "Created request {id}: {summary}.\nThe user needs to approve it in hibernut (the web page will ask, or run `hibernut approve {id}`). Then use check_request to see the result."
+        "Created request {id}: {summary}.\nApprove it in the hibernut web UI or run `hibernut approve {id}`. Then call check_request for the result."
     ))
 }
 
@@ -232,7 +232,7 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
             let map = p["project_dir"].as_str().filter(|s| !s.is_empty()).map(|d| (row.meta.project.clone(), d.to_string()));
             let opts = RestoreOpts { as_new: p["as_new"].as_bool().unwrap_or(false), map, ..Default::default() };
             engine.restore(key, &opts).map(|rep| {
-                let mut s = crate::t!("已放回 {} 个文件。", "Woke {} files.", rep.files);
+                let mut s = crate::t!("已放回 {} 个文件。", "Woke session ({} files).", rep.files);
                 if let Some(cmd) = rep.resume {
                     s.push_str(&crate::t!(" 继续对话：{cmd}", " Resume with: {cmd}"));
                 }
@@ -242,9 +242,9 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
         "archive" => {
             let keys: Vec<String> = serde_json::from_value(p["keys"].clone())?;
             engine.archive(&keys, crate::engine::ArchiveMode::Keep, false, &no_progress).map(|rep| {
-                let mut s = crate::t!("已收起 {} 个会话，本机省出 {}。", "Hibernated {} sessions, freed {} here.", rep.archived.len(), human_bytes(rep.freed));
+                let mut s = crate::t!("已收起 {} 个会话，本机省出 {}。", "Hibernated {} sessions, freeing {} locally.", rep.archived.len(), human_bytes(rep.freed));
                 if !rep.skipped_in_use.is_empty() {
-                    s.push_str(&crate::t!(" {} 个正在使用，先跳过了。", " Skipped {} in use.", rep.skipped_in_use.len()));
+                    s.push_str(&crate::t!(" {} 个正在使用，已跳过。", " Skipped {} in use.", rep.skipped_in_use.len()));
                 }
                 if let Some((_, why)) = rep.skipped_other.first() {
                     s.push_str(&crate::t!(" {} 个没收起：{why}", " {} not hibernated: {why}", rep.skipped_other.len()));
@@ -340,7 +340,7 @@ fn read(engine: &Engine, a: &Value) -> Result<String> {
             cut -= 1;
         }
         md.truncate(cut);
-        md.push_str(s("\n\n…（内容过长已截断，请用更小的 limit 分页读取）", "\n\n…(cut off because it's too long; page through with a smaller limit)"));
+        md.push_str(s("\n\n…（内容过长已截断，请用更小的 limit 分页读取）", "\n\n…(truncated — use a smaller limit to paginate)"));
     }
     let header = crate::t!(
         "会话 {} · {} · 项目 {} · 模型 {} · 第 {}-{} 轮，共 {} 轮\n\n",
@@ -376,7 +376,7 @@ fn stats(engine: &Engine) -> Result<String> {
     }
     let mut out = crate::t!(
         "{} 个会话 · 原始大小 {} · 本机占用 {} · 备份 {}（压缩 {:.1} 倍）· 已收起 {} · {} 台电脑\n\n",
-        "{} sessions · original size {} · on this computer {} · backups {} (compressed {:.1}x) · hibernating {} · {} computers\n\n",
+        "{} sessions · original {} · local {} · backups {} ({:.1}x compressed) · hibernating {} · {} computers\n\n",
         o.sessions,
         human_bytes(o.raw_bytes),
         human_bytes(o.local_bytes),
@@ -425,7 +425,7 @@ pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<String>> {
                     .status();
                 match st {
                     Ok(st) if st.success() => done.push(s("Claude Code：已添加", "Claude Code: added").into()),
-                    _ => done.push(crate::t!("Claude Code：没能自动添加，请手动运行\n  {cmd}", "Claude Code: couldn't add it automatically; run this yourself\n  {cmd}")),
+                    _ => done.push(crate::t!("Claude Code：没能自动添加，请手动运行\n  {cmd}", "Claude Code: couldn't add automatically — run this manually:\n  {cmd}")),
                 }
             }
             Some(AgentKind::Codex) => {
@@ -434,9 +434,9 @@ pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<String>> {
                 let block = format!("\n[mcp_servers.hibernut]\ncommand = {}\nargs = [\"mcp\"]\n", toml_str(&exe));
                 let existing = std::fs::read_to_string(&file).unwrap_or_default();
                 if existing.contains("[mcp_servers.hibernut]") {
-                    done.push(s("Codex：已经添加过", "Codex: already added").into());
+                    done.push(s("Codex：已添加过", "Codex: already added").into());
                 } else if dry_run {
-                    done.push(crate::t!("会在 {} 末尾加上：{block}", "Would append to {}:{block}", file.display()));
+                    done.push(crate::t!("将在 {} 末尾添加：{block}", "Would append to {}:{block}", file.display()));
                 } else {
                     std::fs::create_dir_all(&dir)?;
                     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file)?;

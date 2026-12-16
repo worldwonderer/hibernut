@@ -184,13 +184,13 @@ impl Ui {
                         if r.state == State::Local {
                             self.confirm = Some(('a', r.key.clone()));
                             self.status = crate::t!(
-                                "收起「{}」（{}）？压缩后留在本机，随时可以放回。y 确认",
-                                "Hibernate \"{}\" ({})? It's compressed and kept here; wake it anytime. y to confirm",
+                                "收起「{}」（{}）？压缩后留在本机，随时可放回。按 y 确认",
+                                "Hibernate \"{}\" ({})? Compressed locally, wake anytime. Press y to confirm",
                                 r.meta.title,
                                 human_bytes(r.size)
                             );
                         } else {
-                            self.status = s("这个会话不在本机，不用收起", "This session isn't on this computer; nothing to hibernate").into();
+                            self.status = s("这个会话不在本机，不用收起", "This session isn't on this computer — nothing to hibernate").into();
                         }
                     }
                 }
@@ -198,7 +198,7 @@ impl Ui {
                     if let Some(r) = self.selected().cloned() {
                         if r.state != State::Local {
                             self.confirm = Some(('r', r.key.clone()));
-                            self.status = crate::t!("把「{}」放回到 {}？y 确认", "Wake \"{}\" back into {}? y to confirm", r.meta.title, r.agent.name());
+                            self.status = crate::t!("把「{}」放回 {}？按 y 确认", "Wake \"{}\" into {}? Press y to confirm", r.meta.title, r.agent.name());
                         } else {
                             self.status = s("这个会话已经在本机", "This session is already on this computer").into();
                         }
@@ -206,7 +206,7 @@ impl Ui {
                 }
                 KeyCode::Char('b') => {
                     self.confirm = Some(('b', String::new()));
-                    self.status = s("现在备份所有有变化的会话？y 确认", "Back up every changed session now? y to confirm").into();
+                    self.status = s("现在备份所有有变化的会话？按 y 确认", "Back up all changed sessions now? Press y to confirm").into();
                 }
                 _ => {}
             }
@@ -218,24 +218,24 @@ impl Ui {
             'a' => {
                 let rep = self.engine.archive(&[key.to_string()], crate::engine::ArchiveMode::Keep, false, &no_progress)?;
                 if let Some(k) = rep.skipped_in_use.first() {
-                    return Ok(crate::t!("{k} 正在使用中，先不收起", "{k} is in use; not hibernating it for now"));
+                    return Ok(crate::t!("{k} 正在使用，请先关闭再收起", "{k} is in use — close it first to hibernate"));
                 }
                 if let Some((_, why)) = rep.skipped_other.first() {
                     anyhow::bail!("{why}");
                 }
-                Ok(crate::t!("✓ 已收起，省出 {}", "✓ Hibernated, freed {}", human_bytes(rep.freed)))
+                Ok(crate::t!("✓ 已收起，省出 {}", "✓ Hibernated, freeing {}", human_bytes(rep.freed)))
             }
             'r' => {
                 let rep = self.engine.restore(key, &RestoreOpts::default())?;
                 Ok(match rep.resume {
-                    Some(c) => crate::t!("✓ 已放回。继续对话：{c}", "✓ Woken. Resume with: {c}"),
+                    Some(c) => crate::t!("✓ 已放回。继续对话：{c}", "✓ Woken up. Resume with: {c}"),
                     None => s("✓ 已放回", "✓ Woken").into(),
                 })
             }
             'b' => {
                 self.engine.require_destination()?;
                 let rep = self.engine.backup(None, "manual", &no_progress)?;
-                Ok(crate::t!("✓ 备份了 {} 个会话，新数据 {}", "✓ Backed up {} sessions, {} new", rep.snapshots, human_bytes(rep.new_bytes)))
+                Ok(crate::t!("✓ 已备份 {} 个会话，新增 {}", "✓ Backed up {} sessions, {} new", rep.snapshots, human_bytes(rep.new_bytes)))
             }
             _ => Ok(String::new()),
         }

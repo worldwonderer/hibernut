@@ -393,7 +393,7 @@ fn status_text(port: u16, token: &str) -> String {
         Some(j) if j["running"].as_bool() == Some(true) => {
             let total = j["total"].as_u64().unwrap_or(0);
             if total > 0 {
-                hibernut::t!("正在处理 {} / {}", "Working {} / {}", j["done"], total)
+                hibernut::t!("正在处理 {} / {}", "Processing {} / {}", j["done"], total)
             } else {
                 s("正在处理…", "Working…").to_string()
             }

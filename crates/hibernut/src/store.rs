@@ -122,8 +122,8 @@ impl Store {
                 info.public_key == self.keys.public_key(),
                 "{}",
                 crate::t!(
-                    "本机备份库属于另一把密钥。如果是换了电脑，请用 `hibernut init --recover` 输入恢复密钥。",
-                    "The backup store here belongs to a different key. If this is a new computer, run `hibernut init --recover` and enter your recovery key."
+                    "本机备份库使用了另一把恢复密钥。如果是换了电脑，请运行 `hibernut init --recover` 输入原恢复密钥。",
+                    "This local backup store uses a different recovery key. On a new computer, run `hibernut init --recover` and enter your recovery key."
                 )
             );
             return Ok(());
@@ -156,7 +156,7 @@ impl Store {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{}", crate::t!("找不到备份对象：{key}", "Backup object not found: {key}"))))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{}", crate::t!("找不到备份文件：{key}，请检查备份位置", "Backup file not found: {key} — check your backup location"))))
     }
 
     /// Make sure a destination holds this store's key (or claim it for us).
@@ -167,8 +167,8 @@ impl Store {
                 info.public_key == self.keys.public_key(),
                 "{}",
                 crate::t!(
-                    "{} 里已有另一把密钥的备份。换一个文件夹，或用那把密钥恢复。",
-                    "{} already holds a backup made with a different key. Pick another folder, or recover with that key.",
+                    "{} 里已有另一把恢复密钥的备份。请换一个文件夹，或运行 hibernut init --recover 用原密钥恢复。",
+                    "{} already has backups from a different recovery key. Pick another folder, or run hibernut init --recover with that key.",
                     remote.label()
                 )
             );
@@ -191,7 +191,7 @@ impl Store {
         if self.local.exists(&k)? {
             return Ok(0);
         }
-        let b = self.fetch_raw(&k).with_context(|| crate::t!("找不到备份包 {id}", "Backup pack {id} not found"))?;
+        let b = self.fetch_raw(&k).with_context(|| crate::t!("找不到备份包 {id}，请检查备份位置", "Backup pack {id} not found — check your backup location"))?;
         self.local.put(&k, &b)?;
         Ok(b.len() as u64)
     }
@@ -244,7 +244,7 @@ impl Store {
                 return Ok(v);
             }
         }
-        let sealed = self.fetch_raw(&pack_key(id)).with_context(|| crate::t!("找不到备份包 {id}", "Backup pack {id} not found"))?;
+        let sealed = self.fetch_raw(&pack_key(id)).with_context(|| crate::t!("找不到备份包 {id}，请检查备份位置", "Backup pack {id} not found — check your backup location"))?;
         let compressed = self.keys.decrypt(&sealed)?;
         let mut dec = zstd::stream::Decoder::new(&compressed[..])?;
         dec.window_log_max(WINDOW_LOG + 1)?;
@@ -336,7 +336,7 @@ pub fn chunk_reader<R: Read>(r: R, mut each: impl FnMut(String, Vec<u8>) -> Resu
     let mut whole = blake3::Hasher::new();
     let cdc = fastcdc::v2020::StreamCDC::new(r, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX);
     for chunk in cdc {
-        let chunk = chunk.map_err(|e| anyhow::anyhow!("{}", crate::t!("读取文件失败：{e}", "Couldn't read file: {e}")))?;
+        let chunk = chunk.map_err(|e| anyhow::anyhow!("{}", crate::t!("读取文件失败，请检查路径和权限：{e}", "Couldn't read file — check path and permissions: {e}")))?;
         whole.update(&chunk.data);
         let h = blake3::hash(&chunk.data).to_hex().to_string();
         each(h, chunk.data)?;

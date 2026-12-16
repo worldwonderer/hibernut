@@ -112,8 +112,8 @@ pub struct PathGone {
 impl std::fmt::Display for PathGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = crate::t!(
-            "原项目目录已不存在：{}。请用 --map 旧路径=新路径 指定放到哪个目录下。",
-            "The project folder no longer exists: {}. Use --map OLD=NEW to say where it should go.",
+            "原来的项目目录不见了：{}。请用 --map 旧路径=新路径 指定新目录。",
+            "Original project folder not found: {}. Use --map OLD=NEW to point it to a new folder.",
             self.project
         );
         f.write_str(&msg)
@@ -229,7 +229,7 @@ impl Engine {
         for d in &cfg.destinations {
             match backend::open_destination(d) {
                 Ok(b) => remotes.push(b),
-                Err(e) => eprintln!("{}", crate::t!("无法连接 {}：{e:#}", "Couldn't connect to {}: {e:#}", d.name)),
+                Err(e) => eprintln!("{}", crate::t!("连不上 {}，请检查地址和权限：{e:#}", "Couldn't connect to {} (check address and access): {e:#}", d.name)),
             }
         }
         let store = Store::new(local, remotes, keys, cfg.compression_level)?;
@@ -250,8 +250,8 @@ impl Engine {
                 !store_has_data || !paths.store_dir().join("packs").exists(),
                 "{}",
                 crate::t!(
-                    "这台电脑已经有一份用另一把密钥加密的备份（{}）。先把它移走再恢复。",
-                    "This computer already has a backup encrypted with a different key ({}). Move it aside before recovering.",
+                    "这台电脑已有另一把恢复密钥的备份（{}）。请先把该目录挪走或改名，再恢复。",
+                    "This computer already has a backup made with a different recovery key ({}). Rename or remove that folder before recovering.",
                     paths.store_dir().display()
                 )
             );
@@ -278,13 +278,13 @@ impl Engine {
             Err(_) => bail!(
                 "{}",
                 crate::t!(
-                    "{} 里的备份用的是另一把密钥，而且那里没有密钥文件。用 hibernut init --recover 输入原来的恢复密钥，再添加。",
-                    "The backups in {} use a different key, and there's no key file there. Run hibernut init --recover with the old recovery key, then add it again.",
+                    "{} 里的备份用了另一把恢复密钥，但那里没有密钥文件。请先运行 hibernut init --recover 输入原密钥，再重新添加。",
+                    "Backups in {} use a different recovery key and have no key file. Run hibernut init --recover with the original recovery key, then add this backup location again.",
                     remote.label()
                 )
             ),
         };
-        anyhow::ensure!(keys.public_key() == info.public_key, "{}", crate::i18n::s("备份位置里的密钥文件和备份不匹配", "The key file in that backup location doesn't match its backups"));
+        anyhow::ensure!(keys.public_key() == info.public_key, "{}", crate::i18n::s("备份位置里的密钥文件和备份不匹配，请确认没有混放不同备份", "Key file doesn't match the backups here. Make sure two backups weren't mixed."));
         let has_packs = std::fs::read_dir(self.paths.store_dir().join("packs"))
             .map(|d| d.flatten().any(|e| std::fs::read_dir(e.path()).map(|mut f| f.next().is_some()).unwrap_or(true)))
             .unwrap_or(false);
@@ -292,8 +292,8 @@ impl Engine {
             !has_packs && self.index.all_snapshots()?.is_empty(),
             "{}",
             crate::t!(
-                "{} 里是另一套备份，而这台电脑已经有自己的备份或收起的会话，两套不能合在一起。换一个文件夹作为备份位置。",
-                "{} holds a different set of backups, and this computer already has its own backups or hibernated sessions; the two can't be combined. Use another folder.",
+                "{} 里已有另一套备份，不能和本机现有的备份或已收起会话合并。请换一个空文件夹。",
+                "{} already holds a different backup set and can't be merged with local backups or hibernated sessions. Pick another folder.",
                 remote.label()
             )
         );
@@ -407,8 +407,8 @@ impl Engine {
             !self.cfg.destinations.is_empty(),
             "{}",
             crate::t!(
-                "还没有备份位置。先添加一个（移动硬盘、NAS 或网盘），例如：hibernut dest add folder /Volumes/备份盘",
-                "No backup location yet. Add one first (a drive, NAS or cloud folder), e.g. hibernut dest add folder /Volumes/Backup"
+                "还没有备份位置。先添加一个移动硬盘、NAS 或网盘，例如：hibernut dest add folder /Volumes/备份盘",
+                "No backup location yet. Add a drive, NAS, or cloud storage first, e.g. hibernut dest add folder /Volumes/Backup"
             )
         );
         Ok(())
@@ -644,7 +644,7 @@ impl Engine {
     pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
         let found = self.index.find_sessions(needle.trim())?;
         match found.len() {
-            0 => bail!("{}", crate::t!("找不到会话：{needle}", "No session matches {needle}")),
+            0 => bail!("{}", crate::t!("找不到匹配的会话：{needle}，请检查 ID 或关键词", "No session matches {needle}. Check the ID or search term.")),
             1 => Ok(found.into_iter().next().unwrap()),
             _ => {
                 if let Some(exact) = found.iter().find(|r| r.session_id == needle || r.key == needle) {
@@ -652,7 +652,7 @@ impl Engine {
                 }
                 let list: Vec<String> = found.iter().take(5).map(|r| format!("{} {}", agents::short_id(&r.session_id), r.meta.title)).collect();
                 let list = list.join("\n  ");
-                bail!("{}", crate::t!("有多个会话匹配 {needle}，请多输几位：\n  {list}", "Several sessions match {needle}; type a few more characters:\n  {list}"))
+                bail!("{}", crate::t!("有多个会话匹配 {needle}，请多输几位：\n  {list}", "Multiple sessions match {needle}. Enter a few more characters:\n  {list}"))
             }
         }
     }
@@ -701,7 +701,7 @@ impl Engine {
             anyhow::ensure!(
                 !self.store.remotes.is_empty(),
                 "{}",
-                crate::t!("移走需要先添加备份位置（移动硬盘、NAS 或网盘）", "Moving out needs a backup location first (external drive, NAS or cloud folder)")
+                crate::t!("移走前要先添加备份位置（移动硬盘、NAS 或网盘）", "Add a backup location first (drive, NAS, or cloud storage) before moving sessions out")
             );
         }
         // Decide from what's on disk right now, not a stale index.
@@ -741,7 +741,7 @@ impl Engine {
             // 收起 keeps a compressed copy here; 移走 needs room while uploading.
             if free.map(|f| f < ok[i].1.min(BATCH_MAX) + (64 << 20)).unwrap_or(false) {
                 for (k, _) in &ok[i..] {
-                    rep.skipped_other.push((k.clone(), crate::t!("磁盘剩余空间不够，先跳过", "Not enough free disk space; skipped")));
+                    rep.skipped_other.push((k.clone(), crate::t!("磁盘空间不足，请清理后再试", "Not enough disk space — free up space and retry")));
                 }
                 break;
             }
@@ -795,9 +795,9 @@ impl Engine {
         anyhow::ensure!(
             !found.files.iter().any(|f| f.rel.ends_with("-wal") && f.size > 0),
             "{}",
-            crate::t!("数据库还开着（有未合并的 -wal 文件），先跳过", "The database is still open (unmerged -wal file); skipped")
+            crate::t!("数据库正在使用（存在 -wal 文件），请关闭工具后再试", "Database is still open (-wal file) — close the tool first")
         );
-        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("还没有备份，不能收起", "Not backed up yet, so it can't hibernate"))?;
+        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("还没有备份，请先备份再收起", "Not backed up yet — back up before hibernating"))?;
         let m = self.manifest(&snap.id)?;
         let packs = self.packs_of(&m)?;
         match mode {
@@ -814,7 +814,7 @@ impl Engine {
                         anyhow::ensure!(
                             set.contains(&pack_key(p)),
                             "{}",
-                            crate::t!("备份位置还没有完整的副本，先不移走", "The backup location doesn't have a complete copy yet; not moving it out")
+                            crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first")
                         );
                     }
                 }
@@ -888,7 +888,7 @@ impl Engine {
                     continue;
                 };
                 if row.device != me {
-                    rep.skipped_other.push((key.clone(), crate::t!("在另一台电脑上，请在那台电脑上删除", "It's on another computer; delete it there")));
+                    rep.skipped_other.push((key.clone(), crate::t!("原文件在另一台电脑上，请到那台电脑删除", "On another computer — delete it there")));
                     continue;
                 }
                 if row.state == State::Local {
@@ -932,7 +932,7 @@ impl Engine {
 
     /// Stop using a destination. Refused while 移走 sessions depend on it alone.
     pub fn remove_destination(&mut self, name: &str) -> Result<()> {
-        anyhow::ensure!(self.cfg.destinations.iter().any(|d| d.name == name), "{}", crate::t!("没有叫 {name} 的备份位置", "There's no backup location called {name}"));
+        anyhow::ensure!(self.cfg.destinations.iter().any(|d| d.name == name), "{}", crate::t!("找不到叫 {name} 的备份位置，请检查名称", "No backup location named {name}. Check the name."));
         let f = Filter { states: vec![State::Moved], device: Some(self.cfg.device_id.clone()), ..Default::default() };
         let moved = self.index.list_sessions(&f)?.1;
         let others = self.cfg.destinations.iter().filter(|d| d.name != name).count();
@@ -940,8 +940,8 @@ impl Engine {
             moved == 0 || others > 0,
             "{}",
             crate::t!(
-                "还有 {moved} 个会话只存在这个备份位置（已移走）。先把它们放回或删除，再移除。",
-                "{moved} moved-out sessions live only in this location. Wake or delete them first."
+                "还有 {moved} 个已移走的会话只存在这里。请先放回或删除，再移除。",
+                "{moved} moved-out sessions exist only here. Wake or delete them first."
             )
         );
         self.cfg.destinations.retain(|d| d.name != name);
@@ -1047,14 +1047,14 @@ impl Engine {
             None => self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?.id,
         };
         let m = self.manifest(&snap_id)?;
-        let root = self.root(&m.root).with_context(|| crate::t!("这台电脑上没有对应的工具目录", "This computer doesn't have that tool's folder"))?;
+        let root = self.root(&m.root).with_context(|| crate::t!("找不到该工具的目录，请先安装并打开一次", "Tool folder not found here. Open the tool once first."))?;
         let agent = m_agent(&m);
         if opts.as_new && agent == AgentKind::Agy {
             bail!(
                 "{}",
                 crate::t!(
                     "Antigravity 的会话暂不支持另存为新会话。可以先导出 Markdown，或直接放回原会话。",
-                    "Antigravity sessions can't be saved as a new session yet. Export Markdown instead, or wake the original session."
+                    "Antigravity sessions can't be saved as a new session yet. Export as Markdown or wake the original session instead."
                 )
             );
         }
@@ -1133,8 +1133,8 @@ impl Engine {
                     bail!(
                         "{}",
                         crate::t!(
-                            "本机已经有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会先备份）。",
-                            "A different version of this session is already here ({}). Save it as a new session, or add --force to overwrite (the one here is backed up first).",
+                            "本机已有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会自动备份）。",
+                            "A different version of this session already exists locally ({}). Save as a new session, or pass --force to replace it (backed up first).",
                             rel
                         )
                     );
@@ -1683,7 +1683,7 @@ impl std::io::Read for ChunkStream<'_> {
                 if !self.done {
                     self.done = true;
                     if self.whole.finalize().to_hex().as_str() != self.entry.hash {
-                        return Err(err(crate::t!("文件 {} 校验失败", "File {} failed verification", self.entry.stat.rel)));
+                        return Err(err(crate::t!("文件 {} 校验失败，可能已损坏", "File {} failed verification (may be corrupted)", self.entry.stat.rel)));
                     }
                 }
                 return Ok(0);
@@ -1695,11 +1695,11 @@ impl std::io::Read for ChunkStream<'_> {
                 .index
                 .chunk(h)
                 .map_err(|e| err(e.to_string()))?
-                .ok_or_else(|| err(crate::t!("备份里缺少数据块 {}", "The backup is missing chunk {}", &h[..12])))?;
+                .ok_or_else(|| err(crate::t!("备份缺少数据块 {}，请检查备份位置", "Missing chunk {} — check your backup location", &h[..12])))?;
             let raw = self.engine.store.read_pack(&pack).map_err(|e| err(format!("{e:#}")))?;
-            let data = raw.get(off as usize..(off + len) as usize).ok_or_else(|| err(crate::t!("备份包 {pack} 不完整", "Backup pack {pack} is incomplete")))?;
+            let data = raw.get(off as usize..(off + len) as usize).ok_or_else(|| err(crate::t!("备份包 {pack} 不完整，请检查备份位置", "Backup pack {pack} is incomplete — check your backup location")))?;
             if blake3::hash(data).to_hex().as_str() != h {
-                return Err(err(crate::t!("数据块 {} 校验失败", "Chunk {} failed verification", &h[..12])));
+                return Err(err(crate::t!("数据块 {} 校验失败，可能已损坏", "Chunk {} failed verification (may be corrupted)", &h[..12])));
             }
             self.whole.update(data);
             self.buf.clear();
@@ -1842,7 +1842,7 @@ impl FileLock {
                 }
             }
         }
-        bail!("{}", crate::t!("另一个 hibernut 进程正在工作，请稍后再试", "Another hibernut process is busy; try again in a moment"))
+        bail!("{}", crate::t!("另一个 hibernut 进程正在运行，请稍后再试", "Another hibernut process is running. Try again in a moment."))
     }
 }
 
