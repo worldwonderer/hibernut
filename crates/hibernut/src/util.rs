@@ -122,6 +122,47 @@ pub fn fit(s: &str, w: usize) -> String {
     out
 }
 
+/// Free bytes on the disk holding `path` (None where we can't tell).
+pub fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut p = path;
+        while !p.exists() {
+            p = p.parent()?;
+        }
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs fills the struct we pass; c is a valid C string.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Some(st.f_bavail as u64 * st.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Lower the current thread's CPU and disk priority, for scheduled work that
+/// nobody is waiting on. Threads it spawns inherit the setting.
+pub fn background_thread() {
+    // SAFETY: plain syscalls that only change the calling thread's priority.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // On Linux, PRIO_PROCESS with who = 0 applies to the calling thread.
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

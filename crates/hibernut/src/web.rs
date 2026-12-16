@@ -6,7 +6,7 @@
 
 use crate::agents::{self, AgentKind};
 use crate::config::{Config, Destination, DestinationKind, Paths};
-use crate::engine::{Engine, PathGone, RestoreOpts};
+use crate::engine::{ArchiveMode, Engine, PathGone, RestoreOpts};
 use crate::index::{Filter, State};
 use crate::util::now_ms;
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -45,11 +45,58 @@ pub struct Job {
 pub struct App {
     reader: Mutex<Engine>,
     job: Mutex<Job>,
+    scan: Mutex<ScanState>,
     token: String,
     port: u16,
 }
 
 type Shared = Arc<App>;
+
+/// Background scan of the agents' session folders. The first one on a big
+/// machine can take tens of seconds, so it never runs inside a request.
+#[derive(Clone, Default, Serialize)]
+pub struct ScanState {
+    pub running: bool,
+    pub done: usize,
+    pub total: usize,
+    #[serde(skip)]
+    last: i64,
+}
+
+/// Rescan in the background if the last scan is older than five minutes.
+fn kick_scan(app: &Shared) {
+    {
+        let mut s = app.scan.lock().unwrap();
+        if s.running || now_ms() - s.last < 300_000 {
+            return;
+        }
+        *s = ScanState { running: true, ..Default::default() };
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let paths = app.reader.lock().unwrap().paths.clone();
+        let progress = |_: &str, done: usize, total: usize, _: &str| {
+            let mut s = app.scan.lock().unwrap();
+            s.done = done;
+            s.total = total;
+        };
+        let res = Engine::open_at(paths).and_then(|mut e| {
+            e.scan(&progress)?;
+            e.index.kv_set("last_scan", &now_ms().to_string())?;
+            // How well these sessions compress, so 收起 can say what it saves.
+            if e.ratio_estimate() == 0.0 {
+                e.estimate_ratio()?;
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            eprintln!("[{}] scan failed: {e:#}", chrono::Local::now().format("%F %T"));
+        }
+        let mut s = app.scan.lock().unwrap();
+        s.running = false;
+        s.last = now_ms();
+    });
+}
 
 fn token_file(paths: &Paths) -> std::path::PathBuf {
     paths.data_dir.join("web-token")
@@ -113,7 +160,8 @@ pub fn run_daemon() -> Result<()> {
 
 fn serve(paths: Paths, port: u16, token: String, scheduler: bool, open: Option<String>) -> Result<()> {
     let engine = Engine::open_at(paths)?;
-    let app: Shared = Arc::new(App { reader: Mutex::new(engine), job: Mutex::new(Job::default()), token, port });
+    let app: Shared = Arc::new(App { reader: Mutex::new(engine), job: Mutex::new(Job::default()), scan: Mutex::new(ScanState::default()), token, port });
+    kick_scan(&app);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -144,6 +192,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/archive", post(start_archive))
         .route("/api/archive/preview", post(archive_preview))
         .route("/api/restore", post(start_restore))
+        .route("/api/delete", post(start_delete))
         .route("/api/sync", post(start_sync))
         .route("/api/prune", post(start_prune))
         .route("/api/verify", post(start_verify))
@@ -304,7 +353,8 @@ where
 fn job_label(k: &str) -> &'static str {
     match k {
         "backup" => "备份",
-        "archive" => "归档",
+        "archive" => "收起",
+        "delete" => "删除",
         "restore" => "放回",
         "sync" => "同步",
         "prune" => "清理",
@@ -316,13 +366,12 @@ fn job_label(k: &str) -> &'static str {
 // --------------------------------------------------------------- handlers
 
 async fn overview(AxState(app): AxState<Shared>) -> ApiResult {
-    read(&app, |e| {
-        if e.index.kv_get("last_scan")?.and_then(|v| v.parse::<i64>().ok()).map(|t| now_ms() - t > 300_000).unwrap_or(true) {
-            e.scan(&crate::engine::no_progress)?;
-            e.index.kv_set("last_scan", &now_ms().to_string())?;
-        }
+    kick_scan(&app);
+    let scanning = app.scan.lock().unwrap().clone();
+    read(&app, move |e| {
         let o = e.overview()?;
         let mut v = serde_json::to_value(&o)?;
+        v["scanning"] = json!(scanning);
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
         Ok(v)
@@ -460,6 +509,8 @@ struct ArchiveReq {
     keys: Option<Vec<String>>,
     older_than_days: Option<i64>,
     agent: Option<String>,
+    #[serde(default)]
+    mode: ArchiveMode,
 }
 
 fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
@@ -474,8 +525,12 @@ fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
 async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
     read(&app, move |e| {
         let keys = archive_keys(e, &r)?;
-        let rep = e.archive(&keys, true, &crate::engine::no_progress)?;
-        Ok(serde_json::to_value(rep)?)
+        // Both choices at once, so the page can show what each would save.
+        let keep = e.archive(&keys, ArchiveMode::Keep, true, &crate::engine::no_progress)?;
+        let moved = (!e.cfg.destinations.is_empty()).then(|| e.archive(&keys, ArchiveMode::Move, true, &crate::engine::no_progress)).transpose()?;
+        let raw: u64 = keep.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
+        Ok(json!({"sessions": keep.archived.len(), "keys": keep.archived, "raw": raw, "keep_freed": keep.freed,
+                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "ratio_estimate": e.ratio_estimate()}))
     })
     .await
 }
@@ -483,12 +538,21 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
 async fn start_archive(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
     start_job(&app, "archive", move |e, p| {
         let keys = archive_keys(e, &r)?;
-        let rep = e.archive(&keys, false, p)?;
+        let rep = e.archive(&keys, r.mode, false, p)?;
         if !e.cfg.destinations.is_empty() {
             let _ = e.sync(p);
         }
         Ok(serde_json::to_value(rep)?)
     })
+}
+
+#[derive(Deserialize)]
+struct DeleteReq {
+    keys: Vec<String>,
+}
+
+async fn start_delete(AxState(app): AxState<Shared>, Json(r): Json<DeleteReq>) -> ApiResult {
+    start_job(&app, "delete", move |e, p| Ok(serde_json::to_value(e.delete(&r.keys, p)?)?))
 }
 
 #[derive(Deserialize)]
@@ -698,13 +762,14 @@ fn scheduler_loop(app: Shared) {
         std::thread::sleep(std::time::Duration::from_secs(30));
         let paths = app.reader.lock().unwrap().paths.clone();
         let Ok(cfg) = Config::load_or_init(&paths) else { continue };
-        if cfg.paused || !cfg.auto_backup {
+        // Backing up onto the same disk only costs space; wait for a destination.
+        if cfg.paused || !cfg.auto_backup || cfg.destinations.is_empty() {
             continue;
         }
         if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
             continue;
         }
-        if app.job.lock().unwrap().running {
+        if app.job.lock().unwrap().running || app.scan.lock().unwrap().running {
             continue;
         }
         last_backup = now_ms();
@@ -713,11 +778,13 @@ fn scheduler_loop(app: Shared) {
             last_prune = now_ms();
         }
         let r = start_job(&app, "backup", move |e, p| {
+            // Scheduled work shouldn't make the machine feel slow.
+            crate::util::background_thread();
             let mut out = json!({"backup": e.backup(None, "auto", p)?});
             if let Some(days) = e.cfg.auto_archive_days {
                 let keys: Vec<String> = e.archive_candidates(days as i64 * 86_400_000)?.into_iter().map(|r| r.key).collect();
                 if !keys.is_empty() {
-                    out["archive"] = serde_json::to_value(e.archive(&keys, false, p)?)?;
+                    out["archive"] = serde_json::to_value(e.archive(&keys, ArchiveMode::Keep, false, p)?)?;
                 }
             }
             if do_prune {

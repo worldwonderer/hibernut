@@ -17,8 +17,10 @@ pub struct Index {
 pub enum State {
     /// Original files are on this computer.
     Local,
-    /// We moved the originals away; the backup has it.
+    /// 收起: originals removed; a compressed copy is kept on this computer.
     Archived,
+    /// 移走: originals removed; only the backup destinations have it.
+    Moved,
     /// The tool deleted it, but our backup still has it.
     Gone,
     /// Lives on another computer; we have its backup.
@@ -30,6 +32,7 @@ impl State {
         match self {
             State::Local => "local",
             State::Archived => "archived",
+            State::Moved => "moved",
             State::Gone => "gone",
             State::Remote => "remote",
         }
@@ -37,6 +40,7 @@ impl State {
     pub fn parse(s: &str) -> State {
         match s {
             "archived" => State::Archived,
+            "moved" => State::Moved,
             "gone" => State::Gone,
             "remote" => State::Remote,
             _ => State::Local,
@@ -45,7 +49,8 @@ impl State {
     pub fn label(&self) -> &'static str {
         match self {
             State::Local => "在本机",
-            State::Archived => "已归档",
+            State::Archived => "已收起",
+            State::Moved => "已移走",
             State::Gone => "只在备份里",
             State::Remote => "在另一台",
         }
@@ -399,9 +404,9 @@ impl Index {
     }
 
     pub fn set_state(&self, key: &str, state: State) -> Result<()> {
-        let archived_at = if state == State::Archived { crate::util::now_ms() } else { 0 };
+        let archived_at = if matches!(state, State::Archived | State::Moved) { crate::util::now_ms() } else { 0 };
         self.conn.execute(
-            "UPDATE sessions SET state=?2, archived_at=CASE WHEN ?2='archived' THEN ?3 WHEN ?2='local' THEN 0 ELSE archived_at END WHERE key=?1",
+            "UPDATE sessions SET state=?2, archived_at=CASE WHEN ?2 IN ('archived','moved') THEN ?3 WHEN ?2='local' THEN 0 ELSE archived_at END WHERE key=?1",
             params![key, state.as_str(), archived_at],
         )?;
         Ok(())

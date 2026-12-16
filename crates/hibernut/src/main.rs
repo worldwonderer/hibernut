@@ -74,14 +74,25 @@ enum Cmd {
     },
     /// 归档：先备份、校验，再从本机移走原文件
     Archive {
-        /// 要归档的会话 id（不填则按 --older-than）
+        /// 要收起的会话 id（不填则按 --older-than）
         ids: Vec<String>,
         #[arg(long, default_value = "7d")]
         older_than: String,
         #[arg(long)]
         agent: Option<String>,
+        /// 移走：只留在备份位置，本机不留压缩副本
+        #[arg(long = "move")]
+        move_away: bool,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// 删除：彻底删除会话，原文件和所有备份版本都不留
+    Delete {
+        /// 要删除的会话 id
+        #[arg(required = true)]
+        ids: Vec<String>,
         #[arg(long, short)]
         yes: bool,
     },
@@ -364,7 +375,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Archive { ids, older_than, agent, dry_run, yes } => {
+        Cmd::Archive { ids, older_than, agent, move_away, dry_run, yes } => {
+            let mode = if move_away { hibernut::engine::ArchiveMode::Move } else { hibernut::engine::ArchiveMode::Keep };
+            let (verb, done_verb) = if move_away { ("移走", "已移走") } else { ("收起", "已收起") };
             let mut e = Engine::open()?;
             e.scan(&progress)?;
             let keys: Vec<String> = if ids.is_empty() {
@@ -375,27 +388,47 @@ fn run(cli: Cli) -> Result<()> {
                 ids.iter().map(|i| e.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
             };
             if keys.is_empty() {
-                println!("没有可以归档的会话。");
+                println!("没有可以{verb}的会话。");
                 return Ok(());
             }
-            let plan = e.archive(&keys, true, &progress)?;
-            println!("将归档 {} 个会话，释放 {}。", plan.archived.len(), human_bytes(plan.freed));
+            let plan = e.archive(&keys, mode, true, &progress)?;
+            println!("将{verb} {} 个会话，本机约省 {}。", plan.archived.len(), human_bytes(plan.freed));
             for k in &plan.skipped_in_use {
                 println!("  跳过（正在使用）：{k}");
             }
             if dry_run {
                 return Ok(());
             }
-            if !yes && !confirm("先备份并校验，确认无误后才会移走原文件。继续？") {
+            if !yes && !confirm("先备份并校验，确认无误后才会删掉原文件。继续？") {
                 return Ok(());
             }
-            let rep = e.archive(&plan.archived, false, &progress)?;
-            println!("✓ 已归档 {} 个会话，释放 {}", rep.archived.len(), human_bytes(rep.freed));
+            let rep = e.archive(&plan.archived, mode, false, &progress)?;
+            println!("✓ {done_verb} {} 个会话，本机省出 {}", rep.archived.len(), human_bytes(rep.freed));
             for (k, why) in &rep.skipped_other {
                 println!("  跳过 {k}：{why}");
             }
             if !e.cfg.destinations.is_empty() {
                 sync_print(&mut e)?;
+            }
+            Ok(())
+        }
+        Cmd::Delete { ids, yes } => {
+            let mut e = Engine::open()?;
+            let rows: Vec<_> = ids.iter().map(|i| e.resolve(i)).collect::<Result<_>>()?;
+            for r in &rows {
+                println!("  {}  {}", r.session_id, r.meta.title);
+            }
+            if !yes && !confirm(&format!("彻底删除这 {} 个会话？原文件和所有备份版本都会删掉，无法找回。", rows.len())) {
+                return Ok(());
+            }
+            let keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
+            let rep = e.delete(&keys, &progress)?;
+            println!("✓ 已删除 {} 个会话，本机省出 {}", rep.deleted.len(), human_bytes(rep.freed));
+            for k in &rep.skipped_in_use {
+                println!("  跳过（正在使用）：{k}");
+            }
+            for (k, why) in &rep.skipped_other {
+                println!("  跳过 {k}：{why}");
             }
             Ok(())
         }

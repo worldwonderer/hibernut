@@ -149,6 +149,9 @@ function paintRun() {
     const names = { backup: "正在备份", archive: "正在归档", restore: "正在放回", sync: "正在同步", prune: "正在清理", verify: "正在校验", request: "正在执行", scan: "正在扫描", upload: "正在上传", download: "正在下载" };
     const label = names[j.stage] || names[j.kind] || "正在处理";
     txt.textContent = j.total > 0 ? `${label} ${j.done} / ${j.total}` : label + "…";
+  } else if (o && o.scanning && o.scanning.running) {
+    dot.className = "dot orange";
+    txt.textContent = o.scanning.total > 0 ? `正在读取会话 ${o.scanning.done} / ${o.scanning.total}` : "正在读取会话…";
   } else if (o && o.paused) {
     dot.className = "dot gray";
     txt.textContent = "已暂停";
@@ -165,7 +168,10 @@ function home() {
   const days = o.archive_days;
   const out = [];
   out.push(requestsBanner());
-  const lead = o.sessions === 0
+  const scanning = o.scanning && o.scanning.running;
+  const lead = scanning && o.sessions === 0
+    ? "正在读取这台电脑上的会话，第一次会久一点，读到的会陆续出现在这里。"
+    : o.sessions === 0
     ? "还没有找到会话。装了 Claude Code、Codex 或 Antigravity 并用过之后，会话会出现在这里。"
     : o.last_backup
       ? `${o.sessions} 个会话都有备份。超过 ${days} 天没打开的可以`
@@ -550,7 +556,7 @@ function settings() {
         h("button", { class: "btn ghost sm", onclick: () => runJob("/api/sync", {}, (j) => toast(j.error ? j.error : "已同步")) }, "同步"),
         h("button", { class: "btn ghost sm", onclick: () => removeDest(d.name) }, "移除"))));
   }
-  dests.push(row("添加备份位置", "移动硬盘、NAS、坚果云（WebDAV）、对象存储（S3 / R2 / OSS / COS）", S.addDest ? null : h("button", { class: "btn ghost sm", onclick: () => { S.addDest = "folder"; paint(); } }, "添加")));
+  dests.push(row("添加备份位置", "移动硬盘、NAS、WebDAV 网盘、对象存储（S3 / R2 / OSS / COS）", S.addDest ? null : h("button", { class: "btn ghost sm", onclick: () => { S.addDest = "folder"; paint(); } }, "添加")));
   if (S.addDest) dests.push(destForm());
   out.push(...group("备份在哪", dests));
 
@@ -629,7 +635,7 @@ async function mcpInstall(targets) {
   } catch (e) { toast(e.message); }
 }
 function destForm() {
-  const kinds = [["folder", "文件夹 / 移动硬盘 / NAS"], ["webdav", "WebDAV（坚果云等）"], ["s3", "对象存储（S3 / R2 / OSS / COS）"]];
+  const kinds = [["folder", "文件夹 / 移动硬盘 / NAS"], ["webdav", "WebDAV"], ["s3", "对象存储（S3 / R2 / OSS / COS）"]];
   const f = {};
   const input = (k, label, ph, type, full) => {
     f[k] = h("input", { type: type || "text", placeholder: ph || "", autocomplete: "off" });
@@ -637,7 +643,7 @@ function destForm() {
   };
   const fields = {
     folder: [input("path", "文件夹路径", "/Volumes/备份盘", "text", true)],
-    webdav: [input("endpoint", "地址", "https://dav.jianguoyun.com/dav/", "text", true), input("username", "账号"), input("password", "应用密码", "", "password"), input("root", "子目录（可选）", "hibernut-store")],
+    webdav: [input("endpoint", "地址", "https://dav.example.com/remote.php/dav/files/me/", "text", true), input("username", "账号"), input("password", "密码", "", "password"), input("root", "子目录（可选）", "hibernut-store")],
     s3: [input("endpoint", "Endpoint", "https://<account>.r2.cloudflarestorage.com", "text", true), input("bucket", "Bucket"), input("region", "Region（可选）", "auto"), input("access_key_id", "Access Key ID"), input("secret_access_key", "Secret Access Key", "", "password"), input("root", "子目录（可选）", "hibernut-store")],
   }[S.addDest];
   const kindSel = h("select", { onchange: (e) => { S.addDest = e.target.value; paint(); } }, kinds.map(([v, l]) => h("option", { value: v, selected: v === S.addDest }, l)));
@@ -694,6 +700,10 @@ async function refresh() {
     return;
   }
   if (S.page === "settings") S.settings = await api("/api/settings").catch(() => S.settings);
+  // While the first scan runs, keep the numbers moving.
+  if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
+    S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(); }, 1500);
+  }
   if (S.page === "sessions") { await loadRows(); return; }
   paint();
 }

@@ -1,8 +1,8 @@
 //! Settings and file locations.
 //!
-//! Everything lives under one "home": `~/.config/hibernut` for settings and
-//! `~/.local/share/hibernut` for data, or `$HIBERNUT_HOME/{config.toml,data}`
-//! when that variable is set (handy for tests and portable installs).
+//! Settings and data live in the platform's usual place (see `Paths::resolve`),
+//! or under `$HIBERNUT_HOME/{config.toml,data}` when that variable is set
+//! (handy for tests and portable installs).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -22,10 +22,15 @@ impl Paths {
             return Ok(Paths { config_file: h.join("config.toml"), data_dir: h.join("data") });
         }
         let home = dirs::home_dir().context("找不到用户主目录")?;
-        Ok(Paths {
-            config_file: home.join(".config/hibernut/config.toml"),
-            data_dir: home.join(".local/share/hibernut"),
-        })
+        // macOS: ~/Library/Application Support/hibernut; Windows: %LOCALAPPDATA%\hibernut
+        // (never the roaming profile); Linux: the XDG folders.
+        if cfg!(any(target_os = "macos", windows)) {
+            let dir = dirs::data_local_dir().unwrap_or(home).join("hibernut");
+            return Ok(Paths { config_file: dir.join("config.toml"), data_dir: dir });
+        }
+        let config = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+        let data = dirs::data_local_dir().unwrap_or_else(|| home.join(".local/share"));
+        Ok(Paths { config_file: config.join("hibernut/config.toml"), data_dir: data.join("hibernut") })
     }
     pub fn index_db(&self) -> PathBuf {
         self.data_dir.join("index.db")
@@ -111,7 +116,7 @@ pub struct WebSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Destination {
-    /// Short name, e.g. "gdrive", "jianguoyun", "nas".
+    /// Short name, e.g. "gdrive", "webdav", "nas".
     pub name: String,
     #[serde(flatten)]
     pub kind: DestinationKind,
@@ -122,7 +127,7 @@ pub struct Destination {
 pub enum DestinationKind {
     /// Another folder (external disk, NAS mount, Dropbox/iCloud/Syncthing folder).
     Folder { path: PathBuf },
-    /// WebDAV, e.g. 坚果云 https://dav.jianguoyun.com/dav/
+    /// WebDAV server (any provider; URL of the folder to write into).
     Webdav { endpoint: String, username: String, password: String, root: String },
     /// S3-compatible: AWS, R2, 腾讯云 COS, 阿里云 OSS, MinIO…
     S3 {

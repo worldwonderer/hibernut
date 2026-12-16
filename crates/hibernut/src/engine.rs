@@ -6,10 +6,10 @@ use crate::backend::{self, Backend, LocalBackend};
 use crate::config::{Config, Paths};
 use crate::crypto::Keys;
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
-use crate::store::{chunk_reader, DeviceInfo, FileEntry, Manifest, Packer, Store};
+use crate::store::{chunk_reader, pack_key, DeviceInfo, FileEntry, Manifest, Packer, Store};
 use crate::util::now_ms;
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -45,14 +45,40 @@ pub struct BackupReport {
     pub failed: Vec<(String, String)>,
 }
 
+/// What to do with old sessions' original files.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchiveMode {
+    /// 收起: keep a compressed copy on this computer.
+    #[default]
+    Keep,
+    /// 移走: keep it only in the backup destinations.
+    Move,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct ArchiveReport {
+    pub mode: ArchiveMode,
     pub archived: Vec<String>,
+    /// Net space given back on this computer (originals minus what we keep).
     pub freed: u64,
     pub skipped_in_use: Vec<String>,
     pub skipped_other: Vec<(String, String)>,
     pub dry_run: bool,
 }
+
+#[derive(Debug, Default, Serialize)]
+pub struct DeleteReport {
+    pub deleted: Vec<String>,
+    /// Space given back on this computer (originals and local backup data).
+    pub freed: u64,
+    pub skipped_in_use: Vec<String>,
+    pub skipped_other: Vec<(String, String)>,
+}
+
+/// Largest batch of originals handled at once by 收起 / 移走, so the extra
+/// space needed in between stays small.
+const BATCH_MAX: u64 = 2 << 30;
 
 #[derive(Debug, Default, Clone)]
 pub struct RestoreOpts {
@@ -141,7 +167,17 @@ pub struct Overview {
     pub ratio: f64,
     pub archivable: u64,
     pub archivable_bytes: u64,
+    /// 收起: count, original size.
     pub archived: u64,
+    pub archived_bytes: u64,
+    /// 移走: count, original size.
+    pub moved: u64,
+    pub moved_bytes: u64,
+    /// What hibernut's own store takes on this computer.
+    pub store_local_bytes: u64,
+    /// Sample-based zstd ratio of sessions still on disk (0 = not known yet).
+    pub ratio_estimate: f64,
+    pub free_bytes: u64,
     pub archive_days: u32,
     pub agents: Vec<AgentStat>,
     pub last_backup: i64,
@@ -252,8 +288,16 @@ impl Engine {
             }
         }
         let total = all_found.len();
-        let tx = self.index.conn.unchecked_transaction()?;
+        let mut tx = self.index.conn.unchecked_transaction()?;
+        let mut committed = std::time::Instant::now();
         for (i, (root, f)) in all_found.iter().enumerate() {
+            // Commit now and then so readers (the web UI) see sessions appear
+            // during a long first scan, and other writers aren't held up.
+            if committed.elapsed() > std::time::Duration::from_secs(1) {
+                tx.commit()?;
+                tx = self.index.conn.unchecked_transaction()?;
+                committed = std::time::Instant::now();
+            }
             let key = session_key(&f.root, &f.id);
             seen.insert(key.clone());
             let fp = f.fingerprint();
@@ -303,6 +347,12 @@ impl Engine {
     pub fn backup(&mut self, only: Option<&[String]>, reason: &str, progress: Progress) -> Result<BackupReport> {
         let _lock = self.lock()?;
         self.scan(progress)?;
+        // With destinations, new packs go straight there and don't stay here,
+        // except for 收起, which keeps its compressed copy on this computer.
+        let offload = reason != "archive"
+            && !self.store.remotes.is_empty()
+            && self.store.remotes.iter().all(|r| self.store.check_remote(r.as_ref()).is_ok());
+        self.store.offload.store(offload, std::sync::atomic::Ordering::Relaxed);
         let mut rep = BackupReport::default();
         let roots = self.roots();
         let mut todo: Vec<(Root, Found)> = vec![];
@@ -572,13 +622,17 @@ impl Engine {
         Ok(self.index.list_sessions(&f)?.0.into_iter().filter(|r| r.mtime < in_use).collect())
     }
 
-    /// Back up (if needed), verify, then remove the original files.
-    pub fn archive(&mut self, keys: &[String], dry_run: bool, progress: Progress) -> Result<ArchiveReport> {
-        let mut rep = ArchiveReport { dry_run, ..Default::default() };
+    /// 收起 or 移走: back up (if needed), verify, then remove the original files.
+    /// Works in batches, so it never needs much free disk space at once.
+    pub fn archive(&mut self, keys: &[String], mode: ArchiveMode, dry_run: bool, progress: Progress) -> Result<ArchiveReport> {
+        let mut rep = ArchiveReport { mode, dry_run, ..Default::default() };
+        if mode == ArchiveMode::Move {
+            anyhow::ensure!(!self.store.remotes.is_empty(), "移走需要先添加备份位置（移动硬盘、NAS 或网盘）");
+        }
         // Decide from what's on disk right now, not a stale index.
         self.scan(progress)?;
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
-        let mut ok_keys = vec![];
+        let mut ok: Vec<(String, u64)> = vec![];
         for key in keys {
             let Some(row) = self.index.session(key)? else {
                 rep.skipped_other.push((key.clone(), "找不到".into()));
@@ -589,36 +643,74 @@ impl Engine {
             } else if row.mtime >= in_use_cutoff {
                 rep.skipped_in_use.push(key.clone());
             } else {
-                ok_keys.push(key.clone());
+                ok.push((key.clone(), row.size));
             }
         }
         if dry_run {
-            for k in &ok_keys {
-                if let Some(r) = self.index.session(k)? {
-                    rep.freed += r.size;
-                }
-            }
-            rep.archived = ok_keys;
+            let raw: u64 = ok.iter().map(|k| k.1).sum();
+            rep.freed = match mode {
+                ArchiveMode::Move => raw,
+                ArchiveMode::Keep => (raw as f64 * (1.0 - 1.0 / self.ratio_estimate().max(1.0))) as u64,
+            };
+            rep.archived = ok.into_iter().map(|k| k.0).collect();
             return Ok(rep);
         }
-        self.backup(Some(&ok_keys), "archive", progress)?;
-        let _lock = self.lock()?;
-        let total = ok_keys.len();
-        for (i, key) in ok_keys.iter().enumerate() {
-            progress("archive", i, total, key);
-            match self.archive_one(key) {
-                Ok(freed) => {
-                    rep.freed += freed;
-                    rep.archived.push(key.clone());
+        let before = self.store.local.usage().unwrap_or(0);
+        let mut originals = 0u64;
+        let total = ok.len();
+        let mut done = 0;
+        let mut i = 0;
+        while i < ok.len() {
+            let free = crate::util::free_space(&self.paths.data_dir);
+            let budget = free.map(|f| (f / 2).min(BATCH_MAX)).unwrap_or(BATCH_MAX);
+            // 收起 keeps a compressed copy here; 移走 needs room while uploading.
+            if free.map(|f| f < ok[i].1.min(BATCH_MAX) + (64 << 20)).unwrap_or(false) {
+                for (k, _) in &ok[i..] {
+                    rep.skipped_other.push((k.clone(), "磁盘剩余空间不够，先跳过".into()));
                 }
-                Err(e) => rep.skipped_other.push((key.clone(), format!("{e:#}"))),
+                break;
+            }
+            let mut batch = vec![];
+            let mut sum = 0;
+            while i < ok.len() && (batch.is_empty() || sum + ok[i].1 <= budget) {
+                sum += ok[i].1;
+                batch.push(ok[i].0.clone());
+                i += 1;
+            }
+            self.backup(Some(&batch), if mode == ArchiveMode::Keep { "archive" } else { "move" }, progress)?;
+            let present = if mode == ArchiveMode::Move {
+                let reps = self.sync(progress)?;
+                if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
+                    let why = format!("{} 同步失败：{}", r.destination, r.error.clone().unwrap_or_default());
+                    for k in batch.iter().chain(ok[i..].iter().map(|k| &k.0)) {
+                        rep.skipped_other.push((k.clone(), why.clone()));
+                    }
+                    break;
+                }
+                Some(self.remote_pack_sets()?)
+            } else {
+                None
+            };
+            let _lock = self.lock()?;
+            for key in &batch {
+                progress("archive", done, total, key);
+                done += 1;
+                match self.archive_one(key, mode, present.as_deref()) {
+                    Ok(n) => {
+                        originals += n;
+                        rep.archived.push(key.clone());
+                    }
+                    Err(e) => rep.skipped_other.push((key.clone(), format!("{e:#}"))),
+                }
             }
         }
         progress("archive", total, total, "");
+        let after = self.store.local.usage().unwrap_or(0);
+        rep.freed = originals.saturating_sub(after.saturating_sub(before));
         Ok(rep)
     }
 
-    fn archive_one(&mut self, key: &str) -> Result<u64> {
+    fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>) -> Result<u64> {
         let row = self.index.session(key)?.context("找不到会话")?;
         let root = self.root(&row.root).context("未知的会话位置")?;
         let found = self.find_on_disk(&root, &row.session_id).context("原文件已经不在了")?;
@@ -629,8 +721,25 @@ impl Engine {
             !found.files.iter().any(|f| f.rel.ends_with("-wal") && f.size > 0),
             "数据库还开着（有未合并的 -wal 文件），先跳过"
         );
-        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.context("还没有备份，不能归档")?;
+        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.context("还没有备份，不能收起")?;
         let m = self.manifest(&snap.id)?;
+        let packs = self.packs_of(&m)?;
+        match mode {
+            // Its compressed copy must live on this computer.
+            ArchiveMode::Keep => {
+                for p in &packs {
+                    self.store.ensure_local(p)?;
+                }
+            }
+            // Every destination must hold every piece before the original goes.
+            ArchiveMode::Move => {
+                for set in present.unwrap_or(&[]) {
+                    for p in &packs {
+                        anyhow::ensure!(set.contains(&pack_key(p)), "备份位置还没有完整的副本，先不移走");
+                    }
+                }
+            }
+        }
         // Every file on disk must be in the snapshot, byte for byte, and restorable.
         for stat in &found.files {
             let e = m.files.iter().find(|e| e.stat.rel == stat.rel).with_context(|| format!("备份缺少 {}", stat.rel))?;
@@ -644,11 +753,18 @@ impl Engine {
         let mut pinned = m.clone();
         pinned.pinned = true;
         self.store.write_manifest(&pinned)?;
+        let freed = self.remove_originals(&root, &row, &found)?;
+        self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })?;
+        Ok(freed)
+    }
+
+    /// Delete a session's files from the agent's folder.
+    fn remove_originals(&self, root: &Root, row: &SessionRow, found: &Found) -> Result<u64> {
         let mut freed = 0;
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         for stat in &found.files {
             let p = root.path.join(&stat.rel);
-            std::fs::remove_file(&p).with_context(|| format!("无法移走 {}", p.display()))?;
+            std::fs::remove_file(&p).with_context(|| format!("无法删除 {}", p.display()))?;
             freed += stat.size;
             let mut d = p.parent().map(Path::to_path_buf);
             while let Some(dir) = d {
@@ -667,12 +783,149 @@ impl Engine {
         let mut dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !keep.contains(d)).collect();
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for d in dirs {
-            if is_session_dir(&root, &d, &row.session_id) {
+            if is_session_dir(root, &d, &row.session_id) {
                 let _ = std::fs::remove_dir(&d);
             }
         }
-        self.index.set_state(key, State::Archived)?;
         Ok(freed)
+    }
+
+    /// 删除: remove sessions for good — the original files and every backed-up
+    /// version. Destinations drop them at the next sync.
+    pub fn delete(&mut self, keys: &[String], progress: Progress) -> Result<DeleteReport> {
+        let mut rep = DeleteReport::default();
+        self.scan(progress)?;
+        let me = self.cfg.device_id.clone();
+        let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        let before = self.store.local.usage().unwrap_or(0);
+        {
+            let _lock = self.lock()?;
+            let total = keys.len();
+            for (i, key) in keys.iter().enumerate() {
+                progress("delete", i, total, key);
+                let Some(row) = self.index.session(key)? else {
+                    rep.skipped_other.push((key.clone(), "找不到".into()));
+                    continue;
+                };
+                if row.device != me {
+                    rep.skipped_other.push((key.clone(), "在另一台电脑上，请在那台电脑上删除".into()));
+                    continue;
+                }
+                if row.state == State::Local {
+                    let root = self.root(&row.root).context("未知的会话位置")?;
+                    if let Some(found) = self.find_on_disk(&root, &row.session_id) {
+                        if found.mtime() >= in_use_cutoff {
+                            rep.skipped_in_use.push(key.clone());
+                            continue;
+                        }
+                        match self.remove_originals(&root, &row, &found) {
+                            Ok(n) => rep.freed += n,
+                            Err(e) => {
+                                rep.skipped_other.push((key.clone(), format!("{e:#}")));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                for s in self.index.snapshots_of(&row.root, &row.session_id)? {
+                    if s.device == me {
+                        self.store.delete_manifest(&s.device, &s.id)?;
+                        self.index.remove_snapshot(&s.id)?;
+                    }
+                }
+                self.index.remove_session(key)?;
+                rep.deleted.push(key.clone());
+            }
+            progress("delete", total, total, "");
+        }
+        if !rep.deleted.is_empty() {
+            // Reclaim the backup space now; sync then removes it from destinations.
+            self.prune(false, progress)?;
+            if !self.store.remotes.is_empty() {
+                let _ = self.sync(progress);
+            }
+        }
+        let after = self.store.local.usage().unwrap_or(0);
+        rep.freed += before.saturating_sub(after);
+        Ok(rep)
+    }
+
+    /// Packs holding any chunk of this manifest.
+    fn packs_of(&self, m: &Manifest) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        for f in &m.files {
+            for h in &f.chunks {
+                if let Some((p, _, _)) = self.index.chunk(h)? {
+                    out.insert(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pack keys each destination holds.
+    fn remote_pack_sets(&self) -> Result<Vec<HashSet<String>>> {
+        self.store.remotes.iter().map(|r| Ok(r.list("packs")?.into_iter().collect())).collect()
+    }
+
+    /// Drop local copies of packs every destination holds, except those that
+    /// 收起 sessions need. Returns bytes given back.
+    pub fn offload_local(&self) -> Result<u64> {
+        if self.store.remotes.is_empty() {
+            return Ok(0);
+        }
+        let sets = self.remote_pack_sets()?;
+        let mut need: HashSet<String> = HashSet::new();
+        let f = Filter { states: vec![State::Archived], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        for r in self.index.list_sessions(&f)?.0 {
+            if let Some(s) = self.index.latest_snapshot(&r.root, &r.session_id)? {
+                need.extend(self.packs_of(&self.manifest(&s.id)?)?);
+            }
+        }
+        let sizes: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
+        let mut freed = 0;
+        for k in self.store.local.list("packs")? {
+            let id = k.rsplit('/').next().unwrap_or("").to_string();
+            let Some(size) = sizes.get(&id) else { continue };
+            if need.contains(&id) || !sets.iter().all(|s| s.contains(&k)) {
+                continue;
+            }
+            self.store.evict(&id)?;
+            freed += size;
+        }
+        Ok(freed)
+    }
+
+    /// Rough zstd ratio of this computer's sessions, from a sample of the
+    /// biggest files. Used to say how much 收起 would save before doing it.
+    pub fn ratio_estimate(&self) -> f64 {
+        self.index.kv_get("ratio_estimate").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    }
+
+    pub fn estimate_ratio(&self) -> Result<f64> {
+        let mut files: Vec<(u64, PathBuf)> = vec![];
+        for root in self.roots() {
+            for f in agents::discover(&root).unwrap_or_default() {
+                for st in &f.files {
+                    files.push((st.size, root.path.join(&st.rel)));
+                }
+            }
+        }
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let (mut raw, mut comp) = (0u64, 0u64);
+        // A sample spread over the size range, 4 MB from each.
+        let step = (files.len() / 24).max(1);
+        for (_, p) in files.iter().step_by(step).take(24) {
+            let mut buf = Vec::new();
+            if std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(p)?, 4 << 20), &mut buf).is_err() || buf.is_empty() {
+                continue;
+            }
+            raw += buf.len() as u64;
+            comp += zstd::bulk::compress(&buf, self.cfg.compression_level)?.len() as u64;
+        }
+        let r = if comp > 0 { raw as f64 / comp as f64 } else { 0.0 };
+        self.index.kv_set("ratio_estimate", &format!("{r:.2}"))?;
+        Ok(r)
     }
 
     // --------------------------------------------------------------- restore
@@ -831,6 +1084,10 @@ impl Engine {
             };
             out.push(rep);
         }
+        // Everything is safely in every destination: this computer can let go.
+        if !out.is_empty() && out.iter().all(|r| r.error.is_none()) {
+            self.offload_local()?;
+        }
         Ok(out)
     }
 
@@ -839,16 +1096,7 @@ impl Engine {
         let mut rep = SyncReport { destination: remote.label(), ..Default::default() };
         progress("sync", 0, 1, &rep.destination);
         // Same key on both sides?
-        if remote.exists("hibernut.json")? {
-            let info: crate::store::RepoInfo = serde_json::from_slice(&remote.get("hibernut.json")?)?;
-            anyhow::ensure!(
-                info.public_key == self.store.keys().public_key(),
-                "{} 里已有另一把密钥的备份。换一个文件夹，或用那把密钥恢复。",
-                rep.destination
-            );
-        } else {
-            remote.put("hibernut.json", &self.store.local.get("hibernut.json")?)?;
-        }
+        self.store.check_remote(remote.as_ref())?;
         let remote_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
             .iter()
             .map(|p| remote.list(p))
@@ -880,9 +1128,13 @@ impl Engine {
             remote.put(k, &data)?;
             rep.uploaded += 1;
         }
-        // Remove what this device deleted locally (prune), never other devices' data.
+        // Remove what this device deleted (prune, 删除), never other devices' data.
+        // Decided by the index, not by what's on disk here: packs that live only
+        // in the destinations are missing locally on purpose.
         for k in remote_keys.iter().filter(|k| !local_keys.contains(*k) && mine(k)) {
-            if self.index.has_snapshot(k.rsplit('/').next().unwrap_or(""))? {
+            let id = k.rsplit('/').next().unwrap_or("");
+            let still_used = if k.starts_with("packs/") || k.starts_with("index/") { self.index.has_pack(id)? } else { self.index.has_snapshot(id)? };
+            if still_used || k.starts_with("devices/") {
                 continue;
             }
             remote.delete(k)?;
@@ -1148,6 +1400,9 @@ impl Engine {
             pending_requests: self.index.requests(true)?.len(),
             device_name: self.cfg.device_name.clone(),
             paused: self.cfg.paused,
+            store_local_bytes: self.store.local.usage().unwrap_or(0),
+            ratio_estimate: self.ratio_estimate(),
+            free_bytes: crate::util::free_space(&self.paths.data_dir).unwrap_or(0),
             ..Default::default()
         };
         let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
@@ -1166,9 +1421,15 @@ impl Engine {
                         o.archivable_bytes += r.size;
                     }
                 }
-                State::Archived => {
+                State::Archived if r.device == self.cfg.device_id => {
                     a.archived += 1;
                     o.archived += 1;
+                    o.archived_bytes += r.size;
+                }
+                State::Moved if r.device == self.cfg.device_id => {
+                    a.archived += 1;
+                    o.moved += 1;
+                    o.moved_bytes += r.size;
                 }
                 _ => {}
             }

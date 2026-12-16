@@ -203,7 +203,7 @@ impl Ui {
     fn act(&mut self, action: char, key: &str) -> Result<String> {
         match action {
             'a' => {
-                let rep = self.engine.archive(&[key.to_string()], false, &no_progress)?;
+                let rep = self.engine.archive(&[key.to_string()], crate::engine::ArchiveMode::Keep, false, &no_progress)?;
                 if let Some(k) = rep.skipped_in_use.first() {
                     return Ok(format!("{k} 正在使用中，先不归档"));
                 }

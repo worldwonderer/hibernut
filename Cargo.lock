@@ -1859,6 +1859,7 @@ dependencies = [
  "fastcdc",
  "hex",
  "hostname",
+ "libc",
  "opendal",
  "rand 0.8.8",
  "ratatui",

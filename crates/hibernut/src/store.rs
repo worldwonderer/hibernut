@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const PACK_TARGET: usize = 32 * 1024 * 1024;
@@ -95,6 +96,9 @@ pub struct Store {
     keys: Keys,
     level: i32,
     cache: Mutex<Vec<(String, Arc<Vec<u8>>)>>,
+    /// Upload each new pack to every destination as soon as it's written and
+    /// drop the local copy, so backing up never fills this computer's disk.
+    pub offload: AtomicBool,
 }
 
 pub fn pack_key(id: &str) -> String {
@@ -104,7 +108,7 @@ pub fn pack_key(id: &str) -> String {
 
 impl Store {
     pub fn new(local: Box<dyn Backend>, remotes: Vec<Box<dyn Backend>>, keys: Keys, level: i32) -> Result<Store> {
-        let s = Store { local, remotes, keys, level, cache: Mutex::new(vec![]) };
+        let s = Store { local, remotes, keys, level, cache: Mutex::new(vec![]), offload: AtomicBool::new(false) };
         s.ensure_info()?;
         Ok(s)
     }
@@ -133,7 +137,8 @@ impl Store {
         self.local.put(key, &c)
     }
 
-    /// Fetch raw bytes, falling back to remotes (and caching locally).
+    /// Fetch raw bytes from this computer, else from a destination. Nothing
+    /// fetched from a destination is kept here unless asked (`ensure_local`).
     pub fn fetch_raw(&self, key: &str) -> Result<Vec<u8>> {
         if let Ok(b) = self.local.get(key) {
             return Ok(b);
@@ -141,14 +146,48 @@ impl Store {
         let mut last_err = None;
         for r in &self.remotes {
             match r.get(key) {
-                Ok(b) => {
-                    let _ = self.local.put(key, &b);
-                    return Ok(b);
-                }
+                Ok(b) => return Ok(b),
                 Err(e) => last_err = Some(e),
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("找不到备份对象：{key}")))
+    }
+
+    /// Make sure a destination holds this store's key (or claim it for us).
+    pub fn check_remote(&self, remote: &dyn Backend) -> Result<()> {
+        if remote.exists("hibernut.json")? {
+            let info: RepoInfo = serde_json::from_slice(&remote.get("hibernut.json")?)?;
+            anyhow::ensure!(
+                info.public_key == self.keys.public_key(),
+                "{} 里已有另一把密钥的备份。换一个文件夹，或用那把密钥恢复。",
+                remote.label()
+            );
+        } else {
+            remote.put("hibernut.json", &self.local.get("hibernut.json")?)?;
+        }
+        Ok(())
+    }
+
+    pub fn pack_is_local(&self, id: &str) -> bool {
+        self.local.exists(&pack_key(id)).unwrap_or(false)
+    }
+
+    /// Bring a pack back onto this computer (for sessions kept here).
+    pub fn ensure_local(&self, id: &str) -> Result<u64> {
+        let k = pack_key(id);
+        if self.local.exists(&k)? {
+            return Ok(0);
+        }
+        let b = self.fetch_raw(&k).with_context(|| format!("找不到备份包 {id}"))?;
+        self.local.put(&k, &b)?;
+        Ok(b.len() as u64)
+    }
+
+    /// Drop this computer's copy of a pack that the destinations hold.
+    pub fn evict(&self, id: &str) -> Result<()> {
+        self.local.delete(&pack_key(id))?;
+        self.cache.lock().unwrap().retain(|(k, _)| k != id);
+        Ok(())
     }
 
     pub fn get_object(&self, key: &str) -> Result<Vec<u8>> {
@@ -165,9 +204,19 @@ impl Store {
         enc.write_all(raw)?;
         let compressed = enc.finish()?;
         let sealed = self.keys.encrypt(&compressed)?;
-        self.local.put(&pack_key(id), &sealed)?;
+        let pk = pack_key(id);
+        let ik = format!("index/{id}");
+        self.local.put(&pk, &sealed)?;
         let idx = PackIndex { pack: id.to_string(), raw: raw.len() as u64, chunks: entries.to_vec() };
-        self.put_object(&format!("index/{id}"), &serde_json::to_vec(&idx)?)?;
+        self.put_object(&ik, &serde_json::to_vec(&idx)?)?;
+        if self.offload.load(Ordering::Relaxed) && !self.remotes.is_empty() {
+            // Any failure just leaves the local copy; the next sync uploads it.
+            let idx_sealed = self.local.get(&ik)?;
+            let all = self.remotes.iter().all(|r| r.put(&pk, &sealed).and_then(|_| r.put(&ik, &idx_sealed)).is_ok());
+            if all {
+                self.local.delete(&pk)?;
+            }
+        }
         Ok(sealed.len() as u64)
     }
 

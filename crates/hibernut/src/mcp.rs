@@ -160,10 +160,10 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
                 }
             };
             if keys.is_empty() {
-                return Ok("没有可以归档的会话。".into());
+                return Ok("没有可以收起的会话。".into());
             }
             let bytes: u64 = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).map(|r| r.size).sum();
-            let summary = format!("归档 {} 个会话，释放约 {}", keys.len(), human_bytes(bytes));
+            let summary = format!("收起 {} 个会话，本机约省 {}", keys.len(), human_bytes(bytes));
             new_request(engine, "archive", &json!({"keys": keys}), &summary)
         }
         "check_request" => {
@@ -210,13 +210,13 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
         }
         "archive" => {
             let keys: Vec<String> = serde_json::from_value(p["keys"].clone())?;
-            engine.archive(&keys, false, &no_progress).map(|rep| {
-                let mut s = format!("已归档 {} 个会话，释放 {}。", rep.archived.len(), human_bytes(rep.freed));
+            engine.archive(&keys, crate::engine::ArchiveMode::Keep, false, &no_progress).map(|rep| {
+                let mut s = format!("已收起 {} 个会话，本机省出 {}。", rep.archived.len(), human_bytes(rep.freed));
                 if !rep.skipped_in_use.is_empty() {
                     s.push_str(&format!(" {} 个正在使用，先跳过了。", rep.skipped_in_use.len()));
                 }
                 if let Some((_, why)) = rep.skipped_other.first() {
-                    s.push_str(&format!(" {} 个没归档：{why}", rep.skipped_other.len()));
+                    s.push_str(&format!(" {} 个没收起：{why}", rep.skipped_other.len()));
                 }
                 s
             })

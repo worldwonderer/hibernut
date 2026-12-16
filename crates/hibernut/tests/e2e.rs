@@ -3,7 +3,7 @@
 //! computer → prune → reindex → MCP, checking bytes at every step.
 
 use hibernut::config::{Config, Destination, DestinationKind, Paths};
-use hibernut::engine::{no_progress, Engine, RestoreOpts};
+use hibernut::engine::{no_progress, ArchiveMode, Engine, RestoreOpts};
 use hibernut::index::{Filter, State};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -177,7 +177,7 @@ fn full_lifecycle() {
     // ---- archive everything older than 7 days
     let keys: Vec<String> = a.archive_candidates(7 * 86_400_000).unwrap().into_iter().map(|r| r.key).collect();
     assert_eq!(keys.len(), 4);
-    let ar = a.archive(&keys, false, &no_progress).unwrap();
+    let ar = a.archive(&keys, ArchiveMode::Keep, false, &no_progress).unwrap();
     assert_eq!(ar.archived.len(), 4, "{:?}", ar.skipped_other);
     for f in &files {
         assert!(!f.exists(), "{} should be gone", f.display());
@@ -249,7 +249,7 @@ fn full_lifecycle() {
     assert_eq!(std::fs::read(main).unwrap(), appended);
 
     // ---- in-use sessions are never archived
-    let ar = a.archive(std::slice::from_ref(&claude_key), false, &no_progress).unwrap();
+    let ar = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
     assert_eq!(ar.skipped_in_use, vec![claude_key.clone()]);
     assert!(main.exists());
 
@@ -269,7 +269,7 @@ fn full_lifecycle() {
     hibernut::mcp::execute_request(&mut a, &req[0].id).unwrap();
     assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Archived);
     let out = hibernut::mcp::call(&mut a, "check_request", &json!({"request_id": req[0].id})).unwrap();
-    assert!(out.contains("已归档"));
+    assert!(out.contains("已收起"));
 
     // ---- sync to a folder, then a second computer reads it
     let shared = w.base.join("nas");
@@ -335,6 +335,97 @@ fn full_lifecycle() {
     a.reindex(&no_progress).unwrap();
     assert_eq!(a.index.all_snapshots().unwrap().len(), n_snaps);
     assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Gone);
+    let v = a.verify(true, &no_progress).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+}
+
+fn pack_files(dir: &Path) -> usize {
+    walkdir(dir.join("packs"))
+}
+fn walkdir(d: PathBuf) -> usize {
+    let Ok(rd) = std::fs::read_dir(&d) else { return 0 };
+    rd.flatten().map(|e| if e.path().is_dir() { walkdir(e.path()) } else { 1 }).sum()
+}
+
+/// With a destination: backups don't stay on this computer; 收起 keeps a
+/// compressed copy here; 移走 keeps it only in the destination; 删除 removes
+/// everything, there too.
+#[test]
+fn keep_move_delete() {
+    let w = World::new();
+    let files = w.seed();
+    let originals = snapshot_bytes(&files);
+    let nas = w.base.join("nas");
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    let local_store = a.paths.store_dir();
+    let nas_store = nas.join("hibernut-store");
+
+    // ---- backup goes to the NAS; nothing piles up here
+    let rep = a.backup(None, "auto", &no_progress).unwrap();
+    assert!(rep.failed.is_empty(), "{:?}", rep.failed);
+    assert!(pack_files(&nas_store) > 0, "packs uploaded");
+    assert_eq!(pack_files(&local_store), 0, "no pack left on this computer");
+    let s = a.sync(&no_progress).unwrap();
+    assert!(s[0].error.is_none(), "{:?}", s[0].error);
+    let nas_packs = pack_files(&nas_store);
+    assert_eq!(a.sync(&no_progress).unwrap()[0].deleted, 0, "sync must not delete packs that only live on the NAS");
+    assert_eq!(pack_files(&nas_store), nas_packs);
+    // Still readable, from the NAS.
+    let claude_key = format!("claude:{CLAUDE_ID}");
+    let (_, turns) = a.transcript(&claude_key, None).unwrap();
+    assert!(turns.iter().any(|t| t.text.contains("检查点")));
+
+    // ---- 收起: compressed copy lives here
+    let ar = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(ar.archived, vec![claude_key.clone()], "{:?}", ar.skipped_other);
+    assert!(!files[0].exists());
+    assert!(pack_files(&local_store) > 0, "收起 keeps its packs here");
+    a.sync(&no_progress).unwrap();
+    assert!(pack_files(&local_store) > 0, "sync doesn't evict what 收起 needs");
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Archived);
+
+    // ---- 移走: only the NAS has it
+    let codex_key = format!("codex:{CODEX_ID}");
+    let codex_file = files.iter().find(|f| f.to_string_lossy().contains(CODEX_ID)).unwrap().clone();
+    let ar = a.archive(std::slice::from_ref(&codex_key), ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(ar.archived, vec![codex_key.clone()], "{:?}", ar.skipped_other);
+    assert!(!codex_file.exists());
+    assert_eq!(a.index.session(&codex_key).unwrap().unwrap().state, State::Moved);
+    a.scan(&no_progress).unwrap();
+    assert_eq!(a.index.session(&codex_key).unwrap().unwrap().state, State::Moved, "rescan keeps it moved");
+    // Both come back byte for byte (the moved one from the NAS).
+    a.restore(&codex_key, &RestoreOpts::default()).unwrap();
+    a.restore(&claude_key, &RestoreOpts::default()).unwrap();
+    for (p, bytes) in originals.iter().filter(|(p, _)| *p == codex_file || *p == files[0]) {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} restored exactly", p.display());
+    }
+    // Nothing needs local packs any more.
+    a.sync(&no_progress).unwrap();
+    assert_eq!(pack_files(&local_store), 0);
+
+    // 移走 without a destination is refused.
+    let mut lone = w.engine("lone");
+    assert!(lone.archive(&[], ArchiveMode::Move, false, &no_progress).is_err());
+
+    // ---- 删除: gone everywhere
+    let agy_key = format!("agy-cli:{AGY_ID}");
+    let agy_snaps = a.index.snapshots_of("agy-cli", AGY_ID).unwrap();
+    assert!(!agy_snaps.is_empty());
+    let agy_files: Vec<PathBuf> = files.iter().filter(|f| f.to_string_lossy().contains(AGY_ID)).cloned().collect();
+    let dr = a.delete(std::slice::from_ref(&agy_key), &no_progress).unwrap();
+    assert_eq!(dr.deleted, vec![agy_key.clone()], "{:?} {:?}", dr.skipped_other, dr.skipped_in_use);
+    for f in &agy_files {
+        assert!(!f.exists(), "{} deleted", f.display());
+    }
+    assert!(a.index.session(&agy_key).unwrap().is_none());
+    a.scan(&no_progress).unwrap();
+    assert!(a.index.session(&agy_key).unwrap().is_none(), "doesn't come back");
+    for s in &agy_snaps {
+        assert!(!nas_store.join(format!("snapshots/{}/{}", s.device, s.id)).exists(), "removed from the NAS too");
+    }
     let v = a.verify(true, &no_progress).unwrap();
     assert!(v.problems.is_empty(), "{:?}", v.problems);
 }
