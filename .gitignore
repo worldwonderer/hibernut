@@ -4,3 +4,4 @@ target/
 /sandbox/
 /site/node_modules/
 dist/
+/launch/
