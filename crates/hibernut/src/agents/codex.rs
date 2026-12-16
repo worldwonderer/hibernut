@@ -14,6 +14,7 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
         if !dir.is_dir() {
             continue;
         }
+        let mut rollouts = vec![];
         for entry in walkdir::WalkDir::new(&dir).max_depth(5).into_iter().flatten() {
             if !entry.file_type().is_file() {
                 continue;
@@ -23,8 +24,14 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
                 continue;
             }
             let Some(id) = id_from_name(&name) else { continue };
-            let Some(s) = stat(&root.path, entry.path()) else { continue };
-            match kind_of(entry.path()) {
+            rollouts.push((id, entry.into_path()));
+        }
+        let kinds = crate::util::par_map(rollouts, crate::util::io_threads(), |(id, path)| {
+            let s = stat(&root.path, &path)?;
+            Some((id, s, cached_kind(&path)))
+        });
+        for (id, s, kind) in kinds.into_iter().flatten() {
+            match kind {
                 Kind::Session => out.push(Found { agent: root.agent, root: root.label.clone(), id, files: vec![s] }),
                 Kind::Child(parent) => children.push((parent, s)),
                 Kind::Background => {}
@@ -42,6 +49,24 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     Ok(out)
 }
 
+/// A rollout's first line never changes (the file is only appended to), so
+/// remember what each one is instead of re-reading it on every scan.
+fn cached_kind(path: &Path) -> Kind {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Kind>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(k) = cache.lock().unwrap().get(path) {
+        return k.clone();
+    }
+    let (k, sure) = kind_of(path);
+    // Codex may still be writing the first line; only remember a full one.
+    if sure {
+        cache.lock().unwrap().insert(path.to_path_buf(), k.clone());
+    }
+    k
+}
+
+#[derive(Clone)]
 enum Kind {
     /// Something you started in Codex (the app, the IDE or the CLI).
     Session,
@@ -52,10 +77,11 @@ enum Kind {
     Background,
 }
 
-/// What a rollout is, from its first line (`session_meta`).
-fn kind_of(path: &Path) -> Kind {
+/// What a rollout is, from its first line (`session_meta`), and whether
+/// that line was complete (if not, the answer is only a guess for now).
+fn kind_of(path: &Path) -> (Kind, bool) {
     use std::io::BufRead;
-    let Ok(f) = std::fs::File::open(path) else { return Kind::Session };
+    let Ok(f) = std::fs::File::open(path) else { return (Kind::Session, false) };
     let mut line = String::new();
     let read = if path.extension().is_some_and(|e| e == "zst") {
         match zstd::stream::read::Decoder::new(f) {
@@ -65,14 +91,14 @@ fn kind_of(path: &Path) -> Kind {
     } else {
         std::io::BufReader::new(std::io::Read::take(f, 4 << 20)).read_line(&mut line)
     };
-    if read.is_err() {
-        return Kind::Session;
+    if read.is_err() || !line.ends_with('\n') {
+        return (Kind::Session, false);
     }
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { return Kind::Session };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { return (Kind::Session, false) };
     if v["type"] != "session_meta" {
-        return Kind::Session;
+        return (Kind::Session, true);
     }
-    source_kind(&v["payload"]["source"])
+    (source_kind(&v["payload"]["source"]), true)
 }
 
 fn source_kind(source: &serde_json::Value) -> Kind {
@@ -116,11 +142,11 @@ pub fn thread_names(root: &Path) -> HashMap<String, String> {
     map
 }
 
-pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
+pub fn describe(root: &Root, found: &Found, names: &HashMap<String, String>) -> Result<(Meta, String)> {
     let f = found.files.first().ok_or_else(|| anyhow::anyhow!("empty"))?;
     let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&f.rel), crate::transcript::SUMMARY_BUDGET)?;
-    if let Some(name) = thread_names(&root.path).remove(&found.id) {
-        parsed.meta.title = name;
+    if let Some(name) = names.get(&found.id) {
+        parsed.meta.title = name.clone();
     }
     let text = crate::transcript::search_text(&parsed.turns, 200_000);
     Ok((parsed.meta, text))
@@ -140,6 +166,19 @@ mod tests {
         assert!(matches!(k(r#"{"subagent":"review"}"#), Kind::Background));
         assert!(matches!(k(r#"{"subagent":{"other":"guardian"}}"#), Kind::Background));
         assert!(matches!(k(r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p1","depth":1}}}"#), Kind::Child(p) if p == "p1"));
+    }
+
+    #[test]
+    fn half_written_first_line_is_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rollout-x.jsonl");
+        let meta = r#"{"type":"session_meta","payload":{"source":"exec"}}"#;
+        std::fs::write(&p, &meta[..20]).unwrap();
+        assert!(matches!(cached_kind(&p), Kind::Session));
+        std::fs::write(&p, format!("{meta}\n")).unwrap();
+        assert!(matches!(cached_kind(&p), Kind::Background));
+        std::fs::write(&p, "").unwrap();
+        assert!(matches!(cached_kind(&p), Kind::Background), "a full line is remembered");
     }
 
     #[test]

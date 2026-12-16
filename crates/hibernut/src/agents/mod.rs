@@ -184,12 +184,49 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     }
 }
 
+/// One session on disk right now, looking only where it can be when the
+/// layout allows (Codex threads can live anywhere, so it searches).
+pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
+    if !root.path.is_dir() {
+        return None;
+    }
+    match root.agent {
+        AgentKind::Claude => claude::discover_one(root, id),
+        AgentKind::Agy => agy::discover_one(root, id),
+        AgentKind::Codex => codex::discover(root).ok()?.into_iter().find(|f| f.id == id),
+    }
+}
+
+/// Shared lookups for describing many sessions in one pass (e.g. a scan):
+/// loaded at most once per root, on first use, and safe to share across threads.
+#[derive(Default)]
+pub struct DescribeCtx {
+    agy: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::collections::HashMap<String, agy::Summary>>>>,
+    codex: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::collections::HashMap<String, String>>>>,
+}
+
+impl DescribeCtx {
+    fn codex_names(&self, root: &Root) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+        let mut m = self.codex.lock().unwrap();
+        m.entry(root.label.clone()).or_insert_with(|| std::sync::Arc::new(codex::thread_names(&root.path))).clone()
+    }
+    fn agy_summaries(&self, root: &Root) -> std::sync::Arc<std::collections::HashMap<String, agy::Summary>> {
+        let mut m = self.agy.lock().unwrap();
+        m.entry(root.label.clone()).or_insert_with(|| std::sync::Arc::new(agy::summaries(&root.path))).clone()
+    }
+}
+
 /// Read a session's files from disk and work out its metadata and text.
 pub fn describe(root: &Root, found: &Found) -> (Meta, String) {
+    describe_with(root, found, &DescribeCtx::default())
+}
+
+/// `describe`, reusing lookups from `ctx` across calls.
+pub fn describe_with(root: &Root, found: &Found, ctx: &DescribeCtx) -> (Meta, String) {
     let parsed = match root.agent {
         AgentKind::Claude => claude::describe(root, found),
-        AgentKind::Codex => codex::describe(root, found),
-        AgentKind::Agy => agy::describe(root, found),
+        AgentKind::Codex => codex::describe(root, found, &ctx.codex_names(root)),
+        AgentKind::Agy => agy::describe(root, found, &ctx.agy_summaries(root)),
     };
     let fallback = || crate::t!("{} 会话 {}", "{} session {}", root.agent.name(), short_id(&found.id));
     match parsed {
@@ -251,6 +288,51 @@ pub(crate) fn walk_files(root: &Path, dir: &Path, out: &mut Vec<FileStat>) {
             if let Some(s) = stat(root, entry.path()) {
                 out.push(s);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(p: &Path, body: &str) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    fn same(a: Option<Found>, b: Option<Found>) {
+        let key = |f: Option<Found>| {
+            f.map(|mut f| {
+                f.files.sort_by(|x, y| x.rel.cmp(&y.rel));
+                (f.id, f.files)
+            })
+        };
+        assert_eq!(key(a), key(b));
+    }
+
+    #[test]
+    fn discover_one_matches_discover() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Root { label: "claude".into(), agent: AgentKind::Claude, path: dir.path().join("claude") };
+        write(&c.path.join("-w-app/s1.jsonl"), "{}\n");
+        write(&c.path.join("-w-app/s1/subagents/x.jsonl"), "{}\n");
+        write(&c.path.join("-w-other/s2.jsonl"), "{}\n");
+        let a = Root { label: "agy-cli".into(), agent: AgentKind::Agy, path: dir.path().join("agy") };
+        let id = "0123456789abcdef0123456789abcdef";
+        write(&a.path.join(format!("conversations/{id}.db")), "x");
+        write(&a.path.join(format!("brain/{id}/notes.md")), "x");
+        write(&a.path.join(format!("annotations/{id}.pb")), "x");
+        let id2 = "fedcba9876543210fedcba9876543210";
+        write(&a.path.join(format!("brain/{id2}/only.md")), "x");
+        for root in [&c, &a] {
+            let all = discover(root).unwrap();
+            assert!(!all.is_empty());
+            for f in &all {
+                same(discover_one(root, &f.id), Some(f.clone()));
+            }
+            assert!(discover_one(root, "missing").is_none());
+            assert!(discover_one(root, "../x").is_none());
         }
     }
 }

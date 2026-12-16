@@ -328,6 +328,11 @@ impl Engine {
 
     /// Look at every enabled root and refresh the session list.
     pub fn scan(&mut self, progress: Progress) -> Result<ScanReport> {
+        Ok(self.scan_found(progress)?.0)
+    }
+
+    /// `scan`, also handing back the sessions it found on disk.
+    fn scan_found(&mut self, progress: Progress) -> Result<(ScanReport, Vec<(Root, Found)>)> {
         let mut rep = ScanReport::default();
         // Re-read titles etc. when the parsers improve.
         if self.index.kv_get("meta_version")?.as_deref() != Some(META_VERSION) {
@@ -337,36 +342,97 @@ impl Engine {
         let mut seen: HashSet<String> = HashSet::new();
         let device = self.device().to_string();
         let roots = self.roots();
-        let mut all_found = vec![];
-        for root in &roots {
-            for f in agents::discover(root).unwrap_or_default() {
-                all_found.push((root.clone(), f));
-            }
+        // Walking the folders can take a while on a big machine; say so.
+        progress("scan", 0, 0, "");
+        let bg = crate::util::is_background();
+        let per_root: Vec<Vec<Found>> = std::thread::scope(|s| {
+            let hs: Vec<_> = roots
+                .iter()
+                .map(|r| {
+                    s.spawn(move || {
+                        crate::util::inherit_background(bg);
+                        agents::discover(r).unwrap_or_default()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let all_found: Vec<(Root, Found)> =
+            roots.iter().zip(per_root).flat_map(|(r, fs)| fs.into_iter().map(move |f| (r.clone(), f))).collect();
+        // How well these sessions compress, so 收起 can say what it saves.
+        if self.ratio_estimate() == 0.0 {
+            let _ = self.estimate_ratio_from(&all_found);
         }
         let total = all_found.len();
-        let mut tx = self.index.conn.unchecked_transaction()?;
+        let mut tx = Some(self.index.conn.unchecked_transaction()?);
         let mut committed = std::time::Instant::now();
-        for (i, (root, f)) in all_found.iter().enumerate() {
-            // Commit now and then so readers (the web UI) see sessions appear
-            // during a long first scan, and other writers aren't held up.
-            if committed.elapsed() > std::time::Duration::from_secs(1) {
-                tx.commit()?;
-                tx = self.index.conn.unchecked_transaction()?;
-                committed = std::time::Instant::now();
-            }
+        // Commit now and then so readers (the web UI) see sessions appear
+        // during a long first scan, and other writers aren't held up.
+        macro_rules! maybe_commit {
+            () => {
+                if committed.elapsed() > std::time::Duration::from_secs(1) {
+                    if let Some(t) = tx.take() {
+                        t.commit()?;
+                    }
+                    tx = Some(self.index.conn.unchecked_transaction()?);
+                    committed = std::time::Instant::now();
+                }
+            };
+        }
+        // Unchanged sessions only need their size and time refreshed.
+        let mut todo: Vec<usize> = vec![];
+        // If a key turns up twice, the last one found is the one kept.
+        let last: HashMap<String, usize> = all_found.iter().enumerate().map(|(i, (_, f))| (session_key(&f.root, &f.id), i)).collect();
+        for (i, (_, f)) in all_found.iter().enumerate() {
+            maybe_commit!();
             let key = session_key(&f.root, &f.id);
-            seen.insert(key.clone());
+            if last.get(&key) != Some(&i) {
+                continue;
+            }
             let fp = f.fingerprint();
             let need_meta = self.index.session_meta_fp(&key)?.as_deref() != Some(fp.as_str()) || !self.index.has_text(&key)?;
             if need_meta {
-                progress("scan", i, total, &f.id);
-                let (meta, text) = agents::describe(root, f);
-                self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &fp)?;
-                self.index.set_text(&key, &meta.title, &text)?;
-                rep.changed += 1;
+                todo.push(i);
             } else {
                 self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp)?;
             }
+            seen.insert(key);
+        }
+        // Read the new and changed ones on a few threads; write them here.
+        let mut done = total - todo.len();
+        progress("scan", done, total, "");
+        if !todo.is_empty() {
+            let threads = crate::util::io_threads().min(todo.len());
+            let ctx = agents::DescribeCtx::default();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let (send, recv) = std::sync::mpsc::sync_channel::<(usize, (Meta, String))>(threads * 2);
+            let (ctx, next, todo, all_found_ref) = (&ctx, &next, &todo, &all_found);
+            std::thread::scope(|s| -> Result<()> {
+                for _ in 0..threads {
+                    let send = send.clone();
+                    s.spawn(move || loop {
+                        crate::util::inherit_background(bg);
+                        let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = todo.get(j) else { break };
+                        let (root, f) = &all_found_ref[i];
+                        if send.send((i, agents::describe_with(root, f, ctx))).is_err() {
+                            break;
+                        }
+                    });
+                }
+                drop(send);
+                for (i, (meta, text)) in recv {
+                    maybe_commit!();
+                    let (_, f) = &all_found_ref[i];
+                    let key = session_key(&f.root, &f.id);
+                    self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
+                    self.index.set_text(&key, &meta.title, &text)?;
+                    rep.changed += 1;
+                    done += 1;
+                    progress("scan", done, total, &f.id);
+                }
+                Ok(())
+            })?;
         }
         rep.found = total;
         // Sessions that were here but disappeared.
@@ -386,14 +452,16 @@ impl Engine {
                 rep.gone += 1;
             }
         }
-        tx.commit()?;
+        if let Some(t) = tx.take() {
+            t.commit()?;
+        }
         progress("scan", total, total, "");
-        Ok(rep)
+        Ok((rep, all_found))
     }
 
     /// Find one session on disk right now.
     fn find_on_disk(&self, root: &Root, id: &str) -> Option<Found> {
-        agents::discover(root).ok()?.into_iter().find(|f| f.id == id)
+        agents::discover_one(root, id)
     }
 
     // ---------------------------------------------------------------- backup
@@ -416,7 +484,7 @@ impl Engine {
 
     pub fn backup(&mut self, only: Option<&[String]>, reason: &str, progress: Progress) -> Result<BackupReport> {
         let _lock = self.lock()?;
-        self.scan(progress)?;
+        let (_, found) = self.scan_found(progress)?;
         // With destinations, new packs go straight there and don't stay here,
         // except for 收起, which keeps its compressed copy on this computer.
         let offload = reason != "archive"
@@ -424,23 +492,20 @@ impl Engine {
             && self.store.remotes.iter().all(|r| self.store.check_remote(r.as_ref()).is_ok());
         self.store.offload.store(offload, std::sync::atomic::Ordering::Relaxed);
         let mut rep = BackupReport::default();
-        let roots = self.roots();
         let mut todo: Vec<(Root, Found)> = vec![];
-        for root in &roots {
-            for f in agents::discover(root).unwrap_or_default() {
-                let key = session_key(&f.root, &f.id);
-                if let Some(only) = only {
-                    if !only.contains(&key) {
-                        continue;
-                    }
-                }
-                let latest = self.index.latest_snapshot(&f.root, &f.id)?;
-                if latest.as_ref().map(|s| s.fingerprint == f.fingerprint()).unwrap_or(false) {
-                    rep.unchanged += 1;
+        for (root, f) in found {
+            let key = session_key(&f.root, &f.id);
+            if let Some(only) = only {
+                if !only.contains(&key) {
                     continue;
                 }
-                todo.push((root.clone(), f));
             }
+            let latest = self.index.latest_snapshot(&f.root, &f.id)?;
+            if latest.as_ref().map(|s| s.fingerprint == f.fingerprint()).unwrap_or(false) {
+                rep.unchanged += 1;
+                continue;
+            }
+            todo.push((root, f));
         }
         rep.sessions = todo.len();
         let mut packer = Packer::new(self.device());
@@ -1009,12 +1074,21 @@ impl Engine {
     }
 
     pub fn estimate_ratio(&self) -> Result<f64> {
-        let mut files: Vec<(u64, PathBuf)> = vec![];
+        let mut found = vec![];
         for root in self.roots() {
             for f in agents::discover(&root).unwrap_or_default() {
-                for st in &f.files {
-                    files.push((st.size, root.path.join(&st.rel)));
-                }
+                found.push((root.clone(), f));
+            }
+        }
+        self.estimate_ratio_from(&found)
+    }
+
+    /// `estimate_ratio` over sessions already found on disk.
+    fn estimate_ratio_from(&self, found: &[(Root, Found)]) -> Result<f64> {
+        let mut files: Vec<(u64, PathBuf)> = vec![];
+        for (root, f) in found {
+            for st in &f.files {
+                files.push((st.size, root.path.join(&st.rel)));
             }
         }
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
@@ -1521,7 +1595,7 @@ impl Engine {
     // -------------------------------------------------------------- overview
 
     pub fn overview(&self) -> Result<Overview> {
-        let (rows, _) = self.index.list_sessions(&Filter::default())?;
+        let rows = self.index.session_stats()?;
         let (stored, stored_raw) = self.index.store_totals()?;
         let days = self.cfg.old_after_days.max(1);
         let cutoff = now_ms() - days as i64 * 86_400_000;

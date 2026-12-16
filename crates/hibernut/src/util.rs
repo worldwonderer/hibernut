@@ -149,7 +149,68 @@ pub fn free_space(path: &Path) -> Option<u64> {
 
 /// Lower the current thread's CPU and disk priority, for scheduled work that
 /// nobody is waiting on. Threads it spawns inherit the setting.
+/// Threads for disk-bound work like walking session folders and parsing
+/// transcripts: enough to be quick, few enough not to swamp the machine.
+pub fn io_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4)
+}
+
+/// Map `f` over `items` on up to `threads` scoped threads, keeping order.
+pub fn par_map<T: Send, R: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let threads = threads.max(1).min(items.len().max(1));
+    if threads <= 1 || items.len() < 64 {
+        return items.into_iter().map(f).collect();
+    }
+    let per = items.len().div_ceil(threads);
+    let mut chunks: Vec<Vec<T>> = vec![];
+    let mut it = items.into_iter().peekable();
+    while it.peek().is_some() {
+        chunks.push(it.by_ref().take(per).collect());
+    }
+    let f = &f;
+    let bg = is_background();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|c| {
+                s.spawn(move || {
+                    inherit_background(bg);
+                    c.into_iter().map(f).collect::<Vec<R>>()
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
+    })
+}
+
+/// The allocator both binaries use (`#[global_allocator]`).
+pub use mimalloc::MiMalloc as Allocator;
+
+/// Hand memory freed after a big job (like the first scan) back to the
+/// system, so the app doesn't keep looking large while it sits idle.
+pub fn release_memory() {
+    // SAFETY: only frees memory that is no longer in use.
+    unsafe { libmimalloc_sys::mi_collect(true) };
+}
+
+thread_local! {
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `background_thread` was called on this thread (new threads don't inherit it).
+pub fn is_background() -> bool {
+    BACKGROUND.with(|b| b.get())
+}
+
+/// For a worker thread: lower its priority if the thread that started it was lowered.
+pub fn inherit_background(parent: bool) {
+    if parent && !is_background() {
+        background_thread();
+    }
+}
+
 pub fn background_thread() {
+    BACKGROUND.with(|b| b.set(true));
     // SAFETY: plain syscalls that only change the calling thread's priority.
     #[cfg(target_os = "macos")]
     unsafe {
@@ -176,5 +237,13 @@ mod tests {
     fn bytes() {
         assert_eq!(human_bytes(999), "999 B");
         assert_eq!(human_bytes(38_200_000), "38.2 MB");
+    }
+
+    #[test]
+    fn par_map_keeps_order() {
+        let v: Vec<u32> = (0..1000).collect();
+        let out = super::par_map(v.clone(), 4, |x| x * 2);
+        assert_eq!(out, v.iter().map(|x| x * 2).collect::<Vec<_>>());
+        assert!(super::par_map(Vec::<u32>::new(), 4, |x| x).is_empty());
     }
 }

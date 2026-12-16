@@ -75,6 +75,15 @@ pub struct SessionRow {
     pub archived_at: i64,
 }
 
+/// The few columns of a session the overview needs.
+pub struct SessionStat {
+    pub agent: AgentKind,
+    pub state: State,
+    pub device: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotRow {
     pub id: String,
@@ -125,6 +134,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   archived_at INTEGER NOT NULL DEFAULT 0, meta_fp TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS sessions_sid ON sessions(session_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(key UNINDEXED, title, body, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS fts_keys(key TEXT PRIMARY KEY, rid INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL, updated INTEGER NOT NULL, sessions INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, summary TEXT NOT NULL,
   created INTEGER NOT NULL, status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '');
@@ -176,13 +186,35 @@ impl Index {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Index { conn })
+        let index = Index { conn };
+        index.migrate_fts_keys()?;
+        Ok(index)
+    }
+
+    /// `fts.key` is UNINDEXED, so `WHERE key=?` on it reads every row of the
+    /// table. `fts_keys` maps a session key to its fts rowid instead; fill it
+    /// once for indexes made before it existed (dropping duplicate rows).
+    fn migrate_fts_keys(&self) -> Result<()> {
+        if self.kv_get("fts_keys")?.as_deref() == Some("1") {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM fts_keys;
+             INSERT OR REPLACE INTO fts_keys(key, rid) SELECT key, rowid FROM fts ORDER BY rowid;
+             DELETE FROM fts WHERE rowid NOT IN (SELECT rid FROM fts_keys);
+             INSERT INTO kv(k,v) VALUES('fts_keys','1') ON CONFLICT(k) DO UPDATE SET v='1';
+             COMMIT;",
+        )?;
+        Ok(())
     }
 
     pub fn open_memory() -> Result<Index> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Index { conn })
+        let index = Index { conn };
+        index.migrate_fts_keys()?;
+        Ok(index)
     }
 
     // ---------- kv ----------
@@ -425,8 +457,23 @@ impl Index {
 
     pub fn remove_session(&self, key: &str) -> Result<()> {
         self.conn.execute("DELETE FROM sessions WHERE key=?", [key])?;
-        self.conn.execute("DELETE FROM fts WHERE key=?", [key])?;
+        self.delete_text(key)?;
         Ok(())
+    }
+
+    /// Just what the overview counts, for every session (no text columns).
+    pub fn session_stats(&self) -> Result<Vec<SessionStat>> {
+        let mut st = self.conn.prepare_cached("SELECT agent, state, device, size, mtime FROM sessions")?;
+        let rows = st.query_map([], |r| {
+            Ok(SessionStat {
+                agent: AgentKind::parse(&r.get::<_, String>(0)?).unwrap_or(AgentKind::Claude),
+                state: State::parse(&r.get::<_, String>(1)?),
+                device: r.get(2)?,
+                size: r.get::<_, i64>(3)? as u64,
+                mtime: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn list_sessions(&self, f: &Filter) -> Result<(Vec<SessionRow>, usize)> {
@@ -476,32 +523,84 @@ impl Index {
         }
         let where_sql = wh.join(" AND ");
         let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-        let total: i64 =
-            self.conn.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {where_sql}"), params.as_slice(), |r| r.get(0))?;
         let order = if f.sort_size { "size DESC" } else { "mtime DESC" };
         let limit = f.limit.map(|l| format!(" LIMIT {} OFFSET {}", l, f.offset)).unwrap_or_default();
-        let mut st = self.conn.prepare(&format!("SELECT {SESSION_COLS} FROM sessions WHERE {where_sql} ORDER BY {order}{limit}"))?;
-        let rows = st.query_map(params.as_slice(), row_to_session)?;
-        Ok((rows.collect::<Result<_, _>>()?, total as usize))
+        // The total rides along with each row, so a search's FTS match runs once, not twice.
+        let mut st = self
+            .conn
+            .prepare(&format!("SELECT {SESSION_COLS}, COUNT(*) OVER() FROM sessions WHERE {where_sql} ORDER BY {order}{limit}"))?;
+        let mut total: i64 = 0;
+        let rows: Vec<SessionRow> = st
+            .query_map(params.as_slice(), |r| {
+                total = r.get(23)?;
+                row_to_session(r)
+            })?
+            .collect::<Result<_, _>>()?;
+        // A page past the end has no row to carry the total.
+        if rows.is_empty() && f.offset > 0 {
+            total = self.conn.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {where_sql}"), params.as_slice(), |r| r.get(0))?;
+        }
+        Ok((rows, total as usize))
     }
 
-    pub fn set_text(&self, key: &str, title: &str, body: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM fts WHERE key=?", [key])?;
-        self.conn.execute("INSERT INTO fts(key, title, body) VALUES(?,?,?)", [key, title, body])?;
+    fn text_rowid(&self, key: &str) -> Result<Option<i64>> {
+        Ok(self.conn.prepare_cached("SELECT rid FROM fts_keys WHERE key=?")?.query_row([key], |r| r.get(0)).optional()?)
+    }
+
+    /// Run `f` as one unit, also when another process writes at the same time
+    /// (a savepoint nests inside the scan's transaction or starts its own).
+    fn atomically(&self, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.conn.execute_batch("SAVEPOINT text")?;
+        match f() {
+            Ok(()) => Ok(self.conn.execute_batch("RELEASE text")?),
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK TO text; RELEASE text");
+                Err(e)
+            }
+        }
+    }
+
+    /// Its first statement writes, so the write lock is taken before anything is read.
+    fn delete_text_inner(&self, key: &str) -> Result<()> {
+        let rids: Vec<i64> =
+            self.conn.prepare_cached("DELETE FROM fts_keys WHERE key=? RETURNING rid")?.query_map([key], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for rid in rids {
+            self.conn.prepare_cached("DELETE FROM fts WHERE rowid=?")?.execute([rid])?;
+        }
         Ok(())
     }
 
+    fn delete_text(&self, key: &str) -> Result<()> {
+        self.atomically(|| self.delete_text_inner(key))
+    }
+
+    pub fn set_text(&self, key: &str, title: &str, body: &str) -> Result<()> {
+        self.atomically(|| {
+            self.delete_text_inner(key)?;
+            self.conn.prepare_cached("INSERT INTO fts(key, title, body) VALUES(?,?,?)")?.execute([key, title, body])?;
+            let rid = self.conn.last_insert_rowid();
+            self.conn.prepare_cached("INSERT INTO fts_keys(key, rid) VALUES(?,?)")?.execute(params![key, rid])?;
+            Ok(())
+        })
+    }
+
     pub fn has_text(&self, key: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT 1 FROM fts WHERE key=? LIMIT 1", [key], |_| Ok(())).optional()?.is_some())
+        Ok(self.text_rowid(key)?.is_some())
     }
 
     /// A short snippet around the first match.
     pub fn snippet(&self, key: &str, q: &str) -> Result<String> {
-        let body: Option<String> = self.conn.query_row("SELECT body FROM fts WHERE key=?", [key], |r| r.get(0)).optional()?;
+        let Some(rid) = self.text_rowid(key)? else { return Ok(String::new()) };
+        let body: Option<String> = self.conn.query_row("SELECT body FROM fts WHERE rowid=?", [rid], |r| r.get(0)).optional()?;
         let Some(body) = body else { return Ok(String::new()) };
         let lower = body.to_lowercase();
         let ql = q.to_lowercase();
-        if let Some(pos) = lower.find(&ql) {
+        if let Some(mut pos) = lower.find(&ql) {
+            // Lowercasing can change byte lengths (K → k, İ → i̇): land on a char boundary of `body`.
+            pos = pos.min(body.len());
+            while !body.is_char_boundary(pos) {
+                pos -= 1;
+            }
             let start = body[..pos].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
             let tail: String = body[pos..].chars().take(120).collect();
             return Ok(crate::util::one_line(&format!("{}{}", &body[start..pos], tail), 200));
@@ -600,5 +699,58 @@ mod tests {
         ix.set_state("claude:2c81d0e4-aaaa", State::Archived).unwrap();
         let f = Filter { states: vec![State::Archived], ..Default::default() };
         assert_eq!(ix.list_sessions(&f).unwrap().1, 1);
+    }
+
+    #[test]
+    fn total_with_pages() {
+        let ix = Index::open_memory().unwrap();
+        for i in 0..5 {
+            let meta = Meta { title: format!("t{i}"), ..Default::default() };
+            ix.upsert_local("claude", AgentKind::Claude, &format!("s{i}"), "dev1", Some(&meta), 10, i, 1, "fp").unwrap();
+        }
+        let page = |limit, offset| ix.list_sessions(&Filter { limit: Some(limit), offset, ..Default::default() }).unwrap();
+        assert_eq!((page(2, 0).0.len(), page(2, 0).1), (2, 5));
+        assert_eq!((page(2, 4).0.len(), page(2, 4).1), (1, 5));
+        assert_eq!((page(2, 10).0.len(), page(2, 10).1), (0, 5));
+        let none = Filter { query: Some("nothing-here".into()), limit: Some(2), ..Default::default() };
+        assert_eq!(ix.list_sessions(&none).unwrap().1, 0);
+    }
+
+    #[test]
+    fn text_by_key() {
+        let ix = Index::open_memory().unwrap();
+        assert!(!ix.has_text("a").unwrap());
+        ix.set_text("a", "t", "first body").unwrap();
+        ix.set_text("b", "t", "other body").unwrap();
+        ix.set_text("a", "t", "second body").unwrap();
+        assert!(ix.has_text("a").unwrap());
+        let n: i64 = ix.conn.query_row("SELECT COUNT(*) FROM fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        assert!(ix.snippet("a", "second").unwrap().contains("second"));
+        assert_eq!(ix.snippet("a", "first").unwrap(), "");
+        ix.set_text("k", "t", "\u{212A}\u{e9}\u{e9} login").unwrap();
+        assert!(ix.snippet("k", "login").is_ok());
+        ix.remove_session("a").unwrap();
+        assert!(!ix.has_text("a").unwrap());
+        assert!(ix.has_text("b").unwrap());
+    }
+
+    #[test]
+    fn fts_keys_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        {
+            // An index from before fts_keys, with a duplicate row for "a".
+            let ix = Index::open(&path).unwrap();
+            ix.conn.execute_batch("DELETE FROM kv WHERE k='fts_keys'; DROP TABLE fts_keys;").unwrap();
+            for (k, b) in [("a", "old"), ("b", "bee"), ("a", "new")] {
+                ix.conn.execute("INSERT INTO fts(key, title, body) VALUES(?,?,?)", [k, "t", b]).unwrap();
+            }
+        }
+        let ix = Index::open(&path).unwrap();
+        let n: i64 = ix.conn.query_row("SELECT COUNT(*) FROM fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        assert!(ix.snippet("a", "new").unwrap().contains("new"));
+        assert!(ix.has_text("b").unwrap());
     }
 }

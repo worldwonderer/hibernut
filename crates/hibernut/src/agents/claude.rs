@@ -33,6 +33,24 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     Ok(out)
 }
 
+/// One session, without walking the others.
+pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return None;
+    }
+    for proj in std::fs::read_dir(&root.path).ok()?.flatten() {
+        let path = proj.path().join(format!("{id}.jsonl"));
+        let Some(s) = stat(&root.path, &path) else { continue };
+        let mut files = vec![s];
+        let dir = proj.path().join(id);
+        if dir.is_dir() {
+            walk_files(&root.path, &dir, &mut files);
+        }
+        return Some(Found { agent: root.agent, root: root.label.clone(), id: id.to_string(), files });
+    }
+    None
+}
+
 pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
     let main = found
         .files

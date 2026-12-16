@@ -11,11 +11,14 @@ use std::path::Path;
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
     let conv = root.path.join("conversations");
     let mut ids: Vec<String> = vec![];
+    let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
     if conv.is_dir() {
         for e in std::fs::read_dir(&conv)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if let Some(id) = name.strip_suffix(".db") {
-                ids.push(id.to_string());
+                if have.insert(id.to_string()) {
+                    ids.push(id.to_string());
+                }
             }
         }
     }
@@ -25,39 +28,54 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
         for e in std::fs::read_dir(&brain)?.flatten() {
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let id = e.file_name().to_string_lossy().to_string();
-                if id.len() >= 32 && !ids.contains(&id) {
+                if id.len() >= 32 && have.insert(id.clone()) {
                     ids.push(id);
                 }
             }
         }
     }
-    let annotations: Vec<std::path::PathBuf> = std::fs::read_dir(root.path.join("annotations"))
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    let mut out = vec![];
-    for id in ids {
-        let mut files = vec![];
-        for suffix in [".db", ".db-wal", ".db-shm"] {
-            if let Some(s) = stat(&root.path, &conv.join(format!("{id}{suffix}"))) {
-                files.push(s);
-            }
-        }
-        let b = brain.join(&id);
-        if b.is_dir() {
-            walk_files(&root.path, &b, &mut files);
-        }
-        for a in annotations.iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&id)).unwrap_or(false)) {
-            if a.is_dir() {
-                walk_files(&root.path, a, &mut files);
-            } else if let Some(s) = stat(&root.path, a) {
-                files.push(s);
-            }
-        }
-        if !files.is_empty() {
-            out.push(Found { agent: root.agent, root: root.label.clone(), id, files });
+    let annotations = annotation_paths(root);
+    let found = crate::util::par_map(ids, crate::util::io_threads(), |id| session(root, &annotations, id));
+    Ok(found.into_iter().flatten().collect())
+}
+
+fn annotation_paths(root: &Root) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(root.path.join("annotations")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+/// One session, without walking the others.
+pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return None;
+    }
+    let known = root.path.join("conversations").join(format!("{id}.db")).exists() || (id.len() >= 32 && root.path.join("brain").join(id).is_dir());
+    if !known {
+        return None;
+    }
+    session(root, &annotation_paths(root), id.to_string())
+}
+
+fn session(root: &Root, annotations: &[std::path::PathBuf], id: String) -> Option<Found> {
+    let conv = root.path.join("conversations");
+    let brain = root.path.join("brain");
+    let mut files = vec![];
+    for suffix in [".db", ".db-wal", ".db-shm"] {
+        if let Some(s) = stat(&root.path, &conv.join(format!("{id}{suffix}"))) {
+            files.push(s);
         }
     }
-    Ok(out)
+    let b = brain.join(&id);
+    if b.is_dir() {
+        walk_files(&root.path, &b, &mut files);
+    }
+    for a in annotations.iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&id)).unwrap_or(false)) {
+        if a.is_dir() {
+            walk_files(&root.path, a, &mut files);
+        } else if let Some(s) = stat(&root.path, a) {
+            files.push(s);
+        }
+    }
+    (!files.is_empty()).then(|| Found { agent: root.agent, root: root.label.clone(), id, files })
 }
 
 #[derive(Debug, Default, Clone)]
@@ -101,7 +119,7 @@ pub fn summaries(root: &Path) -> HashMap<String, Summary> {
     map
 }
 
-pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
+pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>) -> Result<(Meta, String)> {
     let mut meta = Meta::default();
     let mut text = String::new();
     if let Some(t) = found.files.iter().find(|f| f.rel.ends_with("transcript_full.jsonl")) {
@@ -109,9 +127,9 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
         text = crate::transcript::search_text(&parsed.turns, 200_000);
         meta = parsed.meta;
     }
-    if let Some(s) = summaries(&root.path).remove(&found.id) {
+    if let Some(s) = summaries.get(&found.id) {
         if !s.title.is_empty() {
-            meta.title = s.title;
+            meta.title = s.title.clone();
         }
         if meta.first_user.is_empty() {
             meta.first_user = crate::util::one_line(&s.preview, 200);

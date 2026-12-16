@@ -52,7 +52,7 @@ impl Parsed {
             self.last_reply = crate::util::one_line(&t.text, 200);
         }
         let merges = self.turns.last().map(|l| l.role == t.role && t.role != Role::Tool).unwrap_or(false);
-        if t.role == Role::User && !(merges && !self.truncated) {
+        if t.role == Role::User && (!merges || self.truncated) {
             self.user_turns += 1;
         }
         if self.truncated {
@@ -104,10 +104,23 @@ pub fn parse_reader<R: std::io::Read>(agent: AgentKind, r: R, budget: usize) -> 
     let mut line = Vec::new();
     let mut reader = reader;
     loop {
+        // A rare huge line (tool outputs can be tens of MB) shouldn't keep
+        // its buffer for the rest of the file.
+        if line.capacity() > 8 << 20 {
+            line = Vec::new();
+        }
         line.clear();
         match reader.by_ref().read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if agent == AgentKind::Codex {
+            if p.meta.started != 0 && codex_skippable(&line, p.truncated) {
+                continue;
+            }
+            if codex_tool_output(&mut p, &line) {
+                continue;
+            }
         }
         let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
         match agent {
@@ -294,6 +307,241 @@ fn claude_line(p: &mut Parsed, v: &Value) {
     }
 }
 
+/// A rollout line `codex_line` would get nothing from, told from its start
+/// alone (`{"timestamp":"…",["ordinal":N,]"type":"…","payload":{"type":"…"`) so the rest,
+/// often a long tool output, isn't parsed. Only for once `started` is known:
+/// these lines would add nothing else. Anything shaped differently is parsed.
+fn codex_skippable(line: &[u8], truncated: bool) -> bool {
+    let Some((ty, pt)) = codex_head(line) else { return false };
+    match ty {
+        b"session_meta" | b"turn_context" => false,
+        b"response_item" => {
+            let Some(pt) = pt else { return false };
+            match pt {
+                b"message" => false,
+                // Tool turns only matter while there's still room for text.
+                b"function_call" | b"custom_tool_call" | b"local_shell_call" | b"function_call_output" | b"custom_tool_call_output" => truncated,
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// `type` and `payload.type` of a rollout line, read from its start only.
+fn codex_head(line: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    fn quoted<'a>(b: &'a [u8], prefix: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let rest = b.strip_prefix(prefix)?;
+        let end = rest.iter().position(|&c| c == b'"' || c == b'\\')?;
+        (rest[end] == b'"').then(|| (&rest[..end], &rest[end + 1..]))
+    }
+    let (_, mut rest) = quoted(line, b"{\"timestamp\":\"")?;
+    // Newer Codex writes `"ordinal":N` between the two.
+    if let Some(r) = rest.strip_prefix(b",\"ordinal\":") {
+        let digits = r.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &r[digits..];
+    }
+    let (ty, rest) = quoted(rest, b",\"type\":\"")?;
+    Some((ty, quoted(rest, b",\"payload\":{\"type\":\"").map(|(pt, _)| pt)))
+}
+
+/// A tool's output, kept only as its first few hundred characters, read
+/// without copying the whole (sometimes tens of MB) of it. Same result as
+/// `codex_line`; returns false to leave anything unusual to it.
+fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
+    use std::borrow::Cow;
+    #[derive(serde::Deserialize)]
+    struct Line<'a> {
+        #[serde(borrow)]
+        timestamp: Cow<'a, str>,
+        payload: Payload,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        #[serde(default)]
+        output: Output,
+    }
+    /// The output, already clipped the way `codex_line` would.
+    struct Output(String);
+    impl Default for Output {
+        fn default() -> Self {
+            Output(clip_arrow_json(&Value::Null))
+        }
+    }
+    impl<'de> serde::Deserialize<'de> for Output {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = Output;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_str<E>(self, s: &str) -> Result<Output, E> {
+                    Ok(Output(clip_arrow(s)))
+                }
+                fn visit_bool<E>(self, b: bool) -> Result<Output, E> {
+                    Ok(Output(clip_arrow_json(&Value::Bool(b))))
+                }
+                fn visit_i64<E>(self, n: i64) -> Result<Output, E> {
+                    Ok(Output(clip_arrow_json(&Value::from(n))))
+                }
+                fn visit_u64<E>(self, n: u64) -> Result<Output, E> {
+                    Ok(Output(clip_arrow_json(&Value::from(n))))
+                }
+                fn visit_f64<E>(self, n: f64) -> Result<Output, E> {
+                    Ok(Output(clip_arrow_json(&serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))))
+                }
+                fn visit_unit<E>(self) -> Result<Output, E> {
+                    Ok(Output::default())
+                }
+                fn visit_none<E>(self) -> Result<Output, E> {
+                    Ok(Output::default())
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, a: A) -> Result<Output, A::Error> {
+                    let v = ShortStrings.visit_seq(a)?;
+                    Ok(Output(clip_arrow_json(&v)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(self, a: A) -> Result<Output, A::Error> {
+                    let v = ShortStrings.visit_map(a)?;
+                    Ok(Output(clip_arrow_json(&v)))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    match codex_head(line) {
+        Some((b"response_item", Some(b"function_call_output" | b"custom_tool_call_output"))) => {}
+        _ => return false,
+    }
+    let Ok(l) = serde_json::from_slice::<Line>(line) else { return false };
+    if p.meta.started == 0 && !l.timestamp.is_empty() {
+        p.meta.started = parse_ts(&l.timestamp);
+    }
+    // Already clipped, so `tool` would leave it as is.
+    p.push(Turn { role: Role::Tool, text: l.payload.output.0, ts: l.timestamp.into_owned() });
+    true
+}
+
+/// Builds a `Value` like serde_json does, but keeps only the start of each
+/// string: enough that serializing it starts with the same bytes as the
+/// full value for as far as `clip_arrow_json` reads.
+struct ShortStrings;
+
+const SHORT_STRING_CHARS: usize = (TOOL_CLIP + 1) * 4 + 16;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ShortStrings {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ShortStrings {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        let end = s.char_indices().nth(SHORT_STRING_CHARS).map(|(i, _)| i).unwrap_or(s.len());
+        Ok(Value::String(s[..end].to_string()))
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::from(n))
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::from(n))
+    }
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut v = vec![];
+        while let Some(x) = a.next_element_seed(ShortStrings)? {
+            v.push(x);
+        }
+        Ok(Value::Array(v))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+        let mut m = serde_json::Map::new();
+        while let Some(k) = a.next_key::<String>()? {
+            let v = a.next_value_seed(ShortStrings)?;
+            m.insert(k, v);
+        }
+        Ok(Value::Object(m))
+    }
+}
+
+/// `clip_arrow(&v.to_string())`, serializing only as much of `v` as is kept
+/// (outputs with screenshots are tens of MB of base64).
+fn clip_arrow_json(v: &Value) -> String {
+    struct Head {
+        buf: Vec<u8>,
+        cap: usize,
+        more: bool,
+    }
+    impl std::io::Write for Head {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let room = self.cap - self.buf.len();
+            if b.len() > room {
+                self.buf.extend_from_slice(&b[..room]);
+                self.more = true;
+                return Err(std::io::Error::other("enough"));
+            }
+            self.buf.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    // A char is at most 4 bytes; one more char tells whether it goes on.
+    let mut h = Head { buf: vec![], cap: (TOOL_CLIP + 1) * 4, more: false };
+    let _ = serde_json::to_writer(&mut h, v);
+    if !h.more {
+        return clip_arrow(&String::from_utf8_lossy(&h.buf));
+    }
+    // Cut short: at least TOOL_CLIP + 1 chars arrived, and the whole value
+    // (compact JSON) ends in `]` or `}`, so the plain way's trim changes
+    // nothing and its clip keeps the first chars plus "…". Don't trim this
+    // prefix: it may end inside a run of spaces the whole value goes on past.
+    let text = match std::str::from_utf8(&h.buf) {
+        Ok(t) => t,
+        Err(e) => std::str::from_utf8(&h.buf[..e.valid_up_to()]).unwrap_or(""),
+    };
+    let mut s = String::from("→ ");
+    s.extend(text.chars().take(TOOL_CLIP - 2));
+    s.push('…');
+    s
+}
+
+/// `tool(format!("→ {out}"), …).text` without building the whole string.
+fn clip_arrow(out: &str) -> String {
+    let body = out.trim_end();
+    if body.is_empty() {
+        return "→".into();
+    }
+    let keep = TOOL_CLIP - 2;
+    let mut s = String::from("→ ");
+    let mut chars = body.chars();
+    s.extend(chars.by_ref().take(keep));
+    if chars.next().is_some() {
+        s.push('…');
+    }
+    s
+}
+
 fn codex_line(p: &mut Parsed, v: &Value) {
     let ty = s(v, "type");
     let ts = s(v, "timestamp");
@@ -459,6 +707,55 @@ pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arrow_clips_match_the_plain_way() {
+        let plain = |out: &str| tool(format!("→ {out}"), "").text;
+        for out in ["", "  \n", "short", &"x".repeat(598), &"x".repeat(599), &"é".repeat(2000), &format!("{}   ", "y".repeat(700))] {
+            assert_eq!(clip_arrow(out), plain(out), "{out:?}");
+        }
+        let big = serde_json::json!([{"type": "input_text", "text": "hi"}, {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "Q".repeat(100_000))}]);
+        let small = serde_json::json!({"b": 1, "a": [true, null, "é"]});
+        let cjk = serde_json::json!(["中".repeat(3000)]);
+        let spaces = serde_json::json!([{"type": "input_text", "text": format!("hello{}world", " ".repeat(3000))}]);
+        for v in [big, small, cjk, spaces, Value::Null, serde_json::json!(12.5)] {
+            assert_eq!(clip_arrow_json(&v), plain(&v.to_string()));
+            // Through the line parser, which shortens strings while reading.
+            let line = format!(r#"{{"timestamp":"2026-01-01T00:00:00Z","ordinal":7,"type":"response_item","payload":{{"type":"function_call_output","output":{v}}}}}"#);
+            let mut p = Parsed { budget: usize::MAX, ..Default::default() };
+            assert!(codex_tool_output(&mut p, line.as_bytes()));
+            assert_eq!(p.turns[0].text, plain(&v.to_string()));
+        }
+    }
+
+    #[test]
+    fn codex_skip_only_what_adds_nothing() {
+        let l = |ty: &str, pt: &str| format!(r#"{{"timestamp":"2026-01-01T00:00:00Z","ordinal":3,"type":"{ty}","payload":{{"type":"{pt}","x":1}}}}"#);
+        assert!(codex_skippable(l("event_msg", "token_count").as_bytes(), false));
+        assert!(codex_skippable(l("response_item", "reasoning").as_bytes(), false));
+        assert!(!codex_skippable(l("response_item", "message").as_bytes(), true));
+        assert!(!codex_skippable(l("session_meta", "").as_bytes(), true));
+        assert!(!codex_skippable(l("turn_context", "").as_bytes(), true));
+        assert!(!codex_skippable(l("response_item", "custom_tool_call_output").as_bytes(), false));
+        assert!(codex_skippable(l("response_item", "custom_tool_call_output").as_bytes(), true));
+        // Other shapes are always parsed.
+        assert!(!codex_skippable(br#"{"type":"event_msg","timestamp":"x"}"#, true));
+        assert!(!codex_skippable(br#"{"timestamp":"a\"b","type":"event_msg"}"#, true));
+        // Skipping changes nothing in what a real-looking rollout yields.
+        let mut big = String::new();
+        big.push_str(&format!("{}\n", r#"{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"cwd":"/w/app"}}"#));
+        for i in 0..50 {
+            big.push_str(&format!("{}\n", l("event_msg", "token_count")));
+            big.push_str(&format!(r#"{{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"ask {i}"}}]}}}}"#));
+            big.push('\n');
+            big.push_str(&format!(r#"{{"timestamp":"2026-01-01T00:00:02Z","type":"response_item","payload":{{"type":"custom_tool_call_output","output":"{}"}}}}"#, "o".repeat(5000)));
+            big.push('\n');
+        }
+        let p = parse_reader(AgentKind::Codex, big.as_bytes(), 10_000);
+        assert!(p.truncated);
+        assert_eq!(p.meta.turns, 50);
+        assert_eq!(p.meta.project, "/w/app");
+    }
+
     use super::*;
 
     #[test]

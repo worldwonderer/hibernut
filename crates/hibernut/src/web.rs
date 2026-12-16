@@ -66,26 +66,31 @@ pub struct ScanState {
 
 /// Rescan in the background if the last scan is older than five minutes.
 fn kick_scan(app: &Shared) {
+    kick_scan_after(app, 300_000)
+}
+
+/// Rescan in the background if the last scan is older than `age_ms`.
+fn kick_scan_after(app: &Shared, age_ms: i64) {
     {
         let mut s = app.scan.lock().unwrap();
-        if s.running || now_ms() - s.last < 300_000 {
+        if s.running || now_ms() - s.last < age_ms {
             return;
         }
         *s = ScanState { running: true, ..Default::default() };
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        let paths = app.reader.lock().unwrap().paths.clone();
+        let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let progress = |_: &str, done: usize, total: usize, _: &str| {
             let mut s = app.scan.lock().unwrap();
             s.done = done;
             s.total = total;
         };
         let res = Engine::open_at(paths).and_then(|mut e| {
-            // How well these sessions compress, so 收起 can say what it saves
-            // (first, so the overview has it while the scan runs).
-            if e.ratio_estimate() == 0.0 {
-                let _ = e.estimate_ratio();
+            // The first scan is what the window is waiting for; later ones
+            // just keep the list fresh and shouldn't make the machine feel slow.
+            if e.index.kv_get("last_scan")?.is_some() {
+                crate::util::background_thread();
             }
             e.scan(&progress)?;
             e.index.kv_set("last_scan", &now_ms().to_string())?;
@@ -97,6 +102,8 @@ fn kick_scan(app: &Shared) {
         let mut s = app.scan.lock().unwrap();
         s.running = false;
         s.last = now_ms();
+        drop(s);
+        crate::util::release_memory();
     });
 }
 
@@ -305,7 +312,8 @@ where
 {
     let app = app.clone();
     let r = tokio::task::spawn_blocking(move || {
-        let mut e = app.reader.lock().unwrap();
+        // A panic in one request must not lock every later one out (poisoned mutex).
+        let mut e = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Pick up config changes made by the CLI or a finished job.
         if let Ok(cfg) = Config::load_or_init(&e.paths) {
             crate::i18n::set(&cfg.language);
@@ -332,7 +340,7 @@ where
     }
     let app2 = app.clone();
     std::thread::spawn(move || {
-        let paths = app2.reader.lock().unwrap().paths.clone();
+        let paths = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let progress = |stage: &str, done: usize, total: usize, detail: &str| {
             let mut j = app2.job.lock().unwrap();
             j.stage = stage.into();
@@ -341,6 +349,7 @@ where
             j.detail = detail.into();
         };
         let res = Engine::open_at(paths).and_then(|mut e| f(&mut e, &progress));
+        crate::util::release_memory();
         let mut j = app2.job.lock().unwrap();
         j.running = false;
         j.finished = now_ms();
@@ -372,8 +381,19 @@ fn job_label(k: &str) -> &'static str {
 
 // --------------------------------------------------------------- handlers
 
-async fn overview(AxState(app): AxState<Shared>) -> ApiResult {
-    kick_scan(&app);
+#[derive(Deserialize)]
+struct OverviewQ {
+    /// `scan=0`: the menu bar, polling while the window may be hidden;
+    /// keep its numbers fresh without walking every folder every 5 minutes.
+    scan: Option<u8>,
+}
+
+async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> ApiResult {
+    if q.scan == Some(0) {
+        kick_scan_after(&app, 30 * 60_000);
+    } else {
+        kick_scan(&app);
+    }
     let scanning = app.scan.lock().unwrap().clone();
     read(&app, move |e| {
         let o = e.overview()?;
@@ -481,7 +501,7 @@ async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, 
 async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> Response {
     let app2 = app.clone();
     let r = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
-        let e = app2.reader.lock().unwrap();
+        let e = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (row, turns) = e.transcript(&key, None)?;
         let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0 });
         Ok((agents::short_id(&row.session_id).to_string(), crate::redact::mask(&crate::redact::strip_blobs(&md))))
@@ -780,7 +800,7 @@ fn scheduler_loop(app: Shared) {
     let mut last_prune = 0i64;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(30));
-        let paths = app.reader.lock().unwrap().paths.clone();
+        let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let Ok(cfg) = Config::load_or_init(&paths) else { continue };
         // Backing up onto the same disk only costs space; wait for a destination.
         if cfg.paused || !cfg.auto_backup || cfg.destinations.is_empty() {

@@ -408,9 +408,22 @@ fn stats(engine: &Engine) -> Result<String> {
     Ok(out)
 }
 
+/// The command line to register. Run from the desktop app (the UI's install
+/// button), the running program is `hibernut-desktop`, which ignores `mcp` and
+/// opens a window: use the `hibernut` next to it instead.
+fn cli_exe(exe: std::path::PathBuf) -> std::path::PathBuf {
+    if exe.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("hibernut-desktop")) {
+        let cli = exe.with_file_name(format!("hibernut{}", std::env::consts::EXE_SUFFIX));
+        if cli.exists() {
+            return cli;
+        }
+    }
+    exe
+}
+
 /// Register hibernut with AI tools' MCP config.
 pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<String>> {
-    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    let exe = cli_exe(std::env::current_exe()?).to_string_lossy().to_string();
     let mut done = vec![];
     for t in targets {
         match AgentKind::parse(t) {
@@ -459,4 +472,21 @@ pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<String>> {
 
 fn toml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod cli_exe_tests {
+    use super::cli_exe;
+
+    #[test]
+    fn desktop_app_registers_the_cli_next_to_it() {
+        let d = tempfile::tempdir().unwrap();
+        let desktop = d.path().join(format!("hibernut-desktop{}", std::env::consts::EXE_SUFFIX));
+        let cli = d.path().join(format!("hibernut{}", std::env::consts::EXE_SUFFIX));
+        // No CLI beside it: keep what we have.
+        assert_eq!(cli_exe(desktop.clone()), desktop);
+        std::fs::write(&cli, b"").unwrap();
+        assert_eq!(cli_exe(desktop), cli);
+        assert_eq!(cli_exe(cli.clone()), cli);
+    }
 }
