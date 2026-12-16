@@ -49,8 +49,10 @@ Everything runs locally. There is no hibernut server and no account.
 menu bar / tray icon, and automatic backups in the background.
 
 - macOS 11+ (Apple silicon and Intel): [hibernut-macos.dmg](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-macos.dmg)
-  — drag hibernut into Applications. This build isn't notarized yet, so the
-  first time, right-click hibernut → **Open**.
+  — drag hibernut into Applications. This build isn't notarized yet: if macOS
+  says it can't verify hibernut, open **System Settings → Privacy & Security**
+  and click **Open Anyway** (once; on macOS 14 and earlier, right-click → **Open**
+  also works).
 - Windows 10/11: [hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe)
   — installs for your user only, no admin rights needed. It also puts the
   `hibernut` command on your PATH.
@@ -70,7 +72,7 @@ The macOS app also contains the CLI at `/Applications/hibernut.app/Contents/MacO
 ## Quick start
 
 ```bash
-hibernut init                              # finds your sessions, shows your recovery key
+hibernut init                              # finds your sessions
 hibernut dest add folder /Volumes/Backup   # where backups go (or webdav, s3, gdrive)
 hibernut backup                            # first backup
 hibernut                                   # status: how much space you can free
@@ -140,13 +142,16 @@ Session ids can be shortened to their first few characters.
 - **Compression** is lossless. Text compresses 3–5×, but many sessions are
   mostly base64 screenshots, which barely shrink, so whole sessions often
   only get 1.1–1.5×. Moving out frees the full size.
-- The **store** is the same format everywhere, encrypted with a key that only
-  exists on your computers. The cloud only ever sees encrypted packs.
+- The **store** is the same format everywhere, encrypted with age (X25519).
+  The key is kept on your computer and next to your backups (`hibernut-key`),
+  so a new computer can open them with nothing to type. Anyone who can read
+  your backup location can read your backups, so pick one only you control.
 - The local **index** (SQLite + FTS5) can always be rebuilt from the store:
   `hibernut reindex`.
 
-On a new computer: `hibernut init --recover`, enter your recovery key, add the
-same destination and run `hibernut sync`.
+On a new computer, add the same backup location. hibernut finds the key next to
+the backups, uses it, and your sessions show up; wake any of them to continue.
+(`hibernut init --recover` is still there for typing a key by hand.)
 
 ## Google Drive
 
@@ -170,8 +175,8 @@ and nothing else in your Drive.
 - Antigravity's own conversation list (`conversation_summaries.db`) is left
   untouched, so a hibernated conversation still shows up there; open it after
   waking it.
-- Keep your recovery key somewhere safe. Without it, backups cannot be decrypted
-  by anyone, including us.
+- The key travels with your backups. Use a backup location only you can
+  read (your own drive or NAS, or a private bucket).
 
 ## Where hibernut keeps its data
 

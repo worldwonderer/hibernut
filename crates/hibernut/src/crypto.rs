@@ -1,7 +1,7 @@
 //! Encryption. Every object hibernut writes (packs, indexes, snapshot lists)
-//! is encrypted with age (X25519) before it touches any disk or cloud. The
-//! secret key never leaves this computer unless you export it as your
-//! recovery key.
+//! is encrypted with age (X25519). The key itself is kept on this computer
+//! and, so a new computer can open the backups with nothing to type, next to
+//! the backups in each backup location (`hibernut-key`).
 
 use age::secrecy::ExposeSecret;
 use anyhow::{Context, Result};
@@ -49,18 +49,25 @@ impl Keys {
         if !path.exists() {
             return Ok(None);
         }
-        let text = std::fs::read_to_string(path)?;
+        Ok(Some(Keys::parse(&std::fs::read_to_string(path)?)?))
+    }
+
+    /// Read a key file (this computer's, or the copy in a backup location).
+    pub fn parse(text: &str) -> Result<Keys> {
         let line = text.lines().find(|l| l.starts_with("AGE-SECRET-KEY-")).with_context(|| crate::t!("密钥文件格式有误", "The key file is malformed"))?;
-        Ok(Some(Keys::from_recovery_key(line)?))
+        Keys::from_recovery_key(line)
+    }
+
+    pub fn file_text(&self) -> String {
+        format!(
+            "# hibernut key: it opens the backups stored next to it. Anyone with this file and the backups can read them.\n# public: {}\n{}\n",
+            self.public_key(),
+            self.recovery_key()
+        )
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let body = format!(
-            "# hibernut key — keep this file private. Losing it (and your recovery key) means backups cannot be decrypted.\n# public: {}\n{}\n",
-            self.public_key(),
-            self.recovery_key()
-        );
-        crate::util::write_atomic(path, body.as_bytes())?;
+        crate::util::write_atomic(path, self.file_text().as_bytes())?;
         crate::config::restrict_permissions(path);
         Ok(())
     }

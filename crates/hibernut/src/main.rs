@@ -19,9 +19,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// First run: set up and show your recovery key (--recover on a new computer)
+    /// First run: find your sessions and show what to do next
     Init {
-        /// On a new or reinstalled computer: enter your recovery key to get your backups back
+        /// Only if a backup location has no key file: enter the old recovery key by hand
         #[arg(long)]
         recover: bool,
     },
@@ -270,7 +270,7 @@ enum DestCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Show the recovery key (it gets your backups back on a new or reinstalled computer)
+    /// Show the recovery key (it is also stored with your backups)
     Show,
     /// Write the recovery key to a file
     Export {
@@ -278,6 +278,7 @@ enum KeyCmd {
         file: PathBuf,
     },
     /// Mark the recovery key as saved
+    #[command(hide = true)]
     Saved,
 }
 
@@ -312,7 +313,7 @@ const YES_ZH: (&str, &str) = ("yes", "不再询问，直接执行");
 const AGENT_ZH: (&str, &str) = ("agent", "只看这个工具：claude、codex 或 agy");
 
 const CMD_ZH: HelpZh = &[
-    ("init", "第一次使用：设置并显示恢复密钥（换电脑用 --recover）", &[("recover", "换电脑或重装后：输入恢复密钥，找回原来的备份")]),
+    ("init", "第一次使用：找到会话，告诉你下一步", &[("recover", "只在备份位置里没有密钥文件时用：手动输入原来的恢复密钥")]),
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
     ("backup", "立刻备份有变化的会话", &[JSON_ZH]),
     (
@@ -407,7 +408,7 @@ const DEST_ZH: HelpZh = &[
 ];
 
 const KEY_ZH: HelpZh = &[
-    ("show", "显示恢复密钥（换电脑或重装时用它找回所有备份）", &[]),
+    ("show", "显示恢复密钥（它也和备份存在一起）", &[]),
     ("export", "把恢复密钥写到文件", &[("file", "要写入的文件")]),
     ("saved", "标记为已保存", &[]),
 ];
@@ -887,9 +888,6 @@ fn run(cli: Cli) -> Result<()> {
                 KeyCmd::Show => {
                     println!("{}\n", recovery_key_intro());
                     println!("  {}\n", hibernut::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
-                    if !e.cfg.recovery_key_saved {
-                        println!("{}", s("保存好之后运行 `hibernut key saved`。", "Once it's saved, run `hibernut key saved`."));
-                    }
                 }
                 KeyCmd::Export { file } => {
                     hibernut::util::write_atomic(&file, format!("{}\n", e.store.keys().recovery_key()).as_bytes())?;
@@ -1008,8 +1006,8 @@ fn resolve_version(e: &Engine, row: &hibernut::index::SessionRow, v: &str) -> Re
 
 fn recovery_key_intro() -> &'static str {
     s(
-        "恢复密钥（换电脑或重装时用它找回所有备份，请存到密码管理器）：",
-        "Recovery key (it gets all your backups back on a new or reinstalled computer; keep it in your password manager):",
+        "恢复密钥（已经和备份存在一起：换电脑时添加同一个备份位置就会自动用上，不用手动输入）：",
+        "Recovery key (it's stored with your backups: on a new computer, add the same backup location and it's used automatically):",
     )
 }
 
@@ -1027,8 +1025,8 @@ fn init(recover: bool) -> Result<()> {
         println!(
             "{}",
             hibernut::i18n::s(
-                "✓ 密钥已恢复。接着添加原来的备份位置（hibernut dest add …），再运行 hibernut sync 就能看到所有会话。",
-                "✓ Key recovered. Now add your backup locations again (hibernut dest add …) and run hibernut sync to see all your sessions."
+                "✓ 密钥已恢复。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
+                "✓ Key recovered. Now add your backup location again (hibernut dest add …) to see all your sessions."
             )
         );
         return Ok(());
@@ -1041,9 +1039,7 @@ fn init(recover: bool) -> Result<()> {
     for a in &o.agents {
         println!("{}", t!("  {} {}：{} 个，{}", "  {} {}: {}, {}", agent_mark(a.agent), a.name, a.sessions, human_bytes(a.raw)));
     }
-    println!("\n{}\n", recovery_key_intro());
-    println!("  {}\n", hibernut::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
-    println!("{}", s("下一步：", "Next:"));
+    println!("\n{}", s("下一步：", "Next:"));
     println!("{}", s("  hibernut dest add folder <路径>   添加备份位置（移动硬盘、NAS…）", "  hibernut dest add folder <path>   add a backup location (external drive, NAS…)"));
     println!("{}", s("  hibernut backup                  立刻备份一次", "  hibernut backup                   back up now"));
     println!("{}", s("  hibernut service install         开机后自动在后台备份", "  hibernut service install          back up in the background from login"));
@@ -1105,9 +1101,6 @@ fn status(json: bool) -> Result<()> {
             )
         );
     }
-    if !o.recovery_key_saved {
-        println!("{}", s("\n  ! 还没保存恢复密钥：运行 hibernut key show", "\n  ! Recovery key not saved yet: run hibernut key show"));
-    }
     if o.pending_requests > 0 {
         println!(
             "{}",
@@ -1116,7 +1109,8 @@ fn status(json: bool) -> Result<()> {
     }
     if o.archivable > 0 {
         let raw = o.archivable_bytes;
-        let keep = if o.ratio_estimate > 1.0 { (raw as f64 * (1.0 - 1.0 / o.ratio_estimate)) as u64 } else { 0 };
+        let r = e.ratio_or_estimate();
+        let keep = if r > 1.0 { (raw as f64 * (1.0 - 1.0 / r)) as u64 } else { 0 };
         let (n, days, size) = (o.archivable, o.archive_days, human_bytes(raw));
         let sn = pl(n);
         println!("{}", t!("\n  {n} 个会话超过 {days} 天没打开，占 {size}：", "\n  {n} session{sn} not opened for {days} days, using {size}:"));
@@ -1271,9 +1265,14 @@ fn dest(cmd: DestCmd) -> Result<()> {
             b.put("hibernut-check", b"ok").context(s("写入测试失败", "Write test failed"))?;
             anyhow::ensure!(b.get("hibernut-check")? == b"ok", s("读回测试失败", "Read-back test failed"));
             b.delete("hibernut-check")?;
+            let joined = e.adopt_key_from(b.as_ref())?;
             e.cfg.destinations.push(d);
             e.save_config()?;
-            println!("{}", t!("✓ 已添加 {name}。正在第一次同步…", "✓ Added {name}. Running the first sync…"));
+            if joined {
+                println!("{}", t!("✓ 已添加 {name}，里面有原来的备份，正在读回…", "✓ Added {name}. It holds your earlier backups; reading them back…"));
+            } else {
+                println!("{}", t!("✓ 已添加 {name}。正在第一次同步…", "✓ Added {name}. Running the first sync…"));
+            }
             let mut e = Engine::open()?;
             sync_print(&mut e)?;
         }

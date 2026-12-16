@@ -311,6 +311,21 @@ fn full_lifecycle() {
         std::fs::read(codex_b.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl"))).unwrap(),
         originals[3].1
     );
+    // A new computer that just adds the same folder picks up the key kept
+    // there, with nothing to type.
+    let mut d = w.engine("d");
+    let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: shared.clone() } };
+    let backend = hibernut::backend::open_destination(&dest).unwrap();
+    assert!(d.adopt_key_from(backend.as_ref()).unwrap(), "switches to the key stored in the backup location");
+    assert!(!d.adopt_key_from(backend.as_ref()).unwrap(), "same key now");
+    d.cfg.destinations.push(dest);
+    d.save_config().unwrap();
+    let mut d = w.engine("d");
+    let s = d.sync(&no_progress).unwrap();
+    assert!(s[0].error.is_none(), "{:?}", s[0].error);
+    assert!(s[0].imported_snapshots >= 5);
+    let (_, turns) = d.transcript(&claude_key, None).unwrap();
+    assert!(turns.iter().any(|t| t.text.contains("回滚开关")), "backups open on the new computer");
     // A wrong key can't use the folder.
     let c_paths = w.paths("c");
     let mut cfg_c = Config::load_or_init(&c_paths).unwrap();

@@ -241,8 +241,10 @@ function home() {
           h("span", { class: "grow" },
             h("span", { class: "t" }, a.name),
             h("span", { class: "sub" }, !a.here && a.archived ? L(`${a.archived} 个都已收起或移走`, `All ${a.archived} hibernating or moved out`)
-              : `${sessionsN(a.here)} · ${bytes(a.here_bytes)}` + (a.archived ? L(` · 另有 ${a.archived} 个已收起或移走`, ` · + ${a.archived} hibernating or moved`) : ""))),
-          h("span", { class: "right" }, a.archivable ? L(`${a.archivable} 个旧会话 ›`, `${a.archivable} old ›`) : L("查看 ›", "View ›"))))));
+              : `${sessionsN(a.here)} · ${bytes(a.here_bytes)}`
+                + (a.archivable ? L(` · 其中 ${a.archivable} 个是旧会话`, ` · ${a.archivable} of them old`) : "")
+                + (a.archived ? L(` · 另有 ${a.archived} 个已收起或移走`, ` · + ${a.archived} hibernating or moved out`) : ""))),
+          h("span", { class: "right" }, L("查看 ›", "View ›"))))));
   }
 
   out.push(h("span", { class: "label" }, L("备份", "Backup")));
@@ -262,11 +264,6 @@ function home() {
         h("span", { class: "sub wrap" }, L("备份会直接存到移动硬盘、NAS 或网盘，加密后上传，不占这台电脑的空间。", "Backups go straight to a drive, NAS or cloud folder, encrypted, without using space on this computer."))),
       h("button", { class: "btn sm", onclick: () => go("settings", { addDest: "folder" }) }, L("添加", "Add"))));
   }
-  rows.push(o.recovery_key_saved
-    ? h("div", { class: "row" }, h("span", { class: "grow" }, h("span", { class: "t" }, L("恢复密钥", "Recovery key")), h("span", { class: "sub" }, h("span", { class: "dot" }), L("已保存", "Saved"))), h("a", { class: "right", onclick: () => go("settings") }, L("管理 ›", "Manage ›")))
-    : h("div", { class: "row" },
-        h("span", { class: "grow" }, h("span", { class: "t" }, L("恢复密钥", "Recovery key")), h("span", { class: "sub" }, h("span", { class: "dot orange" }), L("还没保存。电脑丢了，备份就解不开", "Not saved yet. Without it, backups can't be opened on another computer"))),
-        h("button", { class: "btn sm", onclick: () => go("settings", { keyShown: "load" }) }, L("保存", "Save"))));
   out.push(h("section", { class: "card" }, rows));
   return out;
 }
@@ -313,8 +310,8 @@ function oldCard(o) {
   if (f.stage === "confirm" && f.preview) {
     const p = f.preview;
     const text = {
-      keep: L(`收起 ${sessionsN(p.sessions)}？压缩后存在这台电脑，约省 ${bytes(p.keep_freed)}。逐个校验无误才删原文件，随时能放回。`,
-              `Hibernate ${sessionsN(p.sessions)}? They're compressed and kept on this computer, saving about ${bytes(p.keep_freed)}. Originals are removed only after each is checked; wake them anytime.`),
+      keep: L(`收起 ${sessionsN(p.sessions)}？压缩后存在这台电脑${p.keep_freed ? `，约省 ${bytes(p.keep_freed)}` : ""}。逐个校验无误才删原文件，随时能放回。`,
+              `Hibernate ${sessionsN(p.sessions)}? They're compressed and kept on this computer${p.keep_freed ? `, saving about ${bytes(p.keep_freed)}` : ""}. Originals are removed only after each is checked; wake them anytime.`),
       move: L(`把 ${sessionsN(p.sessions)}移到 ${destName()}？这台电脑不留副本，省 ${bytes(p.move_freed || p.raw)}。先确认那边完整可读，才删原文件；放回时从那里取。`,
               `Move ${sessionsN(p.sessions)} to ${destName()}? Nothing stays on this computer, freeing ${bytes(p.move_freed || p.raw)}. Originals are removed only after the copy there is checked; they come back from there.`),
       delete: L(`彻底删除 ${sessionsN(p.sessions)}（${bytes(p.raw)}）？原文件和所有备份都会删掉，找不回来。`,
@@ -675,14 +672,13 @@ function settings() {
   const keyRow = S.keyShown && S.keyShown !== "load"
     ? h("div", { class: "row", style: "flex-direction:column;align-items:stretch;gap:10px" },
         h("span", { class: "t" }, L("恢复密钥", "Recovery key")),
-        h("span", { class: "sub wrap" }, L("换电脑或重装时，用它解开所有备份。存到密码管理器里，不要发给别人。", "Use it to open your backups on a new computer or after a reinstall. Keep it in a password manager; don't share it.")),
+        h("span", { class: "sub wrap" }, L("它已经和备份存在一起。换电脑时，添加同一个备份位置就会自动用上，不用手动输入。", "It's stored with your backups. On a new computer, add the same backup location and it's used automatically; nothing to type.")),
         h("div", { class: "keybox mono" }, S.keyShown),
         h("div", { class: "actions" },
-          h("button", { class: "btn", onclick: () => copy(S.keyShown.replace(/\s+/g, "")) }, L("复制", "Copy")),
-          h("button", { class: "btn ghost", onclick: async () => { await api("/api/key/saved", { body: {} }); S.keyShown = null; await refresh(); toast(L("好的，已标记为已保存", "Marked as saved")); } }, L("我已保存好", "I've saved it")),
+          h("button", { class: "btn ghost", onclick: () => copy(S.keyShown.replace(/\s+/g, "")) }, L("复制", "Copy")),
           h("button", { class: "btn ghost", onclick: () => { S.keyShown = null; paint(); } }, L("收起", "Hide"))))
-    : row(L("恢复密钥", "Recovery key"), c.recovery_key_saved ? L("换电脑或重装时用它解开备份", "Opens your backups on a new computer") : L("还没保存。电脑丢了，备份就解不开", "Not saved yet. Without it, backups can't be opened elsewhere"),
-        h("button", { class: c.recovery_key_saved ? "btn ghost sm" : "btn sm", onclick: showKey }, c.recovery_key_saved ? L("查看", "Show") : L("保存", "Save")));
+    : row(L("恢复密钥", "Recovery key"), c.destinations.length ? L("已和备份存在一起，换电脑时自动用上", "Stored with your backups; a new computer picks it up on its own") : L("添加备份位置后，会和备份存在一起", "Stored with your backups once you add a location"),
+        h("button", { class: "btn ghost sm", onclick: showKey }, L("查看", "Show")));
   dests.push(keyRow);
   out.push(...group(L("备份", "Backup"), dests));
 
@@ -785,9 +781,9 @@ function destForm() {
     const body = { type: S.addDest, name: name.value.trim() || null };
     for (const [k, el] of Object.entries(f)) body[k] = el.value.trim();
     try {
-      await api("/api/destinations", { body });
+      const r = await api("/api/destinations", { body });
       S.addDest = "";
-      toast(L("已添加，正在第一次备份…", "Added. Running the first backup…"));
+      toast(r.joined ? L("找到了原来的备份，正在读回…", "Found your earlier backups. Reading them back…") : L("已添加，正在第一次备份…", "Added. Running the first backup…"));
       runJob("/api/backup", {}, (j) => toast(j.error ? L("备份出错：", "Backup failed: ") + j.error : L("第一次备份完成", "First backup done")));
     } catch (err) {
       toast(err.message);

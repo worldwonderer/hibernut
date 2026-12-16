@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! hibernut.json                  format + public key (not secret)
+//! hibernut-key                   the key, so a new computer can open these backups
 //! packs/<xx>/<pack-id>           age(zstd(chunk ‖ chunk ‖ …))
 //! index/<pack-id>                age(json: chunk → offset, length)
 //! snapshots/<device>/<snap-id>   age(json Manifest)
@@ -22,6 +23,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub const KEY_FILE: &str = "hibernut-key";
 pub const PACK_TARGET: usize = 32 * 1024 * 1024;
 pub const CHUNK_MIN: u32 = 16 * 1024;
 pub const CHUNK_AVG: u32 = 64 * 1024;
@@ -172,6 +174,9 @@ impl Store {
             );
         } else {
             remote.put("hibernut.json", &self.local.get("hibernut.json")?)?;
+        }
+        if !remote.exists(KEY_FILE)? {
+            remote.put(KEY_FILE, self.keys.file_text().as_bytes())?;
         }
         Ok(())
     }

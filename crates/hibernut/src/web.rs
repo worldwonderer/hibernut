@@ -82,12 +82,13 @@ fn kick_scan(app: &Shared) {
             s.total = total;
         };
         let res = Engine::open_at(paths).and_then(|mut e| {
+            // How well these sessions compress, so 收起 can say what it saves
+            // (first, so the overview has it while the scan runs).
+            if e.ratio_estimate() == 0.0 {
+                let _ = e.estimate_ratio();
+            }
             e.scan(&progress)?;
             e.index.kv_set("last_scan", &now_ms().to_string())?;
-            // How well these sessions compress, so 收起 can say what it saves.
-            if e.ratio_estimate() == 0.0 {
-                e.estimate_ratio()?;
-            }
             Ok(())
         });
         if let Err(e) = res {
@@ -539,7 +540,7 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
         let moved = (!e.cfg.destinations.is_empty()).then(|| e.archive(&keys, ArchiveMode::Move, true, &crate::engine::no_progress)).transpose()?;
         let raw: u64 = keep.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
         Ok(json!({"sessions": keep.archived.len(), "keys": keep.archived, "raw": raw, "keep_freed": keep.freed,
-                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "ratio_estimate": e.ratio_estimate()}))
+                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "ratio_estimate": e.ratio_or_estimate()}))
     })
     .await
 }
@@ -705,9 +706,10 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
         let b = crate::backend::open_destination(&d)?;
         b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址和账号", "Test write failed; check the address and account"))?;
         b.delete("hibernut-check")?;
+        let joined = e.adopt_key_from(b.as_ref())?;
         e.cfg.destinations.push(d);
         e.save_config()?;
-        Ok(json!({"ok": true, "name": name}))
+        Ok(json!({"ok": true, "name": name, "joined": joined}))
     })
     .await
 }

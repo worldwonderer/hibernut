@@ -34,7 +34,7 @@ AI 编程会话越攒越多：几百份对话记录、工具输出、SQLite 文�
 
 **桌面版**（推荐）：有窗口可以浏览、放回会话，菜单栏 / 托盘常驻，后台自动备份。
 
-- macOS 11+（Apple 芯片和 Intel 通用）：[hibernut-macos.dmg](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-macos.dmg)，把 hibernut 拖进“应用程序”。暂未公证，第一次打开请右键 hibernut →「打开」。
+- macOS 11+（Apple 芯片和 Intel 通用）：[hibernut-macos.dmg](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-macos.dmg)，把 hibernut 拖进“应用程序”。暂未经过 Apple 公证：如果 macOS 提示无法验证，打开「系统设置 → 隐私与安全性」，点「仍要打开」，只需一次（macOS 14 及更早也可以右键 →「打开」）。
 - Windows 10/11：[hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe)，只装给当前用户，不需要管理员权限，同时会把 `hibernut` 命令加进 PATH。
 
 **只要命令行**（macOS / Linux）：
@@ -48,7 +48,7 @@ curl -fsSL https://hibernut.com/install.sh | sh
 ## 上手
 
 ```bash
-hibernut init                              # 找到你的会话，显示恢复密钥
+hibernut init                              # 找到你的会话
 hibernut dest add folder /Volumes/备份盘    # 备份存到哪（也可以 webdav、s3、gdrive）
 hibernut backup                            # 备份一次
 hibernut                                   # 看看能释放多少空间
@@ -83,9 +83,9 @@ hibernut service install                   # 开机后在后台自动备份
 
 ## 换电脑
 
-新电脑上运行 `hibernut init --recover`，输入恢复密钥，添加原来的备份位置，再
-`hibernut sync`，所有会话都会出现。恢复密钥请存到密码管理器里：丢了它，
-谁都解不开备份，包括我们。
+新电脑上添加原来的备份位置就行。hibernut 会在那里找到密钥并自动用上，
+所有会话随之出现，想接着聊哪个就放回哪个。不用输入任何东西。
+（想手动输入密钥，还可以用 `hibernut init --recover`。）
 
 ## 压缩率
 
@@ -106,6 +106,8 @@ hibernut service install                   # 开机后在后台自动备份
 - 磁盘快满时分批处理，空间不够就先停下，不会把磁盘写满。
 - 不读取、不复制任何登录凭据（`~/.codex/auth.json`、OAuth token、`~/.claude.json` 里的账号信息）。
 - Antigravity 自己的会话列表数据库不动，收起的会话仍会出现在它的列表里，放回后就能打开。
+- 备份用 age（X25519）加密，密钥存在本机，也和备份放在一起（`hibernut-key`），
+  所以能读到备份位置的人也能读到备份。请选只有你能访问的地方：自己的硬盘、NAS 或私有存储桶。
 
 ## 许可证
 

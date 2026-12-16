@@ -6,7 +6,7 @@ use crate::backend::{self, Backend, LocalBackend};
 use crate::config::{Config, Paths};
 use crate::crypto::Keys;
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
-use crate::store::{chunk_reader, pack_key, DeviceInfo, FileEntry, Manifest, Packer, Store};
+use crate::store::{chunk_reader, pack_key, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, KEY_FILE};
 use crate::util::now_ms;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -260,6 +260,47 @@ impl Engine {
         std::fs::create_dir_all(&paths.data_dir)?;
         keys.save(&paths.identity_file())?;
         Ok(())
+    }
+
+    /// Before adding a backup location: if it already holds backups made with
+    /// another key (this is a new or reinstalled computer), switch to the key
+    /// stored there so those backups open here. Returns true if it switched.
+    pub fn adopt_key_from(&mut self, remote: &dyn Backend) -> Result<bool> {
+        if !remote.exists("hibernut.json")? {
+            return Ok(false);
+        }
+        let info: RepoInfo = serde_json::from_slice(&remote.get("hibernut.json")?)?;
+        if info.public_key == self.store.keys().public_key() {
+            return Ok(false);
+        }
+        let keys = match remote.get(KEY_FILE) {
+            Ok(b) => Keys::parse(&String::from_utf8_lossy(&b))?,
+            Err(_) => bail!(
+                "{}",
+                crate::t!(
+                    "{} 里的备份用的是另一把密钥，而且那里没有密钥文件。用 hibernut init --recover 输入原来的恢复密钥，再添加。",
+                    "The backups in {} use a different key, and there's no key file there. Run hibernut init --recover with the old recovery key, then add it again.",
+                    remote.label()
+                )
+            ),
+        };
+        anyhow::ensure!(keys.public_key() == info.public_key, "{}", crate::i18n::s("备份位置里的密钥文件和备份不匹配", "The key file in that backup location doesn't match its backups"));
+        let has_packs = std::fs::read_dir(self.paths.store_dir().join("packs"))
+            .map(|d| d.flatten().any(|e| std::fs::read_dir(e.path()).map(|mut f| f.next().is_some()).unwrap_or(true)))
+            .unwrap_or(false);
+        anyhow::ensure!(
+            !has_packs && self.index.all_snapshots()?.is_empty(),
+            "{}",
+            crate::t!(
+                "{} 里是另一套备份，而这台电脑已经有自己的备份或收起的会话，两套不能合在一起。换一个文件夹作为备份位置。",
+                "{} holds a different set of backups, and this computer already has its own backups or hibernated sessions; the two can't be combined. Use another folder.",
+                remote.label()
+            )
+        );
+        keys.save(&self.paths.identity_file())?;
+        let _ = std::fs::remove_file(self.paths.store_dir().join("hibernut.json"));
+        *self = Engine::open_at(self.paths.clone())?;
+        Ok(true)
     }
 
     pub fn save_config(&self) -> Result<()> {
@@ -684,7 +725,7 @@ impl Engine {
             let raw: u64 = ok.iter().map(|k| k.1).sum();
             rep.freed = match mode {
                 ArchiveMode::Move => raw,
-                ArchiveMode::Keep => (raw as f64 * (1.0 - 1.0 / self.ratio_estimate().max(1.0))) as u64,
+                ArchiveMode::Keep => (raw as f64 * (1.0 - 1.0 / self.ratio_or_estimate().max(1.0))) as u64,
             };
             rep.archived = ok.into_iter().map(|k| k.0).collect();
             return Ok(rep);
@@ -959,6 +1000,14 @@ impl Engine {
         self.index.kv_get("ratio_estimate").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0.0)
     }
 
+    /// The stored estimate, or a fresh one if there isn't one yet.
+    pub fn ratio_or_estimate(&self) -> f64 {
+        match self.ratio_estimate() {
+            r if r > 0.0 => r,
+            _ => self.estimate_ratio().unwrap_or(0.0),
+        }
+    }
+
     pub fn estimate_ratio(&self) -> Result<f64> {
         let mut files: Vec<(u64, PathBuf)> = vec![];
         for root in self.roots() {
@@ -970,11 +1019,13 @@ impl Engine {
         }
         files.sort_by_key(|f| std::cmp::Reverse(f.0));
         let (mut raw, mut comp) = (0u64, 0u64);
-        // A sample spread over the size range, 4 MB from each.
+        // A sample spread over the size range, 2 MB from each; quick enough
+        // to run before the first scan finishes.
         let step = (files.len() / 24).max(1);
         for (_, p) in files.iter().step_by(step).take(24) {
             let mut buf = Vec::new();
-            if std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(p)?, 4 << 20), &mut buf).is_err() || buf.is_empty() {
+            let Ok(f) = std::fs::File::open(p) else { continue };
+            if std::io::Read::read_to_end(&mut std::io::Read::take(f, 2 << 20), &mut buf).is_err() || buf.is_empty() {
                 continue;
             }
             raw += buf.len() as u64;
@@ -1487,7 +1538,7 @@ impl Engine {
             pending_requests: self.index.requests(true)?.len(),
             device_name: self.cfg.device_name.clone(),
             paused: self.cfg.paused,
-            store_local_bytes: self.store.local.usage().unwrap_or(0),
+            store_local_bytes: dir_size(&self.paths.store_dir().join("packs")),
             ratio_estimate: self.ratio_estimate(),
             free_bytes: crate::util::free_space(&self.paths.data_dir).unwrap_or(0),
             ..Default::default()
@@ -1818,4 +1869,9 @@ fn pid_alive(pid: u32) -> bool {
         let _ = pid;
         true
     }
+}
+
+/// Bytes under a folder (0 if it doesn't exist).
+fn dir_size(p: &Path) -> u64 {
+    walkdir::WalkDir::new(p).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
 }
