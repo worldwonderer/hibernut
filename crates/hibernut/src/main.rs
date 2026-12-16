@@ -808,10 +808,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
             }
         }
         DestCmd::Remove { name } => {
-            let before = e.cfg.destinations.len();
-            e.cfg.destinations.retain(|d| d.name != name);
-            anyhow::ensure!(e.cfg.destinations.len() < before, "没有叫 {name} 的目的地");
-            e.save_config()?;
+            e.remove_destination(&name)?;
             println!("✓ 已移除 {name}（那里已有的备份文件不会被删除）");
         }
         DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret } => {

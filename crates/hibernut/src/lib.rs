@@ -11,6 +11,7 @@ pub mod backend;
 pub mod config;
 pub mod crypto;
 pub mod engine;
+pub mod i18n;
 pub mod index;
 pub mod mcp;
 pub mod redact;

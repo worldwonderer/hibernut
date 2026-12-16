@@ -302,6 +302,7 @@ where
         let mut e = app.reader.lock().unwrap();
         // Pick up config changes made by the CLI or a finished job.
         if let Ok(cfg) = Config::load_or_init(&e.paths) {
+            crate::i18n::set(&cfg.language);
             e.cfg = cfg;
         }
         f(&mut e)
@@ -372,6 +373,7 @@ async fn overview(AxState(app): AxState<Shared>) -> ApiResult {
         let o = e.overview()?;
         let mut v = serde_json::to_value(&o)?;
         v["scanning"] = json!(scanning);
+        v["lang"] = json!(crate::i18n::code());
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
         Ok(v)
@@ -397,8 +399,9 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
         let states = match p.state.as_deref() {
             Some("archived") => vec![State::Archived],
             Some("local") => vec![State::Local],
+            Some("moved") => vec![State::Moved],
             Some("remote") => vec![State::Remote],
-            Some("backup") => vec![State::Archived, State::Gone, State::Remote],
+            Some("backup") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
             _ => vec![],
         };
         let f = Filter {
@@ -517,7 +520,7 @@ fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
     if let Some(k) = r.keys.as_ref().filter(|k| !k.is_empty()) {
         return Ok(k.clone());
     }
-    let days = r.older_than_days.unwrap_or(e.cfg.auto_archive_days.unwrap_or(7) as i64);
+    let days = r.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64);
     let agent = r.agent.as_deref().and_then(AgentKind::parse);
     Ok(e.archive_candidates(days * 86_400_000)?.into_iter().filter(|s| agent.map(|a| a == s.agent).unwrap_or(true)).map(|s| s.key).collect())
 }
@@ -695,8 +698,7 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
 
 async fn remove_dest(AxState(app): AxState<Shared>, AxPath(name): AxPath<String>) -> ApiResult {
     read(&app, move |e| {
-        e.cfg.destinations.retain(|d| d.name != name);
-        e.save_config()?;
+        e.remove_destination(&name)?;
         Ok(json!({"ok": true}))
     })
     .await

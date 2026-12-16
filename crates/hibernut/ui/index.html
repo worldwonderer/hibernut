@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,17 +10,17 @@
 <body>
 <header class="top">
   <span class="brand">
-    <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect width="28" height="28" rx="8" fill="#1D1D1F"/><path d="M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z" fill="#F2F2F4"/></svg>
+    <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><rect class="logo-bg" width="28" height="28" rx="8"/><path class="logo-fg" d="M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z"/></svg>
     <strong>hibernut</strong>
   </span>
-  <nav class="seg" id="tabs" aria-label="主导航">
-    <button type="button" data-page="home">概览</button>
-    <button type="button" data-page="sessions">会话</button>
-    <button type="button" data-page="settings">设置</button>
+  <nav class="seg" id="tabs">
+    <button type="button" data-page="home"></button>
+    <button type="button" data-page="sessions"></button>
+    <button type="button" data-page="settings"></button>
   </nav>
   <span class="run">
     <span class="dot" id="run-dot"></span><span id="run-text">…</span>
-    <button type="button" class="icon" id="backup-now" title="立即备份" aria-label="立即备份">
+    <button type="button" class="icon" id="backup-now" hidden>
       <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M16 3.5v3.2h-3.2"/></svg>
     </button>
   </span>
@@ -28,7 +28,7 @@
 <main id="main"></main>
 <div id="drawer" class="drawer" hidden>
   <div class="drawer-panel">
-    <div class="drawer-head"><strong id="drawer-title"></strong><label class="muted small"><input type="checkbox" id="drawer-tools"> 显示工具调用</label><button type="button" class="btn ghost" id="drawer-close">关闭</button></div>
+    <div class="drawer-head"><strong id="drawer-title"></strong><label class="muted small"><input type="checkbox" id="drawer-tools"> <span id="drawer-tools-label"></span></label><button type="button" class="btn ghost" id="drawer-close"></button></div>
     <div id="drawer-body" class="drawer-body"></div>
   </div>
 </div>

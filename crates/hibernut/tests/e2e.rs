@@ -421,6 +421,8 @@ fn keep_move_delete() {
         assert!(!f.exists(), "{} deleted", f.display());
     }
     assert!(a.index.session(&agy_key).unwrap().is_none());
+    let errs: Vec<String> = a.overview().unwrap().destinations.into_iter().map(|d| d.error).filter(|e| !e.is_empty()).collect();
+    assert!(errs.is_empty(), "the sync after 删除 must not fail: {errs:?}");
     a.scan(&no_progress).unwrap();
     assert!(a.index.session(&agy_key).unwrap().is_none(), "doesn't come back");
     for s in &agy_snaps {

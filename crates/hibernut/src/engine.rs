@@ -154,11 +154,16 @@ pub struct AgentStat {
     pub archivable: u64,
     pub archivable_bytes: u64,
     pub archived: u64,
+    /// Sessions whose files are on this computer right now.
+    pub here: u64,
+    pub here_bytes: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct Overview {
     pub sessions: u64,
+    /// Sessions whose files are on this computer right now.
+    pub here: u64,
     pub devices: u64,
     pub raw_bytes: u64,
     pub local_bytes: u64,
@@ -205,6 +210,7 @@ impl Engine {
     pub fn open_at(paths: Paths) -> Result<Engine> {
         std::fs::create_dir_all(&paths.data_dir)?;
         let cfg = Config::load_or_init(&paths)?;
+        crate::i18n::set(&cfg.language);
         let keys = match Keys::load(&paths.identity_file())? {
             Some(k) => k,
             None => {
@@ -850,6 +856,24 @@ impl Engine {
         Ok(rep)
     }
 
+    /// Stop using a destination. Refused while 移走 sessions depend on it alone.
+    pub fn remove_destination(&mut self, name: &str) -> Result<()> {
+        anyhow::ensure!(self.cfg.destinations.iter().any(|d| d.name == name), "{}", crate::t!("没有叫 {name} 的备份位置", "There's no backup location called {name}"));
+        let f = Filter { states: vec![State::Moved], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        let moved = self.index.list_sessions(&f)?.1;
+        let others = self.cfg.destinations.iter().filter(|d| d.name != name).count();
+        anyhow::ensure!(
+            moved == 0 || others > 0,
+            "{}",
+            crate::t!(
+                "还有 {moved} 个会话只存在这个备份位置（已移走）。先把它们放回或删除，再移除。",
+                "{moved} moved-out sessions live only in this location. Wake or delete them first."
+            )
+        );
+        self.cfg.destinations.retain(|d| d.name != name);
+        self.save_config()
+    }
+
     /// Packs holding any chunk of this manifest.
     fn packs_of(&self, m: &Manifest) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
@@ -1128,9 +1152,23 @@ impl Engine {
             remote.put(k, &data)?;
             rep.uploaded += 1;
         }
+        // Packs that live only in other destinations (offloaded earlier): copy
+        // them here too, so every destination holds a complete backup.
+        for (id, _, _, dev) in self.index.packs()? {
+            let k = pack_key(&id);
+            if dev != me || remote_keys.contains(&k) || local_keys.contains(&k) {
+                continue;
+            }
+            progress("upload", 0, 0, &k);
+            let data = self.store.fetch_raw(&k)?;
+            rep.uploaded_bytes += data.len() as u64;
+            remote.put(&k, &data)?;
+            rep.uploaded += 1;
+        }
         // Remove what this device deleted (prune, 删除), never other devices' data.
         // Decided by the index, not by what's on disk here: packs that live only
         // in the destinations are missing locally on purpose.
+        let mut removed: HashSet<String> = HashSet::new();
         for k in remote_keys.iter().filter(|k| !local_keys.contains(*k) && mine(k)) {
             let id = k.rsplit('/').next().unwrap_or("");
             let still_used = if k.starts_with("packs/") || k.starts_with("index/") { self.index.has_pack(id)? } else { self.index.has_snapshot(id)? };
@@ -1138,8 +1176,11 @@ impl Engine {
                 continue;
             }
             remote.delete(k)?;
+            removed.insert(k.clone());
             rep.deleted += 1;
         }
+        // Everything below reads what's left there.
+        let remote_keys: HashSet<String> = remote_keys.into_iter().filter(|k| !removed.contains(k)).collect();
         // Pull: pack indexes, manifests and devices we don't know yet.
         let known_packs: HashSet<String> = self.index.packs()?.into_iter().map(|p| p.0).collect();
         let mut new_index: Vec<&String> = remote_keys.iter().filter(|k| k.starts_with("index/")).collect();
@@ -1385,7 +1426,7 @@ impl Engine {
     pub fn overview(&self) -> Result<Overview> {
         let (rows, _) = self.index.list_sessions(&Filter::default())?;
         let (stored, stored_raw) = self.index.store_totals()?;
-        let days = self.cfg.auto_archive_days.unwrap_or(7);
+        let days = self.cfg.old_after_days.max(1);
         let cutoff = now_ms() - days as i64 * 86_400_000;
         let in_use = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         let mut o = Overview {
@@ -1407,13 +1448,16 @@ impl Engine {
         };
         let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
         for r in &rows {
-            let a = per.entry(r.agent).or_insert_with(|| AgentStat { agent: r.agent, name: r.agent.name(), sessions: 0, raw: 0, archivable: 0, archivable_bytes: 0, archived: 0 });
+            let a = per.entry(r.agent).or_insert_with(|| AgentStat { agent: r.agent, name: r.agent.name(), sessions: 0, raw: 0, archivable: 0, archivable_bytes: 0, archived: 0, here: 0, here_bytes: 0 });
             a.sessions += 1;
             a.raw += r.size;
             o.raw_bytes += r.size;
             match r.state {
                 State::Local if r.device == self.cfg.device_id => {
                     o.local_bytes += r.size;
+                    o.here += 1;
+                    a.here += 1;
+                    a.here_bytes += r.size;
                     if r.mtime < cutoff && r.mtime < in_use {
                         a.archivable += 1;
                         a.archivable_bytes += r.size;

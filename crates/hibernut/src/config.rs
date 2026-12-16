@@ -57,7 +57,9 @@ pub struct Config {
     pub auto_backup: bool,
     /// Minutes between automatic backups.
     pub backup_interval_min: u64,
-    /// Automatically archive sessions not opened for this many days. None = manual only.
+    /// Sessions not opened for this many days count as old (shown for 收起 / 移走 / 删除).
+    pub old_after_days: u32,
+    /// Automatically 收起 sessions not opened for this many days. None = manual only.
     pub auto_archive_days: Option<u32>,
     /// Sessions modified within this many minutes count as "in use" and are never archived.
     pub in_use_minutes: u64,
@@ -167,6 +169,7 @@ impl Default for Config {
             device_name: String::new(),
             auto_backup: true,
             backup_interval_min: 10,
+            old_after_days: 7,
             auto_archive_days: None,
             in_use_minutes: 30,
             compression_level: 9,
@@ -178,7 +181,7 @@ impl Default for Config {
             account_labels: BTreeMap::new(),
             paused: false,
             recovery_key_saved: false,
-            language: "zh-CN".into(),
+            language: "auto".into(),
         }
     }
 }
@@ -230,9 +233,17 @@ impl Config {
             "backup-interval" => {
                 self.backup_interval_min = (crate::util::parse_duration_ms(value)? / 60_000).max(1) as u64
             }
+            "old-after" => {
+                let d = value.trim_end_matches('d').parse::<u32>().map_err(|_| anyhow::anyhow!("{}", crate::t!("用天数，例如 7", "Use a number of days, e.g. 7")))?.max(1);
+                self.old_after_days = d;
+                if self.auto_archive_days.is_some() {
+                    self.auto_archive_days = Some(d);
+                }
+            }
             "auto-archive" => {
                 self.auto_archive_days = match value {
-                    "off" | "manual" | "关" => None,
+                    "off" | "manual" | "false" | "关" => None,
+                    "on" | "true" | "开" => Some(self.old_after_days),
                     v => Some((crate::util::parse_duration_ms(v)? / 86_400_000).max(1) as u32),
                 }
             }
@@ -259,7 +270,7 @@ impl Config {
             "paused" => self.paused = b()?,
             "language" => self.language = value.to_string(),
             _ => anyhow::bail!(
-                "未知设置：{key}。可用：device-name auto-backup backup-interval auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language"
+                "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language"
             ),
         }
         Ok(())
