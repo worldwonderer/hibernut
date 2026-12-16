@@ -29,7 +29,7 @@ jobs:
         run: |
           name=hibernut-${{ github.ref_name }}-${{ matrix.target }}
           mkdir -p dist/$name
-          cp README.md LICENSE-MIT LICENSE-APACHE dist/$name/
+          cp README.md LICENSE dist/$name/
           if [[ "${{ matrix.target }}" == *windows* ]]; then
             cp target/${{ matrix.target }}/release/hibernut.exe dist/$name/
             cp target/${{ matrix.target }}/release/hibernut-tray.exe dist/$name/ || true

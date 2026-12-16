@@ -76,4 +76,4 @@ hibernut service install   # 开机后在后台自动备份
 
 ## 许可证
 
-MIT 或 Apache-2.0，任选。
+[MIT](LICENSE)。
