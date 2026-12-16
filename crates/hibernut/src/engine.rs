@@ -718,7 +718,8 @@ impl Engine {
                 s = s.replace(&sid_old, &new_id_c);
             }
             if let Some((from, to)) = map {
-                s = s.replace(&format!("\"cwd\":\"{from}"), &format!("\"cwd\":\"{to}"));
+                // Paths sit inside JSON strings, so match their escaped form (Windows backslashes).
+                s = s.replace(&format!("\"cwd\":\"{}", json_inner(from)), &format!("\"cwd\":\"{}", json_inner(to)));
             }
             s
         };
@@ -1308,6 +1309,12 @@ impl std::io::Read for ChunkStream<'_> {
         self.pos += n;
         Ok(n)
     }
+}
+
+/// A string as it appears between the quotes of a JSON string.
+fn json_inner(s: &str) -> String {
+    let j = serde_json::to_string(s).unwrap_or_default();
+    j[1..j.len() - 1].to_string()
 }
 
 fn tmp_path(target: &Path) -> PathBuf {

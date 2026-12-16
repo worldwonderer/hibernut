@@ -228,7 +228,7 @@ fn full_lifecycle() {
         .unwrap();
     let moved_file = claude_dir.join(hibernut::agents::claude::project_dir_name(&moved.to_string_lossy())).join(format!("{}.jsonl", r.session_id));
     let txt = std::fs::read_to_string(&moved_file).unwrap();
-    assert!(txt.contains(&format!("\"cwd\":\"{}\"", moved.display())));
+    assert!(txt.contains(&format!("\"cwd\":{}", serde_json::to_string(&moved.to_string_lossy()).unwrap())));
 
     // ---- versions: append, then an external rewrite
     let main = &files[0];
