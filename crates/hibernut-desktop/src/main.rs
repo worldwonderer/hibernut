@@ -4,6 +4,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[global_allocator]
+static ALLOC: hibernut::util::Allocator = hibernut::util::Allocator;
+
 use hibernut::config::{Config, Paths};
 use hibernut::i18n::s;
 use std::io::{Read, Write};
@@ -18,6 +21,19 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{TrayIconBuilder, TrayIconEvent};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../packaging/icon-256.png");
+
+/// Messages from the page (window.ipc.postMessage) to the event loop.
+enum UserEvent {
+    /// Start a native window drag from the page's title-bar area.
+    Drag,
+    /// Double-click on the title-bar area: zoom / unzoom like a native title bar.
+    Zoom,
+    /// The menu's status line, fetched off the main thread.
+    Status(String),
+}
+
+/// Runs before the page loads, so the right platform CSS applies on the first frame.
+const INIT_JS: &str = r#"(function(){var p=navigator.platform||"";var c=/Mac/.test(p)?"mac":/Win/.test(p)?"win":"linux";window.__HIBERNUT_DESKTOP__=c;function a(){document.documentElement.classList.add("native",c);}if(document.documentElement)a();else new MutationObserver(function(m,o){if(document.documentElement){a();o.disconnect();}}).observe(document,{childList:true});})();"#;
 
 /// Tiny HTTP client for our own loopback API (no extra dependencies).
 fn call(port: u16, token: &str, method: &str, path: &str) -> Option<serde_json::Value> {
@@ -63,7 +79,7 @@ fn tray_icon() -> tray_icon::Icon {
             let cap = (fx / 17.0).powi(2) + ((fy - 14.0) / 7.0).powi(2) <= 1.0;
             let gap = (fy - 20.5).abs() < 1.2;
             let stem = fx.abs() < 2.0 && (3.0..8.0).contains(&fy);
-            if (body || cap || stem) && !(gap && !stem) {
+            if (body || cap || stem) && (!gap || stem) {
                 rgba[((y * n + x) * 4 + 3) as usize] = 255;
             }
         }
@@ -146,11 +162,50 @@ fn set_dock_visible<T>(target: &EventLoopWindowTarget<T>, visible: bool) {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_visible<T>(_: &EventLoopWindowTarget<T>, _: bool) {}
 
+/// Height of the page's title-bar band (CSS --bar-h) and where the first traffic light sits.
+#[cfg(target_os = "macos")]
+const TITLE_BAR_H: f64 = 52.0;
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHT_X: f64 = 18.0;
+
+/// Centre the close / minimise / zoom buttons vertically in the page's 52px band.
+/// AppKit lays them out again on resize, focus and fullscreen changes, so this is re-applied then.
+#[cfg(target_os = "macos")]
+fn place_traffic_lights(window: &Window) {
+    use objc2_app_kit::{NSWindow, NSWindowButton};
+    use objc2_foundation::NSPoint;
+    use tao::platform::macos::WindowExtMacOS;
+    if window.fullscreen().is_some() {
+        return;
+    }
+    // SAFETY: tao hands out its live NSWindow pointer; we only touch it on the main thread.
+    unsafe {
+        let ns_window = &*(window.ns_window() as *const NSWindow);
+        let buttons = [NSWindowButton::NSWindowCloseButton, NSWindowButton::NSWindowMiniaturizeButton, NSWindowButton::NSWindowZoomButton]
+            .map(|b| ns_window.standardWindowButton(b));
+        let [Some(close), Some(mini), Some(zoom)] = buttons else { return };
+        let Some(container) = close.superview().and_then(|v| v.superview()) else { return };
+        let mut bar = container.frame();
+        bar.size.height = TITLE_BAR_H;
+        bar.origin.y = ns_window.frame().size.height - TITLE_BAR_H;
+        container.setFrame(bar);
+        let first = close.frame();
+        let gap = mini.frame().origin.x - first.origin.x;
+        let y = ((TITLE_BAR_H - first.size.height) / 2.0).round();
+        for (i, b) in [close, mini, zoom].iter().enumerate() {
+            b.setFrameOrigin(NSPoint::new(TRAFFIC_LIGHT_X + gap * i as f64, y));
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn place_traffic_lights(_: &Window) {}
+
 fn show<T>(window: &Window, target: &EventLoopWindowTarget<T>) {
     set_dock_visible(target, true);
     window.set_visible(true);
     window.set_minimized(false);
     window.set_focus();
+    place_traffic_lights(window);
 }
 
 fn hide<T>(window: &Window, target: &EventLoopWindowTarget<T>) {
@@ -195,6 +250,21 @@ fn app_menu(quit: &MenuItem) -> anyhow::Result<Menu> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // The app bundle ships one binary: Contents/MacOS/hibernut is a link to this
+    // one. Only as `hibernut-desktop` is it the app; under any other name (that
+    // link, or the user's own link to it on PATH) it is the command line.
+    // On Windows read the real exe path: argv[0] is whatever the launcher wrote,
+    // and the login item auto-launch registers is unquoted, so a path with a
+    // space would parse to a wrong name. Elsewhere argv[0] keeps the link's name
+    // (Linux's current_exe would resolve the link).
+    #[cfg(windows)]
+    let invoked = std::env::current_exe().ok();
+    #[cfg(not(windows))]
+    let invoked = std::env::args_os().next().map(std::path::PathBuf::from);
+    if invoked.as_deref().and_then(|p| p.file_stem()).is_some_and(|n| !n.eq_ignore_ascii_case("hibernut-desktop")) {
+        hibernut::cli::main();
+        return Ok(());
+    }
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     let paths = Paths::resolve()?;
     let cfg = Config::load_or_init(&paths)?;
@@ -233,22 +303,48 @@ fn main() -> anyhow::Result<()> {
     let url = hibernut::web::ui_url(port, &token);
     let origin = format!("http://127.0.0.1:{port}");
 
-    let event_loop = EventLoopBuilder::new().build();
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
 
     let (rgba, w, h) = decode_png(APP_ICON_PNG);
-    let window = WindowBuilder::new()
-        .with_title("hibernut")
-        .with_inner_size(LogicalSize::new(1120.0, 780.0))
-        .with_min_inner_size(LogicalSize::new(760.0, 520.0))
+    #[allow(unused_mut)]
+    let mut wb = WindowBuilder::new()
+        .with_title("hibernut") // still used by Mission Control / the window switcher
+        .with_inner_size(LogicalSize::new(1120.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(860.0, 560.0))
         .with_visible(false)
-        .with_window_icon(tao::window::Icon::from_rgba(rgba, w, h).ok())
-        .build(&event_loop)?;
+        .with_window_icon(tao::window::Icon::from_rgba(rgba, w, h).ok());
+    // macOS: the page draws its own 52px title bar; the traffic lights sit inside it.
+    // (No with_background_color here: tao on macOS doesn't scale the components, so colours come out white.)
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::WindowBuilderExtMacOS;
+        wb = wb
+            .with_titlebar_transparent(true)
+            .with_title_hidden(true)
+            .with_fullsize_content_view(true)
+            .with_automatic_window_tabbing(false);
+        // Not with_traffic_light_inset: tao only applies it from its own view's drawRect, which
+        // never runs under the webview, so the lights stay put. place_traffic_lights() does it.
+    }
+    let window = wb.build(&event_loop)?;
 
     // Windows keeps WebView2 data next to the exe by default; give it our own folder.
     let mut web_context = wry::WebContext::new(if cfg!(windows) { Some(paths.data_dir.join("webview")) } else { None });
     let nav_origin = origin.clone();
     let builder = wry::WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&url)
+        .with_accept_first_mouse(true)
+        .with_initialization_script(INIT_JS)
+        .with_ipc_handler(move |req: wry::http::Request<String>| match req.body().as_str() {
+            "drag" => {
+                let _ = proxy.send_event(UserEvent::Drag);
+            }
+            "zoom" => {
+                let _ = proxy.send_event(UserEvent::Zoom);
+            }
+            _ => {}
+        })
         .with_navigation_handler(move |u: String| {
             if u.starts_with(&nav_origin) || u.starts_with("about:") || u.starts_with("data:") {
                 true
@@ -298,12 +394,25 @@ fn main() -> anyhow::Result<()> {
     let quit_ids = [quit.id().clone()];
 
     let mut tray = None;
-    let mut next_poll = Instant::now();
+    // Ask the service for the status line off the main thread: a slow answer
+    // (the service busy with a long request) must not freeze the window.
+    let (poll_now, poll_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let proxy = event_loop.create_proxy();
+        let token = token.clone();
+        std::thread::spawn(move || loop {
+            if proxy.send_event(UserEvent::Status(status_text(port, &token))).is_err() {
+                break;
+            }
+            let _ = poll_rx.recv_timeout(Duration::from_secs(15));
+        });
+    }
     let mut zh = hibernut::i18n::zh();
     let mut webview = Some(webview);
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
+        let mut new_status = None;
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let mut b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_icon(tray_icon()).with_tooltip("hibernut");
@@ -323,6 +432,12 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => hide(&window, target),
+            Event::UserEvent(UserEvent::Drag) => {
+                let _ = window.drag_window();
+            }
+            Event::UserEvent(UserEvent::Zoom) => window.set_maximized(!window.is_maximized()),
+            Event::UserEvent(UserEvent::Status(text)) => new_status = Some(text),
+            Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Focused(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => place_traffic_lights(&window),
             #[cfg(target_os = "macos")]
             Event::Reopen { .. } => show(&window, target),
             _ => {}
@@ -339,13 +454,13 @@ fn main() -> anyhow::Result<()> {
                 show(&window, target);
             } else if ev.id == *backup.id() {
                 call(port, &token, "POST", "/api/backup");
-                next_poll = Instant::now();
+                let _ = poll_now.send(());
             } else if ev.id == *pause.id() {
                 let mut c = Config::load_or_init(&paths).unwrap_or_default();
                 c.paused = !c.paused;
                 let _ = c.save(&paths);
                 pause.set_text(pause_text(c.paused));
-                next_poll = Instant::now();
+                let _ = poll_now.send(());
             } else if ev.id == *login.id() {
                 if let Some(a) = autolauncher() {
                     let _ = if login.is_checked() { a.enable() } else { a.disable() };
@@ -362,9 +477,8 @@ fn main() -> anyhow::Result<()> {
             let _ = std::fs::remove_file(&show_flag);
             show(&window, target);
         }
-        if Instant::now() >= next_poll {
-            next_poll = Instant::now() + Duration::from_secs(15);
-            status.set_text(status_text(port, &token));
+        if let Some(text) = new_status {
+            status.set_text(text);
             // The language can be changed in the window; follow it in the menus.
             if hibernut::i18n::zh() != zh {
                 zh = hibernut::i18n::zh();
@@ -398,7 +512,7 @@ fn status_text(port: u16, token: &str) -> String {
                 s("正在处理…", "Working…").to_string()
             }
         }
-        Some(_) => match call(port, token, "GET", "/api/overview") {
+        Some(_) => match call(port, token, "GET", "/api/overview?scan=0") {
             Some(o) => {
                 // Follow the language chosen in the window.
                 if let Some(lang) = o["lang"].as_str() {

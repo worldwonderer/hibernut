@@ -26,5 +26,10 @@ auto-launch = "0.5"
 single-instance = "0.3"
 dirs = "5"
 
+# Placing the traffic lights inside the page's 52px title bar (already in the tree via wry).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.2", features = ["NSWindow", "NSView", "NSButton", "NSControl", "NSResponder"] }
+objc2-foundation = { version = "0.2", features = ["NSGeometry"] }
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "2.5"

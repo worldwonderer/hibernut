@@ -2,6 +2,9 @@
 // through textContent (never innerHTML): titles and messages are untrusted.
 "use strict";
 
+// The desktop shell's init script tags <html> before first paint; repeat it here in case it ran too early.
+if (window.__HIBERNUT_DESKTOP__) document.documentElement.classList.add("native", String(window.__HIBERNUT_DESKTOP__));
+
 const S = {
   page: location.hash.slice(1) || "home",
   lang: (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en",
@@ -25,6 +28,9 @@ const S = {
   keyShown: null,
   job: null,
   pathAsk: null,
+  segPos: {}, // last indicator position per segmented control, so it slides instead of jumping
+  lastPage: null,
+  dlg: null,
 };
 
 // ------------------------------------------------------------------- i18n
@@ -103,12 +109,66 @@ function when(ms) {
   const p = (x) => String(x).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
-function toast(msg) {
-  const t = $("toast");
-  t.textContent = msg;
-  t.hidden = false;
+/** Inline SVG from [tag, attrs] pairs (static markup only, never session text). */
+function svg(size, kids, vb, sw) {
+  const NS = "http://www.w3.org/2000/svg";
+  const el = document.createElementNS(NS, "svg");
+  const a = { width: size, height: size, viewBox: vb || `0 0 ${size} ${size}`, fill: "none", stroke: "currentColor", "stroke-width": sw || 1.5, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" };
+  for (const [k, v] of Object.entries(a)) el.setAttribute(k, v);
+  for (const [tag, at] of kids) {
+    const c = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(at)) c.setAttribute(k, v);
+    el.append(c);
+  }
+  return el;
+}
+const IC = {
+  chev: () => svg(12, [["path", { d: "M4.5 2.5 8 6l-3.5 3.5" }]]),
+  ok: () => svg(16, [["circle", { cx: 8, cy: 8, r: 6.25 }], ["path", { d: "m5.4 8.2 1.8 1.8 3.4-3.7" }]]),
+  err: () => svg(16, [["circle", { cx: 8, cy: 8, r: 6.25 }], ["path", { d: "M8 4.9v3.6" }], ["path", { d: "M8 11h.01", "stroke-width": 2 }]]),
+  info: () => svg(16, [["circle", { cx: 8, cy: 8, r: 6.25 }], ["path", { d: "M8 7.4v3.7" }], ["path", { d: "M8 5h.01", "stroke-width": 2 }]]),
+  warn: () => svg(16, [["path", { d: "M8 2.6 14.2 13H1.8L8 2.6Z" }], ["path", { d: "M8 6.6v2.9" }], ["path", { d: "M8 11.4h.01", "stroke-width": 2 }]]),
+  list: () => svg(20, [["path", { d: "M4 5.5h12M4 10h12M4 14.5h8" }]], "0 0 20 20"),
+  search: () => svg(20, [["circle", { cx: 9, cy: 9, r: 5.25 }], ["path", { d: "m13 13 3.5 3.5" }]], "0 0 20 20"),
+  plug: () => svg(20, [["path", { d: "M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0V7Z" }], ["path", { d: "M10 15v2.5" }]], "0 0 20 20"),
+};
+/** One toast at a time: a new one replaces the current; each shows for 4.5 s. kind only picks the icon. */
+function toast(msg, kind) {
+  kind = kind || (/^(失败|Failed|备份出错|Backup failed)/.test(String(msg)) ? "err" : "ok");
+  const host = $("toasts");
+  const t = h("div", { class: "toast " + kind, role: kind === "err" ? "alert" : "status" }, IC[kind](), h("span", {}, msg));
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 4500);
+  host.replaceChildren(t);
+  toast.timer = setTimeout(() => {
+    t.classList.add("out");
+    setTimeout(() => t.remove(), 160);
+  }, 4500);
+}
+/** A native-feeling confirm dialog (wry has no window.confirm on macOS). Resolves true / false. */
+function ask({ title, body, ok, cancel = L("取消", "Cancel"), danger = false }) {
+  return new Promise((resolve) => {
+    const prev = document.activeElement;
+    const done = (v) => {
+      if (S.dlg !== ctl) return;
+      S.dlg = null;
+      modal.classList.add("closing");
+      setTimeout(() => modal.remove(), 140);
+      if (prev && prev.focus && document.contains(prev)) prev.focus({ preventScroll: true });
+      resolve(v);
+    };
+    const okB = h("button", { type: "button", class: "btn" + (danger ? " danger" : ""), onclick: () => done(true) }, ok);
+    const noB = h("button", { type: "button", class: "btn ghost", onclick: () => done(false) }, cancel);
+    const modal = h("div", { class: "modal" },
+      h("div", { class: "modal-drag", "data-drag": true }),
+      h("div", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
+        h("h2", { id: "dlg-title" }, title),
+        body ? h("p", {}, body) : null,
+        h("div", { class: "actions" }, noB, okB)));
+    const ctl = { ok: () => done(true), cancel: () => done(false), el: modal };
+    S.dlg = ctl;
+    $("dialog-host").append(modal);
+    okB.focus({ preventScroll: true }); // Enter confirms, as window.confirm did
+  });
 }
 function projName(p) {
   if (!p) return "";
@@ -130,7 +190,7 @@ async function runJob(path, body, onDone) {
   try {
     await api(path, { body: body || {} });
   } catch (e) {
-    toast(e.message);
+    toast(e.message, "err");
     return;
   }
   pollJob(onDone);
@@ -163,16 +223,34 @@ function jobError(j) {
 function paintChrome() {
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
   const names = { home: L("概览", "Overview"), sessions: L("会话", "Sessions"), settings: L("设置", "Settings") };
+  let active = null;
   for (const b of $("tabs").querySelectorAll("button")) {
-    b.classList.toggle("on", b.dataset.page === S.page);
-    b.textContent = names[b.dataset.page];
+    const on = b.dataset.page === S.page;
+    b.classList.toggle("on", on);
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-selected", String(on));
+    b.querySelector("span").textContent = names[b.dataset.page];
+    if (on) active = b;
   }
   $("tabs").setAttribute("aria-label", L("主导航", "Main"));
+  $("page-title").textContent = names[S.page] || "";
+  document.title = `${names[S.page] || ""} · hibernut`;
+  const ind = $("tabs").querySelector(".nav-ind");
+  if (active) {
+    const first = !ind.style.getPropertyValue("--y");
+    if (first) ind.classList.add("still");
+    ind.style.setProperty("--y", active.offsetTop + "px");
+    if (first) requestAnimationFrame(() => requestAnimationFrame(() => ind.classList.remove("still")));
+  }
   const bn = $("backup-now");
   bn.hidden = !hasDest();
-  bn.title = L("立即备份", "Back up now");
-  bn.setAttribute("aria-label", bn.title);
-  $("drawer-close").textContent = L("关闭", "Close");
+  bn.dataset.tip = L("立即备份", "Back up now");
+  bn.setAttribute("aria-label", bn.dataset.tip);
+  $("drawer-close").setAttribute("aria-label", L("关闭", "Close"));
+  // The Sessions search lives in the toolbar; keep the same element so typing never loses focus.
+  const tools = $("page-tools");
+  if (S.page === "sessions") { const q = searchBox(); if (q.parentNode !== tools) tools.replaceChildren(q); }
+  else if (tools.firstChild) tools.replaceChildren();
   $("drawer-tools-label").textContent = L("显示工具调用", "Show tool calls");
 }
 function paintRun() {
@@ -209,16 +287,23 @@ function paintRun() {
 // --------------------------------------------------------------- overview
 function home() {
   const o = S.ov;
-  if (!o) return [h("p", { class: "lead" }, L("加载中…", "Loading…"))];
+  if (!o) {
+    const sk = () => h("div", { class: "tile" }, h("span", { class: "sk v" }), h("span", { class: "sk l" }), h("span", { class: "sk s" }));
+    return [h("section", { class: "card tiles", "aria-busy": "true", "aria-label": L("加载中…", "Loading…") }, sk(), sk(), sk())];
+  }
   const out = [requestsBanner()];
   const scanning = o.scanning && o.scanning.running;
   const tools = o.agents.length;
-  if (o.sessions === 0) out.push(h("p", { class: "lead" },
-    scanning
-      ? L("正在扫描这台电脑上的会话。第一次会久一点，找到的会陆续显示。", "Scanning sessions on this computer. The first time takes a bit — they'll appear here as they're found.")
-      : o.sessions === 0
-        ? L("还没有会话。用过 Claude Code、Codex 或 Antigravity 后，记录会出现在这里。", "No sessions yet. Use Claude Code, Codex, or Antigravity and your sessions will appear here.")
-        : null));
+  if (o.sessions === 0 && scanning) {
+    // First run: the scanning message, shown as a progress card above the usual overview.
+    const t = o.scanning.total;
+    out.push(h("section", { class: "card" }, h("div", { class: "free" },
+      h("span", { class: "spin" }),
+      h("span", { class: "grow" },
+        h("span", { class: "t" }, L("正在扫描这台电脑上的会话。第一次会久一点，找到的会陆续显示。", "Scanning sessions on this computer. The first time takes a bit — they'll appear here as they're found.")),
+        h("div", { class: "bar" + (t > 0 ? "" : " indet") }, h("span", { style: t > 0 ? `width:${Math.max(3, Math.round((o.scanning.done / t) * 100))}%` : "" }))))));
+  } else if (o.sessions === 0) out.push(h("p", { class: "lead" },
+    L("还没有会话。用过 Claude Code、Codex 或 Antigravity 后，记录会出现在这里。", "No sessions yet. Use Claude Code, Codex, or Antigravity and your sessions will appear here.")));
 
   const backupTile = !o.destinations.length
     ? tile(L("未设置", "Off"), L("备份", "Backup"), L("添加移动硬盘、NAS 或网盘", "Add a drive, NAS, or cloud storage"), false, true)
@@ -244,7 +329,7 @@ function home() {
               : `${sessionsN(a.here)} · ${bytes(a.here_bytes)}`
                 + (a.archivable ? L(` · 其中 ${a.archivable} 个是旧会话`, ` · ${a.archivable} of them old`) : "")
                 + (a.archived ? L(` · 另有 ${a.archived} 个已收起或移走`, ` · + ${a.archived} hibernating or moved out`) : ""))),
-          h("span", { class: "right" }, L("查看 ›", "View ›"))))));
+          h("span", { class: "btn quiet sm" }, L("查看", "View"), chev())))));
   }
 
   out.push(h("span", { class: "label" }, L("备份", "Backup")));
@@ -255,7 +340,7 @@ function home() {
         h("span", { class: "t" }, d.name),
         h("span", { class: "sub" }, h("span", { class: d.error ? "dot red" : d.last_sync ? "dot" : "dot gray" }),
           d.error ? L("出错：", "Error: ") + d.error.slice(0, 90) : d.last_sync ? L(`${kindLabel(d.kind)} · ${ago(d.last_sync)}同步 · 已加密`, `${kindLabel(d.kind)} · synced ${ago(d.last_sync)} · encrypted`) : L(`${kindLabel(d.kind)} · 还没同步`, `${kindLabel(d.kind)} · not synced yet`))),
-      h("a", { class: "right", onclick: () => go("settings") }, L("管理 ›", "Manage ›"))));
+      h("button", { type: "button", class: "btn quiet sm", onclick: () => go("settings") }, L("管理", "Manage"), chev())));
   }
   if (!o.destinations.length) {
     rows.push(h("div", { class: "row" },
@@ -267,6 +352,7 @@ function home() {
   out.push(h("section", { class: "card" }, rows));
   return out;
 }
+const chev = () => { const c = IC.chev(); c.classList.add("ch"); return c; };
 function tile(v, l, s, good, small) {
   return h("div", { class: "tile" }, h("span", { class: "v" + (good ? " good" : "") + (small ? " small" : "") }, v), h("span", { class: "l" }, l), h("span", { class: "s" }, s));
 }
@@ -291,10 +377,10 @@ function oldCard(o) {
     const skipped = (r.skipped_in_use || []).length;
     const other = (r.skipped_other || []).length;
     const what = f.action === "keep"
-      ? L(`已收起 ${count} 个会话，本机省出 ${bytes(r.freed)}。随时能在「会话」里放回。`, `Hibernated ${count} sessions, freeing ${bytes(r.freed)}. Wake them anytime from Sessions.`)
+      ? L(`已收起 ${count} 个会话，本机省出 ${bytes(r.freed)}。随时能在「会话」里放回。`, `Hibernated ${sessionsN(count)}, freeing ${bytes(r.freed)}. Wake them anytime from Sessions.`)
       : f.action === "move"
-        ? L(`已把 ${count} 个会话移到 ${destName()}，本机省出 ${bytes(r.freed)}。`, `Moved ${count} sessions to ${destName()}, freeing ${bytes(r.freed)}.`)
-        : L(`已删除 ${count} 个会话，省出 ${bytes(r.freed)}。`, `Deleted ${count} sessions, freeing ${bytes(r.freed)}.`);
+        ? L(`已把 ${count} 个会话移到 ${destName()}，本机省出 ${bytes(r.freed)}。`, `Moved ${sessionsN(count)} to ${destName()}, freeing ${bytes(r.freed)}.`)
+        : L(`已删除 ${count} 个会话，省出 ${bytes(r.freed)}。`, `Deleted ${sessionsN(count)}, freeing ${bytes(r.freed)}.`);
     const extra = [skipped ? L(`${skipped} 个正在使用，已跳过`, `Skipped ${skipped} in use`) : null, other ? L(`${other} 个没处理：${r.skipped_other[0][1]}`, `${other} skipped: ${r.skipped_other[0][1]}`) : null].filter(Boolean).join(L("；", "; "));
     return h("section", { class: "card" }, h("div", { class: "free" },
       h("span", { class: "grow" }, h("span", { class: "t" }, what), extra ? h("span", { class: "sub" }, extra) : null),
@@ -320,8 +406,8 @@ function oldCard(o) {
     const skip = p.skipped_in_use.length ? L(` ${p.skipped_in_use.length} 个正在使用，会自动跳过。`, ` ${p.skipped_in_use.length} in use will be skipped.`) : "";
     return h("section", { class: "card" }, h("div", { class: "free confirm" },
       h("span", { class: "grow" }, h("span", { class: "t" + (f.action === "delete" ? " danger-text" : "") }, text + skip)),
-      h("button", { class: "btn" + (f.action === "delete" ? " danger" : ""), onclick: () => doOld(f.action, p.keys) }, L(`确认${verb(f.action)}`, verb(f.action))),
-      h("button", { class: "btn ghost", onclick: () => { S.free = { stage: "idle" }; paint(); } }, L("取消", "Cancel"))));
+      h("button", { class: "btn ghost", onclick: () => { S.free = { stage: "idle" }; paint(); } }, L("取消", "Cancel")),
+      h("button", { class: "btn" + (f.action === "delete" ? " danger" : ""), onclick: () => doOld(f.action, p.keys) }, L(`确认${verb(f.action)}`, verb(f.action)))));
   }
   const raw = o.archivable_bytes;
   const keep = keepSaves(raw);
@@ -334,7 +420,7 @@ function oldCard(o) {
       h("span", { class: "grow" },
         h("span", { class: "t" }, L(`${sessionsN(o.archivable)}超过 ${days} 天没打开，占 ${bytes(raw)}`, `${sessionsN(o.archivable)} unopened for ${days} days, using ${bytes(raw)}`)),
         h("span", { class: "sub" }, L("选一种处理方式。正在使用的会话会自动跳过。", "Choose what to do with them. Sessions in use are skipped."))),
-      h("a", { class: "right link", onclick: () => go("sessions", { seg: "old", agent: "" }) }, L("看看是哪些", "See which"))),
+      h("button", { type: "button", class: "btn quiet sm", onclick: () => go("sessions", { seg: "old", agent: "" }) }, L("看看是哪些", "See which"), chev())),
     choice("keep", L("收起", "Hibernate"),
       L(`压缩后留在本机${keep ? `，约省 ${bytes(keep)}` : ""}。工具里先看不到，想用时点一下就回来。`, `Compressed and kept here${keep ? `, saving about ${bytes(keep)}` : ""}. Out of the tool's list until you wake it.`)),
     choice("move", L("移走", "Move out"),
@@ -347,17 +433,17 @@ function oldCard(o) {
 async function confirmOld(action) {
   try {
     const p = await api("/api/archive/preview", { body: { older_than_days: S.ov.archive_days } });
-    if (!p.sessions) { toast(L("这些会话都在使用，关闭后再处理", "All sessions are in use. Close them first.")); return; }
+    if (!p.sessions) { toast(L("这些会话都在使用，关闭后再处理", "All sessions are in use. Close them first."), "info"); return; }
     S.free = { stage: "confirm", action, preview: p };
     paint();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, "err"); }
 }
 function doOld(action, keys) {
   S.free = { stage: "running", action };
   const [path, body] = action === "delete" ? ["/api/delete", { keys }] : ["/api/archive", { keys, mode: action }];
   runJob(path, body, (j) => {
     const err = jobError(j);
-    if (err) { S.free = { stage: "idle" }; toast(err.msg || L("没有完成", "Didn't finish")); return; }
+    if (err) { S.free = { stage: "idle" }; toast(err.msg || L("没有完成", "Didn't finish"), "err"); return; }
     S.free = { stage: "done", action, result: j.result };
   });
   paint();
@@ -371,7 +457,7 @@ function requestsBanner() {
   const pending = (S.requests || []).filter((r) => r.status === "pending");
   if (!pending.length) return null;
   return pending.map((r) =>
-    h("div", { class: "req" },
+    h("div", { class: "req" }, IC.warn(),
       h("span", {}, h("strong", {}, L("AI 请求：", "AI request: ")), r.summary),
       h("button", { class: "btn sm", onclick: () => decide(r.id, "approve") }, L("同意", "Allow")),
       h("button", { class: "btn ghost sm", onclick: () => decide(r.id, "deny") }, L("拒绝", "Deny"))));
@@ -379,26 +465,21 @@ function requestsBanner() {
 async function decide(id, action) {
   if (action === "deny") {
     await api(`/api/requests/${id}/deny`, { body: {} });
-    toast(L("已拒绝", "Denied"));
+    toast(L("已拒绝", "Denied"), "info");
     refresh();
     return;
   }
-  runJob(`/api/requests/${id}/approve`, {}, (j) => toast(j.error ? L("失败：", "Failed: ") + j.error : j.result.result || L("已完成", "Done")));
+  runJob(`/api/requests/${id}/approve`, {}, (j) => toast(j.error ? L("失败：", "Failed: ") + j.error : j.result.result || L("已完成", "Done"), j.error ? "err" : "ok"));
 }
 
 // --------------------------------------------------------------- sessions
-let rowsCache = { items: [], total: 0 };
+let rowsCache = { items: [], total: 0, loading: true };
 function sessions() {
   const o = S.ov;
   const out = [requestsBanner()];
-  const segs = [["all", L("全部", "All")], ["old", L("旧会话", "Old") + (o && o.archivable ? " " + o.archivable : "")], ["archived", L("已收起", "Hibernating")]];
+  const segs = [["all", L("全部", "All")], ["old", L("旧会话", "Old"), o && o.archivable ? o.archivable : null], ["archived", L("已收起", "Hibernating")]];
   if (o && o.moved) segs.push(["moved", L("已移走", "Moved out")]);
   if (S.devices.length > 1) segs.push(["remote", L("其他电脑", "Other computers")]);
-  const search = h("input", { type: "search", placeholder: L("搜索标题、项目、聊天内容", "Search titles, projects, messages"), value: S.q, "aria-label": L("搜索", "Search") });
-  search.addEventListener("input", () => {
-    clearTimeout(search.t);
-    search.t = setTimeout(() => { S.q = search.value; S.open = ""; loadRows(); }, 250);
-  });
   const agentSel = h("select", { "aria-label": L("工具", "Tool"), onchange: (e) => { S.agent = e.target.value; S.open = ""; loadRows(); } },
     h("option", { value: "" }, L("全部工具", "All tools")),
     Object.entries(AG).map(([k, a]) => h("option", { value: k, selected: S.agent === k }, a.name)));
@@ -408,12 +489,29 @@ function sessions() {
         S.devices.map((d) => h("option", { value: d.id, selected: S.device === d.id }, d.me ? L(`这台 ${d.name}`, `This ${d.name}`) : d.name)))
     : null;
   out.push(
-    h("div", { class: "filters" }, search, agentSel, devSel),
-    h("div", { class: "seg small segs", role: "group", "aria-label": L("状态", "State") },
-      segs.map(([id, label]) => h("button", { type: "button", class: S.seg === id ? "on" : "", onclick: () => { S.seg = id; S.open = ""; loadRows(); } }, label))));
-  out.push(h("section", { class: "card", id: "rows" }));
-  setTimeout(() => paintRows(), 0);
+    h("div", { class: "filters" },
+      h("div", { class: "seg small segs", "data-seg": "state", role: "group", "aria-label": L("状态", "State") },
+        segs.map(([id, label, count]) => h("button", { type: "button", class: S.seg === id ? "on" : "", onclick: () => { S.seg = id; S.open = ""; paint(); loadRows(); } }, label, count ? h("span", { class: "count" }, count) : null))),
+      h("span", { class: "sp" }), h("span", { class: "fsel" }, agentSel, devSel)));
+  const card = h("section", { class: "card", id: "rows" });
+  paintRows(card);
+  out.push(card);
   return out;
+}
+/** One search field for the toolbar, created once so focus and caret survive repaints. */
+function searchBox() {
+  if (searchBox.el) { if (searchBox.el.value !== S.q && document.activeElement !== searchBox.el) searchBox.el.value = S.q; }
+  else {
+    const el = h("input", { type: "search", id: "q", autocomplete: "off", spellcheck: "false", value: S.q });
+    el.addEventListener("input", () => {
+      clearTimeout(el.t);
+      el.t = setTimeout(() => { S.q = el.value; S.open = ""; loadRows(); }, 250);
+    });
+    searchBox.el = el;
+  }
+  searchBox.el.placeholder = L("搜索标题、项目、聊天内容", "Search titles, projects, messages");
+  searchBox.el.setAttribute("aria-label", L("搜索", "Search"));
+  return searchBox.el;
 }
 async function loadRows() {
   const p = new URLSearchParams();
@@ -424,10 +522,15 @@ async function loadRows() {
   if (["archived", "moved", "remote"].includes(S.seg)) p.set("state", S.seg);
   if (S.seg === "old") { p.set("state", "local"); p.set("idle_days", S.ov ? S.ov.archive_days : 7); }
   const prevOpen = S.mode === "done" && S.open ? rowsCache.items.find((r) => r.key === S.open) : null;
+  const seq = (loadRows.seq = (loadRows.seq || 0) + 1);
   try {
-    rowsCache = await api("/api/sessions?" + p);
+    const res = await api("/api/sessions?" + p);
+    if (seq !== loadRows.seq) return;
+    rowsCache = res;
   } catch (e) {
-    toast(e.message);
+    if (seq !== loadRows.seq) return;
+    toast(e.message, "err");
+    if (rowsCache.loading) rowsCache = { items: [], total: 0 };
   }
   // Keep the row you just acted on visible (with its result), even if it no longer matches the filter.
   if (prevOpen && !rowsCache.items.some((r) => r.key === prevOpen.key)) {
@@ -441,43 +544,52 @@ async function loadRows() {
   if (S.seg === "old") rowsCache.items = rowsCache.items.filter((r) => r.here || r.key === S.open);
   if (S.page === "sessions") paint();
 }
-function paintRows() {
-  const card = $("rows");
+function paintRows(el) {
+  const card = el || $("rows");
   if (!card) return;
+  const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
   card.replaceChildren();
+  if (fk) queueMicrotask(() => { const r = [...card.querySelectorAll(".row[data-key]")].find((x) => x.dataset.key === fk); if (r) r.focus({ preventScroll: true }); });
   const o = S.ov;
   if (S.seg === "old" && o && o.archivable && !S.agent && !S.q) {
     card.append(h("div", { class: "bulk" },
       h("span", {}, L(`${sessionsN(o.archivable)}超过 ${o.archive_days} 天没打开，共 ${bytes(o.archivable_bytes)}`, `${sessionsN(o.archivable)} unopened for ${o.archive_days} days (${bytes(o.archivable_bytes)})`)),
-      h("button", { class: "btn sm", onclick: () => { go("home"); confirmOld("keep"); } }, L("全部收起", "Hibernate all")),
+      h("button", { class: "btn ghost sm", onclick: () => { go("home"); confirmOld("keep"); } }, L("全部收起", "Hibernate all")),
       hasDest() ? h("button", { class: "btn ghost sm", onclick: () => { go("home"); confirmOld("move"); } }, L("全部移走", "Move all out")) : null,
       h("button", { class: "btn ghost sm danger", onclick: () => { go("home"); confirmOld("delete"); } }, L("全部删除", "Delete all"))));
   }
   const items = rowsCache.items;
+  const scanning = o && o.scanning && o.scanning.running;
+  if (rowsCache.loading || (!items.length && scanning && !S.q && !S.agent && S.seg === "all")) {
+    card.append(h("div", { class: "loading" }, h("span", { class: "spin" }), rowsCache.loading ? L("加载中…", "Loading…") : L("正在读取会话…", "Reading sessions…")));
+    return;
+  }
   if (!items.length) {
     const filtered = S.q || S.agent || S.seg !== "all";
     card.append(h("div", { class: "empty" }, filtered
-      ? [L("没有匹配的会话 · ", "Nothing matches · "), h("a", { class: "link", onclick: () => { S.q = ""; S.agent = ""; S.seg = "all"; S.device = ""; paint(); loadRows(); } }, L("清除筛选", "Clear filters"))]
-      : L("还没有会话", "No sessions yet")));
+      ? [h("span", { class: "ic" }, IC.search()), h("span", { class: "h" }, L("没有匹配的会话", "Nothing matches")),
+         h("button", { type: "button", class: "btn ghost sm", onclick: () => { S.q = ""; S.agent = ""; S.seg = "all"; S.device = ""; if (searchBox.el) searchBox.el.value = ""; paint(); loadRows(); } }, L("清除筛选", "Clear filters"))]
+      : [h("span", { class: "ic" }, IC.list()), h("span", { class: "h" }, L("还没有会话", "No sessions yet"))]));
     return;
   }
   for (const r of items) card.append(...sessionRow(r));
   if (rowsCache.total > items.length) {
-    card.append(h("div", { class: "more" }, L(`显示 ${items.length} 个 · 共 ${rowsCache.total} 个 · `, `Showing ${items.length} of ${rowsCache.total} · `), h("a", { onclick: () => { S.limit += 100; loadRows(); } }, L("显示更多", "Show more"))));
+    card.append(h("div", { class: "more" }, L(`显示 ${items.length} 个 · 共 ${rowsCache.total} 个`, `Showing ${items.length} of ${rowsCache.total}`), h("button", { type: "button", class: "btn quiet sm", onclick: () => { S.limit += 100; loadRows(); } }, L("显示更多", "Show more"))));
   }
 }
 function sessionRow(r) {
   const open = S.open === r.key;
   const a = AG[r.agent];
-  const row = h("div", { class: "row click" + (open ? " open" : ""), onclick: () => toggleRow(r) },
-    h("span", { class: "mark sm " + r.agent, title: a.name }, a.mark),
+  const row = h("div", { class: "row click" + (open ? " open" : ""), role: "button", tabindex: "0", "aria-expanded": String(open), "data-key": r.key, onclick: () => toggleRow(r),
+      onkeydown: (e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleRow(r); } } },
+    h("span", { class: "mark sm " + r.agent, "data-tip": a.name, "aria-label": a.name }, a.mark),
     h("span", { class: "grow" },
       h("span", { class: "t" }, r.meta.title || L("(无标题)", "(untitled)")),
       h("span", { class: "sub" }, [projName(r.meta.project) || L("无项目", "no project"), r.here ? null : r.device_label, ago(r.mtime)].filter(Boolean).join(" · "))),
     h("span", { class: "right size" }, bytes(r.size)),
     h("span", { class: "status st-" + r.state }, stateLabel(r.state)));
   const out = [row];
-  if (r.snippet && !open) out.push(h("div", { class: "detail", style: "padding-top:0;padding-bottom:10px;background:transparent" }, h("span", { class: "snip" }, "…" + r.snippet + "…")));
+  if (r.snippet && !open) out.push(h("div", { class: "detail snip-only" }, h("span", { class: "snip" }, "…" + plainMd(r.snippet) + "…")));
   if (open) out.push(detail(r));
   return out;
 }
@@ -489,10 +601,15 @@ async function toggleRow(r) {
   S.done = null;
   S.pathAsk = null;
   paintRows();
+  const d = $("rows") && $("rows").querySelector(".row.open + .detail");
+  if (d) d.classList.add("expand-in");
   try {
-    S.detail = await api("/api/session/" + encodeURIComponent(r.key));
-    if (S.open === r.key) paintRows();
-  } catch (e) { toast(e.message); }
+    const det = await api("/api/session/" + encodeURIComponent(r.key));
+    // A slower answer for a row opened earlier must not replace this row's details.
+    if (S.open !== r.key) return;
+    S.detail = det;
+    paintRows();
+  } catch (e) { if (S.open === r.key) toast(e.message, "err"); }
 }
 const stop = (f) => (e) => { e.stopPropagation(); f(e); };
 function detail(r) {
@@ -507,17 +624,17 @@ function detail(r) {
     gone: L("原文件已被工具删除，但备份还在", "Deleted by the tool, but the backup is safe"),
     remote: L(`原文件在 ${r.device_label}`, `Originals are on ${r.device_label}`),
   }[st];
-  box.append(h("span", { class: "meta" }, [a.name, r.meta.model, r.account_label, r.meta.turns ? L(`${r.meta.turns} 轮`, `${r.meta.turns} turns`) : null, where].filter(Boolean).join(" · ")));
+  box.append(h("span", { class: "meta" }, [a.name, r.meta.model, r.account_label, r.meta.turns ? L(`${r.meta.turns} 轮`, `${r.meta.turns} turn${r.meta.turns === 1 ? "" : "s"}`) : null, where].filter(Boolean).join(" · ")));
   if (r.meta.project) box.append(h("span", { class: "meta mono" }, r.meta.project));
   if (r.meta.first_user || r.meta.last_reply) {
     box.append(h("div", { class: "quote" },
-      r.meta.first_user ? h("span", {}, h("span", { class: "who" }, L("你", "You")), r.meta.first_user) : null,
-      r.meta.last_reply ? h("span", {}, h("span", { class: "who" }, "AI"), r.meta.last_reply) : null));
+      r.meta.first_user ? h("span", {}, h("span", { class: "who" }, L("你", "You")), plainMd(r.meta.first_user)) : null,
+      r.meta.last_reply ? h("span", {}, h("span", { class: "who" }, "AI"), plainMd(r.meta.last_reply)) : null));
   }
   const busy = S.job && S.job.running;
   if (S.mode === "done" && S.done) {
     box.append(h("div", { class: "okline" }, h("span", { class: "dot" }), S.done.title,
-      S.done.cmd ? [h("code", { class: "cmd" }, S.done.cmd), h("a", { class: "muted", onclick: stop(() => copy(S.done.cmd)) }, L("复制", "Copy"))] : null));
+      S.done.cmd ? [h("code", { class: "cmd" }, S.done.cmd), h("button", { type: "button", class: "btn quiet sm", onclick: stop(() => copy(S.done.cmd)) }, L("复制", "Copy"))] : null));
     return box;
   }
   if (S.mode.startsWith("confirm:")) {
@@ -529,9 +646,9 @@ function detail(r) {
       delete: L("原文件和所有备份都会删掉，找不回来。", "Removes the originals and all backup versions. Can't be undone."),
       restore: st === "remote" ? L(`复制一份到这台电脑的 ${a.name}，${r.device_label} 上的原文件不动。`, `Copies it to ${a.name} on this computer. The copy on ${r.device_label} stays untouched.`) : L(`放回 ${a.name} 的会话列表，本机重新占用 ${bytes(r.size)}。`, `Wakes it back into ${a.name}, using ${bytes(r.size)} locally.`),
     }[act];
-    box.append(h("span", { class: act === "delete" ? "danger-text" : "", style: "font-size:14px" }, text));
+    box.append(h("span", { class: act === "delete" ? "danger-text" : "" }, text));
     if (S.pathAsk) {
-      const inp = h("input", { value: S.pathAsk.suggest || "", style: "height:34px;padding:0 10px;border-radius:9px;border:1px solid var(--ctl);background:var(--card);width:100%", placeholder: "/Users/me/work/project" });
+      const inp = h("input", { class: "inp full", value: S.pathAsk.suggest || "", placeholder: "/Users/me/work/project", onclick: (e) => e.stopPropagation() });
       box.append(h("span", { class: "warn" }, L(`原来的项目目录不见了（${S.pathAsk.old}）。这个会话要关联到哪个目录？只用来定位项目，不会往里写文件。`, `The original project folder is missing (${S.pathAsk.old}). Pick a folder to link this session to — nothing will be written there.`)), inp);
       S.pathAsk.input = inp;
     }
@@ -546,9 +663,9 @@ function detail(r) {
     if (!S.ver && vs.length) S.ver = vs[Math.min(1, vs.length - 1)].id;
     box.append(h("div", { class: "vers" }, vs.slice(0, 12).map((v) =>
       h("button", { type: "button", class: S.ver === v.id ? "on" : "", onclick: stop(() => { S.ver = v.id; paintRows(); }) },
-        `${when(v.created)} · ${v.turns || "?"} ${L("轮", "turns")}` + (v.pinned ? " · 📌" : "")))));
+        `${when(v.created)} · ${v.turns || "?"} ${L("轮", v.turns === 1 ? "turn" : "turns")}` + (v.pinned ? " · 📌" : "")))));
     const asNew = r.agent !== "agy";
-    box.append(h("span", { class: "muted", style: "font-size:14px" }, asNew ? L("会另存为新会话，当前这份不动。", "Saves as a new session without touching the current one.") : L("Antigravity 不支持另存，会覆盖当前会话（覆盖前会自动备份）。", "Antigravity can't save a copy, so this replaces the current session (backed up first).")));
+    box.append(h("span", { class: "muted" }, asNew ? L("会另存为新会话，当前这份不动。", "Saves as a new session without touching the current one.") : L("Antigravity 不支持另存，会覆盖当前会话（覆盖前会自动备份）。", "Antigravity can't save a copy, so this replaces the current session (backed up first).")));
     box.append(h("div", { class: "actions" },
       h("button", { class: "btn", disabled: busy || !S.ver, onclick: stop(() => doVersion(r, asNew)) }, asNew ? L("另存这个版本", "Save this version as new") : L("恢复这个版本", "Restore this version")),
       h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "idle"; paintRows(); }) }, L("取消", "Cancel"))));
@@ -564,14 +681,14 @@ function detail(r) {
     st !== "local" ? h("button", { class: "btn", disabled: busy, onclick: ask("restore") }, st === "remote" ? L("在这台电脑继续", "Continue here") : L("放回本机", "Wake up")) : null,
     d && d.versions.length > 1 ? h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "versions"; S.ver = ""; paintRows(); }) }, L(`历史版本 ${d.versions.length}`, `${d.versions.length} versions`)) : null,
     h("button", { class: "btn ghost", onclick: stop(() => openTranscript(r)) }, L("看完整对话", "Read it")),
-    h("a", { class: "btn ghost", href: "/api/session/" + encodeURIComponent(r.key) + "/export", onclick: (e) => e.stopPropagation() }, L("导出 Markdown", "Export Markdown")),
+    h("a", { class: "btn ghost", href: "/api/session/" + encodeURIComponent(r.key) + "/export", download: true, onclick: (e) => e.stopPropagation() }, L("导出 Markdown", "Export Markdown")),
     mine && st !== "remote" ? h("button", { class: "btn ghost danger", disabled: busy, onclick: ask("delete") }, L("删除", "Delete")) : null,
-    st === "local" && d && d.resume ? h("a", { class: "muted small", onclick: stop(() => copy(d.resume)) }, L("复制继续命令", "Copy resume command")) : null));
+    st === "local" && d && d.resume ? h("button", { type: "button", class: "btn quiet sm", onclick: stop(() => copy(d.resume)) }, L("复制继续命令", "Copy resume command")) : null));
   return box;
 }
 function doAction(r, act) {
   const a = AG[r.agent];
-  const fail = (msg) => { toast(msg); S.mode = "idle"; };
+  const fail = (msg) => { toast(msg, "err"); S.mode = "idle"; };
   if (act === "keep" || act === "move") {
     runJob("/api/archive", { keys: [r.key], mode: act }, (j) => {
       const err = jobError(j);
@@ -614,37 +731,102 @@ function doAction(r, act) {
 function doVersion(r, asNew) {
   runJob("/api/restore", { key: r.key, version: S.ver, as_new: asNew, force: !asNew }, (j) => {
     const err = jobError(j);
-    if (err) { toast(err.pathGone ? L("原项目目录不见了，请在终端运行 hibernut restore --map 指定", "Project folder is missing. Run hibernut restore --map in a terminal") : err.msg); S.mode = "idle"; return; }
+    if (err) { toast(err.pathGone ? L("原项目目录不见了，请在终端运行 hibernut restore --map 指定", "Project folder is missing. Run hibernut restore --map in a terminal") : err.msg, "err"); S.mode = "idle"; return; }
     S.mode = "done";
     S.done = { title: asNew ? L("已另存为新会话，原会话没动", "Saved as a new session. The original is untouched.") : L("已恢复这个版本", "Restored this version"), cmd: j.result.resume };
   });
   paintRows();
 }
 function copy(text) {
-  navigator.clipboard.writeText(text).then(() => toast(L("已复制", "Copied")), () => toast(text));
+  navigator.clipboard.writeText(text).then(() => toast(L("已复制", "Copied")), () => toast(text, "info"));
 }
-async function openTranscript(r) {
-  $("drawer").hidden = false;
+/** Markdown markers stripped for one-line previews (headings, bold, code ticks, table pipes and rules). */
+function plainMd(text) {
+  return String(text || "")
+    .replace(/```[\w+-]*/g, " ")
+    .replace(/(^|\s)#{1,6}\s+/g, "$1")
+    .replace(/(^|\s)[-*+]\s+(?=\S)/g, "$1")
+    .replace(/\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?/g, " ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\s*\|\s*/g, " · ")
+    .replace(/(\s*·\s*){2,}/g, " · ")
+    .replace(/^\s*·\s*|\s*·\s*$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+/** Light Markdown: ``` fences, **bold** and `code`, built as DOM nodes (never innerHTML). */
+function richText(text) {
+  const out = [];
+  String(text).split(/```/).forEach((part, i) => {
+    if (i % 2) {
+      const code = part.replace(/^[\w+-]*\n/, "").replace(/\n$/, "");
+      out.push(h("pre", { class: "mono" }, code));
+      return;
+    }
+    // "- item" / "* item" lines become bullets with a hanging indent.
+    part.split(/(^[ \t]*[-*] [^\n]*\n?)/m).forEach((chunk, j) => {
+      if (!chunk) return;
+      if (j % 2) {
+        const m = /^([ \t]*)[-*] ([^\n]*)/.exec(chunk);
+        const lvl = Math.min(3, Math.floor(m[1].replace(/\t/g, "  ").length / 2));
+        out.push(h("span", { class: "li", style: lvl ? `margin-left:${lvl * 16}px` : "" }, h("span", { class: "bul", "aria-hidden": "true" }, "•"), h("span", {}, inlineMd(m[2]))));
+      } else out.push(...inlineMd(chunk));
+    });
+  });
+  return out;
+}
+function inlineMd(part) {
+  const out = [];
+  // "## Heading" lines read as bold lines.
+  for (const bit of part.split(/(^#{1,6} [^\n]*$|\*\*[^*\n]+\*\*|`[^`\n]+`)/m)) {
+    if (!bit) continue;
+    if (/^#{1,6} /.test(bit)) { out.push(h("strong", {}, bit.replace(/^#+ /, ""))); continue; }
+    if (bit.startsWith("**") && bit.endsWith("**") && bit.length > 4) out.push(h("strong", {}, bit.slice(2, -2)));
+    else if (bit.startsWith("`") && bit.endsWith("`") && bit.length > 2) out.push(h("code", {}, bit.slice(1, -1)));
+    else out.push(bit);
+  }
+  return out;
+}
+function openTranscript(r) {
+  const dr = $("drawer");
+  clearTimeout(closeDrawer.timer); // reopened while the close animation runs
+  dr.classList.remove("closing");
+  dr.hidden = false;
   $("drawer-title").textContent = r.meta.title;
   const load = async () => {
+    const seq = (openTranscript.seq = (openTranscript.seq || 0) + 1);
     const body = $("drawer-body");
-    body.replaceChildren(h("p", { class: "muted" }, L("加载中…", "Loading…")));
+    body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
     try {
       const t = await api(`/api/session/${encodeURIComponent(r.key)}/transcript?tools=${$("drawer-tools").checked}`);
-      body.replaceChildren(...t.turns.map((x) => h("div", { class: "turn " + x.role }, h("div", { class: "who" }, x.role === "user" ? L("你", "You") : x.role === "assistant" ? "AI" : L("工具", "Tool")), x.text)));
-      if (!t.turns.length) body.append(h("p", { class: "muted" }, L("没有对话内容", "Nothing to show")));
+      if (seq !== openTranscript.seq) return;
+      body.replaceChildren(...t.turns.map((x, i) => h("div", { class: "turn " + x.role + (i && t.turns[i - 1].role === x.role ? " cont" : "") },
+        i && t.turns[i - 1].role === x.role ? null : h("div", { class: "who" }, x.role === "user" ? L("你", "You") : x.role === "assistant" ? "AI" : L("工具", "Tool")),
+        h("div", { class: "body" }, x.role === "tool" ? x.text : richText(x.text)))));
+      body.scrollTop = 0;
+      if (!t.turns.length) body.append(h("div", { class: "empty" }, h("span", { class: "ic" }, IC.list()), h("span", { class: "h" }, L("没有对话内容", "Nothing to show"))));
     } catch (e) {
+      if (seq !== openTranscript.seq) return;
       body.replaceChildren(h("p", { class: "warn" }, e.message));
     }
   };
   $("drawer-tools").onchange = load;
   load();
+  setTimeout(() => $("drawer-close").focus({ preventScroll: true }), 0);
+}
+function closeDrawer() {
+  const dr = $("drawer");
+  if (dr.hidden || dr.classList.contains("closing")) return;
+  dr.classList.add("closing");
+  closeDrawer.timer = setTimeout(() => { dr.hidden = true; dr.classList.remove("closing"); }, 160);
 }
 
 // --------------------------------------------------------------- settings
 function settings() {
   const c = S.settings;
-  if (!c) return [h("p", { class: "lead" }, L("加载中…", "Loading…"))];
+  if (!c) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
   const out = [requestsBanner()];
   const group = (label, rows) => [h("span", { class: "label" }, label), h("section", { class: "card" }, rows)];
   const row = (title, sub, right) => h("div", { class: "row" }, h("span", { class: "grow" }, h("span", { class: "t" }, title), sub ? (sub instanceof Node ? sub : h("span", { class: "sub wrap" }, sub)) : null), right);
@@ -659,7 +841,7 @@ function settings() {
     const where = d.type === "folder" ? tilde(d.path) : d.type === "webdav" ? d.endpoint : d.type === "s3" ? `${d.endpoint} / ${d.bucket}` : "Google Drive";
     dests.push(row(d.name, `${where} · ${st.error ? L("出错：", "Error: ") + st.error.slice(0, 60) : st.last_sync ? L(`${ago(st.last_sync)}同步`, `synced ${ago(st.last_sync)}`) : L("还没同步", "not synced yet")}`,
       h("span", { class: "actions" },
-        h("button", { class: "btn ghost sm", onclick: () => runJob("/api/sync", {}, (j) => toast(j.error ? j.error : L("已同步", "Synced"))) }, L("同步", "Sync")),
+        h("button", { class: "btn ghost sm", onclick: () => runJob("/api/sync", {}, (j) => toast(j.error ? j.error : L("已同步", "Synced"), j.error ? "err" : "ok")) }, L("同步", "Sync")),
         h("button", { class: "btn ghost sm", onclick: () => removeDest(d.name) }, L("移除", "Remove")))));
   }
   dests.push(row(c.destinations.length ? L("再加一个备份位置", "Add another location") : L("添加备份位置", "Add a backup location"),
@@ -670,7 +852,7 @@ function settings() {
     c.destinations.length ? L(`每 ${c.backup_interval_min} 分钟自动备份有变化的会话`, `Back up changed sessions every ${c.backup_interval_min} minutes`) : L("添加备份位置后才会开始", "Starts once there's a backup location"),
     toggle("auto-backup", c.auto_backup && c.destinations.length > 0, !c.destinations.length)));
   const keyRow = S.keyShown && S.keyShown !== "load"
-    ? h("div", { class: "row", style: "flex-direction:column;align-items:stretch;gap:10px" },
+    ? h("div", { class: "row stack" },
         h("span", { class: "t" }, L("恢复密钥", "Recovery key")),
         h("span", { class: "sub wrap" }, L("已和备份存在一起。换电脑时添加同一个备份位置就会自动用上，不用手动输入。", "Stored with your backups. On a new computer, add the same backup location and it's picked up automatically.")),
         h("div", { class: "keybox mono" }, S.keyShown),
@@ -712,12 +894,16 @@ function settings() {
     row(L("语言", "Language"), null, select("language", /^zh/i.test(c.language) ? "zh" : /^en/i.test(c.language) ? "en" : "auto", [["auto", L("跟随系统", "System")], ["zh", "简体中文"], ["en", "English"]])),
     row(L("暂停", "Pause"), L("暂停所有自动备份和同步", "Pause all automatic backup and sync"), toggle("paused", c.paused)),
     row(L("会话在哪", "Where sessions are"), roots.length
-      ? h("div", { class: "paths" }, roots.flatMap((x) => [h("span", { class: "k" }, rootLabel(x)), h("span", { class: "p mono", title: x.path }, tilde(x.path))]))
+      ? h("div", { class: "paths" }, roots.flatMap((x) => [h("span", { class: "k" }, rootLabel(x)), h("span", { class: "p mono", "data-tip": x.path }, tilde(x.path))]))
       : h("span", { class: "sub" }, L("没找到 Claude Code、Codex 或 Antigravity 的会话目录", "No Claude Code, Codex, or Antigravity session folders found")), null),
   ]));
 
-  out.push(h("section", { class: "card" }, h("div", { class: "row click", onclick: () => { S.adv = !S.adv; paint(); } },
-    h("span", { class: "grow" }, h("span", { class: "t" }, L("高级设置", "Advanced"))), h("span", { class: "chev" }, S.adv ? "⌃" : "›"))));
+  const advChev = h("span", { class: "chev" + (S.advWas ? " down" : "") }, IC.chev());
+  if (S.advWas !== S.adv) requestAnimationFrame(() => requestAnimationFrame(() => advChev.classList.toggle("down", S.adv)));
+  S.advWas = S.adv;
+  out.push(h("section", { class: "card" }, h("div", { class: "row click", id: "adv-row", role: "button", tabindex: "0", "aria-expanded": String(S.adv), onclick: () => { S.adv = !S.adv; paint(); },
+      onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); S.adv = !S.adv; paint(); $("adv-row") && $("adv-row").focus({ preventScroll: true }); } } },
+    h("span", { class: "grow" }, h("span", { class: "t" }, L("高级设置", "Advanced"))), advChev)));
   if (S.adv) {
     const level = c.compression_level <= 3 ? "fast" : c.compression_level >= 15 ? "max" : "balanced";
     out.push(h("section", { class: "card" }, [
@@ -727,9 +913,9 @@ function settings() {
       row("Claude Code", L("管理 Claude Code 的会话", "Manage Claude Code sessions"), toggle("agent.claude", c.agents.claude)),
       row("Codex", L("管理 Codex 的会话", "Manage Codex sessions"), toggle("agent.codex", c.agents.codex)),
       row("Antigravity", L("管理 Antigravity 命令行和应用的会话", "Manage Antigravity CLI and app sessions"), toggle("agent.agy", c.agents.agy)),
-      row(L("清理旧版本", "Clean up old versions"), L("按上面的规则清理多余的历史版本", "Remove older versions outside the rules above"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/prune", {}, (j) => toast(j.error || L(`已回收 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`))) }, L("清理", "Clean up"))),
-      row(L("完整校验", "Full check"), L("逐块解密核对所有备份", "Decrypt and check every piece of every backup"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/verify", {}, (j) => toast(j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${j.result.problems.length} issues`) : L(`${j.result.snapshots} 个版本全部完好`, `All ${j.result.snapshots} versions intact`)))) }, L("校验", "Check"))),
-      row(L("数据位置", "Data folder"), h("span", { class: "sub mono", title: c.paths.data }, tilde(c.paths.data)), null),
+      row(L("清理旧版本", "Clean up old versions"), L("按上面的规则清理多余的历史版本", "Remove older versions outside the rules above"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/prune", {}, (j) => toast(j.error || L(`已回收 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`), j.error ? "err" : "ok")) }, L("清理", "Clean up"))),
+      row(L("完整校验", "Full check"), L("逐块解密核对所有备份", "Decrypt and check every piece of every backup"), h("button", { class: "btn ghost sm", onclick: () => runJob("/api/verify", {}, (j) => toast(j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${j.result.problems.length} issues`) : L(`${j.result.snapshots} 个版本全部完好`, `All ${j.result.snapshots} versions intact`)), j.error || j.result.problems.length ? "err" : "ok")) }, L("校验", "Check"))),
+      row(L("数据位置", "Data folder"), h("span", { class: "sub mono", "data-tip": c.paths.data }, tilde(c.paths.data)), null),
     ]));
   }
   if (S.keyShown === "load") showKey();
@@ -740,26 +926,32 @@ async function showKey() {
     const k = await api("/api/key");
     S.keyShown = k.key;
     paint();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, "err"); }
 }
 async function setKey(key, value) {
   try {
     await api("/api/settings", { body: { key, value } });
     await refresh();
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, "err"); }
 }
 async function removeDest(name) {
-  if (!confirm(L(`不再备份到「${name}」？已有的备份文件会保留。如果有已移走的会话，要先放回。`, `Stop backing up to "${name}"? Existing backups won't be deleted. Wake any moved-out sessions first.`))) return;
+  const yes = await ask({
+    title: L(`不再备份到「${name}」？`, `Stop backing up to “${name}”?`),
+    body: L("已有的备份文件会保留。如果有已移走的会话，要先放回。", "Existing backups won't be deleted. Wake any moved-out sessions first."),
+    ok: L("移除", "Remove"),
+    danger: true,
+  });
+  if (!yes) return;
   try {
     await api("/api/destinations/" + encodeURIComponent(name), { method: "DELETE" });
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, "err"); }
   refresh();
 }
 async function mcpInstall(targets) {
   try {
     const r = await api("/api/mcp/install", { body: { targets } });
     toast(r.lines.join(L("；", "; ")));
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, "err"); }
 }
 function destForm() {
   const kinds = [["folder", L("文件夹 / 移动硬盘 / NAS", "Folder / external drive / NAS")], ["webdav", "WebDAV"], ["s3", L("对象存储（S3 / R2 / OSS / COS）", "Object storage (S3 / R2 / OSS / COS)")]];
@@ -783,10 +975,10 @@ function destForm() {
     try {
       const r = await api("/api/destinations", { body });
       S.addDest = "";
-      toast(r.joined ? L("找到之前的备份，正在读取…", "Found existing backups. Loading them…") : L("已添加，正在第一次备份…", "Added. Running the first backup…"));
-      runJob("/api/backup", {}, (j) => toast(j.error ? L("备份出错：", "Backup failed: ") + j.error : L("第一次备份完成", "First backup done")));
+      toast(r.joined ? L("找到之前的备份，正在读取…", "Found existing backups. Loading them…") : L("已添加，正在第一次备份…", "Added. Running the first backup…"), "info");
+      runJob("/api/backup", {}, (j) => toast(j.error ? L("备份出错：", "Backup failed: ") + j.error : L("第一次备份完成", "First backup done"), j.error ? "err" : "ok"));
     } catch (err) {
-      toast(err.message);
+      toast(err.message, "err");
       e.target.disabled = false;
     }
   };
@@ -794,8 +986,8 @@ function destForm() {
     h("label", { class: "field" }, L("类型", "Type"), kindSel),
     h("label", { class: "field" }, L("名称", "Name"), name),
     fields,
-    h("span", { class: "full muted small" }, L("上传前已在本地加密，云端看不到内容。Google Drive 请在终端添加：hibernut dest add gdrive", "Encrypted locally before upload. For Google Drive, run: hibernut dest add gdrive")),
-    h("div", { class: "full actions" }, h("button", { class: "btn", onclick: save }, L("测试并添加", "Test and add")), h("button", { class: "btn ghost", onclick: () => { S.addDest = ""; paint(); } }, L("取消", "Cancel"))));
+    h("span", { class: "full muted small selectable" }, L("上传前已在本地加密，云端看不到内容。Google Drive 请在终端添加：", "Encrypted locally before upload. For Google Drive, run: "), h("span", { class: "cmd" }, "hibernut dest add gdrive")),
+    h("div", { class: "full actions end" }, h("button", { class: "btn ghost", onclick: () => { S.addDest = ""; paint(); } }, L("取消", "Cancel")), h("button", { class: "btn", onclick: save }, L("测试并添加", "Test and add"))));
 }
 
 // ----------------------------------------------------------------- router
@@ -811,24 +1003,66 @@ function go(page, patch) {
 function paint() {
   paintChrome();
   paintRun();
+  const pane = $("pane");
+  const main = $("main");
+  const same = S.lastPage === S.page;
+  const y = pane.scrollTop;
+  const ae = document.activeElement;
+  const fid = ae && ae.id && main.contains(ae) ? ae.id : null;
   const view = S.page === "sessions" ? sessions() : S.page === "settings" ? settings() : home();
-  $("main").replaceChildren(...view.flat().filter(Boolean));
+  main.replaceChildren(...view.flat().filter(Boolean));
+  placeSegs(main);
+  if (same) pane.scrollTop = y;
+  else {
+    pane.scrollTop = 0;
+    main.classList.remove("view-in");
+    void main.offsetWidth;
+    main.classList.add("view-in");
+  }
+  if (fid && $(fid) && document.activeElement !== $(fid)) $(fid).focus({ preventScroll: true });
+  S.lastPage = S.page;
+}
+/** Slide each segmented control's selection pill from where it was on the last paint. */
+function placeSegs(root) {
+  for (const seg of root.querySelectorAll(".seg[data-seg]")) {
+    const on = seg.querySelector("button.on");
+    const ind = seg.querySelector(".seg-ind") || seg.appendChild(h("span", { class: "seg-ind", "aria-hidden": "true" }));
+    if (!on) { ind.hidden = true; continue; }
+    const id = seg.dataset.seg;
+    const prev = S.segPos[id];
+    const next = { x: on.offsetLeft, w: on.offsetWidth };
+    const set = (p) => { ind.style.setProperty("--x", p.x + "px"); ind.style.setProperty("--w", p.w + "px"); };
+    ind.classList.add("still");
+    set(prev || next);
+    void ind.offsetWidth;
+    if (prev && (prev.x !== next.x || prev.w !== next.w)) {
+      ind.classList.remove("still");
+      requestAnimationFrame(() => set(next));
+    } else requestAnimationFrame(() => ind.classList.remove("still"));
+    S.segPos[id] = next;
+  }
 }
 async function loadSettings() {
   try {
     [S.settings, S.devices] = await Promise.all([api("/api/settings"), api("/api/devices")]);
-  } catch (e) { toast(e.message); }
+  } catch (e) { toast(e.message, "err"); }
   if (S.page === "settings") paint();
 }
 async function refresh() {
   try {
-    [S.ov, S.requests, S.devices] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices")]);
+    [S.ov, S.requests, S.devices, S.settings] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
+      S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings]);
   } catch (e) {
-    $("main").replaceChildren(h("p", { class: "lead" }, L("连不上 hibernut（请确认在运行）：", "Can't reach hibernut (is it running?): ") + e.message));
+    paintChrome();
+    $("run-dot").className = "dot red";
+    $("run-text").textContent = L("未连接", "Not connected");
+    $("page-tools").replaceChildren();
+    $("main").replaceChildren(h("div", { class: "empty" },
+      h("span", { class: "ic bad" }, IC.plug()),
+      h("span", { class: "h selectable" }, L("连不上 hibernut（请确认在运行）：", "Can't reach hibernut (is it running?): ") + e.message)));
     return;
   }
   if (S.ov.lang) S.lang = S.ov.lang;
-  if (S.page === "settings") S.settings = await api("/api/settings").catch(() => S.settings);
   // While the first scan runs, keep the numbers moving.
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(); }, 1500);
@@ -839,19 +1073,95 @@ async function refresh() {
 
 $("tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) go(b.dataset.page); });
 $("backup-now").addEventListener("click", () => runJob("/api/backup", {}, (j) => {
-  if (j.error) return toast(L("备份出错：", "Backup failed: ") + j.error);
+  if (j.error) return toast(L("备份出错：", "Backup failed: ") + j.error, "err");
   const b = j.result.backup;
   toast(b.snapshots ? L(`已备份 ${b.snapshots} 个有变化的会话，新增 ${bytes(b.new_bytes)}`, `Backed up ${b.snapshots} changed sessions (${bytes(b.new_bytes)} new)`) : L("都已经是最新的", "Everything is up to date"));
 }));
 window.addEventListener("hashchange", () => { const p = location.hash.slice(1) || "home"; if (p !== S.page) go(p); });
-$("drawer-close").addEventListener("click", () => ($("drawer").hidden = true));
-$("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") $("drawer").hidden = true; });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("drawer").hidden = true; });
+$("drawer-close").addEventListener("click", closeDrawer);
+// The sessions filter bar sticks under the toolbar; draw its hairline only once it is stuck.
+$("pane").addEventListener("scroll", () => {
+  const f = $("main").querySelector(".filters");
+  if (f) { f.classList.toggle("stuck", $("pane").scrollTop > 12); $("main").style.setProperty("--filters-h", f.offsetHeight + "px"); }
+}, { passive: true });
+$("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") closeDrawer(); });
+
+// ------------------------------------------------------- desktop behaviour
+const ROOT = document.documentElement;
+// Drag the window by its toolbar / sidebar top; double-click zooms (macOS overlay title bar only).
+if (window.ipc && ROOT.classList.contains("mac")) {
+  document.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    const t = e.target;
+    if (!t.closest || !t.closest("[data-drag]") || t.closest("button,input,select,textarea,a,[data-no-drag]")) return;
+    if (e.detail === 2) { window.ipc.postMessage("zoom"); return; }
+    window.ipc.postMessage("drag");
+  });
+}
+// Focus rings for keyboard users only.
+document.addEventListener("keydown", (e) => {
+  if (!e.metaKey && !e.ctrlKey && !e.altKey && /^(Tab|Arrow\w+|Home|End|PageUp|PageDown)$/.test(e.key)) ROOT.dataset.kbd = "";
+}, true);
+document.addEventListener("pointerdown", () => { delete ROOT.dataset.kbd; }, true);
+// Pause ambient animation while the window is in the background.
+const setActive = () => { if (document.hasFocus()) ROOT.dataset.active = ""; else delete ROOT.dataset.active; };
+window.addEventListener("focus", setActive);
+window.addEventListener("blur", setActive);
+setActive();
+// Dropping a file must not navigate the webview away.
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => e.preventDefault());
+// Keys: the confirm dialog behaves like window.confirm (Enter confirms, Escape cancels); Escape closes the transcript.
+document.addEventListener("keydown", (e) => {
+  if (S.dlg) {
+    if (e.key === "Escape") { e.preventDefault(); S.dlg.cancel(); }
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      const a = document.activeElement;
+      if (a && a.tagName === "BUTTON" && S.dlg.el.contains(a)) a.click(); else S.dlg.ok();
+    } else if (e.key === "Tab") {
+      const bs = [...S.dlg.el.querySelectorAll("button")];
+      const i = bs.indexOf(document.activeElement);
+      e.preventDefault();
+      bs[(i + (e.shiftKey ? bs.length - 1 : 1)) % bs.length].focus();
+    }
+    return;
+  }
+  if (e.key === "Escape") closeDrawer();
+});
+// One shared tooltip for [data-tip], shown after a short hover.
+const tip = { el: null, timer: 0, target: null };
+const hideTip = () => { clearTimeout(tip.timer); tip.target = null; if (tip.el) { tip.el.remove(); tip.el = null; } };
+document.addEventListener("mouseover", (e) => {
+  const t = e.target.closest && e.target.closest("[data-tip]");
+  if (t === tip.target) return;
+  hideTip();
+  if (!t) return;
+  tip.target = t;
+  tip.timer = setTimeout(() => {
+    if (!document.contains(t)) return;
+    const el = h("div", { class: "tip", role: "tooltip" }, t.dataset.tip);
+    document.body.append(el);
+    const r = t.getBoundingClientRect();
+    const w = el.offsetWidth, ht = el.offsetHeight;
+    // In a list row, open above and from the target's left edge, so the next row's title stays readable.
+    const inRow = !!t.closest(".row");
+    let x = inRow ? r.left - 4 : r.left + r.width / 2 - w / 2;
+    let y = inRow ? r.top - ht - 6 : r.bottom + 6;
+    x = Math.max(8, Math.min(x, innerWidth - w - 8));
+    if (inRow && y < 8) y = r.bottom + 6;
+    if (!inRow && y + ht > innerHeight - 8) y = r.top - ht - 6;
+    el.style.left = x + "px";
+    el.style.top = y + "px";
+    tip.el = el;
+  }, 500);
+});
+document.addEventListener("mousedown", hideTip, true);
+document.addEventListener("scroll", hideTip, true);
 
 (async () => {
   paint();
   await refresh();
-  if (S.page === "settings") loadSettings();
   const j = await api("/api/job").catch(() => null);
   if (j && j.running) pollJob();
   setInterval(() => { if (!(S.job && S.job.running) && document.visibilityState === "visible") refresh(); }, 60000);
