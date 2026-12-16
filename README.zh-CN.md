@@ -17,7 +17,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-zh-dark.png">
-  <img src="assets/readme/overview-zh-light.png" width="860" alt="hibernut 概览：本机 721 个会话占 25.7 GB，其中 402 个超过 7 天没打开，可以收起、移走或删除">
+  <img src="assets/readme/overview-zh-light.png" width="860" alt="hibernut 概览：本机 721 个会话来自 Claude Code、Codex 和 Antigravity，占 25.7 GB，已备份到 NAS；其中 402 个超过 7 天没打开，可以收起、移走或删除">
 </picture>
 
 </div>
@@ -47,7 +47,7 @@ hibernut 把每个会话都安全地存到你选的地方，再把旧的从硬�
 | **Windows 10/11** | [hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe)（只装给当前用户，不用管理员权限） |
 | **命令行**（macOS / Linux） | `curl -fsSL https://hibernut.com/install.sh \| sh` |
 
-<sub>第一个版本还没经过 Apple 公证。如果 macOS 提示无法验证，打开「系统设置 → 隐私与安全性」点「仍要打开」，只需一次。Windows 安装包会顺便把 `hibernut` 命令加进 PATH。全部文件和校验和在 [Releases](https://github.com/worldwonderer/hibernut/releases) 页面。</sub>
+<sub>hibernut 还没经过 Apple 公证。如果 macOS 提示无法验证，打开「系统设置 → 隐私与安全性」点「仍要打开」，只需一次。Windows 安装包会顺便把 `hibernut` 命令加进 PATH。全部文件和校验和在 [Releases](https://github.com/worldwonderer/hibernut/releases) 页面。</sub>
 
 **2 · 添加备份位置。** 打开 hibernut，进「设置 → 添加备份位置」，选移动硬盘或 NAS 上的一个文件夹（也可以 WebDAV、S3）。要设置的就这一项。
 
@@ -166,7 +166,7 @@ cargo test
 
 ## 致谢
 
-感谢 [LINUX DO](https://linux.do) 社区的反馈、测试和鼓励，hibernut 因此成形。
+[LINUX DO](https://linux.do)
 
 ## 许可证
 

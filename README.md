@@ -17,7 +17,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-en-dark.png">
-  <img src="assets/readme/overview-en-light.png" width="860" alt="hibernut's overview: 721 sessions on this computer using 25.7 GB, 402 of them not opened for 7 days, with Hibernate, Move out and Delete">
+  <img src="assets/readme/overview-en-light.png" width="860" alt="hibernut's overview: 721 sessions from Claude Code, Codex and Antigravity using 25.7 GB, backed up to a NAS, with 402 not opened for 7 days and the choice to Hibernate, Move out or Delete them">
 </picture>
 
 </div>
@@ -47,7 +47,7 @@ It's for you if you use Claude Code, Codex or Antigravity every day and your dis
 | **Windows 10/11** | [hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe) (per user, no admin rights) |
 | **Command line** (macOS / Linux) | `curl -fsSL https://hibernut.com/install.sh \| sh` |
 
-<sub>This first release isn't notarized by Apple yet. If macOS says it can't verify hibernut, open System Settings → Privacy & Security and click Open Anyway, once. The Windows installer also puts the `hibernut` command on your PATH. All files and checksums are on the [releases page](https://github.com/worldwonderer/hibernut/releases).</sub>
+<sub>hibernut isn't notarized by Apple yet. If macOS says it can't verify hibernut, open System Settings → Privacy & Security and click Open Anyway, once. The Windows installer also puts the `hibernut` command on your PATH. All files and checksums are on the [releases page](https://github.com/worldwonderer/hibernut/releases).</sub>
 
 **2 · Add a backup location.** Open hibernut, go to **Settings → Add a backup location**, and pick a folder on a drive or NAS (or WebDAV / S3). That's the only setup.
 
@@ -166,7 +166,7 @@ cargo test
 
 ## Acknowledgements
 
-Thanks to the [LINUX DO](https://linux.do) community for the feedback, testing and encouragement that shaped hibernut.
+[LINUX DO](https://linux.do)
 
 ## License
 
