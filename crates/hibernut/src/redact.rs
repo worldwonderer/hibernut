@@ -52,7 +52,7 @@ pub fn mask(text: &str) -> String {
 pub fn strip_blobs(text: &str) -> String {
     static B64: OnceLock<Regex> = OnceLock::new();
     let re = B64.get_or_init(|| Regex::new(r"(data:[a-z]+/[a-z0-9.+\-]+;base64,)?[A-Za-z0-9+/=]{800,}").unwrap());
-    re.replace_all(text, "[省略的二进制内容]").into_owned()
+    re.replace_all(text, crate::i18n::s("[省略的二进制内容]", "[binary content omitted]")).into_owned()
 }
 
 #[cfg(test)]
@@ -74,6 +74,7 @@ mod tests {
     }
     #[test]
     fn blobs() {
+        crate::i18n::set("zh");
         let s = format!("看图 data:image/png;base64,{} 完", "A".repeat(2000));
         assert_eq!(strip_blobs(&s), "看图 [省略的二进制内容] 完");
     }

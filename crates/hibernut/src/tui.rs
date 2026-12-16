@@ -1,9 +1,10 @@
-//! Terminal UI: browse, search, read, archive and restore sessions.
+//! Terminal UI: browse, search, read, hibernate and wake sessions.
 //!
-//! Keys: ↑↓/jk move · / search · Tab filter · Enter read · a archive ·
-//! r restore · b back up · q quit
+//! Keys: ↑↓/jk move · / search · Tab filter · Enter read · a hibernate ·
+//! r wake · b back up · q quit
 
 use crate::engine::{no_progress, Engine, RestoreOpts};
+use crate::i18n::s;
 use crate::index::{Filter, SessionRow, State};
 use crate::transcript::Role;
 use crate::util::{ago, human_bytes};
@@ -17,7 +18,10 @@ use ratatui::{
     DefaultTerminal, Frame,
 };
 
-const FILTERS: [&str; 4] = ["全部", "在本机", "已归档", "可归档"];
+/// Filter tabs: all, on this computer, hibernating, idle (could hibernate).
+fn filters() -> [&'static str; 4] {
+    [s("全部", "All"), s("在本机", "Here"), s("已收起", "Hibernating"), s("可收起", "Idle")]
+}
 
 struct Ui {
     engine: Engine,
@@ -44,7 +48,11 @@ pub fn run() -> Result<()> {
         typing: false,
         reading: None,
         scroll: 0,
-        status: "↑↓ 选择 · / 搜索 · Tab 切换 · Enter 阅读 · a 归档 · r 放回 · b 备份 · q 退出".into(),
+        status: s(
+            "↑↓ 选择 · / 搜索 · Tab 切换 · Enter 阅读 · a 收起 · r 放回 · b 备份 · q 退出",
+            "↑↓ select · / search · Tab filter · Enter read · a hibernate · r wake · b back up · q quit",
+        )
+        .into(),
         confirm: None,
     };
     ui.reload()?;
@@ -94,7 +102,7 @@ impl Ui {
             }
             if let Some((action, key)) = self.confirm.take() {
                 if matches!(k.code, KeyCode::Char('y') | KeyCode::Enter) {
-                    self.status = "处理中…".into();
+                    self.status = s("处理中…", "Working…").into();
                     term.draw(|f| self.draw(f))?;
                     self.status = match self.act(action, &key) {
                         Ok(s) => s,
@@ -102,7 +110,7 @@ impl Ui {
                     };
                     self.reload()?;
                 } else {
-                    self.status = "已取消".into();
+                    self.status = s("已取消", "Cancelled").into();
                 }
                 continue;
             }
@@ -143,7 +151,7 @@ impl Ui {
                 KeyCode::Down | KeyCode::Char('j') => self.list.select_next(),
                 KeyCode::Up | KeyCode::Char('k') => self.list.select_previous(),
                 KeyCode::Tab => {
-                    self.filter = (self.filter + 1) % FILTERS.len();
+                    self.filter = (self.filter + 1) % filters().len();
                     self.list.select(Some(0));
                     self.reload()?;
                 }
@@ -155,7 +163,7 @@ impl Ui {
                                 let mut lines = vec![];
                                 for t in turns.into_iter().filter(|t| t.role != Role::Tool) {
                                     let (who, color) = match t.role {
-                                        Role::User => ("你", Color::Rgb(217, 119, 87)),
+                                        Role::User => (s("你", "You"), Color::Rgb(217, 119, 87)),
                                         _ => ("AI", Color::Rgb(59, 111, 224)),
                                     };
                                     lines.push(Line::from(Span::styled(who, Style::default().fg(color).add_modifier(Modifier::BOLD))));
@@ -175,9 +183,14 @@ impl Ui {
                     if let Some(r) = self.selected().cloned() {
                         if r.state == State::Local {
                             self.confirm = Some(('a', r.key.clone()));
-                            self.status = format!("归档「{}」，释放 {}？先备份校验再移走。y 确认", r.meta.title, human_bytes(r.size));
+                            self.status = crate::t!(
+                                "收起「{}」（{}）？压缩后留在本机，随时可以放回。y 确认",
+                                "Hibernate \"{}\" ({})? It's compressed and kept here; wake it anytime. y to confirm",
+                                r.meta.title,
+                                human_bytes(r.size)
+                            );
                         } else {
-                            self.status = "这个会话不在本机，不用归档".into();
+                            self.status = s("这个会话不在本机，不用收起", "This session isn't on this computer; nothing to hibernate").into();
                         }
                     }
                 }
@@ -185,15 +198,15 @@ impl Ui {
                     if let Some(r) = self.selected().cloned() {
                         if r.state != State::Local {
                             self.confirm = Some(('r', r.key.clone()));
-                            self.status = format!("把「{}」放回到 {}？y 确认", r.meta.title, r.agent.name());
+                            self.status = crate::t!("把「{}」放回到 {}？y 确认", "Wake \"{}\" back into {}? y to confirm", r.meta.title, r.agent.name());
                         } else {
-                            self.status = "这个会话已经在本机".into();
+                            self.status = s("这个会话已经在本机", "This session is already on this computer").into();
                         }
                     }
                 }
                 KeyCode::Char('b') => {
                     self.confirm = Some(('b', String::new()));
-                    self.status = "现在备份所有有变化的会话？y 确认".into();
+                    self.status = s("现在备份所有有变化的会话？y 确认", "Back up every changed session now? y to confirm").into();
                 }
                 _ => {}
             }
@@ -205,23 +218,24 @@ impl Ui {
             'a' => {
                 let rep = self.engine.archive(&[key.to_string()], crate::engine::ArchiveMode::Keep, false, &no_progress)?;
                 if let Some(k) = rep.skipped_in_use.first() {
-                    return Ok(format!("{k} 正在使用中，先不归档"));
+                    return Ok(crate::t!("{k} 正在使用中，先不收起", "{k} is in use; not hibernating it for now"));
                 }
                 if let Some((_, why)) = rep.skipped_other.first() {
                     anyhow::bail!("{why}");
                 }
-                Ok(format!("✓ 已归档，释放 {}", human_bytes(rep.freed)))
+                Ok(crate::t!("✓ 已收起，省出 {}", "✓ Hibernated, freed {}", human_bytes(rep.freed)))
             }
             'r' => {
                 let rep = self.engine.restore(key, &RestoreOpts::default())?;
                 Ok(match rep.resume {
-                    Some(c) => format!("✓ 已放回。继续对话：{c}"),
-                    None => "✓ 已放回".into(),
+                    Some(c) => crate::t!("✓ 已放回。继续对话：{c}", "✓ Woken. Resume with: {c}"),
+                    None => s("✓ 已放回", "✓ Woken").into(),
                 })
             }
             'b' => {
+                self.engine.require_destination()?;
                 let rep = self.engine.backup(None, "manual", &no_progress)?;
-                Ok(format!("✓ 备份了 {} 个会话，新数据 {}", rep.snapshots, human_bytes(rep.new_bytes)))
+                Ok(crate::t!("✓ 备份了 {} 个会话，新数据 {}", "✓ Backed up {} sessions, {} new", rep.snapshots, human_bytes(rep.new_bytes)))
             }
             _ => Ok(String::new()),
         }
@@ -234,13 +248,13 @@ impl Ui {
             .constraints([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
             .split(f.area());
         let mut tabs = vec![Span::styled(" hibernut ", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" ")];
-        for (i, name) in FILTERS.iter().enumerate() {
+        for (i, name) in filters().iter().enumerate() {
             let st = if i == self.filter { Style::default().add_modifier(Modifier::REVERSED) } else { gray };
             tabs.push(Span::styled(format!(" {name} "), st));
             tabs.push(Span::raw(" "));
         }
         if self.typing || !self.query.is_empty() {
-            tabs.push(Span::raw(format!("  搜索：{}{}", self.query, if self.typing { "▏" } else { "" })));
+            tabs.push(Span::raw(format!("  {}{}{}", s("搜索：", "Search: "), self.query, if self.typing { "▏" } else { "" })));
         }
         f.render_widget(Paragraph::new(Line::from(tabs)), outer[0]);
 
@@ -274,7 +288,7 @@ impl Ui {
                 })
                 .collect();
             let list = List::new(items)
-                .block(Block::default().borders(Borders::ALL).title(format!(" {} 个会话 ", self.rows.len())))
+                .block(Block::default().borders(Borders::ALL).title(crate::t!(" {} 个会话 ", " {} sessions ", self.rows.len())))
                 .highlight_style(Style::default().bg(Color::Rgb(230, 230, 234)).fg(Color::Black));
             f.render_stateful_widget(list, outer[1], &mut self.list);
         }

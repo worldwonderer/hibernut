@@ -158,7 +158,11 @@ fn title_from_turns(turns: &[Turn]) -> String {
         let text = t.text.trim();
         if let Some(rest) = text.strip_prefix("<scheduled-task") {
             let name = rest.split("name=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
-            return if name.is_empty() { "定时任务".into() } else { format!("定时任务：{name}") };
+            return if name.is_empty() {
+                crate::i18n::s("定时任务", "Scheduled task").into()
+            } else {
+                crate::t!("定时任务：{name}", "Scheduled task: {name}")
+            };
         }
         if is_weak_title(text) {
             continue;
@@ -243,14 +247,14 @@ fn claude_line(p: &mut Parsed, v: &Value) {
                                 p.push(Turn { role: Role::User, text: t.to_string(), ts: ts.clone() });
                             }
                         }
-                        "image" => p.push(Turn { role: Role::User, text: "[图片]".into(), ts: ts.clone() }),
+                        "image" => p.push(Turn { role: Role::User, text: crate::i18n::s("[图片]", "[image]").into(), ts: ts.clone() }),
                         "tool_result" => {
                             let body = match &it["content"] {
                                 Value::String(s) => s.clone(),
                                 Value::Array(a) => a
                                     .iter()
                                     .map(|x| x["text"].as_str().map(str::to_string).unwrap_or_else(|| {
-                                        if x["type"] == "image" { "[图片]".into() } else { String::new() }
+                                        if x["type"] == "image" { crate::i18n::s("[图片]", "[image]").into() } else { String::new() }
                                     }))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
@@ -279,7 +283,7 @@ fn claude_line(p: &mut Parsed, v: &Value) {
                         "tool_use" => {
                             let name = it["name"].as_str().unwrap_or("tool");
                             let input = summarize_input(&it["input"]);
-                            p.push(tool(format!("调用 {name} {input}"), &ts));
+                            p.push(tool(crate::t!("调用 {name} {input}", "call {name} {input}"), &ts));
                         }
                         _ => {}
                     }
@@ -339,7 +343,7 @@ fn codex_line(p: &mut Parsed, v: &Value) {
                     Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::String(s.clone())),
                     a => a.clone(),
                 };
-                p.push(tool(format!("调用 {name} {}", summarize_input(&args)), &ts));
+                p.push(tool(crate::t!("调用 {name} {}", "call {name} {}", summarize_input(&args)), &ts));
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let out = match &pl["output"] {
@@ -443,9 +447,9 @@ pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
             continue;
         }
         let who = match t.role {
-            Role::User => "**你**",
+            Role::User => crate::i18n::s("**你**", "**You**"),
             Role::Assistant => "**AI**",
-            Role::Tool => "`工具`",
+            Role::Tool => crate::i18n::s("`工具`", "`Tool`"),
         };
         let body = if opts.clip > 0 { crate::util::clip(&t.text, opts.clip) } else { t.text.clone() };
         out.push_str(&format!("{who} · #{}\n\n{}\n\n", i + 1, body.trim()));
@@ -489,6 +493,7 @@ mod tests {
 
     #[test]
     fn weak_titles() {
+        crate::i18n::set("zh");
         let data = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"This session is being continued from a previous conversation that ran out of context."}]}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"清理磁盘"}]}}"#;

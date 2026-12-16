@@ -48,11 +48,11 @@ impl State {
     }
     pub fn label(&self) -> &'static str {
         match self {
-            State::Local => "在本机",
-            State::Archived => "已收起",
-            State::Moved => "已移走",
-            State::Gone => "只在备份里",
-            State::Remote => "在另一台",
+            State::Local => crate::i18n::s("在本机", "Here"),
+            State::Archived => crate::i18n::s("已收起", "Hibernating"),
+            State::Moved => crate::i18n::s("已移走", "Moved out"),
+            State::Gone => crate::i18n::s("只在备份里", "In backup"),
+            State::Remote => crate::i18n::s("在另一台", "Elsewhere"),
         }
     }
 }

@@ -118,7 +118,11 @@ impl Store {
             let info: RepoInfo = serde_json::from_slice(&self.local.get("hibernut.json")?)?;
             anyhow::ensure!(
                 info.public_key == self.keys.public_key(),
-                "本机备份库属于另一把密钥。如果是换了电脑，请用 `hibernut init --recover` 输入恢复密钥。"
+                "{}",
+                crate::t!(
+                    "本机备份库属于另一把密钥。如果是换了电脑，请用 `hibernut init --recover` 输入恢复密钥。",
+                    "The backup store here belongs to a different key. If this is a new computer, run `hibernut init --recover` and enter your recovery key."
+                )
             );
             return Ok(());
         }
@@ -150,7 +154,7 @@ impl Store {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("找不到备份对象：{key}")))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("{}", crate::t!("找不到备份对象：{key}", "Backup object not found: {key}"))))
     }
 
     /// Make sure a destination holds this store's key (or claim it for us).
@@ -159,8 +163,12 @@ impl Store {
             let info: RepoInfo = serde_json::from_slice(&remote.get("hibernut.json")?)?;
             anyhow::ensure!(
                 info.public_key == self.keys.public_key(),
-                "{} 里已有另一把密钥的备份。换一个文件夹，或用那把密钥恢复。",
-                remote.label()
+                "{}",
+                crate::t!(
+                    "{} 里已有另一把密钥的备份。换一个文件夹，或用那把密钥恢复。",
+                    "{} already holds a backup made with a different key. Pick another folder, or recover with that key.",
+                    remote.label()
+                )
             );
         } else {
             remote.put("hibernut.json", &self.local.get("hibernut.json")?)?;
@@ -178,7 +186,7 @@ impl Store {
         if self.local.exists(&k)? {
             return Ok(0);
         }
-        let b = self.fetch_raw(&k).with_context(|| format!("找不到备份包 {id}"))?;
+        let b = self.fetch_raw(&k).with_context(|| crate::t!("找不到备份包 {id}", "Backup pack {id} not found"))?;
         self.local.put(&k, &b)?;
         Ok(b.len() as u64)
     }
@@ -231,12 +239,12 @@ impl Store {
                 return Ok(v);
             }
         }
-        let sealed = self.fetch_raw(&pack_key(id)).with_context(|| format!("找不到备份包 {id}"))?;
+        let sealed = self.fetch_raw(&pack_key(id)).with_context(|| crate::t!("找不到备份包 {id}", "Backup pack {id} not found"))?;
         let compressed = self.keys.decrypt(&sealed)?;
         let mut dec = zstd::stream::Decoder::new(&compressed[..])?;
         dec.window_log_max(WINDOW_LOG + 1)?;
         let mut raw = Vec::new();
-        dec.read_to_end(&mut raw).context("备份包解压失败")?;
+        dec.read_to_end(&mut raw).with_context(|| crate::t!("备份包解压失败", "Couldn't decompress the backup pack"))?;
         let raw = Arc::new(raw);
         let mut c = self.cache.lock().unwrap();
         c.push((id.to_string(), raw.clone()));
@@ -323,7 +331,7 @@ pub fn chunk_reader<R: Read>(r: R, mut each: impl FnMut(String, Vec<u8>) -> Resu
     let mut whole = blake3::Hasher::new();
     let cdc = fastcdc::v2020::StreamCDC::new(r, CHUNK_MIN, CHUNK_AVG, CHUNK_MAX);
     for chunk in cdc {
-        let chunk = chunk.map_err(|e| anyhow::anyhow!("读取文件失败：{e}"))?;
+        let chunk = chunk.map_err(|e| anyhow::anyhow!("{}", crate::t!("读取文件失败：{e}", "Couldn't read file: {e}")))?;
         whole.update(&chunk.data);
         let h = blake3::hash(&chunk.data).to_hex().to_string();
         each(h, chunk.data)?;

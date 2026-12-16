@@ -191,7 +191,7 @@ pub fn describe(root: &Root, found: &Found) -> (Meta, String) {
         AgentKind::Codex => codex::describe(root, found),
         AgentKind::Agy => agy::describe(root, found),
     };
-    let fallback = || format!("{} 会话 {}", root.agent.name(), short_id(&found.id));
+    let fallback = || crate::t!("{} 会话 {}", "{} session {}", root.agent.name(), short_id(&found.id));
     match parsed {
         Ok((mut m, t)) => {
             if m.title.trim().is_empty() {

@@ -51,6 +51,10 @@ pub fn s(zh_text: &'static str, en_text: &'static str) -> &'static str {
 }
 
 fn detect() -> bool {
+    // Unit tests run in parallel and share this setting: always Chinese there.
+    if cfg!(test) {
+        return true;
+    }
     for var in ["HIBERNUT_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(v) = std::env::var(var) {
             let v = v.to_ascii_lowercase();

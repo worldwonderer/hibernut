@@ -21,7 +21,7 @@ impl Paths {
             let h = PathBuf::from(h);
             return Ok(Paths { config_file: h.join("config.toml"), data_dir: h.join("data") });
         }
-        let home = dirs::home_dir().context("找不到用户主目录")?;
+        let home = dirs::home_dir().with_context(|| crate::t!("找不到用户主目录", "Can't find the home folder"))?;
         // macOS: ~/Library/Application Support/hibernut; Windows: %LOCALAPPDATA%\hibernut
         // (never the roaming profile); Linux: the XDG folders.
         if cfg!(any(target_os = "macos", windows)) {
@@ -191,8 +191,8 @@ impl Config {
     pub fn load_or_init(paths: &Paths) -> Result<Config> {
         let mut cfg = if paths.config_file.exists() {
             let text = std::fs::read_to_string(&paths.config_file)
-                .with_context(|| format!("读取配置失败：{}", paths.config_file.display()))?;
-            toml::from_str::<Config>(&text).with_context(|| format!("配置文件格式有误：{}", paths.config_file.display()))?
+                .with_context(|| crate::t!("读取配置失败：{}", "Couldn't read settings: {}", paths.config_file.display()))?;
+            toml::from_str::<Config>(&text).with_context(|| crate::t!("配置文件格式有误：{}", "The settings file is malformed: {}", paths.config_file.display()))?
         } else {
             Config::default()
         };
@@ -224,7 +224,7 @@ impl Config {
             match value {
                 "on" | "true" | "yes" | "1" | "开" => Ok(true),
                 "off" | "false" | "no" | "0" | "关" => Ok(false),
-                _ => anyhow::bail!("请用 on 或 off"),
+                _ => anyhow::bail!("{}", crate::t!("请用 on 或 off", "Use on or off")),
             }
         };
         match key {
@@ -258,7 +258,7 @@ impl Config {
             "retention" => {
                 // e.g. "7,4,12"
                 let parts: Vec<u32> = value.split(',').map(|p| p.trim().parse()).collect::<Result<_, _>>()?;
-                anyhow::ensure!(parts.len() == 3, "格式：日,周,月，例如 7,4,12");
+                anyhow::ensure!(parts.len() == 3, "{}", crate::t!("格式：日,周,月，例如 7,4,12", "Format: daily,weekly,monthly, e.g. 7,4,12"));
                 self.retention = Retention { daily: parts[0], weekly: parts[1], monthly: parts[2] };
             }
             "ai" => self.ai.enabled = b()?,
@@ -270,7 +270,11 @@ impl Config {
             "paused" => self.paused = b()?,
             "language" => self.language = value.to_string(),
             _ => anyhow::bail!(
-                "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language"
+                "{}",
+                crate::t!(
+                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language",
+                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language"
+                )
             ),
         }
         Ok(())
@@ -278,7 +282,7 @@ impl Config {
 }
 
 fn default_device_name() -> String {
-    let host = hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| "这台电脑".into());
+    let host = hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| crate::t!("这台电脑", "This computer"));
     host.trim_end_matches(".local").replace('-', " ")
 }
 

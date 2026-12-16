@@ -123,9 +123,9 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
             meta.turns = s.steps;
         }
     }
-    meta.origin = if root.label == "agy-ide" { "Antigravity 应用".into() } else { "agy".into() };
+    meta.origin = if root.label == "agy-ide" { crate::t!("Antigravity 应用", "Antigravity app") } else { "agy".into() };
     if meta.title.is_empty() {
-        meta.title = format!("Antigravity 会话 {}", super::short_id(&found.id));
+        meta.title = crate::t!("Antigravity 会话 {}", "Antigravity session {}", super::short_id(&found.id));
     }
     Ok((meta, text))
 }

@@ -111,7 +111,12 @@ pub struct PathGone {
 }
 impl std::fmt::Display for PathGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "原项目目录已不存在：{}。请用 --map 旧路径=新路径 指定放到哪个目录下。", self.project)
+        let msg = crate::t!(
+            "原项目目录已不存在：{}。请用 --map 旧路径=新路径 指定放到哪个目录下。",
+            "The project folder no longer exists: {}. Use --map OLD=NEW to say where it should go.",
+            self.project
+        );
+        f.write_str(&msg)
     }
 }
 impl std::error::Error for PathGone {}
@@ -219,12 +224,12 @@ impl Engine {
                 k
             }
         };
-        let local: Box<dyn Backend> = Box::new(LocalBackend::new(paths.store_dir(), "本机"));
+        let local: Box<dyn Backend> = Box::new(LocalBackend::new(paths.store_dir(), crate::i18n::s("本机", "this computer")));
         let mut remotes = vec![];
         for d in &cfg.destinations {
             match backend::open_destination(d) {
                 Ok(b) => remotes.push(b),
-                Err(e) => eprintln!("无法连接 {}：{e:#}", d.name),
+                Err(e) => eprintln!("{}", crate::t!("无法连接 {}：{e:#}", "Couldn't connect to {}: {e:#}", d.name)),
             }
         }
         let store = Store::new(local, remotes, keys, cfg.compression_level)?;
@@ -243,8 +248,12 @@ impl Engine {
             let store_has_data = paths.store_dir().join("hibernut.json").exists();
             anyhow::ensure!(
                 !store_has_data || !paths.store_dir().join("packs").exists(),
-                "这台电脑已经有一份用另一把密钥加密的备份（{}）。先把它移走再恢复。",
-                paths.store_dir().display()
+                "{}",
+                crate::t!(
+                    "这台电脑已经有一份用另一把密钥加密的备份（{}）。先把它移走再恢复。",
+                    "This computer already has a backup encrypted with a different key ({}). Move it aside before recovering.",
+                    paths.store_dir().display()
+                )
             );
             let _ = std::fs::remove_file(paths.store_dir().join("hibernut.json"));
         }
@@ -350,6 +359,20 @@ impl Engine {
 
     /// Back up sessions whose files changed since their last snapshot.
     /// `only`: limit to these session keys.
+    /// Backups live in the backup locations, never only here: a manual
+    /// backup with none set up would quietly fill this disk instead.
+    pub fn require_destination(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.cfg.destinations.is_empty(),
+            "{}",
+            crate::t!(
+                "还没有备份位置。先添加一个（移动硬盘、NAS 或网盘），例如：hibernut dest add folder /Volumes/备份盘",
+                "No backup location yet. Add one first (a drive, NAS or cloud folder), e.g. hibernut dest add folder /Volumes/Backup"
+            )
+        );
+        Ok(())
+    }
+
     pub fn backup(&mut self, only: Option<&[String]>, reason: &str, progress: Progress) -> Result<BackupReport> {
         let _lock = self.lock()?;
         self.scan(progress)?;
@@ -489,7 +512,7 @@ impl Engine {
         let is_db = path.extension().map(|e| e == "db" || e == "db-wal").unwrap_or(false);
         if !is_db {
             // Stream: new chunks go straight into packs, so memory stays flat for huge files.
-            let file = std::fs::File::open(path).with_context(|| format!("读取失败：{}", path.display()))?;
+            let file = std::fs::File::open(path).with_context(|| crate::t!("读取失败：{}", "Couldn't read {}", path.display()))?;
             let mut chunks = vec![];
             let mut size = 0u64;
             let hash = chunk_reader(std::io::BufReader::with_capacity(1 << 20, file), |h, data| {
@@ -514,7 +537,7 @@ impl Engine {
         }
         // SQLite files can change while we read them: read, check it didn't move, retry.
         for attempt in 0..3 {
-            let before = std::fs::metadata(path).with_context(|| format!("读取失败：{}", path.display()))?;
+            let before = std::fs::metadata(path).with_context(|| crate::t!("读取失败：{}", "Couldn't read {}", path.display()))?;
             let file = std::fs::File::open(path)?;
             let mut chunks = vec![];
             let mut size = 0u64;
@@ -558,7 +581,7 @@ impl Engine {
             return Ok(serde_json::from_str(&j)?);
         }
         let rows = self.index.all_snapshots()?;
-        let row = rows.iter().find(|r| r.id.starts_with(snapshot_id)).context("找不到这个版本")?;
+        let row = rows.iter().find(|r| r.id.starts_with(snapshot_id)).with_context(|| crate::t!("找不到这个版本", "Version not found"))?;
         Ok(serde_json::from_str(&self.index.snapshot_manifest(&row.id)?.unwrap_or_default())?)
     }
 
@@ -580,21 +603,22 @@ impl Engine {
     pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
         let found = self.index.find_sessions(needle.trim())?;
         match found.len() {
-            0 => bail!("找不到会话：{needle}"),
+            0 => bail!("{}", crate::t!("找不到会话：{needle}", "No session matches {needle}")),
             1 => Ok(found.into_iter().next().unwrap()),
             _ => {
                 if let Some(exact) = found.iter().find(|r| r.session_id == needle || r.key == needle) {
                     return Ok(exact.clone());
                 }
                 let list: Vec<String> = found.iter().take(5).map(|r| format!("{} {}", agents::short_id(&r.session_id), r.meta.title)).collect();
-                bail!("有多个会话匹配 {needle}，请多输几位：\n  {}", list.join("\n  "))
+                let list = list.join("\n  ");
+                bail!("{}", crate::t!("有多个会话匹配 {needle}，请多输几位：\n  {list}", "Several sessions match {needle}; type a few more characters:\n  {list}"))
             }
         }
     }
 
     /// The conversation of a session, from disk if it's here, else from its backup.
     pub fn transcript(&self, key: &str, snapshot: Option<&str>) -> Result<(SessionRow, Vec<crate::transcript::Turn>)> {
-        let row = self.index.session(key)?.context("找不到会话")?;
+        let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         if row.state == State::Local && snapshot.is_none() {
             if let Some(root) = self.root(&row.root) {
                 if let Some(found) = self.find_on_disk(&root, &row.session_id) {
@@ -609,11 +633,11 @@ impl Engine {
         let snap = match snapshot {
             Some(s) => s.to_string(),
             None if !row.snapshot.is_empty() => row.snapshot.clone(),
-            None => self.index.latest_snapshot(&row.root, &row.session_id)?.context("这个会话还没有备份")?.id,
+            None => self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话还没有备份", "This session has no backup yet"))?.id,
         };
         let m = self.manifest(&snap)?;
         let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
-        let p = agents::primary_file(row.agent, &row.session_id, &rels).context("备份里没有对话内容")?;
+        let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(|| crate::t!("备份里没有对话内容", "The backup has no conversation in it"))?;
         let e = m.files.iter().find(|f| f.stat.rel == p).unwrap();
         let parsed = crate::transcript::parse_reader(m_agent(&m), self.file_reader(e), crate::transcript::FULL_BUDGET);
         Ok((row, parsed.turns))
@@ -633,7 +657,11 @@ impl Engine {
     pub fn archive(&mut self, keys: &[String], mode: ArchiveMode, dry_run: bool, progress: Progress) -> Result<ArchiveReport> {
         let mut rep = ArchiveReport { mode, dry_run, ..Default::default() };
         if mode == ArchiveMode::Move {
-            anyhow::ensure!(!self.store.remotes.is_empty(), "移走需要先添加备份位置（移动硬盘、NAS 或网盘）");
+            anyhow::ensure!(
+                !self.store.remotes.is_empty(),
+                "{}",
+                crate::t!("移走需要先添加备份位置（移动硬盘、NAS 或网盘）", "Moving out needs a backup location first (external drive, NAS or cloud folder)")
+            );
         }
         // Decide from what's on disk right now, not a stale index.
         self.scan(progress)?;
@@ -641,11 +669,11 @@ impl Engine {
         let mut ok: Vec<(String, u64)> = vec![];
         for key in keys {
             let Some(row) = self.index.session(key)? else {
-                rep.skipped_other.push((key.clone(), "找不到".into()));
+                rep.skipped_other.push((key.clone(), crate::t!("找不到", "Not found")));
                 continue;
             };
             if row.state != State::Local || row.device != self.cfg.device_id {
-                rep.skipped_other.push((key.clone(), "不在本机".into()));
+                rep.skipped_other.push((key.clone(), crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
                 rep.skipped_in_use.push(key.clone());
             } else {
@@ -672,7 +700,7 @@ impl Engine {
             // 收起 keeps a compressed copy here; 移走 needs room while uploading.
             if free.map(|f| f < ok[i].1.min(BATCH_MAX) + (64 << 20)).unwrap_or(false) {
                 for (k, _) in &ok[i..] {
-                    rep.skipped_other.push((k.clone(), "磁盘剩余空间不够，先跳过".into()));
+                    rep.skipped_other.push((k.clone(), crate::t!("磁盘剩余空间不够，先跳过", "Not enough free disk space; skipped")));
                 }
                 break;
             }
@@ -687,7 +715,7 @@ impl Engine {
             let present = if mode == ArchiveMode::Move {
                 let reps = self.sync(progress)?;
                 if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
-                    let why = format!("{} 同步失败：{}", r.destination, r.error.clone().unwrap_or_default());
+                    let why = crate::t!("{} 同步失败：{}", "Sync to {} failed: {}", r.destination, r.error.clone().unwrap_or_default());
                     for k in batch.iter().chain(ok[i..].iter().map(|k| &k.0)) {
                         rep.skipped_other.push((k.clone(), why.clone()));
                     }
@@ -717,17 +745,18 @@ impl Engine {
     }
 
     fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>) -> Result<u64> {
-        let row = self.index.session(key)?.context("找不到会话")?;
-        let root = self.root(&row.root).context("未知的会话位置")?;
-        let found = self.find_on_disk(&root, &row.session_id).context("原文件已经不在了")?;
+        let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+        let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
+        let found = self.find_on_disk(&root, &row.session_id).with_context(|| crate::t!("原文件已经不在了", "The original files are already gone"))?;
         // Last check right before deleting: still idle, and no open SQLite write-ahead log.
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
-        anyhow::ensure!(found.mtime() < in_use_cutoff, "正在使用中，先跳过");
+        anyhow::ensure!(found.mtime() < in_use_cutoff, "{}", crate::t!("正在使用中，先跳过", "In use; skipped"));
         anyhow::ensure!(
             !found.files.iter().any(|f| f.rel.ends_with("-wal") && f.size > 0),
-            "数据库还开着（有未合并的 -wal 文件），先跳过"
+            "{}",
+            crate::t!("数据库还开着（有未合并的 -wal 文件），先跳过", "The database is still open (unmerged -wal file); skipped")
         );
-        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.context("还没有备份，不能收起")?;
+        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("还没有备份，不能收起", "Not backed up yet, so it can't hibernate"))?;
         let m = self.manifest(&snap.id)?;
         let packs = self.packs_of(&m)?;
         match mode {
@@ -741,19 +770,23 @@ impl Engine {
             ArchiveMode::Move => {
                 for set in present.unwrap_or(&[]) {
                     for p in &packs {
-                        anyhow::ensure!(set.contains(&pack_key(p)), "备份位置还没有完整的副本，先不移走");
+                        anyhow::ensure!(
+                            set.contains(&pack_key(p)),
+                            "{}",
+                            crate::t!("备份位置还没有完整的副本，先不移走", "The backup location doesn't have a complete copy yet; not moving it out")
+                        );
                     }
                 }
             }
         }
         // Every file on disk must be in the snapshot, byte for byte, and restorable.
         for stat in &found.files {
-            let e = m.files.iter().find(|e| e.stat.rel == stat.rel).with_context(|| format!("备份缺少 {}", stat.rel))?;
+            let e = m.files.iter().find(|e| e.stat.rel == stat.rel).with_context(|| crate::t!("备份缺少 {}", "The backup is missing {}", stat.rel))?;
             let disk = hash_file(&root.path.join(&stat.rel))?;
-            anyhow::ensure!(disk == e.hash, "{} 和备份不一致", stat.rel);
+            anyhow::ensure!(disk == e.hash, "{}", crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel));
             // Read the whole file back out of the backup; every chunk and the whole file are checked.
-            let n = std::io::copy(&mut self.file_reader(e), &mut std::io::sink()).with_context(|| format!("{} 还原校验失败", stat.rel))?;
-            anyhow::ensure!(n == e.stat.size, "{} 还原校验失败", stat.rel);
+            let n = std::io::copy(&mut self.file_reader(e), &mut std::io::sink()).with_context(|| crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel))?;
+            anyhow::ensure!(n == e.stat.size, "{}", crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel));
         }
         self.index.set_pinned(&snap.id, true)?;
         let mut pinned = m.clone();
@@ -770,7 +803,7 @@ impl Engine {
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         for stat in &found.files {
             let p = root.path.join(&stat.rel);
-            std::fs::remove_file(&p).with_context(|| format!("无法删除 {}", p.display()))?;
+            std::fs::remove_file(&p).with_context(|| crate::t!("无法删除 {}", "Couldn't delete {}", p.display()))?;
             freed += stat.size;
             let mut d = p.parent().map(Path::to_path_buf);
             while let Some(dir) = d {
@@ -810,15 +843,15 @@ impl Engine {
             for (i, key) in keys.iter().enumerate() {
                 progress("delete", i, total, key);
                 let Some(row) = self.index.session(key)? else {
-                    rep.skipped_other.push((key.clone(), "找不到".into()));
+                    rep.skipped_other.push((key.clone(), crate::t!("找不到", "Not found")));
                     continue;
                 };
                 if row.device != me {
-                    rep.skipped_other.push((key.clone(), "在另一台电脑上，请在那台电脑上删除".into()));
+                    rep.skipped_other.push((key.clone(), crate::t!("在另一台电脑上，请在那台电脑上删除", "It's on another computer; delete it there")));
                     continue;
                 }
                 if row.state == State::Local {
-                    let root = self.root(&row.root).context("未知的会话位置")?;
+                    let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
                     if let Some(found) = self.find_on_disk(&root, &row.session_id) {
                         if found.mtime() >= in_use_cutoff {
                             rep.skipped_in_use.push(key.clone());
@@ -956,17 +989,23 @@ impl Engine {
 
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
         let _lock = self.lock()?;
-        let row = self.index.session(key)?.context("找不到会话")?;
+        let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         let snap_id = match &opts.snapshot {
             Some(s) => s.clone(),
             None if !row.snapshot.is_empty() => row.snapshot.clone(),
-            None => self.index.latest_snapshot(&row.root, &row.session_id)?.context("这个会话没有备份")?.id,
+            None => self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?.id,
         };
         let m = self.manifest(&snap_id)?;
-        let root = self.root(&m.root).context("这台电脑上没有对应的工具目录")?;
+        let root = self.root(&m.root).with_context(|| crate::t!("这台电脑上没有对应的工具目录", "This computer doesn't have that tool's folder"))?;
         let agent = m_agent(&m);
         if opts.as_new && agent == AgentKind::Agy {
-            bail!("Antigravity 的会话暂不支持另存为新会话。可以先导出 Markdown，或直接放回原会话。");
+            bail!(
+                "{}",
+                crate::t!(
+                    "Antigravity 的会话暂不支持另存为新会话。可以先导出 Markdown，或直接放回原会话。",
+                    "Antigravity sessions can't be saved as a new session yet. Export Markdown instead, or wake the original session."
+                )
+            );
         }
         let new_id = if opts.as_new {
             match agent {
@@ -1040,7 +1079,14 @@ impl Engine {
                     continue;
                 }
                 if !opts.force {
-                    bail!("本机已经有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会先备份）。", rel);
+                    bail!(
+                        "{}",
+                        crate::t!(
+                            "本机已经有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会先备份）。",
+                            "A different version of this session is already here ({}). Save it as a new session, or add --force to overwrite (the one here is backed up first).",
+                            rel
+                        )
+                    );
                 }
             }
             rep.bytes += e.stat.size;
@@ -1068,9 +1114,9 @@ impl Engine {
             })();
             if let Err(err) = res {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(err.context(format!("写入失败：{}", target.display())));
+                return Err(err.context(crate::t!("写入失败：{}", "Couldn't write {}", target.display())));
             }
-            std::fs::rename(&tmp, target).with_context(|| format!("写入失败：{}", target.display()))?;
+            std::fs::rename(&tmp, target).with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", target.display()))?;
             set_mode(target, e.mode);
         }
         // Refresh this session's row.
@@ -1394,7 +1440,7 @@ impl Engine {
                     match self.index.chunk(h)? {
                         None => {
                             rep.missing_chunks += 1;
-                            rep.problems.push(format!("{} / {} 缺少数据块", agents::short_id(&s.session_id), f.stat.rel));
+                            rep.problems.push(crate::t!("{} / {} 缺少数据块", "{} / {} is missing data chunks", agents::short_id(&s.session_id), f.stat.rel));
                         }
                         Some((pack, off, len)) if deep => match self.store.read_pack(&pack) {
                             Ok(raw) => {
@@ -1404,12 +1450,12 @@ impl Engine {
                                     .unwrap_or(false);
                                 if !ok {
                                     rep.corrupt_chunks += 1;
-                                    rep.problems.push(format!("备份包 {pack} 校验失败"));
+                                    rep.problems.push(crate::t!("备份包 {pack} 校验失败", "Backup pack {pack} failed verification"));
                                 }
                             }
                             Err(e) => {
                                 rep.corrupt_chunks += 1;
-                                rep.problems.push(format!("备份包 {pack}：{e:#}"));
+                                rep.problems.push(crate::t!("备份包 {pack}：{e:#}", "Backup pack {pack}: {e:#}"));
                             }
                         },
                         Some(_) => {}
@@ -1504,24 +1550,24 @@ impl Engine {
         match agent {
             AgentKind::Claude => match meta.provider.as_str() {
                 "api_key" => "Claude API key".into(),
-                "" | "login" if !short.is_empty() => format!("Claude 账号 {short}"),
-                "" | "login" => "Claude 账号".into(),
-                p => format!("{p}（经代理）"),
+                "" | "login" if !short.is_empty() => crate::t!("Claude 账号 {short}", "Claude account {short}"),
+                "" | "login" => crate::t!("Claude 账号", "Claude account"),
+                p => crate::t!("{p}（经代理）", "{p} (via proxy)"),
             },
             AgentKind::Codex => match meta.provider.as_str() {
-                "openai" | "" if !short.is_empty() => format!("ChatGPT 账号 {short}"),
-                "openai" | "" => "ChatGPT 账号".into(),
+                "openai" | "" if !short.is_empty() => crate::t!("ChatGPT 账号 {short}", "ChatGPT account {short}"),
+                "openai" | "" => crate::t!("ChatGPT 账号", "ChatGPT account"),
                 p => format!("{p} API key"),
             },
-            AgentKind::Agy => "Google 账号".into(),
+            AgentKind::Agy => crate::t!("Google 账号", "Google account"),
         }
     }
 
     pub fn device_label(&self, device: &str) -> String {
         if device == self.cfg.device_id {
-            return format!("这台 {}", self.cfg.device_name);
+            return crate::t!("这台 {}", "This {}", self.cfg.device_name);
         }
-        self.index.device_name(device).ok().flatten().unwrap_or_else(|| format!("电脑 {}", &device[..device.len().min(6)]))
+        self.index.device_name(device).ok().flatten().unwrap_or_else(|| crate::t!("电脑 {}", "Computer {}", &device[..device.len().min(6)]))
     }
 
     // ------------------------------------------------------------------ misc
@@ -1586,7 +1632,7 @@ impl std::io::Read for ChunkStream<'_> {
                 if !self.done {
                     self.done = true;
                     if self.whole.finalize().to_hex().as_str() != self.entry.hash {
-                        return Err(err(format!("文件 {} 校验失败", self.entry.stat.rel)));
+                        return Err(err(crate::t!("文件 {} 校验失败", "File {} failed verification", self.entry.stat.rel)));
                     }
                 }
                 return Ok(0);
@@ -1598,11 +1644,11 @@ impl std::io::Read for ChunkStream<'_> {
                 .index
                 .chunk(h)
                 .map_err(|e| err(e.to_string()))?
-                .ok_or_else(|| err(format!("备份里缺少数据块 {}", &h[..12])))?;
+                .ok_or_else(|| err(crate::t!("备份里缺少数据块 {}", "The backup is missing chunk {}", &h[..12])))?;
             let raw = self.engine.store.read_pack(&pack).map_err(|e| err(format!("{e:#}")))?;
-            let data = raw.get(off as usize..(off + len) as usize).ok_or_else(|| err(format!("备份包 {pack} 不完整")))?;
+            let data = raw.get(off as usize..(off + len) as usize).ok_or_else(|| err(crate::t!("备份包 {pack} 不完整", "Backup pack {pack} is incomplete")))?;
             if blake3::hash(data).to_hex().as_str() != h {
-                return Err(err(format!("数据块 {} 校验失败", &h[..12])));
+                return Err(err(crate::t!("数据块 {} 校验失败", "Chunk {} failed verification", &h[..12])));
             }
             self.whole.update(data);
             self.buf.clear();
@@ -1630,7 +1676,7 @@ fn tmp_path(target: &Path) -> PathBuf {
 /// blake3 of a file on disk, streamed.
 fn hash_file(path: &Path) -> Result<String> {
     let mut h = blake3::Hasher::new();
-    let mut f = std::fs::File::open(path).with_context(|| format!("读取失败：{}", path.display()))?;
+    let mut f = std::fs::File::open(path).with_context(|| crate::t!("读取失败：{}", "Couldn't read {}", path.display()))?;
     std::io::copy(&mut f, &mut h)?;
     Ok(h.finalize().to_hex().to_string())
 }
@@ -1745,7 +1791,7 @@ impl FileLock {
                 }
             }
         }
-        bail!("另一个 hibernut 进程正在工作，请稍后再试")
+        bail!("{}", crate::t!("另一个 hibernut 进程正在工作，请稍后再试", "Another hibernut process is busy; try again in a moment"))
     }
 }
 

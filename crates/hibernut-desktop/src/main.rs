@@ -1,10 +1,11 @@
 //! hibernut desktop app: a native window around the local UI, a menu bar /
 //! tray icon, and the background service (scheduled backups) built in.
-//! Closing the window keeps hibernut running in the menu bar; "退出" stops it.
+//! Closing the window keeps hibernut running in the menu bar; "Quit" stops it.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use hibernut::config::{Config, Paths};
+use hibernut::i18n::s;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -175,7 +176,7 @@ fn app_menu(quit: &MenuItem) -> anyhow::Result<Menu> {
             &[&PredefinedMenuItem::about(None, Some(about)), &PredefinedMenuItem::separator(), &PredefinedMenuItem::hide(None), &PredefinedMenuItem::hide_others(None), &PredefinedMenuItem::separator(), quit],
         )?,
         &Submenu::with_items(
-            "编辑",
+            s("编辑", "Edit"),
             true,
             &[
                 &PredefinedMenuItem::undo(None),
@@ -187,7 +188,7 @@ fn app_menu(quit: &MenuItem) -> anyhow::Result<Menu> {
                 &PredefinedMenuItem::select_all(None),
             ],
         )?,
-        &Submenu::with_items("窗口", true, &[&PredefinedMenuItem::minimize(None), &PredefinedMenuItem::close_window(Some("关闭窗口"))])?,
+        &Submenu::with_items(s("窗口", "Window"), true, &[&PredefinedMenuItem::minimize(None), &PredefinedMenuItem::close_window(Some(s("关闭窗口", "Close Window")))])?,
     ])?;
     m.init_for_nsapp();
     Ok(m)
@@ -197,6 +198,7 @@ fn main() -> anyhow::Result<()> {
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     let paths = Paths::resolve()?;
     let cfg = Config::load_or_init(&paths)?;
+    hibernut::i18n::set(&cfg.language);
     let port = cfg.web.port;
     let token = hibernut::web::load_token(&paths)?;
 
@@ -278,16 +280,16 @@ fn main() -> anyhow::Result<()> {
     };
 
     // Menus.
-    let status = MenuItem::new("hibernut 正在启动…", false, None);
-    let open_item = MenuItem::new("打开 hibernut", true, None);
-    let backup = MenuItem::new("立即备份", true, None);
-    let pause = MenuItem::new(if cfg.paused { "继续自动备份" } else { "暂停自动备份" }, true, None);
-    let login = CheckMenuItem::new("开机时启动", true, autolauncher().and_then(|a| a.is_enabled().ok()).unwrap_or(false), None);
-    let quit = MenuItem::new("退出 hibernut", true, None);
+    let status = MenuItem::new(s("hibernut 正在启动…", "hibernut is starting…"), false, None);
+    let open_item = MenuItem::new(s("打开 hibernut", "Open hibernut"), true, None);
+    let backup = MenuItem::new(s("立即备份", "Back Up Now"), true, None);
+    let pause = MenuItem::new(pause_text(cfg.paused), true, None);
+    let login = CheckMenuItem::new(s("开机时启动", "Start at Login"), true, autolauncher().and_then(|a| a.is_enabled().ok()).unwrap_or(false), None);
+    let quit = MenuItem::new(s("退出 hibernut", "Quit hibernut"), true, None);
     let menu = Menu::new();
     menu.append_items(&[&status, &PredefinedMenuItem::separator(), &open_item, &backup, &pause, &login, &PredefinedMenuItem::separator(), &quit])?;
     #[cfg(target_os = "macos")]
-    let app_quit = MenuItem::new("退出 hibernut", true, Some(tray_icon::menu::accelerator::Accelerator::new(Some(tray_icon::menu::accelerator::Modifiers::SUPER), tray_icon::menu::accelerator::Code::KeyQ)));
+    let app_quit = MenuItem::new(s("退出 hibernut", "Quit hibernut"), true, Some(tray_icon::menu::accelerator::Accelerator::new(Some(tray_icon::menu::accelerator::Modifiers::SUPER), tray_icon::menu::accelerator::Code::KeyQ)));
     #[cfg(target_os = "macos")]
     let _app_menu = app_menu(&app_quit)?;
     #[cfg(target_os = "macos")]
@@ -297,6 +299,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut tray = None;
     let mut next_poll = Instant::now();
+    let mut zh = hibernut::i18n::zh();
     let mut webview = Some(webview);
 
     event_loop.run(move |event, target, control_flow| {
@@ -341,7 +344,7 @@ fn main() -> anyhow::Result<()> {
                 let mut c = Config::load_or_init(&paths).unwrap_or_default();
                 c.paused = !c.paused;
                 let _ = c.save(&paths);
-                pause.set_text(if c.paused { "继续自动备份" } else { "暂停自动备份" });
+                pause.set_text(pause_text(c.paused));
                 next_poll = Instant::now();
             } else if ev.id == *login.id() {
                 if let Some(a) = autolauncher() {
@@ -362,8 +365,27 @@ fn main() -> anyhow::Result<()> {
         if Instant::now() >= next_poll {
             next_poll = Instant::now() + Duration::from_secs(15);
             status.set_text(status_text(port, &token));
+            // The language can be changed in the window; follow it in the menus.
+            if hibernut::i18n::zh() != zh {
+                zh = hibernut::i18n::zh();
+                open_item.set_text(s("打开 hibernut", "Open hibernut"));
+                backup.set_text(s("立即备份", "Back Up Now"));
+                pause.set_text(pause_text(Config::load_or_init(&paths).map(|c| c.paused).unwrap_or(false)));
+                login.set_text(s("开机时启动", "Start at Login"));
+                quit.set_text(s("退出 hibernut", "Quit hibernut"));
+                #[cfg(target_os = "macos")]
+                app_quit.set_text(s("退出 hibernut", "Quit hibernut"));
+            }
         }
     });
+}
+
+fn pause_text(paused: bool) -> &'static str {
+    if paused {
+        s("继续自动备份", "Resume Automatic Backups")
+    } else {
+        s("暂停自动备份", "Pause Automatic Backups")
+    }
 }
 
 fn status_text(port: u16, token: &str) -> String {
@@ -371,25 +393,35 @@ fn status_text(port: u16, token: &str) -> String {
         Some(j) if j["running"].as_bool() == Some(true) => {
             let total = j["total"].as_u64().unwrap_or(0);
             if total > 0 {
-                format!("正在处理 {} / {}", j["done"], total)
+                hibernut::t!("正在处理 {} / {}", "Working {} / {}", j["done"], total)
             } else {
-                "正在处理…".to_string()
+                s("正在处理…", "Working…").to_string()
             }
         }
         Some(_) => match call(port, token, "GET", "/api/overview") {
-            Some(o) if o["paused"].as_bool() == Some(true) => "已暂停".into(),
             Some(o) => {
+                // Follow the language chosen in the window.
+                if let Some(lang) = o["lang"].as_str() {
+                    hibernut::i18n::set(lang);
+                }
+                if o["paused"].as_bool() == Some(true) {
+                    return s("已暂停", "Paused").into();
+                }
                 let last = o["last_backup"].as_i64().unwrap_or(0);
                 let free = o["archivable_bytes"].as_u64().unwrap_or(0);
-                let mut s = if last > 0 { format!("已备份 · {}", hibernut::util::ago(last)) } else { "还没有备份".into() };
+                let mut text = if last > 0 {
+                    hibernut::t!("已备份 · {}", "Backed up · {}", hibernut::util::ago(last))
+                } else {
+                    s("还没有备份", "No backups yet").into()
+                };
                 if free > 0 {
-                    s.push_str(&format!(" · 可释放 {}", hibernut::util::human_bytes(free)));
+                    text.push_str(&hibernut::t!(" · 可释放 {}", " · {} can be freed", hibernut::util::human_bytes(free)));
                 }
-                s
+                text
             }
             None => "hibernut".into(),
         },
-        None => "后台服务没有运行".into(),
+        None => s("后台服务没有运行", "The background service isn't running").into(),
     }
 }
 

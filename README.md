@@ -5,7 +5,7 @@
 <h1 align="center">hibernut</h1>
 
 <p align="center"><b>Let old AI coding sessions hibernate. Wake them anytime.</b><br>
-Compress, back up and archive your <b>Claude Code</b>, <b>Codex</b> and <b>Antigravity</b> sessions.</p>
+Back up, hibernate and clean up your <b>Claude Code</b>, <b>Codex</b> and <b>Antigravity</b> sessions.</p>
 
 <p align="center"><a href="https://hibernut.com">hibernut.com</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
@@ -16,13 +16,21 @@ SQLite files, often tens of gigabytes. Some of them hold the only record of why
 a piece of code looks the way it does. hibernut keeps every one of them safe and
 gets the old ones off your disk:
 
-- **Back up** every session automatically: deduplicated, compressed (typically
-  5–10×) and encrypted before it's written anywhere.
-- **Archive** sessions you haven't opened in a week: backed up, verified byte
-  by byte, then removed from disk. **One click puts them back** exactly where the
-  tool expects them, so `claude --resume` / `codex resume` just work.
-- **Search and read** everything, archived sessions included, in a local web UI,
-  a TUI or the CLI.
+- **Back up** every session to a place you choose: an external drive, a NAS,
+  WebDAV or S3‑compatible storage. Deduplicated, compressed and encrypted
+  before it leaves your computer. Backups never take space on the computer
+  itself.
+- **Old sessions** (not opened for a week) get three clear choices:
+  - **Hibernate**: compressed and kept on this computer, hidden from the tool
+    until you wake it.
+  - **Move out**: kept only in your backup location; nothing is left here.
+  - **Delete**: gone for good, files and backups.
+
+  Originals are only removed after the copy has been read back and matched
+  byte for byte. **One click wakes a session** exactly where the tool expects
+  it, so `claude --resume` / `codex resume` just work.
+- **Search and read** everything, hibernated sessions included, in a local web
+  UI, a TUI or the CLI.
 - **History versions**: if a session file gets rewritten or truncated, the
   previous version is kept and pinned.
 - **More than one copy**: a folder (external disk, NAS), WebDAV, any
@@ -31,7 +39,7 @@ gets the old ones off your disk:
   Only session content is synced. Credentials never leave the machine they were
   created on, and each machine logs in to each tool on its own.
 - **Let your AI read your history** through MCP: search and read past sessions,
-  with secrets masked. Restoring or archiving needs your approval.
+  with secrets masked. Waking or hibernating needs your approval.
 
 Everything runs locally. There is no hibernut server and no account.
 
@@ -62,12 +70,13 @@ The macOS app also contains the CLI at `/Applications/hibernut.app/Contents/MacO
 ## Quick start
 
 ```bash
-hibernut init              # finds your sessions, shows your recovery key
-hibernut backup            # first backup
-hibernut                   # status: how much space you can free
-hibernut archive           # archive sessions not opened for 7 days
-hibernut web               # open the UI
-hibernut service install   # back up automatically in the background
+hibernut init                              # finds your sessions, shows your recovery key
+hibernut dest add folder /Volumes/Backup   # where backups go (or webdav, s3, gdrive)
+hibernut backup                            # first backup
+hibernut                                   # status: how much space you can free
+hibernut archive                           # hibernate sessions not opened for 7 days
+hibernut web                               # open the UI
+hibernut service install                   # back up automatically in the background
 ```
 
 ```text
@@ -80,17 +89,20 @@ hibernut · MacBook Pro
   A Antigravity   285 个    8.7 GB  189 个超过 7 天没打开
 ```
 
-(The UI is in Simplified Chinese for now; English is next.)
+The app, CLI and UI speak English and Simplified Chinese, following your
+system language (change it in Settings, or `hibernut settings language en`).
 
 ## Commands
 
 | | |
 |---|---|
 | `hibernut sessions [--agent claude] [--archived] [--can-archive] [-q text]` | list sessions |
-| `hibernut search <words>` | full‑text search, archived sessions included |
+| `hibernut search <words>` | full‑text search, hibernated sessions included |
 | `hibernut show <id>` / `hibernut export <id> -o file.md` | read / export as Markdown (secrets masked) |
-| `hibernut archive [ids…] [--older-than 7d] [--dry-run]` | back up, verify, then free the space |
-| `hibernut restore <id> [--version N] [--as-new] [--map old=new]` | put a session back (or an older version, as a new session) |
+| `hibernut archive [ids…] [--older-than 7d] [--dry-run]` | hibernate: compress, verify, then free the space |
+| `hibernut archive --move [ids…]` | move out: keep only in the backup location |
+| `hibernut delete <ids…>` | delete for good, originals and backups |
+| `hibernut restore <id> [--version N] [--as-new] [--map old=new]` | wake a session (or an older version, as a new session) |
 | `hibernut versions <id>` | history of one session |
 | `hibernut dest add folder /Volumes/Backup` | add a backup destination (`webdav`, `s3`, `gdrive` too) |
 | `hibernut sync` | push to / pull from every destination |
@@ -113,16 +125,21 @@ Session ids can be shortened to their first few characters.
                              │
             32 MB packs · zstd (long window) · age (X25519)
                              │
-        local store ──► folder / WebDAV / S3 / Google Drive
+             folder / WebDAV / S3 / Google Drive
+   (only hibernated sessions keep a compressed copy locally)
 ```
 
 - A **snapshot** records every file of one session (Claude's `.jsonl` plus its
   tool-results and sub-agent folders; Codex rollouts; Antigravity's
   conversation database, brain folder and annotations) with a BLAKE3 hash per
   file and per chunk.
-- **Archive** only deletes a file after its snapshot has been read back from the
-  store and matched hash for hash. Sessions touched in the last 30 minutes are
-  never archived.
+- **Hibernate** and **move out** only delete a file after its snapshot has been
+  read back (from the backup location, when moving out) and matched hash for
+  hash. Sessions touched in the last 30 minutes are never touched. If the disk
+  is nearly full, work is done in batches and stops before space runs out.
+- **Compression** is lossless. Text compresses 3–5×, but many sessions are
+  mostly base64 screenshots, which barely shrink, so whole sessions often
+  only get 1.1–1.5×. Moving out frees the full size.
 - The **store** is the same format everywhere, encrypted with a key that only
   exists on your computers. The cloud only ever sees encrypted packs.
 - The local **index** (SQLite + FTS5) can always be rebuilt from the store:
@@ -146,15 +163,23 @@ and nothing else in your Drive.
 
 ## Safety notes
 
-- Sessions are read, never modified. Archive moves them out only after a
-  verified backup; restore writes them back to the same path.
+- Sessions are read, never modified. Hibernate and move out remove them only
+  after a verified copy exists; waking writes them back to the same path.
 - hibernut never reads or copies credentials (`~/.codex/auth.json`, OAuth
   tokens, `~/.claude.json` account data).
 - Antigravity's own conversation list (`conversation_summaries.db`) is left
-  untouched, so an archived conversation still shows up there; open it after
-  restoring.
+  untouched, so a hibernated conversation still shows up there; open it after
+  waking it.
 - Keep your recovery key somewhere safe. Without it, backups cannot be decrypted
   by anyone, including us.
+
+## Where hibernut keeps its data
+
+- macOS: `~/Library/Application Support/hibernut`
+- Windows: `%LOCALAPPDATA%\hibernut`
+- Linux: `~/.config/hibernut` (settings) and `~/.local/share/hibernut` (data)
+
+Set `HIBERNUT_HOME` to use another folder.
 
 ## Building
 

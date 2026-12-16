@@ -1,15 +1,17 @@
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use hibernut::agents::{self, AgentKind};
 use hibernut::config::{Destination, DestinationKind, Paths};
 use hibernut::engine::{Engine, PathGone, RestoreOpts};
+use hibernut::i18n::s;
 use hibernut::index::{Filter, State};
+use hibernut::t;
 use hibernut::util::{ago, human_bytes, parse_duration_ms};
 use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "hibernut", version, about = "Let old AI coding sessions hibernate. Wake them anytime.\n让旧的 AI 编程会话冬眠，随时唤醒。")]
+#[command(name = "hibernut", version, about = "Let old AI coding sessions hibernate. Wake them anytime.")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -17,229 +19,483 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 第一次使用：设置备份并显示恢复密钥（换电脑用 --recover）
+    /// First run: set up and show your recovery key (--recover on a new computer)
     Init {
+        /// On a new or reinstalled computer: enter your recovery key to get your backups back
         #[arg(long)]
         recover: bool,
     },
-    /// 一眼看懂：多少会话、占多大、能释放多少
+    /// At a glance: how many sessions, how much space, how much you can free
     Status {
+        /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// 立刻备份有变化的会话
+    /// Back up changed sessions now
     Backup {
+        /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// 列出会话
+    /// List sessions
     #[command(alias = "ls")]
     Sessions {
+        /// Only this tool: claude, codex or agy
         #[arg(long)]
         agent: Option<String>,
-        /// 只看已归档的
+        /// Only hibernating sessions
         #[arg(long)]
         archived: bool,
-        /// 只看可以归档的（默认 7 天没打开）
+        /// Only sessions ready to hibernate (not opened for 7 days by default)
         #[arg(long)]
         can_archive: bool,
+        /// Only sessions from this device (device id)
         #[arg(long)]
         device: Option<String>,
+        /// Only sessions from this account
         #[arg(long)]
         account: Option<String>,
+        /// Only sessions that match these words
         #[arg(long, short)]
         query: Option<String>,
+        /// Show at most this many
         #[arg(long, default_value_t = 30)]
         limit: usize,
-        /// 按大小排序
+        /// Sort by size
         #[arg(long)]
         by_size: bool,
+        /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// 查看一个会话的对话内容
+    /// Read a session's conversation
     Show {
+        /// Session id (the first few characters are enough)
         id: String,
-        /// 显示工具调用
+        /// Include tool calls
         #[arg(long)]
         tools: bool,
+        /// Show an older version (number or id from `hibernut versions`)
         #[arg(long)]
         version: Option<String>,
     },
-    /// 搜索所有会话（包括已归档、其他电脑的）
+    /// Search all sessions (including hibernating ones and other computers')
     Search {
+        /// Words to look for
         query: Vec<String>,
+        /// Show at most this many
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// 归档：先备份、校验，再从本机移走原文件
+    /// Hibernate old sessions: compress and verify, then remove the originals; wake them anytime
     Archive {
-        /// 要收起的会话 id（不填则按 --older-than）
+        /// Sessions to hibernate (leave out to pick by --older-than)
         ids: Vec<String>,
+        /// Sessions not opened for this long, e.g. 7d or 12h
         #[arg(long, default_value = "7d")]
         older_than: String,
+        /// Only this tool: claude, codex or agy
         #[arg(long)]
         agent: Option<String>,
-        /// 移走：只留在备份位置，本机不留压缩副本
+        /// Move out instead: keep them only in your backup locations, nothing left on this computer
         #[arg(long = "move")]
         move_away: bool,
+        /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
+        /// Don't ask before going ahead
         #[arg(long, short)]
         yes: bool,
     },
-    /// 删除：彻底删除会话，原文件和所有备份版本都不留
+    /// Delete sessions for good: the originals and every backed-up version
     Delete {
-        /// 要删除的会话 id
+        /// Sessions to delete
         #[arg(required = true)]
         ids: Vec<String>,
+        /// Don't ask before going ahead
         #[arg(long, short)]
         yes: bool,
     },
-    /// 放回：把会话恢复到工具原来的位置，可以接着聊
+    /// Wake a session up: put it back where its tool keeps it, ready to continue
     Restore {
+        /// Session to wake up
         id: String,
-        /// 恢复某个历史版本
+        /// Wake up an older version
         #[arg(long)]
         version: Option<String>,
-        /// 另存为新会话（不覆盖原来的）
+        /// Save as a new session instead of replacing the current one
         #[arg(long)]
         as_new: bool,
-        /// 项目换了位置：旧路径=新路径
+        /// The project moved: OLD_PATH=NEW_PATH
         #[arg(long)]
         map: Option<String>,
+        /// Overwrite a different version already here (it is backed up first)
         #[arg(long)]
         force: bool,
+        /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
     },
-    /// 一个会话的历史版本
-    Versions { id: String },
-    /// 导出成 Markdown
-    Export {
+    /// A session's saved versions
+    Versions {
+        /// Session id
         id: String,
+    },
+    /// Export a session as Markdown
+    Export {
+        /// Session id
+        id: String,
+        /// Write to this file instead of the screen
         #[arg(long, short)]
         out: Option<PathBuf>,
+        /// Include tool calls
         #[arg(long)]
         tools: bool,
+        /// Don't hide secrets such as API keys and tokens
         #[arg(long)]
         no_mask: bool,
     },
-    /// 备份目的地（文件夹 / WebDAV / S3 / Google Drive）
+    /// Backup locations (drive or NAS folder, WebDAV, S3/R2, Google Drive)
     Dest {
         #[command(subcommand)]
         cmd: DestCmd,
     },
-    /// 和所有目的地同步
+    /// Sync with all backup locations
     Sync,
-    /// 按保留策略清理旧版本，回收空间
+    /// Clean up old versions by the retention policy and free space
     Prune {
+        /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
     },
-    /// 检查备份是否完整（--deep 逐块解密校验）
+    /// Check that the backups are complete
     Verify {
+        /// Decrypt and check every chunk (slower)
         #[arg(long)]
         deep: bool,
     },
-    /// 从备份库重建本机索引
+    /// Rebuild this computer's index from the backups
     Reindex,
-    /// 恢复密钥
+    /// Recovery key
     Key {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
-    /// 查看或修改设置
+    /// Show or change settings
     Settings {
+        /// Setting name (leave out to list them all)
         key: Option<String>,
+        /// New value
         value: Option<String>,
     },
-    /// 有哪些电脑
+    /// Computers that back up here
     Devices,
-    /// 后台运行：定时备份、同步、自动归档，并提供网页界面
+    /// Run in the background: scheduled backups, sync, auto-hibernate, and the web UI
     Daemon,
-    /// 开机自动运行
+    /// Start automatically at login
     Service {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
-    /// 打开网页界面
+    /// Open the web UI
     Web {
+        /// Don't open the browser
         #[arg(long)]
         no_open: bool,
     },
-    /// MCP 服务（给 AI 用）；`hibernut mcp install claude codex` 注册
+    /// MCP server (for AI tools); register it with `hibernut mcp install claude codex`
     Mcp {
         #[command(subcommand)]
         cmd: Option<McpCmd>,
     },
-    /// 终端界面
+    /// Terminal UI
     Tui,
-    /// 同意 AI 发来的请求
-    Approve { id: Option<String> },
-    /// 拒绝 AI 发来的请求
-    Deny { id: String },
+    /// Approve a request from an AI (no id: list pending requests)
+    Approve {
+        /// Request id
+        id: Option<String>,
+    },
+    /// Turn down a request from an AI
+    Deny {
+        /// Request id
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum DestCmd {
-    /// 添加：folder <路径> | webdav <地址> | s3 <endpoint> <bucket> | gdrive
+    /// Add one: folder <path> | webdav <url> | s3 <endpoint> <bucket> | gdrive
     Add {
+        /// folder, webdav, s3 or gdrive
         kind: String,
+        /// Path, URL, or endpoint and bucket
         args: Vec<String>,
+        /// Name for this backup location
         #[arg(long)]
         name: Option<String>,
+        /// WebDAV user name
         #[arg(long)]
         username: Option<String>,
+        /// WebDAV password
         #[arg(long, env = "HIBERNUT_DEST_PASSWORD", hide_env_values = true)]
         password: Option<String>,
+        /// S3 region
         #[arg(long)]
         region: Option<String>,
+        /// S3 access key id
         #[arg(long)]
         access_key_id: Option<String>,
+        /// S3 secret access key
         #[arg(long, env = "HIBERNUT_S3_SECRET", hide_env_values = true)]
         secret_access_key: Option<String>,
+        /// Folder to use inside the backup location
         #[arg(long, default_value = "")]
         root: String,
+        /// Google OAuth client id
         #[arg(long, env = "HIBERNUT_GDRIVE_CLIENT_ID")]
         client_id: Option<String>,
+        /// Google OAuth client secret
         #[arg(long, env = "HIBERNUT_GDRIVE_CLIENT_SECRET", hide_env_values = true)]
         client_secret: Option<String>,
     },
+    /// List backup locations
     List,
-    Remove { name: String },
+    /// Remove a backup location (backups already there are kept)
+    Remove {
+        /// Name of the backup location
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// 显示恢复密钥（换电脑或重装时用它找回所有备份）
+    /// Show the recovery key (it gets your backups back on a new or reinstalled computer)
     Show,
-    /// 把恢复密钥写到文件
-    Export { file: PathBuf },
-    /// 标记为已保存
+    /// Write the recovery key to a file
+    Export {
+        /// File to write
+        file: PathBuf,
+    },
+    /// Mark the recovery key as saved
     Saved,
 }
 
 #[derive(Subcommand)]
 enum ServiceCmd {
+    /// Run in the background from login
     Install,
+    /// Stop running at login
     Uninstall,
+    /// Is it running in the background?
     Status,
 }
 
 #[derive(Subcommand)]
 enum McpCmd {
-    /// 注册到 claude / codex / agy
+    /// Register with claude / codex / agy
     Install {
+        /// claude, codex, agy (default: claude codex)
         targets: Vec<String>,
+        /// Show what would change without changing it
         #[arg(long)]
         dry_run: bool,
     },
 }
 
+/// Chinese help text: (subcommand, about, [(arg id, help)]).
+type HelpZh = &'static [(&'static str, &'static str, &'static [(&'static str, &'static str)])];
+
+const DRY_RUN_ZH: (&str, &str) = ("dry_run", "只看会怎样，不真的执行");
+const JSON_ZH: (&str, &str) = ("json", "输出 JSON");
+const YES_ZH: (&str, &str) = ("yes", "不再询问，直接执行");
+const AGENT_ZH: (&str, &str) = ("agent", "只看这个工具：claude、codex 或 agy");
+
+const CMD_ZH: HelpZh = &[
+    ("init", "第一次使用：设置并显示恢复密钥（换电脑用 --recover）", &[("recover", "换电脑或重装后：输入恢复密钥，找回原来的备份")]),
+    ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
+    ("backup", "立刻备份有变化的会话", &[JSON_ZH]),
+    (
+        "sessions",
+        "列出会话",
+        &[
+            AGENT_ZH,
+            ("archived", "只看已收起的"),
+            ("can_archive", "只看可以收起的（默认 7 天没打开）"),
+            ("device", "只看这台设备的（设备 id）"),
+            ("account", "只看这个账号的"),
+            ("query", "只看包含这些词的"),
+            ("limit", "最多显示多少个"),
+            ("by_size", "按大小排序"),
+            JSON_ZH,
+        ],
+    ),
+    (
+        "show",
+        "查看一个会话的对话内容",
+        &[("id", "会话 id（前几位就够）"), ("tools", "显示工具调用"), ("version", "看某个历史版本（`hibernut versions` 里的序号或 id）")],
+    ),
+    ("search", "搜索所有会话（包括已收起的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
+    (
+        "archive",
+        "收起旧会话：先压缩、校验，再删掉原文件；随时可以放回",
+        &[
+            ("ids", "要收起的会话 id（不填则按 --older-than）"),
+            ("older_than", "多久没打开，例如 7d、12h"),
+            AGENT_ZH,
+            ("move_away", "改为移走：只留在备份位置，本机什么都不留"),
+            DRY_RUN_ZH,
+            YES_ZH,
+        ],
+    ),
+    ("delete", "删除：彻底删除会话，原文件和所有备份版本都不留", &[("ids", "要删除的会话 id"), YES_ZH]),
+    (
+        "restore",
+        "放回：把会话恢复到工具原来的位置，可以接着聊",
+        &[
+            ("id", "要放回的会话 id"),
+            ("version", "放回某个历史版本"),
+            ("as_new", "另存为新会话（不覆盖原来的）"),
+            ("map", "项目换了位置：旧路径=新路径"),
+            ("force", "覆盖本机已有的不同版本（会先备份）"),
+            DRY_RUN_ZH,
+        ],
+    ),
+    ("versions", "一个会话的历史版本", &[("id", "会话 id")]),
+    (
+        "export",
+        "导出成 Markdown",
+        &[("id", "会话 id"), ("out", "写到这个文件，而不是显示在屏幕上"), ("tools", "包含工具调用"), ("no_mask", "不隐藏 API 密钥、token 等敏感信息")],
+    ),
+    ("dest", "备份位置（移动硬盘或 NAS 文件夹 / WebDAV / S3、R2 / Google Drive）", &[]),
+    ("sync", "和所有备份位置同步", &[]),
+    ("prune", "按保留策略清理旧版本，回收空间", &[DRY_RUN_ZH]),
+    ("verify", "检查备份是否完整", &[("deep", "逐块解密校验（较慢）")]),
+    ("reindex", "从备份重建本机索引", &[]),
+    ("key", "恢复密钥", &[]),
+    ("settings", "查看或修改设置", &[("key", "设置名称（不填则列出全部）"), ("value", "新的值")]),
+    ("devices", "有哪些电脑", &[]),
+    ("daemon", "后台运行：定时备份、同步、自动收起，并提供网页界面", &[]),
+    ("service", "开机自动运行", &[]),
+    ("web", "打开网页界面", &[("no_open", "不自动打开浏览器")]),
+    ("mcp", "MCP 服务（给 AI 用）；`hibernut mcp install claude codex` 注册", &[]),
+    ("tui", "终端界面", &[]),
+    ("approve", "同意 AI 发来的请求（不填 id 则列出待确认的）", &[("id", "请求 id")]),
+    ("deny", "拒绝 AI 发来的请求", &[("id", "请求 id")]),
+];
+
+const DEST_ZH: HelpZh = &[
+    (
+        "add",
+        "添加备份位置：folder <路径> | webdav <地址> | s3 <endpoint> <bucket> | gdrive",
+        &[
+            ("kind", "folder、webdav、s3 或 gdrive"),
+            ("args", "路径、地址，或 endpoint 和 bucket"),
+            ("name", "给这个备份位置起个名字"),
+            ("username", "WebDAV 用户名"),
+            ("password", "WebDAV 密码"),
+            ("region", "S3 区域"),
+            ("access_key_id", "S3 Access Key ID"),
+            ("secret_access_key", "S3 Secret Access Key"),
+            ("root", "在备份位置里使用的文件夹"),
+            ("client_id", "Google OAuth 客户端 ID"),
+            ("client_secret", "Google OAuth 客户端密钥"),
+        ],
+    ),
+    ("list", "列出备份位置", &[]),
+    ("remove", "移除备份位置（那里已有的备份不会删除）", &[("name", "备份位置的名字")]),
+];
+
+const KEY_ZH: HelpZh = &[
+    ("show", "显示恢复密钥（换电脑或重装时用它找回所有备份）", &[]),
+    ("export", "把恢复密钥写到文件", &[("file", "要写入的文件")]),
+    ("saved", "标记为已保存", &[]),
+];
+
+const SERVICE_ZH: HelpZh = &[("install", "开机后自动在后台运行", &[]), ("uninstall", "取消开机自动运行", &[]), ("status", "看看是否在后台运行", &[])];
+
+const MCP_ZH: HelpZh = &[("install", "注册到 claude / codex / agy", &[("targets", "claude、codex、agy（默认 claude codex）"), ("dry_run", "只看会改什么，不真的修改")])];
+
+fn apply_zh(cmd: Command, table: HelpZh) -> Command {
+    table.iter().fold(cmd, |cmd, (name, about, args)| {
+        // `mut_args` keeps the argument order (positionals depend on it).
+        cmd.mut_subcommand(name, |c| {
+            c.about(*about).mut_args(|a| match args.iter().find(|(id, _)| a.get_id() == *id) {
+                Some((_, help)) => a.help(*help),
+                None => a,
+            })
+        })
+    })
+}
+
+/// Chinese headings for every (sub)command's help page.
+fn zh_chrome(cmd: Command) -> Command {
+    cmd.help_template("{before-help}{about-with-newline}\n用法: {usage}\n\n{all-args}{after-help}")
+        .subcommand_help_heading("命令")
+        .mut_args({
+            // Under a custom heading clap sorts by display order, so keep positionals in place.
+            let mut pos = 0;
+            move |a| {
+                if a.is_positional() {
+                    pos += 1;
+                    a.help_heading("参数").display_order(pos)
+                } else {
+                    a.help_heading("选项")
+                }
+            }
+        })
+        .mut_subcommands(zh_chrome)
+}
+
+/// The command line, with Chinese help when we speak Chinese.
+fn cli_command() -> Command {
+    let cmd = Cli::command();
+    if !hibernut::i18n::zh() {
+        return cmd;
+    }
+    let cmd = cmd
+        .about("让旧的 AI 编程会话冬眠，随时唤醒。")
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .arg(Arg::new("help").short('h').long("help").action(ArgAction::Help).global(true).help("显示帮助"))
+        .arg(Arg::new("version").short('V').long("version").action(ArgAction::Version).help("显示版本"));
+    let cmd = apply_zh(cmd, CMD_ZH)
+        .mut_subcommand("dest", |c| apply_zh(c, DEST_ZH))
+        .mut_subcommand("key", |c| apply_zh(c, KEY_ZH))
+        .mut_subcommand("service", |c| apply_zh(c, SERVICE_ZH))
+        .mut_subcommand("mcp", |c| apply_zh(c, MCP_ZH));
+    let mut cmd = zh_chrome(cmd);
+    // The `help` subcommands only exist once the command is built.
+    cmd.build();
+    zh_help_subcommand(&mut cmd);
+    cmd
+}
+
+fn zh_help_subcommand(cmd: &mut Command) {
+    for c in cmd.get_subcommands_mut() {
+        if c.get_name() == "help" {
+            *c = std::mem::take(c).about("显示帮助（或某个命令的帮助）");
+        } else {
+            zh_help_subcommand(c);
+        }
+    }
+}
+
+/// The `language` setting, read without touching anything else.
+fn language_pref() -> String {
+    Paths::resolve()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p.config_file).ok())
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .and_then(|t| t.get("language")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| "auto".into())
+}
+
 fn main() {
-    let cli = Cli::parse();
+    hibernut::i18n::set(&language_pref());
+    let mut cmd = cli_command();
+    let matches = cmd.get_matches_mut();
+    let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd)).unwrap_or_else(|e| e.exit());
     if let Err(e) = run(cli) {
         if let Some(g) = e.downcast_ref::<PathGone>() {
             eprintln!("✗ {g}");
@@ -255,14 +511,16 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         return;
     }
     let label = match stage {
-        "scan" => "扫描",
-        "backup" => "备份",
-        "archive" => "归档",
-        "upload" => "上传",
-        "download" => "下载",
-        "prune" => "清理",
-        "verify" => "校验",
-        "reindex" => "重建索引",
+        "scan" => s("扫描", "Scanning"),
+        "backup" => s("备份", "Backing up"),
+        "archive" => s("收起", "Hibernating"),
+        "delete" => s("删除", "Deleting"),
+        "sync" => s("同步", "Syncing"),
+        "upload" => s("上传", "Uploading"),
+        "download" => s("下载", "Downloading"),
+        "prune" => s("清理", "Cleaning up"),
+        "verify" => s("校验", "Verifying"),
+        "reindex" => s("重建索引", "Rebuilding index"),
         _ => stage,
     };
     if done == total || done.is_multiple_of(25) {
@@ -291,19 +549,24 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Status { json } => status(json),
         Cmd::Backup { json } => {
             let mut e = Engine::open()?;
+            e.require_destination()?;
             let rep = e.backup(None, "manual", &progress)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
             }
             println!(
-                "✓ 备份完成：{} 个会话有变化，新数据 {}，压缩加密后 {}",
-                rep.snapshots,
-                human_bytes(rep.new_bytes),
-                human_bytes(rep.stored_bytes)
+                "{}",
+                t!(
+                    "✓ 备份完成：{} 个会话有变化，新数据 {}，压缩加密后 {}",
+                    "✓ Backup done: {} sessions changed, {} of new data, {} after compression and encryption",
+                    rep.snapshots,
+                    human_bytes(rep.new_bytes),
+                    human_bytes(rep.stored_bytes)
+                )
             );
             for (k, err) in &rep.failed {
-                println!("  ✗ {k}：{err}");
+                println!("{}", t!("  ✗ {k}：{err}", "  ✗ {k}: {err}"));
             }
             if !e.cfg.destinations.is_empty() {
                 sync_print(&mut e)?;
@@ -334,7 +597,7 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             if rows.is_empty() {
-                println!("没有会话。");
+                println!("{}", s("没有会话。", "No sessions."));
             }
             for r in rows.iter().take(limit) {
                 println!(
@@ -365,7 +628,7 @@ fn run(cli: Cli) -> Result<()> {
             let q = query.join(" ");
             let f = Filter { query: Some(q.clone()), limit: Some(limit), ..Default::default() };
             let (rows, total) = e.index.list_sessions(&f)?;
-            println!("找到 {total} 个会话");
+            println!("{}", t!("找到 {total} 个会话", "Found {total} sessions"));
             for r in rows {
                 println!("{} {}  {}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
                 let snip = e.index.snippet(&r.key, &q)?;
@@ -377,7 +640,6 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Archive { ids, older_than, agent, move_away, dry_run, yes } => {
             let mode = if move_away { hibernut::engine::ArchiveMode::Move } else { hibernut::engine::ArchiveMode::Keep };
-            let (verb, done_verb) = if move_away { ("移走", "已移走") } else { ("收起", "已收起") };
             let mut e = Engine::open()?;
             e.scan(&progress)?;
             let keys: Vec<String> = if ids.is_empty() {
@@ -388,24 +650,43 @@ fn run(cli: Cli) -> Result<()> {
                 ids.iter().map(|i| e.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
             };
             if keys.is_empty() {
-                println!("没有可以{verb}的会话。");
+                if move_away {
+                    println!("{}", s("没有可以移走的会话。", "No sessions to move out."));
+                } else {
+                    println!("{}", s("没有可以收起的会话。", "No sessions to hibernate."));
+                }
                 return Ok(());
             }
             let plan = e.archive(&keys, mode, true, &progress)?;
-            println!("将{verb} {} 个会话，本机约省 {}。", plan.archived.len(), human_bytes(plan.freed));
+            let (n, freed) = (plan.archived.len(), human_bytes(plan.freed));
+            if move_away {
+                println!("{}", t!("将移走 {n} 个会话，本机约省 {freed}。", "Will move out {n} sessions, freeing about {freed} here."));
+            } else {
+                println!("{}", t!("将收起 {n} 个会话，本机约省 {freed}。", "Will hibernate {n} sessions, freeing about {freed} here."));
+            }
             for k in &plan.skipped_in_use {
-                println!("  跳过（正在使用）：{k}");
+                println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
             }
             if dry_run {
                 return Ok(());
             }
-            if !yes && !confirm("先备份并校验，确认无误后才会删掉原文件。继续？") {
+            if !yes
+                && !confirm(s(
+                    "先备份并校验，确认无误后才会删掉原文件。继续？",
+                    "Everything is backed up and verified before the originals are removed. Continue?",
+                ))
+            {
                 return Ok(());
             }
             let rep = e.archive(&plan.archived, mode, false, &progress)?;
-            println!("✓ {done_verb} {} 个会话，本机省出 {}", rep.archived.len(), human_bytes(rep.freed));
+            let (n, freed) = (rep.archived.len(), human_bytes(rep.freed));
+            if move_away {
+                println!("{}", t!("✓ 已移走 {n} 个会话，本机省出 {freed}", "✓ Moved out {n} sessions, freed {freed} here"));
+            } else {
+                println!("{}", t!("✓ 已收起 {n} 个会话，本机省出 {freed}", "✓ Hibernated {n} sessions, freed {freed} here"));
+            }
             for (k, why) in &rep.skipped_other {
-                println!("  跳过 {k}：{why}");
+                println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
             }
             if !e.cfg.destinations.is_empty() {
                 sync_print(&mut e)?;
@@ -418,17 +699,26 @@ fn run(cli: Cli) -> Result<()> {
             for r in &rows {
                 println!("  {}  {}", r.session_id, r.meta.title);
             }
-            if !yes && !confirm(&format!("彻底删除这 {} 个会话？原文件和所有备份版本都会删掉，无法找回。", rows.len())) {
+            if !yes
+                && !confirm(&t!(
+                    "彻底删除这 {} 个会话？原文件和所有备份版本都会删掉，无法找回。",
+                    "Delete these {} sessions for good? The originals and every backed-up version will be gone, with no way back.",
+                    rows.len()
+                ))
+            {
                 return Ok(());
             }
             let keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
             let rep = e.delete(&keys, &progress)?;
-            println!("✓ 已删除 {} 个会话，本机省出 {}", rep.deleted.len(), human_bytes(rep.freed));
+            println!(
+                "{}",
+                t!("✓ 已删除 {} 个会话，本机省出 {}", "✓ Deleted {} sessions, freed {} here", rep.deleted.len(), human_bytes(rep.freed))
+            );
             for k in &rep.skipped_in_use {
-                println!("  跳过（正在使用）：{k}");
+                println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
             }
             for (k, why) in &rep.skipped_other {
-                println!("  跳过 {k}：{why}");
+                println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
             }
             Ok(())
         }
@@ -437,7 +727,7 @@ fn run(cli: Cli) -> Result<()> {
             let row = e.resolve(&id)?;
             let map = map
                 .map(|m| {
-                    let (a, b) = m.split_once('=').context("--map 的格式是 旧路径=新路径")?;
+                    let (a, b) = m.split_once('=').context(s("--map 的格式是 旧路径=新路径", "--map takes OLD_PATH=NEW_PATH"))?;
                     Ok::<_, anyhow::Error>((a.to_string(), b.to_string()))
                 })
                 .transpose()?;
@@ -447,42 +737,65 @@ fn run(cli: Cli) -> Result<()> {
             };
             let rep = e.restore(&row.key, &RestoreOpts { snapshot, map, as_new, force, dry_run })?;
             if dry_run {
-                println!("将写回 {} 个文件（{}），{} 个已是最新。", rep.files, human_bytes(rep.bytes), rep.skipped_same);
+                println!(
+                    "{}",
+                    t!(
+                        "将写回 {} 个文件（{}），{} 个已是最新。",
+                        "Would write back {} files ({}); {} already up to date.",
+                        rep.files,
+                        human_bytes(rep.bytes),
+                        rep.skipped_same
+                    )
+                );
             } else {
-                println!("✓ 已放回「{}」：{} 个文件，{}", row.meta.title, rep.files, human_bytes(rep.bytes));
+                println!(
+                    "{}",
+                    t!("✓ 已放回「{}」：{} 个文件，{}", "✓ Woke up “{}”: {} files, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
+                );
             }
             if let Some(cmd) = rep.resume {
-                println!("  继续对话：{cmd}");
+                println!("{}", t!("  继续对话：{cmd}", "  Pick up where you left off: {cmd}"));
             }
             Ok(())
         }
         Cmd::Versions { id } => {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
-            println!("「{}」的历史版本：", row.meta.title);
+            println!("{}", t!("「{}」的历史版本：", "Versions of “{}”:", row.meta.title));
             for (i, s) in e.index.snapshots_of(&row.root, &row.session_id)?.iter().enumerate() {
                 let when = chrono::DateTime::from_timestamp_millis(s.created)
                     .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
                 let why = match s.reason.as_str() {
-                    "archive" => "归档前",
-                    "external-change" => "检测到外部改写",
-                    "before-restore" => "覆盖前",
-                    "manual" => "手动",
+                    "archive" => hibernut::i18n::s("收起前", "before hibernating"),
+                    "external-change" => hibernut::i18n::s("检测到外部改写", "changed outside hibernut"),
+                    "before-restore" => hibernut::i18n::s("覆盖前", "before being overwritten"),
+                    "manual" => hibernut::i18n::s("手动", "manual"),
                     _ => "",
                 };
                 println!(
-                    "  {:>2}. {}  {}  {:>4} 轮  {:>9}  {}{}",
-                    i + 1,
-                    &s.id[..12.min(s.id.len())],
-                    when,
-                    s.turns,
-                    human_bytes(s.size),
-                    why,
-                    if s.pinned { " 📌" } else { "" }
+                    "{}",
+                    t!(
+                        "  {:>2}. {}  {}  {:>4} 轮  {:>9}  {}{}",
+                        "  {:>2}. {}  {}  {:>4} turns  {:>9}  {}{}",
+                        i + 1,
+                        &s.id[..12.min(s.id.len())],
+                        when,
+                        s.turns,
+                        human_bytes(s.size),
+                        why,
+                        if s.pinned { " 📌" } else { "" }
+                    )
                 );
             }
-            println!("恢复某个版本：hibernut restore {} --version <序号或 id> [--as-new]", agents::short_id(&row.session_id));
+            println!(
+                "{}",
+                t!(
+                    "放回某个版本：hibernut restore {} --version <序号或 id> [--as-new]",
+                    "Wake up a version: hibernut restore {} --version <number or id> [--as-new]",
+                    agents::short_id(&row.session_id)
+                )
+            );
             Ok(())
         }
         Cmd::Export { id, out, tools, no_mask } => {
@@ -497,7 +810,7 @@ fn run(cli: Cli) -> Result<()> {
             match out {
                 Some(p) => {
                     std::fs::write(&p, md)?;
-                    println!("✓ 已导出到 {}", p.display());
+                    println!("{}", t!("✓ 已导出到 {}", "✓ Exported to {}", p.display()));
                 }
                 None => print!("{md}"),
             }
@@ -507,7 +820,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Sync => {
             let mut e = Engine::open()?;
             if e.cfg.destinations.is_empty() {
-                println!("还没有添加备份目的地。用 `hibernut dest add folder <路径>` 添加。");
+                println!(
+                    "{}",
+                    s(
+                        "还没有添加备份位置。用 `hibernut dest add folder <路径>` 添加。",
+                        "No backup locations yet. Add one with `hibernut dest add folder <path>`."
+                    )
+                );
                 return Ok(());
             }
             sync_print(&mut e)
@@ -515,14 +834,24 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Prune { dry_run } => {
             let mut e = Engine::open()?;
             let rep = e.prune(dry_run, &progress)?;
-            println!(
-                "{}删除 {} 个旧版本，移除 {} 个备份包，重写 {} 个，回收 {}",
-                if dry_run { "将" } else { "✓ 已" },
-                rep.snapshots_removed,
-                rep.packs_removed,
-                rep.packs_rewritten,
-                human_bytes(rep.bytes_freed)
-            );
+            let (snaps, packs, rewritten, freed) = (rep.snapshots_removed, rep.packs_removed, rep.packs_rewritten, human_bytes(rep.bytes_freed));
+            if dry_run {
+                println!(
+                    "{}",
+                    t!(
+                        "将删除 {snaps} 个旧版本，移除 {packs} 个备份包，重写 {rewritten} 个，回收 {freed}",
+                        "Would delete {snaps} old versions, remove {packs} packs and rewrite {rewritten}, freeing {freed}"
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ 已删除 {snaps} 个旧版本，移除 {packs} 个备份包，重写 {rewritten} 个，回收 {freed}",
+                        "✓ Deleted {snaps} old versions, removed {packs} packs and rewrote {rewritten}, freeing {freed}"
+                    )
+                );
+            }
             if !dry_run && rep.snapshots_removed + rep.packs_removed > 0 && !e.cfg.destinations.is_empty() {
                 sync_print(&mut e)?;
             }
@@ -532,9 +861,13 @@ fn run(cli: Cli) -> Result<()> {
             let e = Engine::open()?;
             let rep = e.verify(deep, &progress)?;
             if rep.problems.is_empty() {
-                println!("✓ {} 个版本、{} 个数据块全部完好{}", rep.snapshots, rep.chunks_checked, if deep { "（已逐块解密校验）" } else { "" });
+                let how = if deep { s("（已逐块解密校验）", " (every chunk decrypted and checked)") } else { "" };
+                println!(
+                    "{}",
+                    t!("✓ {} 个版本、{} 个数据块全部完好{how}", "✓ All {} versions and {} chunks are intact{how}", rep.snapshots, rep.chunks_checked)
+                );
             } else {
-                println!("✗ 发现 {} 个问题：", rep.problems.len());
+                println!("{}", t!("✗ 发现 {} 个问题：", "✗ Found {} problems:", rep.problems.len()));
                 for p in rep.problems.iter().take(30) {
                     println!("  {p}");
                 }
@@ -545,17 +878,17 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Reindex => {
             let mut e = Engine::open()?;
             let n = e.reindex(&progress)?;
-            println!("✓ 已从备份库读回 {n} 个版本");
+            println!("{}", t!("✓ 已从备份读回 {n} 个版本", "✓ Read back {n} versions from the backups"));
             Ok(())
         }
         Cmd::Key { cmd } => {
             let mut e = Engine::open()?;
             match cmd {
                 KeyCmd::Show => {
-                    println!("恢复密钥（换电脑或重装时用它找回所有备份，请存到密码管理器）：\n");
+                    println!("{}\n", recovery_key_intro());
                     println!("  {}\n", hibernut::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
                     if !e.cfg.recovery_key_saved {
-                        println!("保存好之后运行 `hibernut key saved`。");
+                        println!("{}", s("保存好之后运行 `hibernut key saved`。", "Once it's saved, run `hibernut key saved`."));
                     }
                 }
                 KeyCmd::Export { file } => {
@@ -563,12 +896,12 @@ fn run(cli: Cli) -> Result<()> {
                     hibernut::config::restrict_permissions(&file);
                     e.cfg.recovery_key_saved = true;
                     e.save_config()?;
-                    println!("✓ 已写入 {}（请移到安全的地方）", file.display());
+                    println!("{}", t!("✓ 已写入 {}（请移到安全的地方）", "✓ Written to {} (move it somewhere safe)", file.display()));
                 }
                 KeyCmd::Saved => {
                     e.cfg.recovery_key_saved = true;
                     e.save_config()?;
-                    println!("✓ 好的");
+                    println!("{}", s("✓ 好的", "✓ Got it"));
                 }
             }
             Ok(())
@@ -588,8 +921,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Devices => {
             let e = Engine::open()?;
             for (id, name, os, updated, n) in e.index.devices()? {
-                let me = if id == e.cfg.device_id { "（这台）" } else { "" };
-                println!("{name}{me}  {os}  {n} 个会话  {}", ago(updated));
+                let me = if id == e.cfg.device_id { s("（这台）", " (this one)") } else { "" };
+                println!("{}", t!("{name}{me}  {os}  {n} 个会话  {}", "{name}{me}  {os}  {n} sessions  {}", ago(updated)));
             }
             Ok(())
         }
@@ -609,37 +942,37 @@ fn run(cli: Cli) -> Result<()> {
         #[cfg(feature = "tui")]
         Cmd::Tui => hibernut::tui::run(),
         #[cfg(not(feature = "tui"))]
-        Cmd::Tui => bail!("这个版本没有编译终端界面"),
+        Cmd::Tui => bail!(s("这个版本没有编译终端界面", "This build doesn't include the terminal UI")),
         Cmd::Approve { id } => {
             let mut e = Engine::open()?;
             let pending = e.index.requests(true)?;
             let Some(id) = id else {
                 if pending.is_empty() {
-                    println!("没有待确认的请求。");
+                    println!("{}", s("没有待确认的请求。", "No requests waiting."));
                 }
                 for r in pending {
                     println!("{}  {}  {}", r.id, r.summary, ago(r.created));
                 }
                 return Ok(());
             };
-            let r = e.index.request(&id)?.context("找不到这个请求")?;
-            println!("执行：{}", r.summary);
+            let r = e.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
+            println!("{}", t!("执行：{}", "Running: {}", r.summary));
             let out = hibernut::mcp::execute_request(&mut e, &r.id)?;
             println!("✓ {out}");
             Ok(())
         }
         Cmd::Deny { id } => {
             let e = Engine::open()?;
-            let r = e.index.request(&id)?.context("找不到这个请求")?;
+            let r = e.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
             e.index.set_request(&r.id, "denied", "")?;
-            println!("已拒绝：{}", r.summary);
+            println!("{}", t!("已拒绝：{}", "Turned down: {}", r.summary));
             Ok(())
         }
     }
 }
 
 fn parse_agent(s: &str) -> Result<AgentKind> {
-    AgentKind::parse(s).with_context(|| format!("不认识的工具 {s}（可选 claude / codex / agy）"))
+    AgentKind::parse(s).with_context(|| t!("不认识的工具 {s}（可选 claude / codex / agy）", "Unknown tool {s} (choose claude / codex / agy)"))
 }
 
 fn agent_mark(a: AgentKind) -> &'static str {
@@ -652,9 +985,9 @@ fn agent_mark(a: AgentKind) -> &'static str {
 
 fn state_tag(e: &Engine, r: &hibernut::index::SessionRow) -> String {
     match r.state {
-        State::Local if r.backed_up > 0 => "已备份".into(),
+        State::Local if r.backed_up > 0 => s("已备份", "backed up").into(),
         State::Local => "".into(),
-        State::Remote => format!("在 {}", e.device_label(&r.device)),
+        State::Remote => t!("在 {}", "on {}", e.device_label(&r.device)),
         s => s.label().into(),
     }
 }
@@ -666,13 +999,24 @@ fn resolve_version(e: &Engine, row: &hibernut::index::SessionRow, v: &str) -> Re
             return Ok(snaps[n - 1].id.clone());
         }
     }
-    snaps.iter().find(|s| s.id.starts_with(v)).map(|s| s.id.clone()).context("找不到这个版本，用 `hibernut versions` 查看")
+    snaps
+        .iter()
+        .find(|s| s.id.starts_with(v))
+        .map(|s| s.id.clone())
+        .context(s("找不到这个版本，用 `hibernut versions` 查看", "No such version; see `hibernut versions`"))
+}
+
+fn recovery_key_intro() -> &'static str {
+    s(
+        "恢复密钥（换电脑或重装时用它找回所有备份，请存到密码管理器）：",
+        "Recovery key (it gets all your backups back on a new or reinstalled computer; keep it in your password manager):",
+    )
 }
 
 fn init(recover: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     if recover {
-        eprint!("输入恢复密钥：");
+        eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         std::io::stdin().read_line(&mut s)?;
@@ -680,23 +1024,30 @@ fn init(recover: bool) -> Result<()> {
         let mut e = Engine::open_at(paths)?;
         e.cfg.recovery_key_saved = true;
         e.save_config()?;
-        println!("✓ 密钥已恢复。接着添加原来的备份目的地（hibernut dest add …），再运行 hibernut sync 就能看到所有会话。");
+        println!(
+            "{}",
+            hibernut::i18n::s(
+                "✓ 密钥已恢复。接着添加原来的备份位置（hibernut dest add …），再运行 hibernut sync 就能看到所有会话。",
+                "✓ Key recovered. Now add your backup locations again (hibernut dest add …) and run hibernut sync to see all your sessions."
+            )
+        );
         return Ok(());
     }
     let mut e = Engine::open_at(paths)?;
-    println!("hibernut 已就绪（{}）。", e.cfg.device_name);
+    println!("{}", t!("hibernut 已就绪（{}）。", "hibernut is ready ({}).", e.cfg.device_name));
     let rep = e.scan(&progress)?;
     let o = e.overview()?;
-    println!("找到 {} 个会话，共 {}。", rep.found, human_bytes(o.raw_bytes));
+    println!("{}", t!("找到 {} 个会话，共 {}。", "Found {} sessions, {} in all.", rep.found, human_bytes(o.raw_bytes)));
     for a in &o.agents {
-        println!("  {} {}：{} 个，{}", agent_mark(a.agent), a.name, a.sessions, human_bytes(a.raw));
+        println!("{}", t!("  {} {}：{} 个，{}", "  {} {}: {}, {}", agent_mark(a.agent), a.name, a.sessions, human_bytes(a.raw)));
     }
-    println!("\n恢复密钥（换电脑或重装时用它找回所有备份，请存到密码管理器）：\n");
+    println!("\n{}\n", recovery_key_intro());
     println!("  {}\n", hibernut::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
-    println!("下一步：");
-    println!("  hibernut backup            立刻备份一次");
-    println!("  hibernut service install   开机后自动在后台备份");
-    println!("  hibernut web               打开界面");
+    println!("{}", s("下一步：", "Next:"));
+    println!("{}", s("  hibernut dest add folder <路径>   添加备份位置（移动硬盘、NAS…）", "  hibernut dest add folder <path>   add a backup location (external drive, NAS…)"));
+    println!("{}", s("  hibernut backup                  立刻备份一次", "  hibernut backup                   back up now"));
+    println!("{}", s("  hibernut service install         开机后自动在后台备份", "  hibernut service install          back up in the background from login"));
+    println!("{}", s("  hibernut web                     打开界面", "  hibernut web                      open the web UI"));
     e.save_config()?;
     Ok(())
 }
@@ -711,47 +1062,72 @@ fn status(json: bool) -> Result<()> {
     }
     println!("hibernut · {}", e.cfg.device_name);
     println!();
-    println!(
-        "  {} 个会话   原始 {}   备份 {}{}   可释放 {}",
-        o.sessions,
-        human_bytes(o.raw_bytes),
-        human_bytes(o.stored_bytes),
-        if o.ratio > 0.0 { format!("（压缩 {:.1}x）", o.ratio) } else { String::new() },
-        human_bytes(o.archivable_bytes)
-    );
+    let backup = if o.destinations.is_empty() {
+        s("备份：还没设置", "backup: not set up").to_string()
+    } else {
+        let names = o.destinations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(s("、", ", "));
+        let when = if o.last_backup > 0 { ago(o.last_backup) } else { s("还没备份过", "not yet").into() };
+        t!("备份：{names}，{when}", "backup: {names}, {when}")
+    };
+    let pl = |n: u64| if n == 1 { "" } else { "s" };
+    let (here, here_sn, size) = (o.here, pl(o.here), human_bytes(o.local_bytes));
+    println!("{}", t!("  本机 {here} 个会话 · {size} · {backup}", "  {here} session{here_sn} here · {size} · {backup}"));
     println!();
     for a in &o.agents {
+        let put_away = if a.archived > 0 { t!("，另有 {} 个已收起或移走", ", + {} hibernating or moved out", a.archived) } else { String::new() };
         println!(
-            "  {} {:<12} {:>4} 个  {:>9}  {} 个超过 {} 天没打开{}",
-            agent_mark(a.agent),
-            a.name,
-            a.sessions,
-            human_bytes(a.raw),
-            a.archivable,
-            o.archive_days,
-            if a.archived > 0 { format!("，{} 个已归档", a.archived) } else { String::new() }
+            "{}",
+            t!(
+                "  {} {:<12} {:>4} 个  {:>9}  {} 个超过 {} 天没打开{put_away}",
+                "  {} {:<12} {:>4}  {:>9}  {} not opened for {} days{put_away}",
+                agent_mark(a.agent),
+                a.name,
+                a.here,
+                human_bytes(a.here_bytes),
+                a.archivable,
+                o.archive_days
+            )
         );
     }
-    println!();
-    println!("  上次备份：{}", if o.last_backup > 0 { ago(o.last_backup) } else { "还没有".into() });
-    for d in &o.destinations {
-        let st = if !d.error.is_empty() {
-            format!("出错：{}", hibernut::util::clip(&d.error, 60))
-        } else if d.last_sync > 0 {
-            format!("{}同步", ago(d.last_sync))
-        } else {
-            "还没同步".into()
-        };
-        println!("  {}（{}）：{}", d.name, d.kind, st);
+    let problems: Vec<_> = o.destinations.iter().filter(|d| !d.error.is_empty()).collect();
+    if !problems.is_empty() {
+        println!();
+    }
+    for d in problems {
+        println!("{}", t!("  ! {} 出错：{}", "  ! {} failed: {}", d.name, hibernut::util::clip(&d.error, 80)));
+    }
+    if o.destinations.is_empty() {
+        println!(
+            "{}",
+            s(
+                "\n  ! 还没有备份位置：hibernut dest add folder /Volumes/备份盘（也可以 webdav、s3、gdrive）",
+                "\n  ! No backup location yet: hibernut dest add folder /Volumes/Backup (or webdav, s3, gdrive)"
+            )
+        );
     }
     if !o.recovery_key_saved {
-        println!("\n  ! 还没保存恢复密钥：运行 hibernut key show");
+        println!("{}", s("\n  ! 还没保存恢复密钥：运行 hibernut key show", "\n  ! Recovery key not saved yet: run hibernut key show"));
     }
     if o.pending_requests > 0 {
-        println!("\n  ! 有 {} 个 AI 请求等你确认：hibernut approve", o.pending_requests);
+        println!(
+            "{}",
+            t!("\n  ! 有 {} 个 AI 请求等你确认：hibernut approve", "\n  ! {} AI requests are waiting for you: hibernut approve", o.pending_requests)
+        );
     }
     if o.archivable > 0 {
-        println!("\n  归档 {} 个旧会话可释放 {}：hibernut archive", o.archivable, human_bytes(o.archivable_bytes));
+        let raw = o.archivable_bytes;
+        let keep = if o.ratio_estimate > 1.0 { (raw as f64 * (1.0 - 1.0 / o.ratio_estimate)) as u64 } else { 0 };
+        let (n, days, size) = (o.archivable, o.archive_days, human_bytes(raw));
+        let sn = pl(n);
+        println!("{}", t!("\n  {n} 个会话超过 {days} 天没打开，占 {size}：", "\n  {n} session{sn} not opened for {days} days, using {size}:"));
+        let line = |cmd: &str, what: String| println!("    {cmd:<26}{what}");
+        line("hibernut archive", t!("收起：压缩后留在本机，约省 {}", "Hibernate: compressed, kept here, saves about {}", human_bytes(keep)));
+        if o.destinations.is_empty() {
+            line("hibernut archive --move", s("移走：只留在备份位置（先添加备份位置）", "Move out: only in your backup location (add one first)").into());
+        } else {
+            line("hibernut archive --move", t!("移走：只留在备份位置，省 {size}", "Move out: only in your backup location, frees {size}"));
+        }
+        line("hibernut delete <id…>", s("删除：彻底删除，原文件和备份都不留", "Delete: gone for good, files and backups").into());
     }
     Ok(())
 }
@@ -759,13 +1135,17 @@ fn status(json: bool) -> Result<()> {
 fn sync_print(e: &mut Engine) -> Result<()> {
     for r in e.sync(&progress)? {
         match r.error {
-            Some(err) => println!("  ✗ {}：{err}", r.destination),
+            Some(err) => println!("{}", t!("  ✗ {}：{err}", "  ✗ {}: {err}", r.destination)),
             None => println!(
-                "  ✓ {}：上传 {} 个（{}），收到 {} 个版本",
-                r.destination,
-                r.uploaded,
-                human_bytes(r.uploaded_bytes),
-                r.imported_snapshots
+                "{}",
+                t!(
+                    "  ✓ {}：上传 {} 个（{}），收到 {} 个版本",
+                    "  ✓ {}: uploaded {} ({}), received {} versions",
+                    r.destination,
+                    r.uploaded,
+                    human_bytes(r.uploaded_bytes),
+                    r.imported_snapshots
+                )
             ),
         }
     }
@@ -774,12 +1154,24 @@ fn sync_print(e: &mut Engine) -> Result<()> {
 
 fn print_settings(e: &Engine) {
     let c = &e.cfg;
-    let onoff = |b: bool| if b { "开" } else { "关" };
+    let onoff = |b: bool| if b { s("开", "on") } else { s("关", "off") };
     println!("device-name      {}", c.device_name);
-    println!("auto-backup      {}（每 {} 分钟）", onoff(c.auto_backup), c.backup_interval_min);
-    println!("auto-archive     {}", c.auto_archive_days.map(|d| format!("{d} 天没打开就归档")).unwrap_or("手动".into()));
+    println!("{}", t!("auto-backup      {}（每 {} 分钟）", "auto-backup      {} (every {} min)", onoff(c.auto_backup), c.backup_interval_min));
+    println!(
+        "auto-archive     {}",
+        c.auto_archive_days.map(|d| t!("{d} 天没打开就收起", "hibernate after {d} days unopened")).unwrap_or(s("手动", "manual").into())
+    );
     println!("compression      {}", c.compression_level);
-    println!("retention        每天 {} / 每周 {} / 每月 {}", c.retention.daily, c.retention.weekly, c.retention.monthly);
+    println!(
+        "{}",
+        t!(
+            "retention        每天 {} / 每周 {} / 每月 {}",
+            "retention        daily {} / weekly {} / monthly {}",
+            c.retention.daily,
+            c.retention.weekly,
+            c.retention.monthly
+        )
+    );
     println!("agent.claude     {}", onoff(c.agents.claude));
     println!("agent.codex      {}", onoff(c.agents.codex));
     println!("agent.agy        {}", onoff(c.agents.agy));
@@ -787,7 +1179,14 @@ fn print_settings(e: &Engine) {
     println!("ai-mask          {}", onoff(c.ai.mask_secrets));
     println!("web-port         {}", c.web.port);
     println!("paused           {}", onoff(c.paused));
-    println!("\n修改：hibernut settings <名称> <值>，例如 hibernut settings auto-archive 14d");
+    println!("language         {}", c.language);
+    println!(
+        "{}",
+        s(
+            "\n修改：hibernut settings <名称> <值>，例如 hibernut settings auto-archive 14d",
+            "\nTo change one: hibernut settings <name> <value>, e.g. hibernut settings auto-archive 14d"
+        )
+    );
 }
 
 fn dest(cmd: DestCmd) -> Result<()> {
@@ -795,7 +1194,13 @@ fn dest(cmd: DestCmd) -> Result<()> {
     match cmd {
         DestCmd::List => {
             if e.cfg.destinations.is_empty() {
-                println!("只备份在本机（{}）。", e.paths.store_dir().display());
+                println!(
+                    "{}",
+                    s(
+                        "还没有备份位置。用 `hibernut dest add folder <路径>` 添加（移动硬盘、NAS 都可以）。",
+                        "No backup locations yet. Add one with `hibernut dest add folder <path>` (an external drive or NAS works)."
+                    )
+                );
             }
             for d in &e.cfg.destinations {
                 let where_ = match &d.kind {
@@ -809,57 +1214,66 @@ fn dest(cmd: DestCmd) -> Result<()> {
         }
         DestCmd::Remove { name } => {
             e.remove_destination(&name)?;
-            println!("✓ 已移除 {name}（那里已有的备份文件不会被删除）");
+            println!("{}", t!("✓ 已移除 {name}（那里已有的备份文件不会被删除）", "✓ Removed {name} (backups already there are left in place)"));
         }
         DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret } => {
-            let arg = |i: usize, what: &str| args.get(i).cloned().with_context(|| format!("缺少{what}"));
+            let arg = |i: usize, missing: &'static str| args.get(i).cloned().context(missing);
             let (default_name, k) = match kind.as_str() {
                 "folder" | "dir" | "nas" => {
-                    let p = PathBuf::from(arg(0, "文件夹路径")?);
+                    let p = PathBuf::from(arg(0, s("缺少文件夹路径", "Missing the folder path"))?);
                     let p = if p.is_absolute() { p } else { std::env::current_dir()?.join(p) };
-                    std::fs::create_dir_all(&p).with_context(|| format!("无法使用 {}", p.display()))?;
-                    let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or("文件夹".into());
+                    std::fs::create_dir_all(&p).with_context(|| t!("无法使用 {}", "Can't use {}", p.display()))?;
+                    let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(s("文件夹", "folder").into());
                     (n, DestinationKind::Folder { path: p })
                 }
                 "webdav" => (
                     "WebDAV".to_string(),
                     DestinationKind::Webdav {
-                        endpoint: arg(0, " WebDAV 地址")?,
+                        endpoint: arg(0, s("缺少 WebDAV 地址", "Missing the WebDAV URL"))?,
                         username: username.unwrap_or_default(),
                         password: password.unwrap_or_default(),
                         root: root.clone(),
                     },
                 ),
                 "s3" | "r2" | "oss" | "cos" => (
-                    "对象存储".to_string(),
+                    s("对象存储", "Object storage").to_string(),
                     DestinationKind::S3 {
-                        endpoint: arg(0, " endpoint")?,
-                        bucket: arg(1, " bucket")?,
+                        endpoint: arg(0, s("缺少 endpoint", "Missing the endpoint"))?,
+                        bucket: arg(1, s("缺少 bucket", "Missing the bucket"))?,
                         region: region.unwrap_or_default(),
-                        access_key_id: access_key_id.context("缺少 --access-key-id")?,
-                        secret_access_key: secret_access_key.context("缺少 --secret-access-key（或环境变量 HIBERNUT_S3_SECRET）")?,
+                        access_key_id: access_key_id.context(s("缺少 --access-key-id", "Missing --access-key-id"))?,
+                        secret_access_key: secret_access_key.context(s(
+                            "缺少 --secret-access-key（或环境变量 HIBERNUT_S3_SECRET）",
+                            "Missing --secret-access-key (or the HIBERNUT_S3_SECRET environment variable)",
+                        ))?,
                         root: root.clone(),
                     },
                 ),
                 "gdrive" | "google-drive" | "drive" => {
-                    let cid = client_id.context("Google Drive 需要你自己的 OAuth 客户端：--client-id 和 --client-secret（见 README）")?;
-                    let secret = client_secret.context("缺少 --client-secret")?;
+                    let cid = client_id.context(s(
+                        "Google Drive 需要你自己的 OAuth 客户端：--client-id 和 --client-secret（见 README）",
+                        "Google Drive needs your own OAuth client: --client-id and --client-secret (see the README)",
+                    ))?;
+                    let secret = client_secret.context(s("缺少 --client-secret", "Missing --client-secret"))?;
                     let token = hibernut::web::google_oauth(&cid, &secret)?;
                     ("Google Drive".to_string(), DestinationKind::Gdrive { refresh_token: token, client_id: cid, client_secret: secret, root: root.clone() })
                 }
-                k => bail!("不支持的类型 {k}（可选 folder / webdav / s3 / gdrive）"),
+                k => bail!(t!("不支持的类型 {k}（可选 folder / webdav / s3 / gdrive）", "Unsupported type {k} (choose folder / webdav / s3 / gdrive)")),
             };
             let name = name.unwrap_or(default_name);
-            anyhow::ensure!(!e.cfg.destinations.iter().any(|d| d.name == name), "已经有叫 {name} 的目的地，用 --name 换个名字");
+            anyhow::ensure!(
+                !e.cfg.destinations.iter().any(|d| d.name == name),
+                t!("已经有叫 {name} 的备份位置，用 --name 换个名字", "There's already a backup location called {name}; pick another with --name")
+            );
             let d = Destination { name: name.clone(), kind: k };
             // Check it works before saving.
             let b = hibernut::backend::open_destination(&d)?;
-            b.put("hibernut-check", b"ok").context("写入测试失败")?;
-            anyhow::ensure!(b.get("hibernut-check")? == b"ok", "读回测试失败");
+            b.put("hibernut-check", b"ok").context(s("写入测试失败", "Write test failed"))?;
+            anyhow::ensure!(b.get("hibernut-check")? == b"ok", s("读回测试失败", "Read-back test failed"));
             b.delete("hibernut-check")?;
             e.cfg.destinations.push(d);
             e.save_config()?;
-            println!("✓ 已添加 {name}。正在第一次同步…");
+            println!("{}", t!("✓ 已添加 {name}。正在第一次同步…", "✓ Added {name}. Running the first sync…"));
             let mut e = Engine::open()?;
             sync_print(&mut e)?;
         }
@@ -869,7 +1283,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
 
 fn service(cmd: ServiceCmd) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let home = dirs::home_dir().context("找不到用户目录")?;
+    let home = dirs::home_dir().context(s("找不到用户目录", "Can't find your home folder"))?;
     #[cfg(target_os = "macos")]
     {
         let plist = home.join("Library/LaunchAgents/com.hibernut.daemon.plist");
@@ -903,17 +1317,17 @@ fn service(cmd: ServiceCmd) -> Result<()> {
                 hibernut::util::write_atomic(&plist, body.as_bytes())?;
                 let _ = std::process::Command::new("launchctl").args(["unload", &plist.to_string_lossy()]).output();
                 let st = std::process::Command::new("launchctl").args(["load", "-w", &plist.to_string_lossy()]).status()?;
-                anyhow::ensure!(st.success(), "launchctl load 失败");
-                println!("✓ 已设置开机自动运行（{}）", plist.display());
+                anyhow::ensure!(st.success(), s("launchctl load 失败", "launchctl load failed"));
+                println!("{}", t!("✓ 已设置开机自动运行（{}）", "✓ hibernut now runs in the background from login ({})", plist.display()));
             }
             ServiceCmd::Uninstall => {
                 let _ = std::process::Command::new("launchctl").args(["unload", "-w", &plist.to_string_lossy()]).status();
                 let _ = std::fs::remove_file(&plist);
-                println!("✓ 已取消开机自动运行");
+                println!("{}", s("✓ 已取消开机自动运行", "✓ hibernut no longer starts at login"));
             }
             ServiceCmd::Status => {
                 let out = std::process::Command::new("launchctl").args(["list", "com.hibernut.daemon"]).output()?;
-                println!("{}", if out.status.success() { "正在后台运行" } else { "没有在后台运行" });
+                println!("{}", if out.status.success() { s("正在后台运行", "Running in the background") } else { s("没有在后台运行", "Not running in the background") });
             }
         }
         Ok(())
@@ -934,17 +1348,17 @@ fn service(cmd: ServiceCmd) -> Result<()> {
                 hibernut::util::write_atomic(&unit, body.as_bytes())?;
                 let _ = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status();
                 let st = std::process::Command::new("systemctl").args(["--user", "enable", "--now", "hibernut.service"]).status()?;
-                anyhow::ensure!(st.success(), "systemctl --user enable 失败");
-                println!("✓ 已设置开机自动运行（{}）", unit.display());
+                anyhow::ensure!(st.success(), s("systemctl --user enable 失败", "systemctl --user enable failed"));
+                println!("{}", t!("✓ 已设置开机自动运行（{}）", "✓ hibernut now runs in the background from login ({})", unit.display()));
             }
             ServiceCmd::Uninstall => {
                 let _ = std::process::Command::new("systemctl").args(["--user", "disable", "--now", "hibernut.service"]).status();
                 let _ = std::fs::remove_file(&unit);
-                println!("✓ 已取消开机自动运行");
+                println!("{}", s("✓ 已取消开机自动运行", "✓ hibernut no longer starts at login"));
             }
             ServiceCmd::Status => {
                 let st = std::process::Command::new("systemctl").args(["--user", "is-active", "hibernut.service"]).status()?;
-                println!("{}", if st.success() { "正在后台运行" } else { "没有在后台运行" });
+                println!("{}", if st.success() { s("正在后台运行", "Running in the background") } else { s("没有在后台运行", "Not running in the background") });
             }
         }
         Ok(())
@@ -952,6 +1366,6 @@ fn service(cmd: ServiceCmd) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (cmd, exe, home);
-        bail!("这个系统上请用任务计划程序运行 `hibernut daemon`")
+        bail!(s("这个系统上请用任务计划程序运行 `hibernut daemon`", "On this system, use Task Scheduler to run `hibernut daemon`"))
     }
 }

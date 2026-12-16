@@ -30,20 +30,20 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
-/// "2 小时前" style relative time (Simplified Chinese UI copy).
+/// "2 小时前" / "2 h ago" style relative time.
 pub fn ago(ms: i64) -> String {
     let secs = ((now_ms() - ms) / 1000).max(0);
     let (m, h, d) = (secs / 60, secs / 3600, secs / 86400);
     if secs < 60 {
-        "刚刚".into()
+        crate::t!("刚刚", "just now")
     } else if m < 60 {
-        format!("{} 分钟前", m)
+        crate::t!("{} 分钟前", "{} min ago", m)
     } else if h < 24 {
-        format!("{} 小时前", h)
+        crate::t!("{} 小时前", "{} h ago", h)
     } else if d == 1 {
-        "昨天".into()
+        crate::t!("昨天", "yesterday")
     } else {
-        format!("{} 天前", d)
+        crate::t!("{} 天前", "{} days ago", d)
     }
 }
 
@@ -51,13 +51,13 @@ pub fn ago(ms: i64) -> String {
 pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: i64 = num.parse().map_err(|_| anyhow::anyhow!("无法识别的时长：{s}（例如 7d、12h）"))?;
+    let n: i64 = num.parse().map_err(|_| anyhow::anyhow!("{}", crate::t!("无法识别的时长：{s}（例如 7d、12h）", "Unrecognized duration: {s} (e.g. 7d, 12h)")))?;
     let mult = match unit {
         "" | "d" => 86_400_000,
         "h" => 3_600_000,
         "m" => 60_000,
         "w" => 7 * 86_400_000,
-        _ => anyhow::bail!("无法识别的时长单位：{unit}（可用 m、h、d、w）"),
+        _ => anyhow::bail!("{}", crate::t!("无法识别的时长单位：{unit}（可用 m、h、d、w）", "Unrecognized duration unit: {unit} (use m, h, d or w)")),
     };
     Ok(n * mult)
 }

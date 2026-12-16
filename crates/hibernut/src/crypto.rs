@@ -24,7 +24,7 @@ impl Keys {
     pub fn from_recovery_key(s: &str) -> Result<Keys> {
         let cleaned: String = s.split_whitespace().collect::<String>().to_ascii_uppercase();
         let identity: age::x25519::Identity =
-            cleaned.parse().map_err(|e: &str| anyhow::anyhow!("恢复密钥无效：{e}"))?;
+            cleaned.parse().map_err(|e: &str| anyhow::anyhow!("{}", crate::t!("恢复密钥无效：{e}", "Invalid recovery key: {e}")))?;
         let recipient = identity.to_public();
         Ok(Keys { identity, recipient })
     }
@@ -38,11 +38,11 @@ impl Keys {
     }
 
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        age::encrypt(&self.recipient, plaintext).context("加密失败")
+        age::encrypt(&self.recipient, plaintext).with_context(|| crate::t!("加密失败", "Encryption failed"))
     }
 
     pub fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        age::decrypt(&self.identity, ciphertext).context("解密失败：恢复密钥和这份备份不匹配，或文件已损坏")
+        age::decrypt(&self.identity, ciphertext).with_context(|| crate::t!("解密失败：恢复密钥和这份备份不匹配，或文件已损坏", "Decryption failed: the recovery key doesn't match this backup, or the file is damaged"))
     }
 
     pub fn load(path: &Path) -> Result<Option<Keys>> {
@@ -50,7 +50,7 @@ impl Keys {
             return Ok(None);
         }
         let text = std::fs::read_to_string(path)?;
-        let line = text.lines().find(|l| l.starts_with("AGE-SECRET-KEY-")).context("密钥文件格式有误")?;
+        let line = text.lines().find(|l| l.starts_with("AGE-SECRET-KEY-")).with_context(|| crate::t!("密钥文件格式有误", "The key file is malformed"))?;
         Ok(Some(Keys::from_recovery_key(line)?))
     }
 

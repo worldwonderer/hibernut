@@ -36,6 +36,8 @@ impl World {
     }
 
     fn engine(&self, who: &str) -> Engine {
+        // Messages follow the "auto" language; tests run in parallel, so pin it everywhere.
+        std::env::set_var("HIBERNUT_LANG", "zh");
         let paths = Paths { config_file: self.base.join(format!("{who}-home/config.toml")), data_dir: self.base.join(format!("{who}-home/data")) };
         let mut cfg = Config::load_or_init(&paths).unwrap();
         let (c, x, ac, ai) = self.agent_dirs(who);
@@ -142,6 +144,10 @@ fn snapshot_bytes(files: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
 
 #[test]
 fn full_lifecycle() {
+    // Some checks read Chinese output. Engine::open_at re-applies the
+    // "auto" language setting, which follows HIBERNUT_LANG, so pin both.
+    std::env::set_var("HIBERNUT_LANG", "zh");
+    hibernut::i18n::set("zh");
     let w = World::new();
     let files = w.seed();
     let originals = snapshot_bytes(&files);

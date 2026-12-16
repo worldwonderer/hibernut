@@ -7,6 +7,7 @@
 use crate::agents::{self, AgentKind};
 use crate::config::{Config, Destination, DestinationKind, Paths};
 use crate::engine::{ArchiveMode, Engine, PathGone, RestoreOpts};
+use crate::i18n::s;
 use crate::index::{Filter, State};
 use crate::util::now_ms;
 use anyhow::{Context, Result};
@@ -136,16 +137,17 @@ fn daemon_alive(port: u16) -> bool {
 pub fn run_foreground(open: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     let cfg = Config::load_or_init(&paths)?;
+    crate::i18n::set(&cfg.language);
     let token = load_token(&paths)?;
     let url = ui_url(cfg.web.port, &token);
     if daemon_alive(cfg.web.port) {
-        println!("hibernut 已在后台运行：{url}");
+        println!("{}", crate::t!("hibernut 已在后台运行：{url}", "hibernut is already running in the background: {url}"));
         if open {
             open_browser(&url);
         }
         return Ok(());
     }
-    println!("界面地址：{url}\n（按 Ctrl+C 关闭）");
+    println!("{}", crate::t!("界面地址：{url}\n（按 Ctrl+C 关闭）", "Open: {url}\n(press Ctrl+C to stop)"));
     serve(paths, cfg.web.port, token, false, if open { Some(url) } else { None })
 }
 
@@ -166,7 +168,7 @@ fn serve(paths: Paths, port: u16, token: String, scheduler: bool, open: Option<S
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .with_context(|| format!("端口 {port} 被占用。可以用 `hibernut settings web-port 7879` 换一个"))?;
+            .with_context(|| crate::t!("端口 {port} 被占用。可以用 `hibernut settings web-port 7879` 换一个", "Port {port} is in use. Pick another with `hibernut settings web-port 7879`"))?;
         if scheduler {
             let a = app.clone();
             std::thread::spawn(move || scheduler_loop(a));
@@ -252,7 +254,10 @@ async fn guard(AxState(app): AxState<Shared>, req: Request, next: Next) -> Respo
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                "<p style='font:15px -apple-system,sans-serif;padding:40px'>请在终端运行 <code>hibernut web</code> 打开界面。</p>",
+                s(
+                    "<p style='font:15px -apple-system,sans-serif;padding:40px'>请在终端运行 <code>hibernut web</code> 打开界面。</p>",
+                    "<p style='font:15px -apple-system,sans-serif;padding:40px'>Run <code>hibernut web</code> in a terminal to open hibernut.</p>",
+                ),
             )
                 .into_response();
         }
@@ -320,7 +325,7 @@ where
     {
         let mut j = app.job.lock().unwrap();
         if j.running {
-            return Err(ApiError(StatusCode::CONFLICT, format!("正在{}，请稍等", job_label(&j.kind))));
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label(&j.kind))));
         }
         *j = Job { running: true, kind: kind.into(), started: now_ms(), ..Default::default() };
     }
@@ -353,14 +358,14 @@ where
 
 fn job_label(k: &str) -> &'static str {
     match k {
-        "backup" => "备份",
-        "archive" => "收起",
-        "delete" => "删除",
-        "restore" => "放回",
-        "sync" => "同步",
-        "prune" => "清理",
-        "verify" => "校验",
-        _ => "工作",
+        "backup" => s("备份", "backing up"),
+        "archive" => s("收起", "hibernating"),
+        "delete" => s("删除", "deleting"),
+        "restore" => s("放回", "waking"),
+        "sync" => s("同步", "syncing"),
+        "prune" => s("清理", "cleaning up"),
+        "verify" => s("校验", "verifying"),
+        _ => s("工作", "working"),
     }
 }
 
@@ -438,7 +443,7 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
 
 async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
     read(&app, move |e| {
-        let r = e.index.session(&key)?.context("找不到会话")?;
+        let r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?;
         let versions = e.index.snapshots_of(&r.root, &r.session_id)?;
         let mut v = serde_json::to_value(&r)?;
         v["account_label"] = json!(e.account_label(r.agent, &r.meta));
@@ -501,6 +506,7 @@ async fn job_status(AxState(app): AxState<Shared>) -> Json<Value> {
 
 async fn start_backup(AxState(app): AxState<Shared>) -> ApiResult {
     start_job(&app, "backup", |e, p| {
+        e.require_destination()?;
         let rep = e.backup(None, "manual", p)?;
         let sync = if e.cfg.destinations.is_empty() { vec![] } else { e.sync(p)? };
         Ok(json!({"backup": rep, "sync": sync}))
@@ -569,7 +575,7 @@ struct RestoreReq {
 
 async fn start_restore(AxState(app): AxState<Shared>, Json(r): Json<RestoreReq>) -> ApiResult {
     start_job(&app, "restore", move |e, _| {
-        let row = e.index.session(&r.key)?.context("找不到会话")?;
+        let row = e.index.session(&r.key)?.context(s("找不到会话", "Session not found"))?;
         let map = r.project_dir.filter(|d| !d.is_empty()).map(|d| (row.meta.project.clone(), d));
         let opts = RestoreOpts {
             snapshot: r.version,
@@ -657,37 +663,47 @@ struct DestReq {
 
 async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiResult {
     read(&app, move |e| {
-        let s = |o: &Option<String>| o.clone().unwrap_or_default();
+        let v = |o: &Option<String>| o.clone().unwrap_or_default();
         let (default_name, kind) = match r.kind.as_str() {
             "folder" => {
-                let p = std::path::PathBuf::from(s(&r.path));
-                anyhow::ensure!(p.is_absolute(), "请填写完整的文件夹路径");
+                let p = std::path::PathBuf::from(v(&r.path));
+                anyhow::ensure!(p.is_absolute(), "{}", s("请填写完整的文件夹路径", "Enter the folder's full path"));
                 std::fs::create_dir_all(&p)?;
-                (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or("文件夹".into()), DestinationKind::Folder { path: p })
+                (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(s("文件夹", "Folder").into()), DestinationKind::Folder { path: p })
             }
             "webdav" => (
                 "WebDAV".into(),
-                DestinationKind::Webdav { endpoint: s(&r.endpoint), username: s(&r.username), password: s(&r.password), root: s(&r.root) },
+                DestinationKind::Webdav { endpoint: v(&r.endpoint), username: v(&r.username), password: v(&r.password), root: v(&r.root) },
             ),
             "s3" => (
-                "对象存储".into(),
+                s("对象存储", "S3").into(),
                 DestinationKind::S3 {
-                    endpoint: s(&r.endpoint),
-                    bucket: s(&r.bucket),
-                    region: s(&r.region),
-                    access_key_id: s(&r.access_key_id),
-                    secret_access_key: s(&r.secret_access_key),
-                    root: s(&r.root),
+                    endpoint: v(&r.endpoint),
+                    bucket: v(&r.bucket),
+                    region: v(&r.region),
+                    access_key_id: v(&r.access_key_id),
+                    secret_access_key: v(&r.secret_access_key),
+                    root: v(&r.root),
                 },
             ),
-            "gdrive" => anyhow::bail!("Google Drive 目前请在终端添加：hibernut dest add gdrive --client-id … --client-secret …"),
-            k => anyhow::bail!("不支持的类型 {k}"),
+            "gdrive" => anyhow::bail!(
+                "{}",
+                s(
+                    "Google Drive 目前请在终端添加：hibernut dest add gdrive --client-id … --client-secret …",
+                    "For now, add Google Drive in a terminal: hibernut dest add gdrive --client-id … --client-secret …"
+                )
+            ),
+            k => anyhow::bail!("{}", crate::t!("不支持的类型 {k}", "Unsupported type {k}")),
         };
         let name = r.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or(default_name);
-        anyhow::ensure!(!e.cfg.destinations.iter().any(|d| d.name == name), "已经有叫 {name} 的目的地");
+        anyhow::ensure!(
+            !e.cfg.destinations.iter().any(|d| d.name == name),
+            "{}",
+            crate::t!("已经有叫 {name} 的备份位置", "There's already a backup location called {name}")
+        );
         let d = Destination { name: name.clone(), kind };
         let b = crate::backend::open_destination(&d)?;
-        b.put("hibernut-check", b"ok").context("写入测试失败，请检查地址和账号")?;
+        b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址和账号", "Test write failed; check the address and account"))?;
         b.delete("hibernut-check")?;
         e.cfg.destinations.push(d);
         e.save_config()?;
@@ -839,7 +855,7 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
         state,
         challenge
     );
-    println!("在浏览器里登录 Google 并允许 hibernut 访问它自己创建的文件：\n{url}");
+    println!("{}", crate::t!("在浏览器里登录 Google 并允许 hibernut 访问它自己创建的文件：\n{url}", "Sign in to Google in your browser and let hibernut access the files it creates:\n{url}"));
     open_browser(&url);
     let (mut stream, _) = listener.accept()?;
     let mut line = String::new();
@@ -850,9 +866,13 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
         .map(|(_, q)| q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), urldec(v))).collect())
         .unwrap_or_default();
     let ok = params.get("state") == Some(&state) && params.contains_key("code");
-    let body = if ok { "已连接 Google Drive，可以关闭这个页面。" } else { "授权失败，请回到终端重试。" };
+    let body = if ok {
+        s("已连接 Google Drive，可以关闭这个页面。", "Google Drive is connected. You can close this page.")
+    } else {
+        s("授权失败，请回到终端重试。", "Authorization failed. Go back to the terminal and try again.")
+    };
     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<p style='font:16px sans-serif;padding:40px'>{body}</p>");
-    anyhow::ensure!(ok, "授权被取消或无效");
+    anyhow::ensure!(ok, "{}", s("授权被取消或无效", "Authorization was cancelled or invalid"));
     let code = &params["code"];
     let client = reqwest::blocking::Client::new();
     let resp: Value = client
@@ -867,12 +887,12 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
         ])
         .send()?
         .json()?;
-    resp["refresh_token"].as_str().map(str::to_string).with_context(|| format!("Google 没有返回 refresh token：{}", resp["error_description"].as_str().unwrap_or("")))
+    resp["refresh_token"].as_str().map(str::to_string).with_context(|| crate::t!("Google 没有返回 refresh token：{}", "Google didn't return a refresh token: {}", resp["error_description"].as_str().unwrap_or("")))
 }
 
 #[cfg(not(feature = "remote"))]
 pub fn google_oauth(_: &str, _: &str) -> Result<String> {
-    anyhow::bail!("这个版本没有编译云端支持")
+    anyhow::bail!("{}", s("这个版本没有编译云端支持", "This build doesn't include cloud support"))
 }
 
 #[cfg(feature = "remote")]

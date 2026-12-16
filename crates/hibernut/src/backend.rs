@@ -40,10 +40,10 @@ impl Backend for LocalBackend {
         self.name.clone()
     }
     fn put(&self, key: &str, data: &[u8]) -> Result<()> {
-        crate::util::write_atomic(&self.path(key), data).with_context(|| format!("写入失败：{key}"))
+        crate::util::write_atomic(&self.path(key), data).with_context(|| crate::t!("写入失败：{key}", "Couldn't write {key}"))
     }
     fn get(&self, key: &str) -> Result<Vec<u8>> {
-        std::fs::read(self.path(key)).with_context(|| format!("读取失败：{key}"))
+        std::fs::read(self.path(key)).with_context(|| crate::t!("读取失败：{key}", "Couldn't read {key}"))
     }
     fn exists(&self, key: &str) -> Result<bool> {
         Ok(self.path(key).exists())
@@ -92,16 +92,16 @@ pub fn open_destination(d: &Destination) -> Result<Box<dyn Backend>> {
         #[cfg(feature = "remote")]
         other => Ok(Box::new(remote::OpendalBackend::new(&d.name, other)?)),
         #[cfg(not(feature = "remote"))]
-        _ => anyhow::bail!("这个版本没有编译云端支持（feature \"remote\"）"),
+        _ => anyhow::bail!("{}", crate::t!("这个版本没有编译云端支持（feature \"remote\"）", "This build has no cloud support (feature \"remote\")")),
     }
 }
 
 /// Display name for a destination type.
 pub fn kind_label(k: &DestinationKind) -> &'static str {
     match k {
-        DestinationKind::Folder { .. } => "文件夹",
+        DestinationKind::Folder { .. } => crate::i18n::s("文件夹", "Folder"),
         DestinationKind::Webdav { .. } => "WebDAV",
-        DestinationKind::S3 { .. } => "对象存储",
+        DestinationKind::S3 { .. } => crate::i18n::s("对象存储", "Object storage"),
         DestinationKind::Gdrive { .. } => "Google Drive",
     }
 }
@@ -174,11 +174,11 @@ pub mod remote {
         }
         fn put(&self, key: &str, data: &[u8]) -> Result<()> {
             let (op, key2, data) = (self.op.clone(), key.to_string(), data.to_vec());
-            block(async move { op.write(&key2, data).await.map(|_| ()) }).with_context(|| format!("上传失败：{key}"))
+            block(async move { op.write(&key2, data).await.map(|_| ()) }).with_context(|| crate::t!("上传失败：{key}", "Upload failed: {key}"))
         }
         fn get(&self, key: &str) -> Result<Vec<u8>> {
             let (op, key2) = (self.op.clone(), key.to_string());
-            block(async move { op.read(&key2).await.map(|b| b.to_vec()) }).with_context(|| format!("下载失败：{key}"))
+            block(async move { op.read(&key2).await.map(|b| b.to_vec()) }).with_context(|| crate::t!("下载失败：{key}", "Download failed: {key}"))
         }
         fn exists(&self, key: &str) -> Result<bool> {
             let (op, key) = (self.op.clone(), key.to_string());
