@@ -48,12 +48,18 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - run: ls -la dist && (cd dist && sha256sum *.dmg *.exe *.tar.gz *.zip > SHA256SUMS.txt)
+      - name: Collect files
+        run: |
+          mkdir -p out
+          find dist -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} out/ \;
+          ls -la out
+          test -f out/hibernut-macos.dmg && test -f out/hibernut-windows-setup.exe
+          cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/hibernut-macos.dmg
-            dist/hibernut-windows-setup.exe
-            dist/*.tar.gz
-            dist/*.zip
-            dist/SHA256SUMS.txt
+            out/hibernut-macos.dmg
+            out/hibernut-windows-setup.exe
+            out/*.tar.gz
+            out/*.zip
+            out/SHA256SUMS.txt
