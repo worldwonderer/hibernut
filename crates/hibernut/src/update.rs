@@ -34,12 +34,21 @@ pub struct Asset {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Release {
     pub tag_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub html_url: String,
-    #[serde(default)]
+    /// GitHub sends null when a release has no notes.
+    #[serde(default, deserialize_with = "null_default")]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub assets: Vec<Asset>,
+}
+
+fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 /// What the UI and CLI show.
@@ -503,6 +512,20 @@ pub fn clean_old_exe() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_release_with_null_fields() {
+        // Shaped like api.github.com's answer for a release without notes.
+        let json = r#"{"url":"x","html_url":"https://github.com/o/r/releases/tag/v0.1.3","tag_name":"v0.1.3",
+            "name":"v0.1.3","body":null,"draft":false,"author":{"login":"a"},
+            "assets":[{"name":"SHA256SUMS.txt","label":null,"size":735,"content_type":"text/plain",
+            "browser_download_url":"https://github.com/o/r/releases/download/v0.1.3/SHA256SUMS.txt"}]}"#;
+        let r: Release = serde_json::from_str(json).unwrap();
+        assert_eq!(r.tag_name, "v0.1.3");
+        assert_eq!(r.body, "");
+        assert_eq!(r.assets.len(), 1);
+        assert_eq!(r.assets[0].size, 735);
+    }
 
     #[test]
     fn versions() {
