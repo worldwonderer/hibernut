@@ -252,8 +252,9 @@ pub fn backup_volumes() -> Vec<(String, std::path::PathBuf)> {
     if let Ok(rd) = std::fs::read_dir("/Volumes") {
         for e in rd.flatten() {
             let p = e.path();
-            // The system disk shows up here as a link to "/".
-            if std::fs::canonicalize(&p).map(|c| c == Path::new("/")).unwrap_or(true) {
+            // The system disk shows up here as a link to "/". Installer
+            // images (an opened .dmg) are read-only and can't hold backups.
+            if std::fs::canonicalize(&p).map(|c| c == Path::new("/")).unwrap_or(true) || read_only(&p) {
                 continue;
             }
             out.push((e.file_name().to_string_lossy().to_string(), p));
@@ -276,7 +277,7 @@ pub fn backup_volumes() -> Vec<(String, std::path::PathBuf)> {
         for base in [format!("/media/{user}"), format!("/run/media/{user}"), "/mnt".to_string()] {
             if let Ok(rd) = std::fs::read_dir(&base) {
                 for e in rd.flatten() {
-                    if e.path().is_dir() {
+                    if e.path().is_dir() && !read_only(&e.path()) {
                         out.push((e.file_name().to_string_lossy().to_string(), e.path()));
                     }
                 }
@@ -285,6 +286,21 @@ pub fn backup_volumes() -> Vec<(String, std::path::PathBuf)> {
     }
     out.sort();
     out
+}
+
+/// A mounted volume that can't be written to (an opened disk image, a CD).
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn read_only(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return true };
+    // SAFETY: statvfs fills the struct we pass; c is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return true;
+    }
+    let flags = st.f_flag as u64;
+    flags & libc::ST_RDONLY as u64 != 0
 }
 
 /// Ask for a folder with the system's own picker. None if cancelled or
