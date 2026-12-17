@@ -375,7 +375,12 @@ fn walkdir(d: PathBuf) -> usize {
 fn keep_move_delete() {
     let w = World::new();
     let files = w.seed();
+    for f in &files {
+        age_file(f, 20);
+    }
     let originals = snapshot_bytes(&files);
+    let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    let times: Vec<(PathBuf, u128)> = files.iter().map(|p| (p.clone(), mtime(p))).collect();
     let nas = w.base.join("nas");
     let mut a = w.engine("a");
     a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
@@ -423,7 +428,43 @@ fn keep_move_delete() {
     for (p, bytes) in originals.iter().filter(|(p, _)| *p == codex_file || *p == files[0]) {
         assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} restored exactly", p.display());
     }
+    // A woken session keeps its own time, so it doesn't look new.
+    for (p, t) in times.iter().filter(|(p, _)| *p == codex_file || *p == files[0]) {
+        assert_eq!(mtime(p), *t, "{} keeps its modification time", p.display());
+    }
+    let row = a.index.session(&claude_key).unwrap().unwrap();
+    assert!(row.mtime < hibernut::util::now_ms() - 10 * 86_400_000, "still counted as old after waking");
     // Nothing needs local packs any more.
+    a.sync(&no_progress).unwrap();
+    assert_eq!(pack_files(&local_store), 0);
+
+    // ---- 收起 → 移走 → 存回本机 → 放回: the compressed copy changes place,
+    // the session stays put away the whole time.
+    let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert!(pack_files(&local_store) > 0, "hibernated: compressed copy here");
+    assert_eq!(a.hibernated_keys().unwrap(), vec![claude_key.clone()]);
+    let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Moved);
+    assert_eq!(pack_files(&local_store), 0, "moved out: nothing left here");
+    assert!(r.freed > 0);
+    let again = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Move, false, &no_progress).unwrap();
+    assert!(again.archived.is_empty() && again.skipped_other.len() == 1, "already moved out");
+    let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Archived);
+    assert!(pack_files(&local_store) > 0, "kept here again");
+    // It wakes from the local copy even with the NAS gone.
+    std::fs::rename(&nas, w.base.join("nas-away")).unwrap();
+    a.restore(&claude_key, &RestoreOpts::default()).unwrap();
+    std::fs::rename(w.base.join("nas-away"), &nas).unwrap();
+    for (p, bytes) in originals.iter().filter(|(p, _)| *p == files[0]) {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} restored exactly", p.display());
+    }
+    for (p, t) in times.iter().filter(|(p, _)| *p == files[0]) {
+        assert_eq!(mtime(p), *t, "{} keeps its time", p.display());
+    }
     a.sync(&no_progress).unwrap();
     assert_eq!(pack_files(&local_store), 0);
 

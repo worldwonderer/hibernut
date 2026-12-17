@@ -92,7 +92,7 @@ enum Cmd {
     },
     /// Hibernate old sessions: compress and verify, then remove the originals; wake them anytime
     Archive {
-        /// Sessions to hibernate (leave out to pick by --older-than)
+        /// Sessions to hibernate or move out (leave out to pick by --older-than). A hibernating session can be moved out, and a moved-out one kept here again
         ids: Vec<String>,
         /// Sessions not opened for this long, e.g. 7d or 12h
         #[arg(long, default_value = "7d")]
@@ -103,6 +103,9 @@ enum Cmd {
         /// Move out instead: keep them only in your backup locations, nothing left on this computer
         #[arg(long = "move")]
         move_away: bool,
+        /// With --move: move out every hibernating session
+        #[arg(long, requires = "move_away")]
+        hibernated: bool,
         /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
@@ -642,11 +645,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Archive { ids, older_than, agent, move_away, dry_run, yes } => {
+        Cmd::Archive { ids, older_than, agent, move_away, hibernated, dry_run, yes } => {
             let mode = if move_away { crate::engine::ArchiveMode::Move } else { crate::engine::ArchiveMode::Keep };
             let mut e = Engine::open()?;
             e.scan(&progress)?;
-            let keys: Vec<String> = if ids.is_empty() {
+            let keys: Vec<String> = if hibernated {
+                e.hibernated_keys()?
+            } else if ids.is_empty() {
                 let ms = parse_duration_ms(&older_than)?;
                 let agent = agent.as_deref().map(parse_agent).transpose()?;
                 e.archive_candidates(ms)?.into_iter().filter(|r| agent.map(|a| a == r.agent).unwrap_or(true)).map(|r| r.key).collect()
@@ -688,6 +693,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", t!("✓ 已移走 {n} 个会话，本机省出 {freed}", "✓ Moved out {n} sessions, freeing {freed} locally"));
             } else {
                 println!("{}", t!("✓ 已收起 {n} 个会话，本机省出 {freed}", "✓ Hibernated {n} sessions, freeing {freed} locally"));
+                let at = crate::util::tilde(&e.paths.store_dir());
+                println!("{}", t!("  压缩后存在 {at}，用 hibernut restore <id> 放回", "  Stored compressed in {at}; wake one with hibernut restore <id>"));
             }
             for (k, why) in &rep.skipped_other {
                 println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
@@ -1087,6 +1094,13 @@ fn status(json: bool) -> Result<()> {
                 o.archive_days
             )
         );
+    }
+    if o.archived > 0 {
+        let (n, sn, at, size) = (o.archived, pl(o.archived), crate::util::tilde(&e.paths.store_dir()), human_bytes(o.store_local_bytes));
+        println!("{}", t!("\n  已收起的 {n} 个会话压缩存在 {at}（{size}）", "\n  {n} hibernating session{sn} stored compressed in {at} ({size})"));
+        if !o.destinations.is_empty() {
+            println!("{}", s("    想把这部分也腾出来：hibernut archive --move --hibernated", "    To free that too: hibernut archive --move --hibernated"));
+        }
     }
     let problems: Vec<_> = o.destinations.iter().filter(|d| !d.error.is_empty()).collect();
     if !problems.is_empty() {

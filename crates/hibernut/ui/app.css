@@ -451,3 +451,8 @@ html:not(.mac) .filters { margin-right: -14px; padding-right: 14px; }
   html:not(.mac) { --side-w: 184px; }
   .form { grid-template-columns: 1fr; }
 }
+
+.pickrow { display: flex; gap: 8px; align-items: center; }
+.pickrow input { flex: 1; min-width: 0; }
+.drives { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
+.drives:empty { display: none; }

@@ -60,6 +60,8 @@ pub enum ArchiveMode {
 pub struct ArchiveReport {
     pub mode: ArchiveMode,
     pub archived: Vec<String>,
+    /// Bytes brought back to this computer (moved-out sessions kept here again).
+    pub fetched: u64,
     /// Net space given back on this computer (originals minus what we keep).
     pub freed: u64,
     pub skipped_in_use: Vec<String>,
@@ -773,12 +775,19 @@ impl Engine {
         self.scan(progress)?;
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         let mut ok: Vec<(String, u64)> = vec![];
+        // Already put away: only where the compressed copy lives changes.
+        let mut shift: Vec<(String, u64)> = vec![];
         for key in keys {
             let Some(row) = self.index.session(key)? else {
                 rep.skipped_other.push((key.clone(), crate::t!("找不到", "Not found")));
                 continue;
             };
-            if row.state != State::Local || row.device != self.cfg.device_id {
+            let mine = row.device == self.cfg.device_id;
+            if mine && ((row.state == State::Archived && mode == ArchiveMode::Move) || (row.state == State::Moved && mode == ArchiveMode::Keep)) {
+                shift.push((key.clone(), row.size));
+            } else if mine && row.state == if mode == ArchiveMode::Keep { State::Archived } else { State::Moved } {
+                rep.skipped_other.push((key.clone(), if mode == ArchiveMode::Keep { crate::t!("已经收起了", "Already hibernating") } else { crate::t!("已经移走了", "Already moved out") }));
+            } else if row.state != State::Local || !mine {
                 rep.skipped_other.push((key.clone(), crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
                 rep.skipped_in_use.push(key.clone());
@@ -788,12 +797,39 @@ impl Engine {
         }
         if dry_run {
             let raw: u64 = ok.iter().map(|k| k.1).sum();
+            let ratio = self.ratio_or_estimate().max(1.0);
             rep.freed = match mode {
                 ArchiveMode::Move => raw,
-                ArchiveMode::Keep => (raw as f64 * (1.0 - 1.0 / self.ratio_or_estimate().max(1.0))) as u64,
+                ArchiveMode::Keep => (raw as f64 * (1.0 - 1.0 / ratio)) as u64,
             };
-            rep.archived = ok.into_iter().map(|k| k.0).collect();
+            // A hibernated session moving out gives back the packs no other
+            // hibernated session still needs.
+            if mode == ArchiveMode::Move && !shift.is_empty() {
+                let keys: Vec<String> = shift.iter().map(|k| k.0.clone()).collect();
+                rep.freed += self.freed_if_moved(&keys)?;
+            }
+            if mode == ArchiveMode::Keep && !shift.is_empty() {
+                let mut need: HashSet<String> = HashSet::new();
+                for (k, _) in &shift {
+                    if let Some(row) = self.index.session(k)? {
+                        if let Some(s) = self.index.latest_snapshot(&row.root, &row.session_id)? {
+                            need.extend(self.packs_of(&self.manifest(&s.id)?)?);
+                        }
+                    }
+                }
+                let sizes: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
+                for p in need {
+                    if !self.store.local.exists(&pack_key(&p))? {
+                        rep.fetched += sizes.get(&p).copied().unwrap_or(0);
+                    }
+                }
+            }
+            rep.archived = ok.into_iter().chain(shift).map(|k| k.0).collect();
             return Ok(rep);
+        }
+        if !shift.is_empty() {
+            let keys: Vec<String> = shift.into_iter().map(|k| k.0).collect();
+            self.shift(&keys, mode, &mut rep, progress)?;
         }
         let before = self.store.local.usage().unwrap_or(0);
         let mut originals = 0u64;
@@ -846,8 +882,97 @@ impl Engine {
         }
         progress("archive", total, total, "");
         let after = self.store.local.usage().unwrap_or(0);
-        rep.freed = originals.saturating_sub(after.saturating_sub(before));
+        rep.freed += originals.saturating_sub(after.saturating_sub(before));
         Ok(rep)
+    }
+
+    /// 收起 ↔ 移走 for sessions already put away: move the compressed copy
+    /// between this computer and the backup locations. Nothing in the tool's
+    /// folder changes.
+    fn shift(&mut self, keys: &[String], mode: ArchiveMode, rep: &mut ArchiveReport, progress: Progress) -> Result<()> {
+        let before = self.store.local.usage().unwrap_or(0);
+        let present = if mode == ArchiveMode::Move {
+            let reps = self.sync(progress)?;
+            if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
+                let why = crate::t!("{} 同步失败：{}", "Sync to {} failed: {}", r.destination, r.error.clone().unwrap_or_default());
+                rep.skipped_other.extend(keys.iter().map(|k| (k.clone(), why.clone())));
+                return Ok(());
+            }
+            self.remote_pack_sets()?
+        } else {
+            vec![]
+        };
+        {
+            let _lock = self.lock()?;
+            for (i, key) in keys.iter().enumerate() {
+                progress("archive", i, keys.len(), key);
+                let r = (|| -> Result<()> {
+                    let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+                    let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?;
+                    let packs = self.packs_of(&self.manifest(&snap.id)?)?;
+                    if mode == ArchiveMode::Move {
+                        for set in &present {
+                            for p in &packs {
+                                anyhow::ensure!(set.contains(&pack_key(p)), "{}", crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first"));
+                            }
+                        }
+                        self.index.set_state(key, State::Moved)?;
+                    } else {
+                        for p in &packs {
+                            rep.fetched += self.store.ensure_local(p)?;
+                        }
+                        self.index.set_state(key, State::Archived)?;
+                    }
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => rep.archived.push(key.clone()),
+                    Err(e) => rep.skipped_other.push((key.clone(), format!("{e:#}"))),
+                }
+            }
+        }
+        if mode == ArchiveMode::Move {
+            self.offload_local()?;
+        }
+        let after = self.store.local.usage().unwrap_or(0);
+        rep.freed += before.saturating_sub(after);
+        Ok(())
+    }
+
+    /// Bytes given back here if these hibernated sessions moved out. Packs
+    /// hold several sessions, so a pack goes only once none of the rest of
+    /// the hibernated sessions need it.
+    fn freed_if_moved(&self, keys: &[String]) -> Result<u64> {
+        let packs_of_key = |k: &str| -> Result<HashSet<String>> {
+            let Some(row) = self.index.session(k)? else { return Ok(HashSet::new()) };
+            let Some(s) = self.index.latest_snapshot(&row.root, &row.session_id)? else { return Ok(HashSet::new()) };
+            self.packs_of(&self.manifest(&s.id)?)
+        };
+        let moving: HashSet<&String> = keys.iter().collect();
+        let mut keep: HashSet<String> = HashSet::new();
+        for k in self.hibernated_keys()? {
+            if !moving.contains(&k) {
+                keep.extend(packs_of_key(&k)?);
+            }
+        }
+        let mut gone: HashSet<String> = HashSet::new();
+        for k in keys {
+            gone.extend(packs_of_key(k)?.into_iter().filter(|p| !keep.contains(p)));
+        }
+        let sizes: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
+        let mut n = 0;
+        for p in gone {
+            if self.store.local.exists(&pack_key(&p))? {
+                n += sizes.get(&p).copied().unwrap_or(0);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Every session hibernating on this computer.
+    pub fn hibernated_keys(&self) -> Result<Vec<String>> {
+        let f = Filter { states: vec![State::Archived], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        Ok(self.index.list_sessions(&f)?.0.into_iter().map(|r| r.key).collect())
     }
 
     fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>) -> Result<u64> {
@@ -1005,8 +1130,8 @@ impl Engine {
             moved == 0 || others > 0,
             "{}",
             crate::t!(
-                "还有 {moved} 个已移走的会话只存在这里。请先放回或删除，再移除。",
-                "{moved} moved-out sessions exist only here. Wake or delete them first."
+                "还有 {moved} 个已移走的会话只存在这里。先把它们放回、存回本机或删除，再移除。",
+                "{moved} moved-out sessions exist only here. Wake them, keep them on this computer, or delete them first."
             )
         );
         self.cfg.destinations.retain(|d| d.name != name);
@@ -1235,6 +1360,12 @@ impl Engine {
                 let mut file = std::fs::File::create(&tmp)?;
                 produce(self, e, *transform, &mut file)?;
                 file.sync_all()?;
+                // Keep the session's own time: tools (and hibernut) sort and
+                // age sessions by it, so a woken session must not look new.
+                if e.stat.mtime > 0 {
+                    let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(e.stat.mtime as u64);
+                    let _ = file.set_modified(t);
+                }
                 Ok(())
             })();
             if let Err(err) = res {

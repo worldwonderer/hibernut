@@ -60,6 +60,7 @@ hibernut                                   # what's here and what you can free
 hibernut dest add folder /Volumes/Backup   # where backups go (also webdav, s3, gdrive)
 hibernut archive                           # hibernate sessions not opened for 7 days
 hibernut archive --move                    # …or move them out
+hibernut archive --move --hibernated       # move out what's already hibernating
 hibernut restore 2c81                      # wake one up (ids can be shortened)
 hibernut search "payment callback"         # search everything
 hibernut service install                   # back up in the background
@@ -76,6 +77,8 @@ hibernut service install                   # back up in the background
 | **Hibernate** | Compressed, on this computer | Some (sessions are mostly screenshots, so about 10–30%) | One click, works offline |
 | **Move out** | Only in your backup location | All of it | One click, from the backup location |
 | **Delete** | Nowhere, backups included | All of it | Gone for good |
+
+Hibernated sessions sit compressed in hibernut's data folder (Settings shows where), and a copy goes to your backup location too. You can change your mind later: move a hibernating session out to free its space, or keep a moved-out one on this computer again so it wakes without the backup location.
 
 Originals are removed only after the copy has been read back and matched hash for hash. Sessions used in the last 30 minutes are skipped. When the disk is nearly full, the work runs in batches and stops before space runs out.
 

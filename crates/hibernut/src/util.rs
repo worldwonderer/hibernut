@@ -224,6 +224,93 @@ pub fn background_thread() {
 }
 
 
+/// `~/…` for paths under the home folder, for display.
+pub fn tilde(p: &std::path::Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rest) = p.strip_prefix(&home) {
+            return format!("~/{}", rest.display());
+        }
+    }
+    p.display().to_string()
+}
+
+/// Open a folder in Finder / Explorer / the file manager.
+pub fn open_folder(p: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(p).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(p).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+/// Drives and network shares a backup could go to: external disks and
+/// mounted NAS folders, not the system disk.
+pub fn backup_volumes() -> Vec<(String, std::path::PathBuf)> {
+    let mut out = vec![];
+    #[cfg(target_os = "macos")]
+    if let Ok(rd) = std::fs::read_dir("/Volumes") {
+        for e in rd.flatten() {
+            let p = e.path();
+            // The system disk shows up here as a link to "/".
+            if std::fs::canonicalize(&p).map(|c| c == Path::new("/")).unwrap_or(true) {
+                continue;
+            }
+            out.push((e.file_name().to_string_lossy().to_string(), p));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_uppercase();
+        for c in b'D'..=b'Z' {
+            let d = format!("{}:", c as char);
+            let p = std::path::PathBuf::from(format!("{d}\\"));
+            if d != sys && p.exists() {
+                out.push((d, p));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let user = std::env::var("USER").unwrap_or_default();
+        for base in [format!("/media/{user}"), format!("/run/media/{user}"), "/mnt".to_string()] {
+            if let Ok(rd) = std::fs::read_dir(&base) {
+                for e in rd.flatten() {
+                    if e.path().is_dir() {
+                        out.push((e.file_name().to_string_lossy().to_string(), e.path()));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Ask for a folder with the system's own picker. None if cancelled or
+/// there's no picker on this system.
+pub fn pick_folder(prompt: &str) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    let out = std::process::Command::new("osascript")
+        .args(["-e", "activate", "-e", &format!("POSIX path of (choose folder with prompt \"{}\")", prompt.replace('"', "'"))])
+        .output()
+        .ok()?;
+    #[cfg(target_os = "windows")]
+    let out = {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '{}'; $d.ShowNewFolderButton = $true; if ($d.ShowDialog() -eq 'OK') {{ [Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write($d.SelectedPath) }}",
+            prompt.replace('\'', "''")
+        );
+        std::process::Command::new("powershell").args(["-NoProfile", "-STA", "-Command", &script]).creation_flags(0x0800_0000).output().ok()?
+    };
+    #[cfg(target_os = "linux")]
+    let out = std::process::Command::new("zenity").args(["--file-selection", "--directory", "--title", prompt]).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = if s.len() > 1 { s.trim_end_matches('/').to_string() } else { s };
+    (out.status.success() && !s.is_empty()).then(|| std::path::PathBuf::from(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

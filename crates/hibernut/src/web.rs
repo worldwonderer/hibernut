@@ -210,6 +210,9 @@ pub fn router(app: Shared) -> Router {
         .route("/api/destinations", get(list_dest).post(add_dest))
         .route("/api/destinations/:name", delete(remove_dest))
         .route("/api/key", get(get_key))
+        .route("/api/reveal", post(reveal))
+        .route("/api/volumes", get(volumes))
+        .route("/api/pick-folder", post(pick_folder))
         .route("/api/key/saved", post(key_saved))
         .route("/api/requests", get(list_requests))
         .route("/api/requests/:id/:action", post(decide_request))
@@ -541,11 +544,17 @@ struct ArchiveReq {
     agent: Option<String>,
     #[serde(default)]
     mode: ArchiveMode,
+    /// Every hibernating session (to move them all out).
+    #[serde(default)]
+    hibernated: bool,
 }
 
 fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
     if let Some(k) = r.keys.as_ref().filter(|k| !k.is_empty()) {
         return Ok(k.clone());
+    }
+    if r.hibernated {
+        return e.hibernated_keys();
     }
     let days = r.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64);
     let agent = r.agent.as_deref().and_then(AgentKind::parse);
@@ -560,7 +569,7 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
         let moved = (!e.cfg.destinations.is_empty()).then(|| e.archive(&keys, ArchiveMode::Move, true, &crate::engine::no_progress)).transpose()?;
         let raw: u64 = keep.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
         Ok(json!({"sessions": keep.archived.len(), "keys": keep.archived, "raw": raw, "keep_freed": keep.freed,
-                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "ratio_estimate": e.ratio_or_estimate()}))
+                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "keep_fetch": keep.fetched, "ratio_estimate": e.ratio_or_estimate()}))
     })
     .await
 }
@@ -1021,4 +1030,38 @@ mod tests {
         assert_eq!(urldec("4%2F0Ab+c"), "4/0Ab c");
         assert_eq!(urlenc("a b/c"), "a%20b%2Fc");
     }
+}
+
+#[derive(Deserialize)]
+struct RevealReq {
+    what: String,
+}
+
+/// Open one of hibernut's own folders in the file manager. Only fixed
+/// folders, never a path from the page.
+async fn reveal(AxState(app): AxState<Shared>, Json(r): Json<RevealReq>) -> ApiResult {
+    read(&app, move |e| {
+        let p = match r.what.as_str() {
+            "store" => e.paths.store_dir(),
+            "data" => e.paths.data_dir.clone(),
+            _ => anyhow::bail!("unknown folder"),
+        };
+        std::fs::create_dir_all(&p)?;
+        crate::util::open_folder(&p);
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn volumes() -> ApiResult {
+    let v = tokio::task::spawn_blocking(crate::util::backup_volumes).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(v.into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect::<Vec<_>>())))
+}
+
+/// The system folder picker. Runs without holding the engine, since the
+/// dialog stays open as long as you like.
+async fn pick_folder() -> ApiResult {
+    let prompt = s("选择备份位置", "Choose a backup location").to_string();
+    let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({"path": p})))
 }

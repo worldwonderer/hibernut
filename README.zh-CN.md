@@ -60,6 +60,7 @@ hibernut                                   # 有多少会话、能腾出多少�
 hibernut dest add folder /Volumes/备份盘    # 备份存到哪（也可以 webdav、s3、gdrive）
 hibernut archive                           # 收起 7 天没打开的会话
 hibernut archive --move                    # ……或者移走
+hibernut archive --move --hibernated       # 把已收起的也移走
 hibernut restore 2c81                      # 放回一个会话（id 只输前几位）
 hibernut search "支付回调"                  # 搜索全部会话
 hibernut service install                   # 在后台自动备份
@@ -76,6 +77,8 @@ hibernut service install                   # 在后台自动备份
 | **收起** | 压缩后留在本机 | 一部分（会话里多是截图，约 10–30%） | 点一下，断网也行 |
 | **移走** | 只在备份位置 | 全部 | 点一下，从备份位置取回 |
 | **删除** | 哪都没有，备份也删 | 全部 | 找不回来 |
+
+收起的会话压缩后放在 hibernut 的数据文件夹里（设置里能看到位置），备份位置也会存一份。之后可以改主意：已收起的可以再移走，把空间也腾出来；已移走的也可以存回本机，以后不连备份位置也能放回。
 
 副本读回来、逐个核对哈希无误，才删原文件。30 分钟内用过的会话会跳过。磁盘快满时分批处理，空间不够就先停下。
 
