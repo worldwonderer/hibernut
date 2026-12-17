@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod redact;
 pub mod store;
 pub mod transcript;
+pub mod update;
 pub mod util;
 pub mod web;
 

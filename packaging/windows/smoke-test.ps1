@@ -22,6 +22,16 @@ if (-not (($userPath -split ';') -contains $dir)) { Fail "install dir not on use
 
 Write-Host "== launch"
 $env:HIBERNUT_HOME = Join-Path $env:RUNNER_TEMP "hh"
+# A fake "latest release" (this same installer as 99.0.0) for the update test below.
+$rel = Join-Path $env:RUNNER_TEMP "fake-release"
+New-Item -ItemType Directory -Force $rel | Out-Null
+Copy-Item $Setup "$rel\hibernut-windows-setup.exe"
+$sum = (Get-FileHash "$rel\hibernut-windows-setup.exe" -Algorithm SHA256).Hash.ToLower()
+Set-Content -Path "$rel\SHA256SUMS.txt" -Value "$sum  hibernut-windows-setup.exe" -Encoding ascii
+$assets = @("hibernut-windows-setup.exe", "SHA256SUMS.txt") | ForEach-Object { @{ name = $_; browser_download_url = "http://127.0.0.1:8765/$_"; size = (Get-Item "$rel\$_").Length } }
+@{ tag_name = "v99.0.0"; html_url = "https://example.invalid"; body = ""; assets = $assets } | ConvertTo-Json -Depth 4 | Set-Content -Path "$rel\latest.json" -Encoding utf8
+$http = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1" -WorkingDirectory $rel -PassThru -WindowStyle Hidden
+$env:HIBERNUT_UPDATE_URL = "http://127.0.0.1:8765/latest.json"
 foreach ($v in "CLAUDE", "CODEX", "AGY_CLI", "AGY_IDE") { Set-Item "env:HIBERNUT_${v}_DIR" (Join-Path $env:RUNNER_TEMP "agents\$v") }
 $p = Start-Process "$dir\hibernut-desktop.exe" -PassThru
 $ok = $false
@@ -47,6 +57,32 @@ Start-Process "$dir\hibernut-desktop.exe"
 Start-Sleep 4
 $n = @(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Count
 if ($n -ne 1) { Fail "expected 1 running app, found $n" }
+
+Write-Host "== update check"
+$env:HIBERNUT_LANG = "en"
+$check = & "$dir\hibernut.exe" update --check 2>&1 | Out-String
+Write-Host $check
+if ($check -notmatch "99\.0\.0") { Fail "update --check didn't see the new version" }
+
+Write-Host "== update from the app (runs the installer silently, reopens the app)"
+$old = (Get-Process hibernut-desktop).Id
+Remove-Item "$dir\LICENSE"  # the installer puts it back: proof it ran
+$tok = (Get-Content "$env:HIBERNUT_HOME\data\web-token" -Raw).Trim()
+Invoke-WebRequest "http://127.0.0.1:7878/api/update/install" -Method Post -Body "{}" -ContentType "application/json" -Headers @{ "x-hibernut-token" = $tok } -UseBasicParsing | Out-Null
+$ok = $false
+for ($i = 0; $i -lt 120; $i++) {
+  Start-Sleep 1
+  $now = @(Get-Process hibernut-desktop -ErrorAction SilentlyContinue)
+  if ((Test-Path "$dir\LICENSE") -and $now.Count -eq 1 -and $now[0].Id -ne $old) {
+    try {
+      $r = Invoke-WebRequest "http://127.0.0.1:7878/api/ping" -Headers @{ "x-hibernut-token" = $tok } -UseBasicParsing -TimeoutSec 3
+      if ($r.StatusCode -eq 200) { $ok = $true; break }
+    } catch {}
+  }
+}
+if (-not $ok) { Shot "update"; Fail "app didn't come back after updating (LICENSE: $(Test-Path "$dir\LICENSE"), processes: $(@(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Id -join ','), was $old)" }
+Write-Host "updated and reopened: $old -> $((Get-Process hibernut-desktop).Id)"
+Stop-Process -Id $http.Id -ErrorAction SilentlyContinue
 
 Write-Host "== uninstall"
 Start-Process "$dir\uninstall.exe" -ArgumentList "/S" -Wait

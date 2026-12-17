@@ -216,6 +216,15 @@ enum Cmd {
     },
     /// Terminal UI
     Tui,
+    /// Update hibernut to the latest version
+    Update {
+        /// Only check, don't install
+        #[arg(long)]
+        check: bool,
+        /// Don't ask before installing
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Approve a request from an AI (no id: list pending requests)
     Approve {
         /// Request id
@@ -499,6 +508,7 @@ fn language_pref() -> String {
 }
 
 pub fn main() {
+    crate::update::clean_old_exe();
     crate::i18n::set(&language_pref());
     let mut cmd = cli_command();
     let matches = cmd.get_matches_mut();
@@ -537,6 +547,46 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         }
         let _ = std::io::stderr().flush();
     }
+}
+
+fn update(check_only: bool, yes: bool) -> Result<()> {
+    let paths = Paths::resolve()?;
+    crate::update::clean_leftovers(&paths);
+    let st = crate::update::check(&paths);
+    if !st.error.is_empty() {
+        bail!("{}", st.error);
+    }
+    let (cur, new) = (st.current.clone(), st.latest.clone());
+    if !st.available {
+        println!("{}", t!("已经是最新版本（{cur}）", "Up to date ({cur})"));
+        return Ok(());
+    }
+    println!("{}", t!("有新版本：{cur} → {new}", "New version: {cur} → {new}"));
+    if !st.url.is_empty() {
+        println!("  {}", st.url);
+    }
+    if check_only {
+        return Ok(());
+    }
+    if !yes && !confirm(s("下载并安装？", "Download and install?")) {
+        return Ok(());
+    }
+    let last = std::sync::atomic::AtomicU64::new(0);
+    let done = crate::update::install(&paths, &|d, t| {
+        let step = d >> 20;
+        if step != last.swap(step, std::sync::atomic::Ordering::Relaxed) || d == t {
+            eprint!("\r{} {} / {}   ", s("下载", "Downloading"), human_bytes(d), human_bytes(t));
+            let _ = std::io::stderr().flush();
+        }
+    })?;
+    eprintln!();
+    let v = done.version;
+    match (done.kind.as_str(), done.restarting) {
+        ("installer", _) => println!("{}", t!("✓ 已下载 {v}，正在后台安装，几秒后完成", "✓ Downloaded {v}. Installing in the background; it takes a few seconds.")),
+        ("app", true) => println!("{}", t!("✓ 已更新到 {v}，hibernut 正在重新打开", "✓ Updated to {v}. hibernut is reopening.")),
+        _ => println!("{}", t!("✓ 已更新到 {v}", "✓ Updated to {v}")),
+    }
+    Ok(())
 }
 
 fn confirm(q: &str) -> bool {
@@ -937,6 +987,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Daemon => crate::web::run_daemon(),
         Cmd::Service { cmd } => service(cmd),
         Cmd::Web { no_open } => crate::web::run_foreground(!no_open),
+        Cmd::Update { check, yes } => update(check, yes),
         Cmd::Mcp { cmd } => match cmd {
             None => crate::mcp::serve(),
             Some(McpCmd::Install { targets, dry_run }) => {
@@ -1101,6 +1152,11 @@ fn status(json: bool) -> Result<()> {
         if !o.destinations.is_empty() {
             println!("{}", s("    想把这部分也腾出来：hibernut archive --move --hibernated", "    To free that too: hibernut archive --move --hibernated"));
         }
+    }
+    let up = crate::update::cached(&e.paths);
+    if up.available && e.cfg.check_updates {
+        let (cur, new) = (up.current, up.latest);
+        println!("{}", t!("\n  有新版本 {new}（当前 {cur}），运行 hibernut update 更新", "\n  hibernut {new} is out (you have {cur}). Run hibernut update"));
     }
     let problems: Vec<_> = o.destinations.iter().filter(|d| !d.error.is_empty()).collect();
     if !problems.is_empty() {

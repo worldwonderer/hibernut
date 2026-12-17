@@ -242,6 +242,14 @@ function paintChrome() {
     ind.style.setProperty("--y", active.offsetTop + "px");
     if (first) requestAnimationFrame(() => requestAnimationFrame(() => ind.classList.remove("still")));
   }
+  const up = S.update;
+  const pill = $("update-pill");
+  const showUp = !!(up && up.available && !(S.settings && S.settings.check_updates === false));
+  pill.hidden = !showUp;
+  if (showUp) {
+    pill.replaceChildren(h("span", {}, L(`有新版本 ${up.latest}`, `hibernut ${up.latest} is out`)), h("small", {}, L("点击更新", "Click to update")));
+    pill.onclick = openUpdate;
+  }
   const bn = $("backup-now");
   bn.hidden = !hasDest();
   bn.dataset.tip = L("立即备份", "Back up now");
@@ -266,6 +274,10 @@ function paintRun() {
       request: L("正在执行", "Working"), scan: L("正在读取", "Reading"), upload: L("正在上传", "Uploading"),
       download: L("正在下载", "Downloading"), delete: L("正在删除", "Deleting"),
     };
+    if (j.kind === "update") {
+      txt.textContent = L("正在下载更新", "Downloading update") + (j.total > 0 ? ` ${Math.round((j.done / j.total) * 100)}%` : "…");
+      return;
+    }
     const label = (["archive", "delete", "restore"].includes(j.kind) ? names[j.kind] : names[j.stage] || names[j.kind]) || L("正在处理", "Working");
     txt.textContent = j.total > 0 ? `${label} ${j.done} / ${j.total}` : label + "…";
   } else if (o && o.scanning && o.scanning.running) {
@@ -738,7 +750,6 @@ function detail(r) {
     ] : null,
     st !== "local" ? h("button", { class: "btn", disabled: busy, onclick: ask("restore") }, st === "remote" ? L("在这台电脑继续", "Continue here") : L(`放回 ${a.name}`, `Wake in ${a.name}`)) : null,
     st === "archived" && hasDest() ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("move") }, L("改为移走", "Move out instead")) : null,
-    st === "moved" ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("keep") }, L("改为收起", "Hibernate instead")) : null,
     d && d.versions.length > 1 ? h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "versions"; S.ver = ""; paintRows(); }) }, L(`历史版本 ${d.versions.length}`, `${d.versions.length} versions`)) : null,
     h("button", { class: "btn ghost", onclick: stop(() => openTranscript(r)) }, L("看完整对话", "Read it")),
     h("a", { class: "btn ghost", href: "/api/session/" + encodeURIComponent(r.key) + "/export", download: true, onclick: (e) => e.stopPropagation() }, L("导出 Markdown", "Export Markdown")),
@@ -955,11 +966,20 @@ function settings() {
 
   // General
   const roots = c.roots.filter((x) => x.exists);
+  const up = S.update || {};
+  const upSub = up.available ? L(`当前 ${up.current}，有新版本 ${up.latest}`, `You have ${up.current}; ${up.latest} is out`)
+    : up.checked ? L(`${up.current || ""} · 已是最新 · ${ago(up.checked)}检查`, `${up.current || ""} · up to date · checked ${ago(up.checked)}`)
+    : (up.current || "");
   out.push(...group(L("通用", "General"), [
     row(L("语言", "Language"), null, select("language", /^zh/i.test(c.language) ? "zh" : /^en/i.test(c.language) ? "en" : "auto", [["auto", L("跟随系统", "System")], ["zh", "简体中文"], ["en", "English"]])),
+    row(L("自动检查更新", "Check for updates"), L("每天向 GitHub 查一次有没有新版本，不发送任何会话内容", "Asks GitHub once a day whether there's a new version. Nothing about your sessions is sent."), toggle("check-updates", c.check_updates !== false)),
     row(L("会话在哪", "Where sessions are"), roots.length
       ? h("div", { class: "paths" }, roots.flatMap((x) => [h("span", { class: "k" }, rootLabel(x)), h("span", { class: "p mono", "data-tip": x.path }, tilde(x.path))]))
       : h("span", { class: "sub" }, L("没找到 Claude Code、Codex 或 Antigravity 的会话目录", "No Claude Code, Codex, or Antigravity session folders found")), null),
+    row(L("版本", "Version"), h("span", { class: "sub wrap" }, upSub, up.available && up.url ? [" · ", h("a", { class: "link", style: "padding:0", href: up.url, target: "_blank" }, L("更新内容", "What's new"))] : null),
+      up.available
+        ? h("button", { class: "btn sm", disabled: S.job && S.job.running, onclick: openUpdate }, L(`更新到 ${up.latest}`, `Update to ${up.latest}`))
+        : h("button", { class: "btn ghost sm", disabled: !!S.checkingUpdate, onclick: checkUpdate }, S.checkingUpdate ? L("检查中…", "Checking…") : L("检查更新", "Check now"))),
   ]));
 
   const advChev = h("span", { class: "chev" + (S.advWas ? " down" : "") }, IC.chev());
@@ -1006,6 +1026,49 @@ function autoToggle(c) {
       try { if (c.paused) await api("/api/settings", { body: { key: "paused", value: "off" } }); } catch (e) { return toast(e.message, "err"); }
       setKey("auto-backup", "on");
     } }, h("span"));
+}
+// ------------------------------------------------------------------ update
+async function checkUpdate() {
+  S.checkingUpdate = true;
+  paint();
+  try { S.update = await api("/api/update/check", { body: {} }); } catch (e) { toast(e.message, "err"); }
+  S.checkingUpdate = false;
+  if (S.update && S.update.error) toast(L("检查更新失败：", "Couldn't check for updates: ") + S.update.error, "err");
+  else if (S.update && !S.update.available) toast(L(`已经是最新版本（${S.update.current}）`, `You're up to date (${S.update.current})`), "ok");
+  paint();
+}
+async function openUpdate() {
+  const u = S.update;
+  if (!u || !u.available) return;
+  const yes = await ask({
+    title: L(`更新到 ${u.latest}？`, `Update to ${u.latest}?`),
+    body: u.kind === "cli"
+      ? L("会下载新版，校验无误后替换 hibernut 程序，重新启动后生效。会话、备份和设置都不受影响。", "Downloads the new version, checks it, then replaces the hibernut program. It takes effect next time hibernut starts. Sessions, backups and settings stay as they are.")
+      : L("会下载新版，校验无误后安装，hibernut 会自动重新打开。会话、备份和设置都不受影响。", "Downloads the new version, checks it, then installs it. hibernut reopens by itself. Sessions, backups and settings stay as they are."),
+    ok: L("更新", "Update"),
+  });
+  if (!yes) return;
+  runJob("/api/update/install", {}, (j) => {
+    if (j.error) return toast(L("更新失败：", "Update failed: ") + j.error, "err");
+    const r = j.result || {};
+    if (r.kind !== "cli") { S.restarting = r.version; waitForRestart(); }
+    else toast(L(`已更新到 ${r.version}，重新启动 hibernut 后生效`, `Updated to ${r.version}. Restart hibernut to use it.`), "ok");
+  });
+}
+// The app is restarting into the new version: wait, then reload the page.
+async function waitForRestart() {
+  if (S.waiting) return;
+  S.waiting = true;
+  document.body.append(h("div", { class: "restarting" }, h("span", { class: "spin" }), L(`正在打开 hibernut ${S.restarting}…`, `Opening hibernut ${S.restarting}…`)));
+  await new Promise((r) => setTimeout(r, 2500));
+  for (let i = 0; i < 120; i++) {
+    try {
+      const st = await api("/api/update");
+      if (st.current === S.restarting) { location.reload(); return; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  location.reload();
 }
 async function setKey(key, value) {
   try {
@@ -1150,9 +1213,11 @@ async function loadSettings() {
 }
 async function refresh() {
   try {
-    [S.ov, S.requests, S.devices, S.settings] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
-      S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings]);
+    [S.ov, S.requests, S.devices, S.settings, S.update] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
+      S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings,
+      api("/api/update").catch(() => S.update)]);
   } catch (e) {
+    if (S.restarting) return waitForRestart();
     paintChrome();
     $("run-dot").className = "dot red";
     $("run-text").textContent = L("未连接", "Not connected");

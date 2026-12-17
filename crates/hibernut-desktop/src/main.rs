@@ -30,6 +30,8 @@ enum UserEvent {
     Zoom,
     /// The menu's status line, fetched off the main thread.
     Status(String),
+    /// A newer version is out ("" = none).
+    Update(String),
 }
 
 /// Runs before the page loads, so the right platform CSS applies on the first frame.
@@ -286,6 +288,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let _ = std::fs::remove_file(&show_flag);
+    hibernut::update::clean_leftovers(&paths);
     first_run_autostart(&paths);
 
     // Run the service inside the app unless one is already running (e.g. `hibernut service`).
@@ -380,10 +383,12 @@ fn main() -> anyhow::Result<()> {
     let open_item = MenuItem::new(s("打开 hibernut", "Open hibernut"), true, None);
     let backup = MenuItem::new(s("立即备份", "Back Up Now"), true, None);
     let pause = MenuItem::new(pause_text(cfg.paused), true, None);
+    let update_item = MenuItem::new(s("检查更新…", "Check for Updates…"), true, None);
+    let mut update_latest = String::new();
     let login = CheckMenuItem::new(s("开机时启动", "Start at Login"), true, autolauncher().and_then(|a| a.is_enabled().ok()).unwrap_or(false), None);
     let quit = MenuItem::new(s("退出 hibernut", "Quit hibernut"), true, None);
     let menu = Menu::new();
-    menu.append_items(&[&status, &PredefinedMenuItem::separator(), &open_item, &backup, &pause, &login, &PredefinedMenuItem::separator(), &quit])?;
+    menu.append_items(&[&status, &PredefinedMenuItem::separator(), &open_item, &backup, &pause, &login, &update_item, &PredefinedMenuItem::separator(), &quit])?;
     #[cfg(target_os = "macos")]
     let app_quit = MenuItem::new(s("退出 hibernut", "Quit hibernut"), true, Some(tray_icon::menu::accelerator::Accelerator::new(Some(tray_icon::menu::accelerator::Modifiers::SUPER), tray_icon::menu::accelerator::Code::KeyQ)));
     #[cfg(target_os = "macos")]
@@ -404,6 +409,11 @@ fn main() -> anyhow::Result<()> {
             if proxy.send_event(UserEvent::Status(status_text(port, &token))).is_err() {
                 break;
             }
+            let latest = call(port, &token, "GET", "/api/update")
+                .filter(|u| u["available"].as_bool() == Some(true))
+                .and_then(|u| u["latest"].as_str().map(String::from))
+                .unwrap_or_default();
+            let _ = proxy.send_event(UserEvent::Update(latest));
             let _ = poll_rx.recv_timeout(Duration::from_secs(15));
         });
     }
@@ -437,6 +447,12 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::Zoom) => window.set_maximized(!window.is_maximized()),
             Event::UserEvent(UserEvent::Status(text)) => new_status = Some(text),
+            Event::UserEvent(UserEvent::Update(latest)) => {
+                if latest != update_latest {
+                    update_item.set_text(if latest.is_empty() { s("检查更新…", "Check for Updates…").to_string() } else { hibernut::t!("更新到 {latest}…", "Update to {latest}…") });
+                    update_latest = latest;
+                }
+            }
             Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Focused(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => place_traffic_lights(&window),
             #[cfg(target_os = "macos")]
             Event::Reopen { .. } => show(&window, target),
@@ -461,6 +477,12 @@ fn main() -> anyhow::Result<()> {
                 let _ = c.save(&paths);
                 pause.set_text(pause_text(c.paused));
                 let _ = poll_now.send(());
+            } else if ev.id == *update_item.id() {
+                show(&window, target);
+                if let Some(w) = webview.as_ref() {
+                    let js = if update_latest.is_empty() { "go('settings'); checkUpdate();" } else { "openUpdate();" };
+                    let _ = w.evaluate_script(js);
+                }
             } else if ev.id == *login.id() {
                 if let Some(a) = autolauncher() {
                     let _ = if login.is_checked() { a.enable() } else { a.disable() };
@@ -486,6 +508,7 @@ fn main() -> anyhow::Result<()> {
                 backup.set_text(s("立即备份", "Back Up Now"));
                 pause.set_text(pause_text(Config::load_or_init(&paths).map(|c| c.paused).unwrap_or(false)));
                 login.set_text(s("开机时启动", "Start at Login"));
+                update_item.set_text(if update_latest.is_empty() { s("检查更新…", "Check for Updates…").to_string() } else { hibernut::t!("更新到 {update_latest}…", "Update to {update_latest}…") });
                 quit.set_text(s("退出 hibernut", "Quit hibernut"));
                 #[cfg(target_os = "macos")]
                 app_quit.set_text(s("退出 hibernut", "Quit hibernut"));

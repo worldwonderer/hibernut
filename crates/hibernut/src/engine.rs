@@ -1130,8 +1130,8 @@ impl Engine {
             moved == 0 || others > 0,
             "{}",
             crate::t!(
-                "还有 {moved} 个已移走的会话只存在这里。先把它们放回、改为收起或删除，再移除。",
-                "{moved} moved-out sessions exist only here. Wake them, hibernate them instead, or delete them first."
+                "还有 {moved} 个已移走的会话只存在这里。先把它们放回或删除，再移除。",
+                "{moved} moved-out sessions exist only here. Wake or delete them first."
             )
         );
         self.cfg.destinations.retain(|d| d.name != name);
