@@ -326,7 +326,7 @@ pub fn install(paths: &Paths, progress: &dyn Fn(u64, u64)) -> Result<Done> {
             !pids.is_empty()
         }
         Kind::Installer(home) => {
-            run_installer(home, &file)?;
+            run_installer(home, &file, &paths.data_dir.join("update-install.log"))?;
             true
         }
         Kind::Cli(exe) => {
@@ -414,23 +414,40 @@ for p in $HIBERNUT_PIDS; do kill -9 "$p" 2>/dev/null; done
 /// Run the setup program silently into the same folder, then start the app
 /// again if it was running. The installer stops the running app itself; the
 /// wait lets this process (maybe `hibernut.exe`, which gets replaced) exit.
-fn run_installer(home: &Path, setup: &Path) -> Result<()> {
+fn run_installer(home: &Path, setup: &Path, log: &Path) -> Result<()> {
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
     let script = format!(
-        "$r = @(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Count -gt 0; Start-Sleep -Seconds 3; \
-         $p = Start-Process -FilePath '{setup}' -ArgumentList '/S','/D={home}' -Wait -PassThru; \
-         if ($p.ExitCode -eq 0 -and $r) {{ Start-Process -FilePath '{app}' }}",
+        "$ErrorActionPreference = 'Continue'\r\n\
+         Start-Transcript -Path '{log}' -Force | Out-Null\r\n\
+         $r = @(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Count -gt 0\r\n\
+         Write-Output \"app running: $r\"\r\n\
+         Start-Sleep -Seconds 3\r\n\
+         $p = Start-Process -FilePath '{setup}' -ArgumentList '/S','/D={home}' -Wait -PassThru\r\n\
+         Write-Output \"installer exit code: $($p.ExitCode)\"\r\n\
+         if ($p.ExitCode -eq 0 -and $r) {{ Start-Process -FilePath '{app}'; Write-Output 'app started' }}\r\n\
+         Stop-Transcript | Out-Null\r\n",
+        log = q(log),
         setup = q(setup),
         home = home.display(),
         app = q(&home.join("hibernut-desktop.exe")),
     );
+    let ps1 = setup.with_file_name("install.ps1");
+    // A BOM so Windows PowerShell reads non-ASCII paths right.
+    std::fs::write(&ps1, [&[0xEF, 0xBB, 0xBF][..], script.as_bytes()].concat())?;
     let mut cmd = std::process::Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"]).arg(&ps1);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
+        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB: keep running
+        // after the app that started it exits.
+        let flags = 0x0000_0200 | 0x0800_0000;
+        cmd.creation_flags(flags | 0x0100_0000);
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        // Not allowed to leave the job: start it inside.
+        cmd.creation_flags(flags);
     }
     cmd.spawn().context("powershell")?;
     Ok(())

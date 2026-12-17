@@ -80,7 +80,12 @@ for ($i = 0; $i -lt 120; $i++) {
     } catch {}
   }
 }
-if (-not $ok) { Shot "update"; Fail "app didn't come back after updating (LICENSE: $(Test-Path "$dir\LICENSE"), processes: $(@(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Id -join ','), was $old)" }
+if (-not $ok) {
+  Shot "update"
+  Write-Host "--- update-install.log"; Get-Content "$env:HIBERNUT_HOME\data\update-install.log" -ErrorAction SilentlyContinue
+  Write-Host "--- data\update"; Get-ChildItem "$env:HIBERNUT_HOME\data\update" -ErrorAction SilentlyContinue | Format-Table Name, Length
+  Write-Host "--- job"; try { (Invoke-WebRequest "http://127.0.0.1:7878/api/job" -Headers @{ "x-hibernut-token" = $tok } -UseBasicParsing -TimeoutSec 3).Content } catch { "no answer" }
+  Fail "app didn't come back after updating (LICENSE: $(Test-Path "$dir\LICENSE"), processes: $(@(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Id -join ','), was $old)" }
 Write-Host "updated and reopened: $old -> $((Get-Process hibernut-desktop).Id)"
 Stop-Process -Id $http.Id -ErrorAction SilentlyContinue
 
