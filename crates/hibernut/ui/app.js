@@ -701,7 +701,7 @@ function detail(r) {
       box.append(h("span", { class: "warn" }, L(`原来的项目目录不见了（${S.pathAsk.old}）。这个会话要关联到哪个目录？只用来定位项目，不会往里写文件。`, `The original project folder is missing (${S.pathAsk.old}). Pick a folder to link this session to — nothing will be written there.`)), inp);
       S.pathAsk.input = inp;
     }
-    const label = { keep: st === "moved" ? L("存回本机", "Keep here") : L("收起", "Hibernate"), move: L("移走", "Move out"), delete: L("确认删除", "Delete"), restore: st === "remote" ? L("取过来", "Copy here") : L("放回", "Wake up") }[act];
+    const label = { keep: st === "moved" ? L("改为收起", "Hibernate instead") : L("收起", "Hibernate"), move: st === "archived" ? L("改为移走", "Move out instead") : L("移走", "Move out"), delete: L("确认删除", "Delete"), restore: st === "remote" ? L("取过来", "Copy here") : L(`放回 ${a.name}`, `Wake in ${a.name}`) }[act];
     box.append(h("div", { class: "actions" },
       h("button", { class: "btn" + (act === "delete" ? " danger" : ""), disabled: busy, onclick: stop(() => doAction(r, act)) }, label),
       h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "idle"; S.pathAsk = null; paintRows(); }) }, L("取消", "Cancel"))));
@@ -736,9 +736,9 @@ function detail(r) {
       h("button", { class: "btn", disabled: busy, onclick: ask("keep") }, L("收起", "Hibernate")),
       hasDest() ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("move") }, L("移走", "Move out")) : null,
     ] : null,
-    st !== "local" ? h("button", { class: "btn", disabled: busy, onclick: ask("restore") }, st === "remote" ? L("在这台电脑继续", "Continue here") : L("放回本机", "Wake up")) : null,
-    st === "archived" && hasDest() ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("move") }, L("移走", "Move out")) : null,
-    st === "moved" ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("keep") }, L("存回本机", "Keep here")) : null,
+    st !== "local" ? h("button", { class: "btn", disabled: busy, onclick: ask("restore") }, st === "remote" ? L("在这台电脑继续", "Continue here") : L(`放回 ${a.name}`, `Wake in ${a.name}`)) : null,
+    st === "archived" && hasDest() ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("move") }, L("改为移走", "Move out instead")) : null,
+    st === "moved" ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("keep") }, L("改为收起", "Hibernate instead")) : null,
     d && d.versions.length > 1 ? h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "versions"; S.ver = ""; paintRows(); }) }, L(`历史版本 ${d.versions.length}`, `${d.versions.length} versions`)) : null,
     h("button", { class: "btn ghost", onclick: stop(() => openTranscript(r)) }, L("看完整对话", "Read it")),
     h("a", { class: "btn ghost", href: "/api/session/" + encodeURIComponent(r.key) + "/export", download: true, onclick: (e) => e.stopPropagation() }, L("导出 Markdown", "Export Markdown")),
@@ -757,7 +757,7 @@ function doAction(r, act) {
       if (res.skipped_in_use.length) return fail(L("这个会话正在使用，请先关闭再试", "This session is in use. Close it first, then try again."));
       if (res.skipped_other.length) return fail(res.skipped_other[0][1]);
       S.mode = "done";
-      S.done = { title: act === "keep" && r.state === "moved" ? L("已存回本机，仍是收起状态", "Kept here, still hibernating") : act === "keep" ? L(`已收起，本机省出 ${bytes(res.freed)}`, `Hibernated, freeing ${bytes(res.freed)}`) : L((res.freed ? `已移到 ${destName()}，本机省出 ${bytes(res.freed)}` : `已移到 ${destName()}`), res.freed ? `Moved to ${destName()}, freeing ${bytes(res.freed)}` : `Moved to ${destName()}`) };
+      S.done = { title: act === "keep" && r.state === "moved" ? L("已改为收起，压缩副本存在本机", "Now hibernating, with the compressed copy on this computer") : act === "keep" ? L(`已收起，本机省出 ${bytes(res.freed)}`, `Hibernated, freeing ${bytes(res.freed)}`) : L((res.freed ? `已移到 ${destName()}，本机省出 ${bytes(res.freed)}` : `已移到 ${destName()}`), res.freed ? `Moved to ${destName()}, freeing ${bytes(res.freed)}` : `Moved to ${destName()}`) };
     });
   } else if (act === "delete") {
     runJob("/api/delete", { keys: [r.key] }, (j) => {
