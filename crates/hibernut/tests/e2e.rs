@@ -918,23 +918,64 @@ fn lose_the_data(w: &World, a: Engine) -> Engine {
 /// must bring the backups back, not take them for deleted.
 #[test]
 fn syncing_after_the_data_was_lost() {
+    // Also when 0.1.4 did the sync before the drive was back.
+    for old in [false, true] {
+        let w = World::new();
+        let id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let mut a = with_destination(&w, id);
+        let key = format!("claude:{id}");
+        assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+        let (nas, unplugged) = (w.base.join("nas"), w.base.join("unplugged"));
+        let mut a = lose_the_data(&w, a);
+        // First with the drive unplugged, so an empty folder is in its place.
+        std::fs::rename(&nas, &unplugged).unwrap();
+        std::fs::create_dir_all(&nas).unwrap();
+        a.sync(&no_progress).unwrap();
+        let noted = |k: &str| a.index.kv_get(k).unwrap().is_some();
+        assert_eq!((noted("sync:nas"), noted("synced:nas")), (true, true));
+        if old {
+            a.index.conn.execute("DELETE FROM kv WHERE k='synced:nas'", []).unwrap();
+        }
+        std::fs::remove_dir_all(&nas).unwrap();
+        std::fs::rename(&unplugged, &nas).unwrap();
+        for _ in 0..2 {
+            let rep = a.sync(&no_progress).unwrap().remove(0);
+            assert_eq!((rep.error, rep.deleted), (None, 0));
+        }
+        assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    }
+}
+
+/// The same, with the drive plugged in while that first sync is running.
+#[test]
+fn plugging_in_during_the_first_sync() {
     let w = World::new();
-    let id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let id = "15151515-1515-4515-8515-151515151515";
     let mut a = with_destination(&w, id);
     let key = format!("claude:{id}");
     assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
     let (nas, unplugged) = (w.base.join("nas"), w.base.join("unplugged"));
     let mut a = lose_the_data(&w, a);
-    // First with the drive unplugged, so an empty folder is in its place.
     std::fs::rename(&nas, &unplugged).unwrap();
     std::fs::create_dir_all(&nas).unwrap();
-    let _ = a.sync(&no_progress).unwrap();
-    std::fs::remove_dir_all(&nas).unwrap();
-    std::fs::rename(&unplugged, &nas).unwrap();
-    for _ in 0..2 {
-        let rep = a.sync(&no_progress).unwrap().remove(0);
-        assert_eq!((rep.error, rep.deleted), (None, 0));
-    }
+    // Something to upload, so there is a moment to plug it in.
+    let f = w.agent_dirs("a").0.join("p/16161616-1616-4616-8616-161616161616.jsonl");
+    write(&f, b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"new\"}}\n");
+    age_file(&f, 9);
+    // Kept here for now, not put in the empty folder.
+    a.store.remotes.clear();
+    a.backup(None, "auto", &no_progress).unwrap();
+    let mut a = w.engine("a");
+    let plugged = std::sync::atomic::AtomicBool::new(false);
+    let _ = a.sync(&|stage, _, _, _| {
+        if stage == "upload" && !plugged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            std::fs::remove_dir_all(&nas).unwrap();
+            std::fs::rename(&unplugged, &nas).unwrap();
+        }
+    });
+    assert!(plugged.into_inner());
+    let rep = a.sync(&no_progress).unwrap().remove(0);
+    assert_eq!((rep.error, rep.deleted), (None, 0));
     assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
 }
 

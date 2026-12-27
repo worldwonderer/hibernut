@@ -1649,6 +1649,7 @@ impl Engine {
         progress("sync", 0, 1, &rep.destination);
         // Same key on both sides?
         self.store.check_remote(remote.as_ref())?;
+        let place = place_of(remote.as_ref())?;
         let remote_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
             .iter()
             .map(|p| remote.list(p))
@@ -1703,12 +1704,12 @@ impl Engine {
         // computer may have lost its data, and all it has may be there.
         // The place counts, not its name: an unplugged drive's empty folder, or
         // another folder added under the same name, is a different one.
-        let place = blake3::hash(&remote.get("hibernut.json")?).to_hex().to_string();
         let place_key = format!("synced:{}", rep.destination);
         let synced = match self.index.kv_get(&place_key)? {
             Some(p) => p == place,
-            // Up to 0.1.4 only the time was noted.
-            None => self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some(),
+            // Up to 0.1.4 only the time was noted. After losing its data this
+            // computer has a new hibernut.json, so that note proves nothing.
+            None => self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some() && place == place_of(self.store.local.as_ref())?,
         };
         let used = |k: &str| -> Result<bool> {
             let id = k.rsplit('/').next().unwrap_or("");
@@ -1778,7 +1779,10 @@ impl Engine {
                 }
             }
         }
-        self.index.kv_set(&place_key, &place)?;
+        // Unless the drive was plugged in, or out, halfway.
+        if place_of(remote.as_ref())? == place {
+            self.index.kv_set(&place_key, &place)?;
+        }
         progress("sync", 1, 1, &rep.destination);
         Ok(rep)
     }
@@ -2127,6 +2131,11 @@ fn is_session_dir(root: &Root, dir: &Path, id: &str) -> bool {
 }
 
 /// Write the packer's buffered chunks out as one pack and record it.
+/// Tells one store from another: when each was set up is in its hibernut.json.
+fn place_of(store: &dyn crate::backend::Backend) -> Result<String> {
+    Ok(blake3::hash(&store.get("hibernut.json")?).to_hex().to_string())
+}
+
 fn flush_pack(store: &Store, index: &Index, packer: &mut Packer, rep: &mut BackupReport) -> Result<()> {
     if let Some(p) = packer.flush(store)? {
         index.add_pack(&p.id, p.stored, p.raw, &packer.device, &p.entries)?;
