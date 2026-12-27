@@ -724,8 +724,9 @@ fn during_a_scan(scanning: &mut Engine, other: &mut Engine, change: impl FnOnce(
                 })
                 .unwrap();
         });
+        // Once when it starts, and once when the files are listed.
         started.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        started.recv().unwrap();
         assert!(!scan.is_finished(), "the scan should be waiting for the index");
         change(other);
         other.index.conn.execute_batch("COMMIT").unwrap();
@@ -818,4 +819,235 @@ fn waking_while_shifting() {
         assert!(!a.index.change_state(&key, State::Archived, State::Moved).unwrap());
         assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
     }
+}
+
+/// Run `work` while another process holds the lock, and `finish` what that
+/// process was doing before it lets go.
+fn while_another_process_works<T: Send>(paths: &Paths, work: impl FnOnce() -> T + Send, finish: impl FnOnce()) -> T {
+    #[cfg(unix)]
+    let other = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let other = std::process::id() + 1;
+    std::fs::write(paths.lock_file(), other.to_string()).unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(work);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!h.is_finished(), "should wait for the other process");
+        finish();
+        std::fs::remove_file(paths.lock_file()).unwrap();
+        h.join().unwrap()
+    })
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(files_in(&e.path()));
+        } else {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// An engine with one old session, `id`, and a folder to back up to.
+fn with_destination(w: &World, id: &str) -> Engine {
+    let (claude, ..) = w.agent_dirs("a");
+    let f = write(&claude.join(format!("p/{id}.jsonl")), (json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string() + "\n").as_bytes());
+    age_file(&f, 10);
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    w.engine("a")
+}
+
+/// A backup uploads a pack first and lists it in index.db after; it can also
+/// be killed in between. A sync must not take the pack for a deleted one.
+#[test]
+fn syncing_before_a_pack_is_recorded() {
+    let w = World::new();
+    let id = "77777777-7777-4777-8777-777777777777";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    let nas = w.base.join("nas/hibernut-store/packs");
+    let packs = files_in(&nas);
+    assert_eq!(packs.len(), 1);
+    a.index.remove_pack(packs[0].file_name().unwrap().to_str().unwrap()).unwrap();
+    let rep = w.engine("a").sync(&no_progress).unwrap().remove(0);
+    assert_eq!((rep.error, rep.deleted), (None, 0));
+    assert_eq!(files_in(&nas), packs);
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{id}.jsonl"))).unwrap();
+    assert_eq!(a.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// Losing index.db must not make the next sync delete what's only stored in
+/// the destination.
+#[test]
+fn syncing_after_the_index_was_lost() {
+    let w = World::new();
+    let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    drop(a);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    assert!(a.index.session(&key).unwrap().is_none());
+    assert_eq!(a.sync(&no_progress).unwrap()[0].deleted, 0);
+    a.reindex(&no_progress).unwrap();
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// A session deleted while another sync is uploading stays deleted, there too.
+#[test]
+fn deleting_during_a_sync() {
+    let w = World::new();
+    let id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    // Something else to upload.
+    let f = w.agent_dirs("a").0.join("p/dddddddd-dddd-4ddd-8ddd-dddddddddddd.jsonl");
+    write(&f, b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"another one\"}}\n");
+    age_file(&f, 9);
+    a.backup(None, "auto", &no_progress).unwrap();
+    let key = format!("claude:{id}");
+    // Its own sync, which cleans the destination, hasn't run yet.
+    let mut b = w.engine("a");
+    b.store.remotes.clear();
+    let b = std::sync::Mutex::new(Some(b));
+    let rep = a
+        .sync(&|stage, _, _, _| {
+            if stage == "upload" {
+                if let Some(mut b) = b.lock().unwrap().take() {
+                    assert_eq!(b.delete(std::slice::from_ref(&key), &no_progress).unwrap().deleted.len(), 1);
+                }
+            }
+        })
+        .unwrap()
+        .remove(0);
+    assert!(b.lock().unwrap().is_none(), "nothing was uploaded");
+    assert_eq!((rep.error, rep.imported_snapshots, rep.imported_packs), (None, 0, 0));
+    assert!(a.index.session(&key).unwrap().is_none());
+    a.sync(&no_progress).unwrap();
+    assert!(a.index.session(&key).unwrap().is_none());
+    assert_eq!(files_in(&w.base.join("nas/hibernut-store/snapshots")).len(), 1);
+}
+
+/// Making room must wait while another process brings a session's copy back.
+#[test]
+fn making_room_while_a_copy_comes_back() {
+    let w = World::new();
+    let id = "88888888-8888-4888-8888-888888888888";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    let here = w.paths("a").data_dir.join("store/packs");
+    assert!(files_in(&here).is_empty());
+    let (pack, ..) = a.index.packs().unwrap().remove(0);
+    a.store.ensure_local(&pack).unwrap();
+    let b = w.engine("a");
+    // `Engine` isn't `Sync`, so let the thread own it.
+    while_another_process_works(&w.paths("a"), move || b.offload_local().unwrap(), || {
+        assert!(a.index.change_state(&key, State::Moved, State::Archived).unwrap());
+    });
+    assert_eq!(files_in(&here).len(), 1);
+}
+
+/// The scheduled job backs up, then thins out old versions. That must leave
+/// the copies of hibernated sessions on this computer.
+#[test]
+fn pruning_keeps_hibernated_copies_here() {
+    let w = World::new();
+    let id = "99999999-9999-4999-8999-999999999999";
+    let other = "99999999-9999-4999-8999-000000000000";
+    let mut a = with_destination(&w, id);
+    let (claude, ..) = w.agent_dirs("a");
+    let noise = |seed: u64| -> Vec<u8> {
+        let mut x = seed;
+        (0..3_000_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    let main = write(&claude.join(format!("p/{other}.jsonl")), b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"other\"}}\n");
+    age_file(&main, 9);
+    let big = claude.join(format!("p/{other}/tool-results/x.bin"));
+    write(&big, &noise(7));
+    age_file(&big, 9);
+    a.cfg.retention.daily = 1;
+    a.cfg.retention.weekly = 0;
+    a.cfg.retention.monthly = 0;
+    a.save_config().unwrap();
+    a.backup(None, "auto", &no_progress).unwrap();
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    a.sync(&no_progress).unwrap();
+    write(&big, &noise(99));
+    age_file(&big, 8);
+    a.backup(None, "auto", &no_progress).unwrap();
+    assert_eq!(a.prune(false, &no_progress).unwrap().packs_rewritten, 1);
+    a.sync(&no_progress).unwrap();
+    // The destination is unplugged; it still wakes.
+    std::fs::rename(w.base.join("nas"), w.base.join("unplugged")).unwrap();
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// This computer listed a session before it joined a destination that already
+/// has its backup. When the tool deletes it, the backup is still offered.
+#[test]
+fn a_backup_from_before_joining_is_found() {
+    let w = World::new();
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    Engine::recover(&w.paths("b"), &a.store.keys().recovery_key()).unwrap();
+    let from = w.agent_dirs("a").0.join(format!("p/{id}.jsonl"));
+    let to = write(&w.agent_dirs("b").0.join(format!("p/{id}.jsonl")), &std::fs::read(&from).unwrap());
+    std::fs::File::options().write(true).open(&to).unwrap().set_modified(from.metadata().unwrap().modified().unwrap()).unwrap();
+    let mut b = w.engine("b");
+    b.scan(&no_progress).unwrap();
+    b.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    b.save_config().unwrap();
+    let mut b = w.engine("b");
+    b.sync(&no_progress).unwrap();
+    std::fs::remove_file(&to).unwrap();
+    b.scan(&no_progress).unwrap();
+    let key = format!("claude:{id}");
+    assert_eq!(b.index.session(&key).unwrap().map(|r| r.state), Some(State::Gone));
+    assert_eq!(b.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    assert!(to.exists());
+}
+
+/// A lock file without a pid is one being created, unless it's old.
+#[test]
+fn a_lock_being_created_is_respected() {
+    let w = World::new();
+    let a = w.engine("a");
+    let path = w.paths("a").lock_file();
+    write(&path, b"");
+    std::thread::scope(|s| {
+        let h = s.spawn(move || a.lock().map(|_| ()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(!h.is_finished());
+        std::fs::remove_file(&path).unwrap();
+        h.join().unwrap();
+    });
+    let f = write(&w.paths("a").lock_file(), b"");
+    age_file(&f, 1);
+    let t = std::time::Instant::now();
+    drop(w.engine("a").lock().unwrap());
+    assert!(t.elapsed().as_secs() < 5);
+    // Nowhere to put it: say so at once.
+    let t = std::time::Instant::now();
+    assert!(hibernut::engine::FileLock::acquire(&w.base.join("missing/hibernut.lock")).is_err());
+    assert!(t.elapsed().as_secs() < 5);
 }
