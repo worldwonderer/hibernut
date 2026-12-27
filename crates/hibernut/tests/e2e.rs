@@ -902,6 +902,18 @@ fn syncing_after_the_index_was_lost() {
     assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
 }
 
+/// Remove everything hibernut keeps on this computer except its settings.
+fn lose_the_data(w: &World, a: Engine) -> Engine {
+    let device = a.cfg.device_id.clone();
+    let recovery = a.store.keys().recovery_key();
+    drop(a);
+    std::fs::remove_dir_all(&w.paths("a").data_dir).unwrap();
+    Engine::recover(&w.paths("a"), &recovery).unwrap();
+    let a = w.engine("a");
+    assert_eq!(a.cfg.device_id, device);
+    a
+}
+
 /// This computer lost its data folder but kept its settings. The first sync
 /// must bring the backups back, not take them for deleted.
 #[test]
@@ -911,19 +923,56 @@ fn syncing_after_the_data_was_lost() {
     let mut a = with_destination(&w, id);
     let key = format!("claude:{id}");
     assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
-    a.sync(&no_progress).unwrap();
-    let device = a.cfg.device_id.clone();
-    let recovery = a.store.keys().recovery_key();
-    drop(a);
-    std::fs::remove_dir_all(&w.paths("a").data_dir).unwrap();
-    Engine::recover(&w.paths("a"), &recovery).unwrap();
-    let mut a = w.engine("a");
-    assert_eq!(a.cfg.device_id, device);
+    let (nas, unplugged) = (w.base.join("nas"), w.base.join("unplugged"));
+    let mut a = lose_the_data(&w, a);
+    // First with the drive unplugged, so an empty folder is in its place.
+    std::fs::rename(&nas, &unplugged).unwrap();
+    std::fs::create_dir_all(&nas).unwrap();
+    let _ = a.sync(&no_progress).unwrap();
+    std::fs::remove_dir_all(&nas).unwrap();
+    std::fs::rename(&unplugged, &nas).unwrap();
     for _ in 0..2 {
         let rep = a.sync(&no_progress).unwrap().remove(0);
         assert_eq!((rep.error, rep.deleted), (None, 0));
     }
     assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// A deletion there was cut short: the pack is gone, its list is not. After
+/// losing the data here, that list must not count as a backup.
+#[test]
+fn a_list_without_its_pack_is_not_imported() {
+    let w = World::new();
+    let id = "13131313-1313-4313-8313-131313131313";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let store = w.base.join("nas/hibernut-store");
+    std::fs::remove_file(&files_in(&store.join("packs"))[0]).unwrap();
+    files_in(&store.join("snapshots")).iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    let mut a = lose_the_data(&w, a);
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    a.backup(None, "auto", &no_progress).unwrap();
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{id}.jsonl"))).unwrap();
+    assert_eq!(a.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// Deleted with 0.1.4 while the drive was unplugged, then updated: still
+/// deleted there on the next sync.
+#[test]
+fn deletions_from_before_the_update_still_count() {
+    let w = World::new();
+    let id = "14141414-1414-4414-8414-141414141414";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    a.store.remotes.clear();
+    a.delete(&[format!("claude:{id}")], &no_progress).unwrap();
+    a.index.conn.execute("DELETE FROM kv WHERE k LIKE 'synced:%'", []).unwrap();
+    let rep = w.engine("a").sync(&no_progress).unwrap().remove(0);
+    assert_eq!((rep.error, rep.imported_snapshots), (None, 0));
+    assert!(files_in(&w.base.join("nas/hibernut-store/packs")).is_empty());
 }
 
 /// A backup killed after writing a pack, before its list of chunks.

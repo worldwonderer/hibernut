@@ -1701,7 +1701,15 @@ impl Engine {
         // time, since another process may be deleting right now.
         // On the first sync with a destination nothing counts as deleted: this
         // computer may have lost its data, and all it has may be there.
-        let synced = self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some();
+        // The place counts, not its name: an unplugged drive's empty folder, or
+        // another folder added under the same name, is a different one.
+        let place = blake3::hash(&remote.get("hibernut.json")?).to_hex().to_string();
+        let place_key = format!("synced:{}", rep.destination);
+        let synced = match self.index.kv_get(&place_key)? {
+            Some(p) => p == place,
+            // Up to 0.1.4 only the time was noted.
+            None => self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some(),
+        };
         let used = |k: &str| -> Result<bool> {
             let id = k.rsplit('/').next().unwrap_or("");
             Ok(if k.starts_with("snapshots/") {
@@ -1733,7 +1741,9 @@ impl Engine {
             let entries: Vec<(String, u64, u64)> = serde_json::from_value(idx["chunks"].clone())?;
             let raw = idx["raw"].as_u64().unwrap_or(0);
             let dev = id.split('-').next().unwrap_or("").to_string();
-            if deleted_here(k)? || self.index.has_pack(&id)? {
+            // Without its pack (a deletion was cut short) it would only promise
+            // chunks that don't exist.
+            if deleted_here(k)? || self.index.has_pack(&id)? || !remote_keys.contains(&pack_key(&id)) {
                 continue;
             }
             self.index.add_pack(&id, 0, raw, &dev, &entries)?;
@@ -1768,6 +1778,7 @@ impl Engine {
                 }
             }
         }
+        self.index.kv_set(&place_key, &place)?;
         progress("sync", 1, 1, &rep.destination);
         Ok(rep)
     }
