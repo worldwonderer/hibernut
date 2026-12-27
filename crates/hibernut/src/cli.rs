@@ -34,6 +34,27 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Tokens used, by model, tool or day, with the cost at list price
+    Usage {
+        /// today, 7d, 30d (any number of days) or all
+        #[arg(long, default_value = "30d")]
+        range: String,
+        /// Only this tool: claude, codex or agy
+        #[arg(long)]
+        agent: Option<String>,
+        /// One line per model, tool, day (hours for today, months for a long time) or single request
+        #[arg(long, default_value = "model", value_parser = ["model", "tool", "day", "request"])]
+        by: String,
+        /// Only this session (its id can be shortened)
+        #[arg(long)]
+        session: Option<String>,
+        /// With --by request: how many to list, newest first
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Back up changed sessions now
     Backup {
         /// Print JSON
@@ -330,6 +351,18 @@ const AGENT_ZH: (&str, &str) = ("agent", "只看这个工具：claude、codex �
 const CMD_ZH: HelpZh = &[
     ("init", "第一次使用：找到会话，告诉你下一步", &[("recover", "只在备份位置里没有密钥文件时用：手动输入原来的恢复密钥")]),
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
+    (
+        "usage",
+        "用了多少 token：按模型、工具或日期统计，并按牌价估算费用",
+        &[
+            ("range", "today、7d、30d（任意天数）或 all"),
+            AGENT_ZH,
+            ("by", "按 model（模型）、tool（工具）、day（日期；today 按小时，时间很长时按月）或 request（逐个请求）分行"),
+            ("session", "只看这个会话（id 可以只输前几位）"),
+            ("limit", "配合 --by request：列出最近多少个请求"),
+            JSON_ZH,
+        ],
+    ),
     ("backup", "立刻备份有变化的会话", &[JSON_ZH]),
     (
         "sessions",
@@ -529,6 +562,7 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
     }
     let label = match stage {
         "scan" => s("扫描", "Scanning"),
+        "usage" => s("统计 token", "Counting tokens"),
         "backup" => s("备份", "Backing up"),
         "archive" => s("收起", "Hibernating"),
         "delete" => s("删除", "Deleting"),
@@ -604,6 +638,7 @@ fn run(cli: Cli) -> Result<()> {
     match cmd {
         Cmd::Init { recover } => init(recover),
         Cmd::Status { json } => status(json),
+        Cmd::Usage { range, agent, by, session, limit, json } => usage(&range, agent.as_deref(), &by, session.as_deref(), limit, json),
         Cmd::Backup { json } => {
             let mut e = Engine::open()?;
             e.require_destination()?;
@@ -1106,6 +1141,90 @@ fn init(recover: bool) -> Result<()> {
     println!("{}", s("  hibernut service install         开机自动在后台备份", "  hibernut service install          back up in the background at login"));
     println!("{}", s("  hibernut web                     打开界面", "  hibernut web                      open the web UI"));
     e.save_config()?;
+    Ok(())
+}
+
+fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limit: usize, json: bool) -> Result<()> {
+    use crate::usage::{human_count as count, report, requests, Range, RequestFilter, Sum};
+    let range = Range::parse(range)
+        .with_context(|| t!("不认识的时间范围 {range}（可选 today、7d、30d、all）", "Unknown range {range} (choose today, 7d, 30d or all)"))?;
+    let agent = agent.map(parse_agent).transpose()?;
+    let mut e = Engine::open()?;
+    if session.is_some() || by == "request" {
+        e.scan(&progress)?; // ids and titles
+    }
+    e.scan_usage(&progress)?;
+    let session = session.map(|s| e.resolve(s)).transpose()?.map(|r| r.key);
+    if by == "request" {
+        let f = RequestFilter { range: Some(range), agent, session, limit, ..Default::default() };
+        let (list, total) = requests(&e.index, &f, crate::util::now_ms())?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"items": list, "total": total}))?);
+            return Ok(());
+        }
+        let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
+        let line = |at: &str, model: &str, cells: [&str; 5], title: &str| {
+            let cells: String = cells.iter().map(|c| right(c, 10)).collect();
+            println!("  {} {} {cells}  {}", crate::util::fit(at, 14), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
+        };
+        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("牌价", "Cost")], s("会话", "Session"));
+        for r in &list {
+            let at = chrono::DateTime::from_timestamp_millis(r.ts).map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
+            let model = [r.model.as_str(), r.effort.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+            let took = r.ms.map_or("—".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
+            let cost = if r.sum.unpriced_calls > 0 { "—".to_string() } else { format!("${:.4}", r.sum.cost) };
+            let title = r.title.as_deref().unwrap_or(&r.session);
+            line(&at.unwrap_or_default(), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &cost], title);
+        }
+        println!();
+        println!("{}", t!("  共 {total} 个请求，列出 {} 个。", "  Showing {} of {total}.", list.len()));
+        return Ok(());
+    }
+    let r = report(&e.index, range, agent, session.as_deref(), crate::util::now_ms())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    if r.total.calls == 0 {
+        println!("{}", s("这段时间没有 token 记录。", "No tokens recorded in this period."));
+        return Ok(());
+    }
+    // "≥" when some of the calls have no known price.
+    let money = |x: &Sum| match (x.unpriced_calls, x.calls) {
+        (n, all) if n == all => "—".to_string(),
+        (0, _) => format!("${:.2}", x.cost),
+        _ => format!("≥${:.2}", x.cost),
+    };
+    let pct = |x: &Sum| format!("{:.0}%", x.hit_rate() * 100.0);
+    let row = |name: &str, x: &Sum| {
+        let cells = [count(x.input), count(x.output), count(x.cache_read), pct(x), x.calls.to_string(), money(x)];
+        println!("  {} {}", crate::util::fit(name, 24), cells.iter().map(|c| format!("{c:>10}")).collect::<String>());
+    };
+    let right = |c: &str| format!("{}{c}", " ".repeat(10usize.saturating_sub(crate::util::width(c))));
+    let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests"), s("牌价", "Cost")];
+    println!("  {} {}", " ".repeat(24), head.iter().map(|c| right(c)).collect::<String>());
+    match by {
+        "tool" => r.agents.iter().for_each(|a| row(a.name, &a.sum)),
+        "day" => {
+            let format = match r.unit {
+                "hour" => "%H:%M",
+                "month" => "%Y-%m",
+                _ => "%Y-%m-%d",
+            };
+            for b in r.buckets.iter().filter(|b| b.sum.calls > 0) {
+                let at = chrono::DateTime::from_timestamp_millis(b.start).map(|t| t.with_timezone(&chrono::Local).format(format).to_string());
+                row(&at.unwrap_or_default(), &b.sum);
+            }
+        }
+        _ => r.models.iter().for_each(|m| row(if m.model.is_empty() { s("未知模型", "Unknown model") } else { &m.model }, &m.sum)),
+    }
+    row(s("合计", "Total"), &r.total);
+    println!();
+    println!("{}", s("  输入不含缓存读取。费用按各家 API 牌价估算，订阅用户不会真的付这笔钱。", "  Input leaves out cache reads. Cost is an estimate at API list prices, not what a subscription charges."));
+    let unknown: Vec<&str> = r.models.iter().filter(|m| m.sum.unpriced_calls > 0 && !m.model.is_empty()).map(|m| m.model.as_str()).collect();
+    if !unknown.is_empty() {
+        println!("{}", t!("  没有牌价、未计入费用：{}", "  No list price, not in the cost: {}", unknown.join(s("、", ", "))));
+    }
     Ok(())
 }
 

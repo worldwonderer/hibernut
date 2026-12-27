@@ -5,7 +5,7 @@ members = ["crates/hibernut", "crates/hibernut-desktop"]
 default-members = ["crates/hibernut"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/worldwonderer/hibernut"
@@ -17,60 +17,80 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-# Smaller code for crates off the hot path (network, CLI parsing, TUI, window):
-# the scan's hot path (serde_json, zstd, blake3, SQLite, hibernut itself) keeps
-# opt-level 3. Same scan speed, about a fifth smaller binaries.
-[profile.release.package.opendal]
+# Smaller code for every dependency off the hot path (network, CLI parsing, TUI,
+# window…). What scanning and backing up spend their time in stays at full
+# speed: hibernut itself, and the crates below.
+[profile.release.package."*"]
 opt-level = "s"
-[profile.release.package.reqwest]
-opt-level = "s"
-[profile.release.package.rustls]
-opt-level = "s"
-[profile.release.package.ring]
-opt-level = "s"
-[profile.release.package.reqsign]
-opt-level = "s"
-[profile.release.package.quick-xml]
-opt-level = "s"
-[profile.release.package.hyper]
-opt-level = "s"
-[profile.release.package.hyper-util]
-opt-level = "s"
-[profile.release.package.http]
-opt-level = "s"
-[profile.release.package.axum]
-opt-level = "s"
-[profile.release.package.tokio]
-opt-level = "s"
-[profile.release.package.clap_builder]
-opt-level = "s"
-[profile.release.package.clap]
-opt-level = "s"
-[profile.release.package.ratatui]
-opt-level = "s"
-[profile.release.package.crossterm]
-opt-level = "s"
-[profile.release.package.toml_edit]
-opt-level = "s"
-[profile.release.package.regex-automata]
-opt-level = "s"
-[profile.release.package.regex-syntax]
-opt-level = "s"
-[profile.release.package.aho-corasick]
-opt-level = "s"
-[profile.release.package.i18n-embed]
-opt-level = "s"
-[profile.release.package.webpki-roots]
-opt-level = "s"
-[profile.release.package.tray-icon]
-opt-level = "s"
-[profile.release.package.tao]
-opt-level = "s"
-[profile.release.package.wry]
-opt-level = "s"
-[profile.release.package.moka]
-opt-level = "s"
-[profile.release.package.chrono]
-opt-level = "s"
-[profile.release.package.url]
-opt-level = "s"
+[profile.release.package.serde]
+opt-level = 3
+[profile.release.package.serde_core]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.itoa]
+opt-level = 3
+[profile.release.package.zmij]
+opt-level = 3
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.hashbrown]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.smallvec]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.fallible-iterator]
+opt-level = 3
+[profile.release.package.fallible-streaming-iterator]
+opt-level = 3
+[profile.release.package.zstd]
+opt-level = 3
+[profile.release.package.zstd-safe]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.constant_time_eq]
+opt-level = 3
+[profile.release.package.fastcdc]
+opt-level = 3
+[profile.release.package.mimalloc]
+opt-level = 3
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
+[profile.release.package.age]
+opt-level = 3
+[profile.release.package.age-core]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.cipher]
+opt-level = 3
+[profile.release.package.aead]
+opt-level = 3
+[profile.release.package.inout]
+opt-level = 3
+[profile.release.package.universal-hash]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.digest]
+opt-level = 3
+[profile.release.package.block-buffer]
+opt-level = 3
+[profile.release.package.generic-array]
+opt-level = 3
+[profile.release.package.crossbeam-channel]
+opt-level = 3
+[profile.release.package.crossbeam-utils]
+opt-level = 3

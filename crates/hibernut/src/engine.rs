@@ -7,6 +7,7 @@ use crate::config::{Config, Paths};
 use crate::crypto::Keys;
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
 use crate::store::{chunk_reader, pack_key, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, KEY_FILE};
+use crate::usage::{self, Source};
 use crate::util::now_ms;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,26 @@ pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize, &str) + Sync);
 
 /// Bump when session parsing changes, so cached titles get refreshed.
 const META_VERSION: &str = "5";
+
+/// In `usage_files`, marks a hibernated snapshot (not a file) as read.
+const USAGE_SNAPSHOT: &str = "@";
+
+/// In the order they were started, so a request copied into a fork stays with
+/// the session that made it. Codex has the time in the file's name.
+fn in_order(sources: &mut [Source]) {
+    sources.sort_by_cached_key(|s| match s.agent {
+        AgentKind::Codex => (0, s.path.file_name().map(|n| n.to_os_string())),
+        _ => {
+            let created = std::fs::metadata(&s.path).and_then(|m| m.created()).ok();
+            let ms = created.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+            (ms.unwrap_or(s.stat.mtime), None)
+        }
+    });
+}
+
+fn usage_mark(row: &SessionRow) -> String {
+    format!("{USAGE_SNAPSHOT}{}", row.snapshot)
+}
 
 pub fn no_progress(_: &str, _: usize, _: usize, _: &str) {}
 
@@ -366,7 +387,7 @@ impl Engine {
             let _ = self.estimate_ratio_from(&all_found);
         }
         let total = all_found.len();
-        let mut tx = Some(self.index.conn.unchecked_transaction()?);
+        let mut tx = Some(self.index.begin()?);
         let mut committed = std::time::Instant::now();
         // Commit now and then so readers (the web UI) see sessions appear
         // during a long first scan, and other writers aren't held up.
@@ -376,19 +397,25 @@ impl Engine {
                     if let Some(t) = tx.take() {
                         t.commit()?;
                     }
-                    tx = Some(self.index.conn.unchecked_transaction()?);
+                    tx = Some(self.index.begin()?);
                     committed = std::time::Instant::now();
                 }
             };
         }
+        // The files were listed before taking the write lock: one may have been
+        // hibernated or moved out since. Don't call it local again.
+        let left = |root: &Root, f: &Found, key: &str| -> Result<bool> {
+            let away = matches!(self.index.session_state(key)?, Some(State::Archived | State::Moved));
+            Ok(away && !f.files.iter().any(|s| root.path.join(&s.rel).exists()))
+        };
         // Unchanged sessions only need their size and time refreshed.
         let mut todo: Vec<usize> = vec![];
         // If a key turns up twice, the last one found is the one kept.
         let last: HashMap<String, usize> = all_found.iter().enumerate().map(|(i, (_, f))| (session_key(&f.root, &f.id), i)).collect();
-        for (i, (_, f)) in all_found.iter().enumerate() {
+        for (i, (root, f)) in all_found.iter().enumerate() {
             maybe_commit!();
             let key = session_key(&f.root, &f.id);
-            if last.get(&key) != Some(&i) {
+            if last.get(&key) != Some(&i) || left(root, f, &key)? {
                 continue;
             }
             let fp = f.fingerprint();
@@ -425,8 +452,11 @@ impl Engine {
                 drop(send);
                 for (i, (meta, text)) in recv {
                     maybe_commit!();
-                    let (_, f) = &all_found_ref[i];
+                    let (root, f) = &all_found_ref[i];
                     let key = session_key(&f.root, &f.id);
+                    if left(root, f, &key)? {
+                        continue;
+                    }
                     self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
                     self.index.set_text(&key, &meta.title, &text)?;
                     rep.changed += 1;
@@ -459,6 +489,151 @@ impl Engine {
         }
         progress("scan", total, total, "");
         Ok((rep, all_found))
+    }
+
+    /// Read token counts from new and changed session files. The first time
+    /// this reads every transcript, so it isn't part of `scan`.
+    pub fn scan_usage(&mut self, progress: Progress) -> Result<usize> {
+        if self.index.kv_get("usage_version")?.as_deref() != Some(usage::USAGE_VERSION) {
+            self.index.conn.execute("DELETE FROM usage_files", [])?;
+            self.index.kv_set("usage_version", usage::USAGE_VERSION)?;
+        }
+        progress("usage", 0, 0, "");
+        let known = self.index.usage_files()?;
+        // Before the ones still here: they are usually the older ones (see `in_order`).
+        self.scan_usage_archived(&known, progress)?;
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut todo: Vec<Source> = vec![];
+        let roots = self.roots();
+        for s in roots.iter().flat_map(usage::sources) {
+            let at = (s.root.clone(), s.stat.rel.clone());
+            if known.get(&at) != Some(&(s.stat.size, s.stat.mtime)) {
+                todo.push(s);
+            }
+            seen.insert(at);
+        }
+        in_order(&mut todo);
+        let total = todo.len();
+        let mut done = 0;
+        progress("usage", 0, total, "");
+        let bg = crate::util::is_background();
+        let threads = crate::util::io_threads().min(total);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (send, recv) = std::sync::mpsc::sync_channel(threads * 2);
+        let (next, todo) = (&next, &todo);
+        std::thread::scope(|scope| -> Result<()> {
+            for _ in 0..threads {
+                let send = send.clone();
+                scope.spawn(move || {
+                    crate::util::inherit_background(bg);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(s) = todo.get(i) else { break };
+                        if send.send((i, usage::read_source(s))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(send);
+            // Files finish out of order; keep to the order above.
+            let mut early = HashMap::new();
+            for (i, events) in recv {
+                early.insert(i, events);
+                while let Some(events) = early.remove(&done) {
+                    let s = &todo[done];
+                    // A file that can't be read now (e.g. just moved) is tried again next time.
+                    if let Ok(events) = events {
+                        self.add_usage(s, &events)?;
+                    }
+                    done += 1;
+                    progress("usage", done, total, &s.stat.rel);
+                }
+            }
+            Ok(())
+        })?;
+        for (root, rel) in known.keys() {
+            let gone = !rel.starts_with(USAGE_SNAPSHOT) && !seen.contains(&(root.clone(), rel.clone()));
+            if gone && roots.iter().any(|r| r.label == *root) {
+                self.index.remove_usage_file(root, rel)?;
+            }
+        }
+        self.index.kv_set("usage_ready", usage::USAGE_VERSION)?;
+        Ok(total)
+    }
+
+    /// Whether every session's token counts have been read at least once.
+    pub fn usage_ready(&self) -> bool {
+        self.index.kv_get("usage_ready").ok().flatten().as_deref() == Some(usage::USAGE_VERSION)
+    }
+
+    fn add_usage(&self, s: &Source, events: &[usage::Event]) -> Result<()> {
+        let tx = self.index.begin()?;
+        self.index.add_usage(s.agent, &session_key(&s.root, &s.session), events)?;
+        self.index.set_usage_file(&s.root, &s.stat.rel, s.stat.size, s.stat.mtime)?;
+        Ok(tx.commit()?)
+    }
+
+    /// Sessions hibernated before token counts existed: read their compressed copy here.
+    fn scan_usage_archived(&self, known: &HashMap<(String, String), (u64, i64)>, progress: Progress) -> Result<()> {
+        let f = Filter { states: vec![State::Archived], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        let mut rows = self.index.list_sessions(&f)?.0;
+        rows.retain(|r| !r.snapshot.is_empty() && !known.contains_key(&(r.root.clone(), usage_mark(r))));
+        // Neighbours share packs, and only a few packs are kept in memory.
+        rows.sort_unstable_by(|a, b| a.snapshot.cmp(&b.snapshot));
+        for (i, row) in rows.iter().enumerate() {
+            progress("usage", i, rows.len(), &row.key);
+            self.add_usage_archived(row)?;
+        }
+        Ok(())
+    }
+
+    /// Whether its copy could be read.
+    fn add_usage_archived(&self, row: &SessionRow) -> Result<bool> {
+        let Ok(m) = self.manifest(&row.snapshot) else { return Ok(false) };
+        let files = m.files.iter().filter(|e| usage::is_source(row.agent, &e.stat.rel));
+        let read: std::io::Result<Vec<_>> = files.map(|e| usage::read(row.agent, &mut self.file_reader(e), e.stat.mtime)).collect();
+        let Ok(events) = read else { return Ok(false) };
+        let tx = self.index.begin()?;
+        self.index.add_usage(row.agent, &row.key, &events.concat())?;
+        self.index.set_usage_file(&row.root, &usage_mark(row), 0, 0)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Count the tokens of these sessions before their files go away, whether or
+    /// not their tool is switched on. Returns those counted in full.
+    fn count_sessions(&self, keys: &[String]) -> Result<HashSet<String>> {
+        let known = self.index.usage_files()?;
+        let mut counted: HashSet<String> = HashSet::new();
+        let mut roots: HashMap<String, Root> = HashMap::new();
+        for key in keys {
+            let Some(row) = self.index.session(key)? else { continue };
+            match row.state {
+                State::Local => {
+                    if let Some(r) = self.root(&row.root) {
+                        roots.insert(row.root.clone(), r);
+                        counted.insert(row.key);
+                    }
+                }
+                State::Archived if !known.contains_key(&(row.root.clone(), usage_mark(&row))) => _ = self.add_usage_archived(&row)?,
+                _ => {}
+            }
+        }
+        let mut todo: Vec<Source> = roots.values().flat_map(usage::sources).collect();
+        todo.retain(|s| {
+            counted.contains(&session_key(&s.root, &s.session))
+                && known.get(&(s.root.clone(), s.stat.rel.clone())) != Some(&(s.stat.size, s.stat.mtime))
+        });
+        in_order(&mut todo);
+        for s in todo {
+            let key = session_key(&s.root, &s.session);
+            match usage::read_source(&s) {
+                Ok(events) => self.add_usage(&s, &events)?,
+                Err(_) => _ = counted.remove(&key),
+            }
+        }
+        Ok(counted)
     }
 
     /// Find one session on disk right now.
@@ -827,6 +1002,9 @@ impl Engine {
             rep.archived = ok.into_iter().chain(shift).map(|k| k.0).collect();
             return Ok(rep);
         }
+        // Count their tokens while the files (or the copies here) still exist.
+        let chosen: Vec<String> = ok.iter().chain(&shift).map(|k| k.0.clone()).collect();
+        let counted = self.count_sessions(&chosen).unwrap_or_default();
         if !shift.is_empty() {
             let keys: Vec<String> = shift.into_iter().map(|k| k.0).collect();
             self.shift(&keys, mode, &mut rep, progress)?;
@@ -873,6 +1051,10 @@ impl Engine {
                 done += 1;
                 match self.archive_one(key, mode, present.as_deref()) {
                     Ok(n) => {
+                        // Only saves reading it again later; never a reason to stop here.
+                        if let (true, Ok(Some(r))) = (counted.contains(key), self.index.session(key)) {
+                            let _ = self.index.set_usage_file(&r.root, &usage_mark(&r), 0, 0);
+                        }
                         originals += n;
                         rep.archived.push(key.clone());
                     }
@@ -1065,6 +1247,8 @@ impl Engine {
     pub fn delete(&mut self, keys: &[String], progress: Progress) -> Result<DeleteReport> {
         let mut rep = DeleteReport::default();
         self.scan(progress)?;
+        // What a deleted session used was still used: keep its counts (numbers only).
+        let _ = self.count_sessions(keys);
         let me = self.cfg.device_id.clone();
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         let before = self.store.local.usage().unwrap_or(0);

@@ -493,3 +493,220 @@ fn keep_move_delete() {
     let v = a.verify(true, &no_progress).unwrap();
     assert!(v.problems.is_empty(), "{:?}", v.problems);
 }
+
+/// Token counts stay right while sessions are hibernated, woken and deleted,
+/// and a session hibernated before counting existed is read from its copy.
+#[test]
+fn usage_outlives_the_files() {
+    use hibernut::agents::AgentKind;
+    use hibernut::usage::{report, Range, Sum};
+    let w = World::new();
+    let files = w.seed();
+    let (claude, codex, agy, _) = w.agent_dirs("a");
+    let append = |p: &Path, lines: &[serde_json::Value]| {
+        let mut body = std::fs::read(p).unwrap();
+        lines.iter().for_each(|l| body.extend((l.to_string() + "\n").into_bytes()));
+        write(p, &body);
+        age_file(p, 10);
+    };
+    let message = |id: &str, output: u64| {
+        json!({"type":"assistant","timestamp":"2026-11-01T10:00:05Z","requestId":format!("req-{id}"),"message":{"id":id,"model":"claude-opus-5-5",
+            "usage":{"input_tokens":100,"cache_read_input_tokens":1000,"cache_creation_input_tokens":0,"output_tokens":output}}})
+    };
+    append(&files[0], &[message("m1", 3), message("m1", 20)]);
+    // A sub-agent of the same session.
+    let sub = files[0].with_extension("").join("subagents/agent-1.jsonl");
+    write(&sub, (message("m2", 5).to_string() + "\n").as_bytes());
+    age_file(&sub, 10);
+    let record = |id: &str| {
+        json!({"timestamp":"2026-11-02T09:01:00Z","type":"token_usage_record","payload":{"response_id":id,
+            "usage":{"input_tokens":50,"cached_input_tokens":40,"output_tokens":7,"reasoning_output_tokens":2,"total_tokens":57}}})
+    };
+    append(&codex.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl")), &[record("r1")]);
+    // A background run isn't a session, but it used tokens.
+    let exec = "019a0000-9999-7fff-8000-222222222222";
+    let meta = json!({"timestamp":"2026-11-02T09:00:00Z","type":"session_meta","payload":{"id":exec,"cwd":"/w/cli","source":"exec"}});
+    let exec_file = codex.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-30-00-{exec}.jsonl"));
+    write(&exec_file, format!("{meta}\n{}\n", record("r2")).as_bytes());
+    append(
+        &agy.join(format!("brain/{AGY_ID}/.system_generated/logs/transcript_full.jsonl")),
+        &[json!({"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-11-03T08:01:00Z","model":"gemini-4-neon-high","input_tokens":30,"cache_read_tokens":0,"output_tokens":4})],
+    );
+
+    let totals = |e: &Engine, agent: Option<AgentKind>, session: Option<&str>| -> Sum {
+        report(&e.index, Range::All, agent, session, hibernut::util::now_ms()).unwrap().total
+    };
+    let numbers = |s: &Sum| (s.calls, s.input, s.cache_read, s.output);
+    let all = (5, 100 + 100 + 10 + 10 + 30, 2080, 20 + 5 + 7 + 7 + 4);
+
+    let mut a = w.engine("a");
+    assert!(!a.usage_ready());
+    assert_eq!(a.scan_usage(&no_progress).unwrap(), 6);
+    assert!(a.usage_ready());
+    assert_eq!(numbers(&totals(&a, None, None)), all);
+    assert_eq!(a.scan_usage(&no_progress).unwrap(), 0, "unchanged files aren't read again");
+    let claude_key = format!("claude:{CLAUDE_ID}");
+    assert_eq!(numbers(&totals(&a, None, Some(&claude_key))), (2, 200, 2000, 25));
+
+    // Hibernated: the originals are gone, the numbers aren't.
+    let ar = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(ar.archived, vec![claude_key.clone()], "{:?}", ar.skipped_other);
+    assert!(!files[0].exists() && !sub.exists());
+    a.scan_usage(&no_progress).unwrap();
+    assert_eq!(numbers(&totals(&a, None, None)), all);
+
+    // As if it had been hibernated by a version that didn't count tokens.
+    a.index.conn.execute_batch("DELETE FROM usage_events; DELETE FROM usage_files; DELETE FROM kv WHERE k LIKE 'usage%';").unwrap();
+    a.scan_usage(&no_progress).unwrap();
+    assert_eq!(numbers(&totals(&a, None, None)), all, "read from the compressed copy");
+    assert_eq!(numbers(&totals(&a, None, Some(&claude_key))), (2, 200, 2000, 25));
+
+    // Woken up again: the same requests, not new ones.
+    a.restore(&claude_key, &RestoreOpts::default()).unwrap();
+    assert!(claude.exists() && files[0].exists());
+    a.scan_usage(&no_progress).unwrap();
+    assert_eq!(numbers(&totals(&a, None, None)), all);
+
+    // Deleted before anything counted its latest request.
+    append(&files[0], &[message("m3", 1)]);
+    a.scan(&no_progress).unwrap();
+    for f in files.iter().filter(|f| f.starts_with(&claude)) {
+        age_file(f, 10);
+    }
+    age_file(&sub, 10);
+    let dr = a.delete(std::slice::from_ref(&claude_key), &no_progress).unwrap();
+    assert_eq!(dr.deleted, vec![claude_key], "{:?} {:?}", dr.skipped_other, dr.skipped_in_use);
+    assert_eq!(numbers(&totals(&a, Some(AgentKind::Claude), None)), (3, 300, 3000, 26));
+}
+
+/// A fork repeats its parent's requests: they stay with the parent, even when
+/// it was continued later and is slower to read.
+#[test]
+fn copied_requests_stay_with_the_original() {
+    use hibernut::usage::{report, Range};
+    let w = World::new();
+    let mut a = w.engine("a");
+    let (claude, ..) = w.agent_dirs("a");
+    let line = |id: &str| {
+        json!({"type":"assistant","timestamp":"2026-11-01T10:00:05Z","requestId":id,"message":{"id":id,"model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1}}}).to_string() + "\n"
+    };
+    let (parent, fork) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222");
+    let filler = json!({"type":"user","message":{"content":"x".repeat(20_000)}}).to_string() + "\n";
+    let p = write(&claude.join(format!("p/{parent}.jsonl")), (filler.repeat(500) + &line("m1") + &line("m2")).as_bytes());
+    std::thread::sleep(Duration::from_millis(20));
+    write(&claude.join(format!("p/{fork}.jsonl")), (line("m1") + &line("m2") + &line("m3")).as_bytes());
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+    a.scan_usage(&no_progress).unwrap();
+    let calls = |id: &str| report(&a.index, Range::All, None, Some(&format!("claude:{id}")), hibernut::util::now_ms()).unwrap().total.calls;
+    assert_eq!((calls(parent), calls(fork)), (2, 1));
+}
+
+/// Hibernating a session of a tool that's switched off still counts its tokens.
+#[test]
+fn switched_off_tools_are_counted_before_hibernating() {
+    use hibernut::usage::{report, Range};
+    let w = World::new();
+    let files = w.seed();
+    let mut body = std::fs::read(&files[0]).unwrap();
+    let line = json!({"type":"assistant","timestamp":"2026-11-01T10:00:05Z","requestId":"r","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1}}});
+    body.extend((line.to_string() + "\n").into_bytes());
+    write(&files[0], &body);
+    age_file(&files[0], 10);
+    let mut a = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.cfg.agents.claude = false;
+    let key = format!("claude:{CLAUDE_ID}");
+    let ar = a.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.skipped_other);
+    let calls = report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls;
+    assert_eq!(calls, 1);
+}
+
+/// Another process counting tokens must not make a scan fail with "database is locked".
+#[test]
+fn scanning_while_another_process_writes() {
+    let w = World::new();
+    w.seed();
+    let mut a = w.engine("a");
+    let b = w.engine("a");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let stop = &stop;
+        s.spawn(move || {
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                i += 1;
+                let tx = b.index.begin().unwrap();
+                b.index.set_usage_file("claude", &format!("f{i}"), 1, 1).unwrap();
+                tx.commit().unwrap();
+            }
+        });
+        let results: Vec<_> = (0..10).map(|_| a.scan(&no_progress).map(|_| ())).collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in results {
+            r.unwrap();
+        }
+    });
+}
+
+/// A scan that listed the files just before they were hibernated must not call
+/// those sessions local again (the next one would then take them for lost).
+#[test]
+fn scanning_while_hibernating() {
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let ids: Vec<String> = (0..24).map(|i| format!("33333333-3333-4333-8333-{i:012}")).collect();
+    for id in &ids {
+        let f = write(&claude.join(format!("p/{id}.jsonl")), (json!({"type":"user","message":{"role":"user","content":id}}).to_string() + "\n").as_bytes());
+        age_file(&f, 10);
+    }
+    let mut a = w.engine("a");
+    let mut b = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let done = &done;
+        let scans = s.spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                b.scan(&no_progress).unwrap();
+            }
+        });
+        let keys: Vec<String> = ids.iter().map(|id| format!("claude:{id}")).collect();
+        for two in keys.chunks(2) {
+            let ar = a.archive(two, ArchiveMode::Keep, false, &no_progress).unwrap();
+            assert_eq!(ar.archived.len(), 2, "{:?}", ar.skipped_other);
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        scans.join().unwrap();
+    });
+    a.scan(&no_progress).unwrap();
+    let lost: Vec<_> = ids.iter().filter(|id| a.index.session(&format!("claude:{id}")).unwrap().unwrap().state != State::Archived).collect();
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// Moving out a session that was hibernated before tokens were counted: its
+/// copy leaves this computer, so it's counted first.
+#[test]
+fn counted_before_a_hibernated_session_moves_out() {
+    use hibernut::usage::{report, Range};
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let id = "44444444-4444-4444-8444-444444444444";
+    let line = json!({"type":"assistant","timestamp":"2026-11-01T10:00:05Z","requestId":"r","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1}}});
+    let f = write(&claude.join(format!("p/{id}.jsonl")), format!("{line}\n").as_bytes());
+    age_file(&f, 10);
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    assert_eq!(a.archive(keys, ArchiveMode::Keep, false, &no_progress).unwrap().archived, vec![key.clone()]);
+    a.index.conn.execute_batch("DELETE FROM usage_events; DELETE FROM usage_files;").unwrap();
+    let ar = a.archive(keys, ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Moved);
+    assert_eq!(report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls, 1);
+}

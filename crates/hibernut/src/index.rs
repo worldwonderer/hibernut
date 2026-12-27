@@ -1,11 +1,14 @@
 //! Local index (SQLite): what sessions exist, which snapshots hold them,
 //! where each chunk lives, and a full-text index for search. Everything in
-//! here can be rebuilt from the encrypted store (`hibernut reindex`).
+//! here can be rebuilt from the encrypted store (`hibernut reindex`), except
+//! token counts of sessions whose files are gone (`usage_events`).
 
 use crate::agents::{AgentKind, Meta};
+use crate::usage::{Event, RequestFilter, Sort};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub struct Index {
@@ -138,6 +141,15 @@ CREATE TABLE IF NOT EXISTS fts_keys(key TEXT PRIMARY KEY, rid INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL, updated INTEGER NOT NULL, sessions INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, summary TEXT NOT NULL,
   created INTEGER NOT NULL, status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS usage_events(
+  id BLOB PRIMARY KEY, agent TEXT NOT NULL, session TEXT NOT NULL, ts INTEGER NOT NULL, model TEXT NOT NULL,
+  input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, cache_write_1h INTEGER NOT NULL,
+  output INTEGER NOT NULL, reasoning INTEGER NOT NULL, fast INTEGER NOT NULL,
+  effort TEXT NOT NULL, kind TEXT NOT NULL, request TEXT NOT NULL, ms INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS usage_events_ts ON usage_events(ts);
+CREATE INDEX IF NOT EXISTS usage_events_session ON usage_events(session);
+CREATE TABLE IF NOT EXISTS usage_files(root TEXT NOT NULL, rel TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+  PRIMARY KEY(root, rel)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 "#;
 
@@ -239,7 +251,7 @@ impl Index {
             .optional()?)
     }
     pub fn add_pack(&self, id: &str, bytes: u64, raw: u64, device: &str, entries: &[(String, u64, u64)]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin()?;
         tx.execute(
             "INSERT OR REPLACE INTO packs(id, bytes, raw, device, created) VALUES(?,?,?,?,?)",
             params![id, bytes as i64, raw as i64, device, crate::util::now_ms()],
@@ -625,6 +637,182 @@ impl Index {
     }
     pub fn device_name(&self, id: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT name FROM devices WHERE id=?", [id], |r| r.get(0)).optional()?)
+    }
+
+    pub fn session_state(&self, key: &str) -> Result<Option<State>> {
+        let mut st = self.conn.prepare_cached("SELECT state FROM sessions WHERE key=?")?;
+        Ok(st.query_row([key], |r| r.get::<_, String>(0)).optional()?.map(|s| State::parse(&s)))
+    }
+
+    /// Start writing. Taking the write lock right away means waiting for another
+    /// writer; reading first and writing later fails at once if there was one.
+    pub fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?)
+    }
+
+    // ---------- token usage ----------
+    /// Record requests of one session. One already known (streamed in parts, or
+    /// copied into another session) keeps its session and its larger counts.
+    pub fn add_usage(&self, agent: AgentKind, session: &str, events: &[Event]) -> Result<()> {
+        let mut st = self.conn.prepare_cached(
+            "INSERT INTO usage_events(id, agent, session, ts, model, input, cache_read, cache_write, cache_write_1h, output, reasoning, fast, effort, kind, request, ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+             ON CONFLICT(id) DO UPDATE SET model=?5, input=?6, cache_read=?7, cache_write=?8, cache_write_1h=?9, output=?10, reasoning=?11, fast=?12,
+               effort=?13, request=?15, ms=?16
+             WHERE ?6+?7+?8+?10 > input+cache_read+cache_write+output
+                OR (?6+?7+?8+?10 = input+cache_read+cache_write+output AND (?5 <> model OR ?16 > ms))",
+        )?;
+        for e in events {
+            st.execute(params![
+                &e.id[..], agent.slug(), session, e.ts, e.model, e.input as i64, e.cache_read as i64, e.cache_write as i64,
+                e.cache_write_1h as i64, e.output as i64, e.reasoning as i64, e.fast, e.effort, e.kind, e.request, e.ms
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Hand every request since `from` (ms) to `f`, optionally of one agent or session.
+    pub fn each_usage(&self, from: i64, agent: Option<AgentKind>, session: Option<&str>, mut f: impl FnMut(AgentKind, &Event)) -> Result<()> {
+        let mut sql = String::from(
+            "SELECT agent, ts, model, input, cache_read, cache_write, cache_write_1h, output, reasoning, fast FROM usage_events WHERE 1",
+        );
+        let slug = agent.map(|a| a.slug());
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![];
+        // Without a start, reading the table in its own order is many times
+        // faster than going through the index on `ts`.
+        if from > i64::MIN {
+            sql.push_str(" AND ts>=?");
+            args.push(&from);
+        }
+        if let Some(a) = &slug {
+            sql.push_str(" AND agent=?");
+            args.push(a);
+        }
+        if let Some(s) = &session {
+            sql.push_str(" AND session=?");
+            args.push(s);
+        }
+        let mut st = self.conn.prepare_cached(&sql)?;
+        let mut rows = st.query(args.as_slice())?;
+        while let Some(r) = rows.next()? {
+            let n = |i| r.get::<_, i64>(i).map(|v| v as u64);
+            let e = Event {
+                id: [0; 16],
+                ts: r.get(1)?,
+                model: r.get(2)?,
+                input: n(3)?,
+                cache_read: n(4)?,
+                cache_write: n(5)?,
+                cache_write_1h: n(6)?,
+                output: n(7)?,
+                reasoning: n(8)?,
+                fast: r.get(9)?,
+                ..Default::default()
+            };
+            f(AgentKind::parse(r.get_ref(0)?.as_str()?).unwrap_or(AgentKind::Claude), &e);
+        }
+        Ok(())
+    }
+
+    /// Every model name in use, as the agents write them.
+    pub fn usage_models(&self) -> Result<Vec<(AgentKind, String)>> {
+        let mut st = self.conn.prepare_cached("SELECT DISTINCT agent, model FROM usage_events")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|(a, m)| Some((AgentKind::parse(&a)?, m))).collect())
+    }
+
+    /// Single requests since `from` (agent, session, its title, the request) and
+    /// how many match in all. `models`: only these names (see `usage_models`).
+    #[allow(clippy::type_complexity)]
+    pub fn usage_requests(
+        &self,
+        from: i64,
+        f: &RequestFilter,
+        models: Option<&[(AgentKind, String)]>,
+    ) -> Result<(Vec<(AgentKind, String, Option<String>, Event)>, u64)> {
+        use rusqlite::types::Value;
+        let mut cond = String::from("1");
+        let mut args: Vec<Value> = vec![];
+        if from > i64::MIN {
+            cond.push_str(" AND u.ts>=?");
+            args.push(from.into());
+        }
+        if let Some(a) = f.agent {
+            cond.push_str(" AND u.agent=?");
+            args.push(a.slug().to_string().into());
+        }
+        if let Some(s) = &f.session {
+            cond.push_str(" AND u.session=?");
+            args.push(s.clone().into());
+        }
+        if let Some(models) = models {
+            let each = vec!["(u.agent=? AND u.model=?)"; models.len()].join(" OR ");
+            cond.push_str(&format!(" AND ({})", if each.is_empty() { "0" } else { &each }));
+            for (a, m) in models {
+                args.push(a.slug().to_string().into());
+                args.push(m.clone().into());
+            }
+        }
+        let total: i64 =
+            self.conn.query_row(&format!("SELECT COUNT(*) FROM usage_events u WHERE {cond}"), rusqlite::params_from_iter(&args), |r| r.get(0))?;
+        let order = match f.sort {
+            // `+`: walking the index on `ts` looking for a rare model is slow.
+            Sort::Newest if from == i64::MIN && (f.agent.is_some() || models.is_some()) => "+u.ts DESC",
+            Sort::Newest => "u.ts DESC",
+            Sort::Tokens => "u.input+u.cache_write+u.output DESC, u.ts DESC",
+            Sort::Slowest => "u.ms DESC, u.ts DESC",
+        };
+        let mut st = self.conn.prepare(&format!(
+            "SELECT u.agent, u.session, s.title, u.id, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning,
+               u.fast, u.effort, u.kind, u.request, u.ms
+             FROM (SELECT * FROM usage_events u WHERE {cond} ORDER BY {order}, u.id LIMIT {} OFFSET {}) u
+             LEFT JOIN sessions s ON s.key=u.session ORDER BY {order}, u.id",
+            f.limit.min(i64::MAX as usize),
+            f.offset.min(i64::MAX as usize)
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
+            let n = |i| r.get::<_, i64>(i).map(|v| v as u64);
+            let e = Event {
+                id: r.get(3)?,
+                ts: r.get(4)?,
+                model: r.get(5)?,
+                input: n(6)?,
+                cache_read: n(7)?,
+                cache_write: n(8)?,
+                cache_write_1h: n(9)?,
+                output: n(10)?,
+                reasoning: n(11)?,
+                fast: r.get(12)?,
+                effort: r.get(13)?,
+                kind: r.get(14)?,
+                request: r.get(15)?,
+                ms: r.get(16)?,
+            };
+            Ok((AgentKind::parse(r.get_ref(0)?.as_str()?).unwrap_or(AgentKind::Claude), r.get(1)?, r.get(2)?, e))
+        })?;
+        Ok((rows.collect::<Result<Vec<_>, _>>()?, total as u64))
+    }
+
+    /// When the oldest known request was made (ms).
+    pub fn first_usage(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(ts) FROM usage_events", [], |r| r.get(0))?)
+    }
+
+    /// Files already read for token counts: (root, path) → (size, mtime).
+    pub fn usage_files(&self) -> Result<HashMap<(String, String), (u64, i64)>> {
+        let mut st = self.conn.prepare("SELECT root, rel, size, mtime FROM usage_files")?;
+        let rows = st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), (r.get::<_, i64>(2)? as u64, r.get(3)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    pub fn set_usage_file(&self, root: &str, rel: &str, size: u64, mtime: i64) -> Result<()> {
+        self.conn
+            .prepare_cached("INSERT OR REPLACE INTO usage_files(root, rel, size, mtime) VALUES(?,?,?,?)")?
+            .execute(params![root, rel, size as i64, mtime])?;
+        Ok(())
+    }
+    pub fn remove_usage_file(&self, root: &str, rel: &str) -> Result<()> {
+        self.conn.prepare_cached("DELETE FROM usage_files WHERE root=? AND rel=?")?.execute([root, rel])?;
+        Ok(())
     }
 
     // ---------- approval requests (from MCP) ----------
