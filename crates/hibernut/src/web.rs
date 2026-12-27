@@ -1090,31 +1090,6 @@ fn urldec(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    /// Building the routes panics when two of them overlap.
-    #[test]
-    fn routes_fit_together() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
-        let engine = Engine::open_at(paths).unwrap();
-        let app = App { reader: Mutex::new(engine), job: Default::default(), scan: Default::default(), token: "t".into(), port: 0 };
-        let _ = router(Arc::new(app));
-    }
-    #[cfg(feature = "remote")]
-    #[test]
-    fn pkce_helpers() {
-        assert_eq!(hex::encode(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        assert_eq!(base64_url_nopad(&[0xfb, 0xff]), "-_8");
-    }
-    #[test]
-    fn url_codec() {
-        assert_eq!(urldec("4%2F0Ab+c"), "4/0Ab c");
-        assert_eq!(urlenc("a b/c"), "a%20b%2Fc");
-    }
-}
-
 #[derive(Deserialize)]
 struct RevealReq {
     what: String,
@@ -1194,4 +1169,29 @@ async fn update_install(AxState(app): AxState<Shared>) -> ApiResult {
         }
         Ok(serde_json::to_value(done)?)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Building the routes panics when two of them overlap.
+    #[test]
+    fn routes_fit_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
+        let engine = Engine::open_at(paths).unwrap();
+        let app = App { reader: Mutex::new(engine), job: Default::default(), scan: Default::default(), token: "t".into(), port: 0 };
+        let _ = router(Arc::new(app));
+    }
+    #[cfg(feature = "remote")]
+    #[test]
+    fn pkce_helpers() {
+        assert_eq!(hex::encode(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(base64_url_nopad(&[0xfb, 0xff]), "-_8");
+    }
+    #[test]
+    fn url_codec() {
+        assert_eq!(urldec("4%2F0Ab+c"), "4/0Ab c");
+        assert_eq!(urlenc("a b/c"), "a%20b%2Fc");
+    }
 }
