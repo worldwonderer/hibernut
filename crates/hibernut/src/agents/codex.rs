@@ -66,6 +66,14 @@ fn cached_kind(path: &Path) -> Kind {
     k
 }
 
+/// The thread that spawned this rollout's thread, if one did.
+pub(crate) fn parent_thread(path: &Path) -> Option<String> {
+    match cached_kind(path) {
+        Kind::Child(p) => Some(p),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 enum Kind {
     /// Something you started in Codex (the app, the IDE or the CLI).
@@ -99,6 +107,15 @@ fn kind_of(path: &Path) -> (Kind, bool) {
         return (Kind::Session, true);
     }
     (source_kind(&v["payload"]["source"]), true)
+}
+
+/// "subagent" or "background" for rollouts that aren't conversations of their own.
+pub(crate) fn source_name(source: &serde_json::Value) -> &'static str {
+    match source_kind(source) {
+        Kind::Session => "",
+        Kind::Child(_) => "subagent",
+        Kind::Background => "background",
+    }
 }
 
 fn source_kind(source: &serde_json::Value) -> Kind {

@@ -62,6 +62,8 @@ hibernut archive                           # hibernate sessions not opened for 7
 hibernut archive --move                    # …or move them out
 hibernut restore 2c81                      # wake one up (ids can be shortened)
 hibernut search "payment callback"         # search everything
+hibernut usage                             # tokens used in the last 30 days, by model
+hibernut usage --by request                # the latest requests, one by one, with their models
 hibernut service install                   # back up in the background
 ```
 
@@ -90,6 +92,10 @@ Waking puts every file back where the tool expects it: Claude Code's transcript 
 ### Several computers
 
 Add the same backup location on another computer and hibernut picks up the key stored there, so there's nothing to type. You see every computer's sessions and can copy one over to continue it. Only conversations sync; sign‑ins never leave the computer they belong to.
+
+### See where your tokens go
+
+The Usage page adds up tokens by model, tool and day: input, output, cache hit rate and requests, with the cost estimated at API list prices. The Requests tab lists every single request: its model, effort, tokens, time taken, cost and the session it came from. The numbers come straight from the session files on your computer. Each request counts once, and sub‑agents and `codex exec` runs are included. Prices are built in, so nothing goes online. The numbers stay after a session is hibernated, moved out or deleted.
 
 ### Let your AI read your history
 

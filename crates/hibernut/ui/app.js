@@ -28,6 +28,7 @@ const S = {
   keyShown: null,
   job: null,
   pathAsk: null,
+  use: { range: "30d", agent: "", session: null, by: "model", data: null, stale: false, model: "", sort: "newest", limit: 50, reqs: null, open: "", at: -1, error: "" }, // usage page
   segPos: {}, // last indicator position per segmented control, so it slides instead of jumping
   lastPage: null,
   dlg: null,
@@ -128,6 +129,7 @@ const IC = {
   err: () => svg(16, [["circle", { cx: 8, cy: 8, r: 6.25 }], ["path", { d: "M8 4.9v3.6" }], ["path", { d: "M8 11h.01", "stroke-width": 2 }]]),
   info: () => svg(16, [["circle", { cx: 8, cy: 8, r: 6.25 }], ["path", { d: "M8 7.4v3.7" }], ["path", { d: "M8 5h.01", "stroke-width": 2 }]]),
   warn: () => svg(16, [["path", { d: "M8 2.6 14.2 13H1.8L8 2.6Z" }], ["path", { d: "M8 6.6v2.9" }], ["path", { d: "M8 11.4h.01", "stroke-width": 2 }]]),
+  chart: () => svg(20, [["path", { d: "M3.5 16.5h13M6 13V9.5M10 13V4M14 13V6.5" }]], "0 0 20 20"),
   list: () => svg(20, [["path", { d: "M4 5.5h12M4 10h12M4 14.5h8" }]], "0 0 20 20"),
   search: () => svg(20, [["circle", { cx: 9, cy: 9, r: 5.25 }], ["path", { d: "m13 13 3.5 3.5" }]], "0 0 20 20"),
   plug: () => svg(20, [["path", { d: "M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0V7Z" }], ["path", { d: "M10 15v2.5" }]], "0 0 20 20"),
@@ -222,7 +224,7 @@ function jobError(j) {
 // ------------------------------------------------------------------ chrome
 function paintChrome() {
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
-  const names = { home: L("概览", "Overview"), sessions: L("会话", "Sessions"), settings: L("设置", "Settings") };
+  const names = { home: L("概览", "Overview"), sessions: L("会话", "Sessions"), usage: L("用量", "Usage"), settings: L("设置", "Settings") };
   let active = null;
   for (const b of $("tabs").querySelectorAll("button")) {
     const on = b.dataset.page === S.page;
@@ -263,14 +265,15 @@ function paintRun() {
     const names = {
       backup: L("正在备份", "Backing up"), archive: L("正在收起", "Hibernating"), restore: L("正在放回", "Restoring"),
       sync: L("正在同步", "Syncing"), prune: L("正在清理", "Cleaning up"), verify: L("正在校验", "Verifying"),
-      request: L("正在执行", "Working"), scan: L("正在读取", "Reading"), upload: L("正在上传", "Uploading"),
+      request: L("正在执行", "Working"), scan: L("正在读取", "Reading"), usage: L("正在统计 token", "Counting tokens"), upload: L("正在上传", "Uploading"),
       download: L("正在下载", "Downloading"), delete: L("正在删除", "Deleting"),
     };
     const label = (["archive", "delete", "restore"].includes(j.kind) ? names[j.kind] : names[j.stage] || names[j.kind]) || L("正在处理", "Working");
     txt.textContent = j.total > 0 ? `${label} ${j.done} / ${j.total}` : label + "…";
   } else if (o && o.scanning && o.scanning.running) {
     dot.className = "dot orange";
-    txt.textContent = o.scanning.total > 0 ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`) : L("正在读取会话…", "Reading sessions…");
+    if (o.scanning.stage === "usage") txt.textContent = L("正在统计 token", "Counting tokens") + (o.scanning.total > 0 ? ` ${o.scanning.done} / ${o.scanning.total}` : "…");
+    else txt.textContent = o.scanning.total > 0 ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`) : L("正在读取会话…", "Reading sessions…");
   } else if (o && o.paused) {
     dot.className = "dot gray";
     txt.textContent = L("已暂停", "Paused");
@@ -611,6 +614,14 @@ async function toggleRow(r) {
     paintRows();
   } catch (e) { if (S.open === r.key) toast(e.message, "err"); }
 }
+/** The session's tokens, one line; models too when it used more than one. */
+function usageLine(u) {
+  const t = u.total;
+  const cost = money(t);
+  const models = u.models.map((m) => modelLabel(m.model) + (u.models.length > 1 ? L(`（${n(m.calls)} 次）`, ` (${n(m.calls)})`) : ""));
+  return [L("模型：", "Model: ") + models.join(L("、", ", ")), `${L("Token：", "Tokens: ")}${L("输入", "input")} ${count(t.input)}`, `${L("输出", "output")} ${count(t.output)}`, `${L("缓存读取", "cache read")} ${count(t.cache_read)}`,
+    cost === "—" ? null : L(`牌价 ${cost}`, `${cost} at list price`)].filter(Boolean).join(" · ");
+}
 const stop = (f) => (e) => { e.stopPropagation(); f(e); };
 function detail(r) {
   const d = S.detail && S.detail.key === r.key ? S.detail : null;
@@ -626,6 +637,10 @@ function detail(r) {
   }[st];
   box.append(h("span", { class: "meta" }, [a.name, r.meta.model, r.account_label, r.meta.turns ? L(`${r.meta.turns} 轮`, `${r.meta.turns} turn${r.meta.turns === 1 ? "" : "s"}`) : null, where].filter(Boolean).join(" · ")));
   if (r.meta.project) box.append(h("span", { class: "meta mono" }, r.meta.project));
+  if (d && d.usage && d.usage.total.calls) {
+    box.append(h("span", { class: "meta" }, usageLine(d.usage), " · ",
+      h("button", { type: "button", class: "link", onclick: stop(() => showRequests({ key: r.key, title: r.meta.title })) }, L(`查看 ${n(d.usage.total.calls)} 个请求`, `See ${requestsEn(d.usage.total.calls)}`))));
+  }
   if (r.meta.first_user || r.meta.last_reply) {
     box.append(h("div", { class: "quote" },
       r.meta.first_user ? h("span", {}, h("span", { class: "who" }, L("你", "You")), plainMd(r.meta.first_user)) : null,
@@ -990,6 +1005,290 @@ function destForm() {
     h("div", { class: "full actions end" }, h("button", { class: "btn ghost", onclick: () => { S.addDest = ""; paint(); } }, L("取消", "Cancel")), h("button", { class: "btn", onclick: save }, L("测试并添加", "Test and add"))));
 }
 
+// ------------------------------------------------------------------ usage
+/** 12345678 → "12.3M" */
+function count(v) {
+  if (v < 1e4) return n(v);
+  const [d, u] = v < 999950 ? [1e3, "K"] : v < 999950000 ? [1e6, "M"] : [1e9, "B"];
+  return (v / d).toFixed(1) + u;
+}
+/** Cost at list price; "≥" when some calls used a model without a known price. */
+function money(s) {
+  if (s.unpriced_calls === s.calls) return "—";
+  if (s.cost > 0 && s.cost < 0.01) return s.unpriced_calls ? ">$0" : "<$0.01";
+  return (s.unpriced_calls ? "≥$" : "$") + s.cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+const requestsEn = (v) => `${n(v)} request${v === 1 ? "" : "s"}`;
+const hitRate = (s) => (s.input + s.cache_read ? Math.round((s.cache_read / (s.input + s.cache_read)) * 100) + "%" : "—");
+const modelLabel = (m) => m || L("未知模型", "Unknown model");
+/** A bucket's name: on the axis (short) or in full. */
+function bucketLabel(ms, unit, short) {
+  const lang = S.lang === "zh" ? "zh-CN" : "en-US";
+  const d = new Date(ms);
+  if (unit === "hour") {
+    const p = (x) => String(x).padStart(2, "0");
+    return short ? `${p(d.getHours())}:00` : `${p(d.getHours())}:00 – ${p(d.getHours())}:59`;
+  }
+  if (unit === "month") return d.toLocaleDateString(lang, short ? { year: "2-digit", month: "short" } : { year: "numeric", month: "long" });
+  return d.toLocaleDateString(lang, short ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric", weekday: "short" });
+}
+/** The model filter's value for requests whose model isn't known. */
+const NO_MODEL = "?";
+/** Change what the page shows and load it; the list of requests starts over. */
+function pickUsage(patch) {
+  Object.assign(S.use, { limit: 50, open: "", at: -1, error: "" }, patch, { stale: true });
+  paint();
+  loadUsage();
+}
+/** One session's requests, from its details. */
+function showRequests(session) {
+  Object.assign(S.use, { range: "all", agent: "", session, by: "request", model: "", sort: "newest", limit: 50, open: "", data: null, reqs: null, at: -1, error: "" });
+  go("usage");
+}
+/** 1234 → "1.2 秒", 75000 → "1 分 15 秒" */
+function took(ms) {
+  if (ms == null) return "—";
+  if (ms < 59950) return L(`${(ms / 1000).toFixed(1)} 秒`, `${(ms / 1000).toFixed(1)}s`);
+  const s = Math.round(ms / 1000);
+  return L(`${Math.floor(s / 60)} 分 ${s % 60} 秒`, `${Math.floor(s / 60)}m ${s % 60}s`);
+}
+async function loadUsage() {
+  const u = S.use;
+  const seq = (loadUsage.seq = (loadUsage.seq || 0) + 1);
+  const p = new URLSearchParams({ range: u.range });
+  if (u.agent) p.set("agent", u.agent);
+  if (u.session) p.set("session", u.session.key);
+  try {
+    const q = new URLSearchParams(p);
+    if (u.model) q.set("model", u.model === NO_MODEL ? "" : u.model);
+    q.set("sort", u.sort);
+    q.set("limit", u.limit);
+    const [data, reqs] = await Promise.all([api("/api/usage?" + p), u.by === "request" ? api("/api/usage/requests?" + q) : null]);
+    if (seq !== loadUsage.seq) return;
+    // Nothing new since the last look: leave the page (hover, selection) alone.
+    const shown = JSON.stringify([data, reqs]);
+    const auto = !u.stale; // a refresh, not a choice made here
+    const same = data.ready && !u.stale && !u.error && shown === loadUsage.shown && $("main").querySelector(".usage");
+    loadUsage.shown = shown;
+    if (same) return;
+    u.data = data;
+    if (reqs) u.reqs = reqs;
+    u.error = "";
+    // Rebuilding would close a menu that is open.
+    const ae = document.activeElement;
+    if (auto && ae && ae.tagName === "SELECT" && $("main").contains(ae) && $("main").querySelector(".usage")) { loadUsage.shown = ""; return; }
+  } catch (e) {
+    if (seq !== loadUsage.seq) return;
+    // Numbers of another filter under this one would be wrong; on a refresh the old ones are fine.
+    if (u.stale || !u.data) Object.assign(u, { data: null, reqs: null, error: e.message });
+    else toast(e.message, "err");
+  }
+  u.stale = false;
+  if (S.page === "usage") paint();
+}
+function usagePage() {
+  const u = S.use;
+  const r = u.data;
+  const pick = pickUsage;
+  const ranges = [["today", L("今天", "Today")], ["7d", L("7 天", "7 days")], ["30d", L("30 天", "30 days")], ["all", L("全部", "All")]];
+  const out = [h("div", { class: "filters" },
+    h("div", { class: "seg small segs", "data-seg": "usage-range", role: "group", "aria-label": L("时间范围", "Time range") },
+      ranges.map(([id, label]) => h("button", { type: "button", id: "usage-range-" + id, class: u.range === id ? "on" : "", "aria-pressed": String(u.range === id), onclick: () => pick({ range: id }) }, label))),
+    h("span", { class: "sp" }),
+    h("span", { class: "fsel" }, h("select", { id: "usage-agent", "aria-label": L("工具", "Tool"), onchange: (e) => pick({ agent: e.target.value }) },
+      h("option", { value: "" }, L("全部工具", "All tools")),
+      Object.entries(AG).map(([k, a]) => h("option", { value: k, selected: u.agent === k }, a.name)))))];
+  if (u.session) {
+    out.push(h("section", { class: "card" }, h("div", { class: "free" },
+      h("span", { class: "grow t" }, L("只看会话：", "Only this session: "), u.session.title || L("(无标题)", "(untitled)")),
+      h("button", { type: "button", class: "btn ghost", onclick: () => pick({ session: null }) }, L("看全部会话", "All sessions")))));
+  }
+  if (!r && u.error) {
+    return [...out, h("section", { class: "card" }, h("div", { class: "empty" }, h("span", { class: "ic bad" }, IC.warn()),
+      h("span", { class: "h selectable" }, L("读取用量出错：", "Couldn't load usage: ") + u.error),
+      h("button", { type: "button", id: "usage-retry", class: "btn", onclick: () => loadUsage() }, L("重试", "Try again"))))];
+  }
+  if (!r) return [...out, h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")))];
+  const sc = S.ov && S.ov.scanning;
+  if (!r.ready) {
+    const done = sc && sc.stage === "usage" && sc.total > 0 ? Math.round((sc.done / sc.total) * 100) : 0;
+    out.push(h("section", { class: "card" }, h("div", { class: "free" }, h("span", { class: "spin" }),
+      h("span", { class: "grow" },
+        h("span", { class: "t" }, L("第一次统计，正在读取所有会话的 token 记录，数字会陆续增加。", "Counting for the first time: reading the tokens recorded in every session. The numbers will keep growing.")),
+        h("div", { class: "bar" + (done ? "" : " indet") }, h("span", { style: `width:${Math.max(3, done)}%` }))))));
+  }
+  const t = r.total;
+  if (!t.calls) {
+    if (r.ready) out.push(h("section", { class: "card" }, h("div", { class: "empty" }, h("span", { class: "ic" }, IC.chart()),
+      h("span", { class: "h" }, L("这段时间没有 token 记录", "No tokens recorded in this period")))));
+    return out;
+  }
+  const body = h("div", { class: "usage" + (u.stale ? " stale" : "") },
+    h("section", { class: "card tiles four" },
+      tile(count(t.input + t.output), L("Token", "Tokens"), L(`输入 ${count(t.input)} · 输出 ${count(t.output)}`, `${count(t.input)} in · ${count(t.output)} out`)),
+      tile(count(t.cache_read), L("缓存读取", "Cache read"), L(`命中率 ${hitRate(t)}`, `${hitRate(t)} hit rate`)),
+      tile(n(t.calls), L("请求", "Requests"), t.reasoning ? L(`思考 ${count(t.reasoning)}，含在输出里`, `${count(t.reasoning)} thinking, in output`) : ""),
+      tile(money(t), L("牌价估算", "At list price"), t.unpriced_calls ? L(`${n(t.unpriced_calls)} 次请求没有牌价`, `${requestsEn(t.unpriced_calls)} without a list price`) : L("不是实际账单", "An estimate, not a bill"))),
+    usageChart(r),
+    usageTable(r),
+    h("p", { class: "note" }, L("只统计这台电脑，包含子代理和后台任务。输入不含缓存读取；费用按各家 API 牌价估算，订阅用户不会真的付这笔钱。会话删除或移走后，数字仍会保留。",
+      "This computer only, sub-agents and background runs included. Input leaves out cache reads. Cost is estimated at API list prices, not what a subscription charges. Numbers stay after a session is deleted or moved out.")));
+  out.push(body);
+  return out;
+}
+/** Round up to 1, 2, 4 or 5 × 10ⁿ, so that half of it is short too. */
+function niceMax(v) {
+  const p = 10 ** Math.floor(Math.log10(Math.max(v, 1)));
+  return [1, 2, 4, 5, 10].map((m) => m * p).find((x) => x >= v);
+}
+/** Stacked columns, input under output. One tab stop; arrow keys move between columns. */
+function usageChart(r) {
+  const bs = r.buckets;
+  const top = niceMax(Math.max(...bs.map((b) => b.input + b.output)));
+  const pct = (v) => (v / top) * 100;
+  const title = { hour: L("每小时 token", "Tokens by hour"), day: L("每天 token", "Tokens by day"), month: L("每月 token", "Tokens by month") }[r.unit];
+  const step = Math.ceil(bs.length / Math.max(2, Math.min(7, Math.floor(($("main").clientWidth - 110) / 76)))); // labels that fit
+  let at = -1;
+  const back = Math.min(S.use.at, bs.length - 1); // the column being read before a repaint
+  let tipEl = null;
+  const cols = bs.map((b, i) => h("div", { class: "col", onpointerenter: () => show(i) },
+    h("div", { class: "stack" },
+      // Under a pixel it would only be a stray line; the readout and the table still have it.
+      pct(b.output) >= 0.6 ? h("span", { class: "out", style: `height:${pct(b.output)}%` }) : null,
+      b.input ? h("span", { class: "in", style: `height:${pct(b.input)}%` }) : null)));
+  const plot = h("div", { class: "plot", id: "usage-plot", tabindex: "0", role: "group", "aria-label": L(`${title}，用左右方向键查看`, `${title}. Use the arrow keys to read it.`),
+    onpointerleave: () => hide(), onblur: () => { hide(); S.use.at = -1; },
+    onfocus: () => { if (back >= 0 && at < 0) { S.use.at = back; show(back); } },
+    onkeydown: (e) => {
+      const to = { ArrowLeft: at < 0 ? bs.length - 1 : at - 1, ArrowRight: at + 1, Home: 0, End: bs.length - 1 }[e.key];
+      if (to == null) return;
+      e.preventDefault();
+      S.use.at = Math.max(0, Math.min(bs.length - 1, to));
+      show(S.use.at);
+    } }, h("div", { class: "cols" }, cols));
+  const live = h("span", { class: "sr", "aria-live": "polite" });
+  function hide() {
+    if (at >= 0) cols[at].classList.remove("on");
+    at = -1;
+    if (tipEl) tipEl.remove();
+    tipEl = null;
+  }
+  function show(i) {
+    if (i === at) return;
+    hide();
+    at = i;
+    const b = bs[i];
+    cols[i].classList.add("on");
+    const line = (key, v, l) => h("span", { class: "tl" }, h("i", { class: key }), h("b", {}, v), l);
+    tipEl = h("div", { class: "chart-tip" }, h("span", { class: "when" }, bucketLabel(b.start, r.unit)),
+      line("out", count(b.output), L("输出", "output")), line("in", count(b.input), L("输入", "input")), line("", count(b.cache_read), L("缓存读取", "cache read")),
+      b.calls ? line("", money(b), L("牌价", "list price")) : null);
+    plot.append(tipEl);
+    const c = cols[i];
+    const w = tipEl.offsetWidth;
+    const right = c.offsetLeft + c.offsetWidth + 8;
+    tipEl.style.left = (right + w > plot.clientWidth ? Math.max(0, c.offsetLeft - w - 8) : right) + "px";
+    live.textContent = document.activeElement === plot ? tipEl.innerText.replace(/\s+/g, " ") : "";
+  }
+  return h("section", { class: "card chart" },
+    h("div", { class: "chart-head" }, h("span", { class: "t" }, title),
+      h("span", { class: "legend" }, h("i", { class: "in" }), L("输入", "Input"), h("i", { class: "out" }), L("输出", "Output"))),
+    h("div", { class: "chart-body" },
+      h("div", { class: "yaxis", "aria-hidden": "true" }, [top, top / 2, 0].map((v) => h("span", {}, count(v).replace(".0", "")))),
+      plot),
+    h("div", { class: "xaxis", "aria-hidden": "true" }, bs.map((b, i) => h("span", {}, i % step === 0 ? h("em", {}, bucketLabel(b.start, r.unit, true)) : null))), live);
+}
+/** The same numbers as a table: by model, by tool, or by time. */
+function usageTable(r) {
+  const u = S.use;
+  const time = { hour: L("小时", "Hour"), day: L("日期", "Day"), month: L("月份", "Month") }[r.unit];
+  const tabs = [["model", L("模型", "Model")], ["tool", L("工具", "Tool")], ["time", time], ["request", L("请求", "Requests")]];
+  const rows = u.by === "tool" ? r.agents.map((a) => ({ name: a.name, s: a }))
+    : u.by === "time" ? r.buckets.filter((b) => b.calls).reverse().map((b) => ({ name: bucketLabel(b.start, r.unit), s: b }))
+      : r.models.map((m) => ({ name: modelLabel(m.model), sub: m.agents.map((a) => AG[a].name).join(L("、", ", ")), s: m }));
+  const max = Math.max(...rows.map((x) => x.s.input + x.s.output), 1);
+  const all = Math.max(r.total.input + r.total.output, 1);
+  const share = (s) => { const p = ((s.input + s.output) / all) * 100; return p > 0 && p < 1 ? "<1%" : Math.round(p) + "%"; };
+  const head = h("div", { class: "table-head" }, h("div", { class: "seg small", "data-seg": "usage-by", role: "group", "aria-label": L("分组", "Group by") },
+    tabs.map(([id, label]) => h("button", { type: "button", id: "usage-by-" + id, class: u.by === id ? "on" : "", "aria-pressed": String(u.by === id),
+      onclick: () => { if (id === "request") pickUsage({ by: id }); else { u.by = id; paint(); } } }, label))));
+  if (u.by === "request") return requestTable(r, head);
+  return h("section", { class: "card" }, head,
+    h("div", { class: "table-wrap" }, h("table", { class: "utable" },
+      h("thead", {}, h("tr", {}, [tabs.find((x) => x[0] === u.by)[1], L("占比", "Share"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("命中率", "Hit rate"), L("请求", "Requests"), L("牌价", "List price")]
+        .map((c) => h("th", { scope: "col" }, c)))),
+      h("tbody", {}, rows.map(({ name, sub, s }) => h("tr", {},
+        h("th", { scope: "row" }, h("span", { class: "nm" }, name), sub ? h("span", { class: "sub" }, sub) : null),
+        h("td", { class: "share" }, h("span", { class: "meter" }, h("span", { style: `width:${((s.input + s.output) / max) * 100}%` })), h("span", { class: "pc" }, share(s))),
+        h("td", {}, count(s.input)), h("td", {}, count(s.output)), h("td", {}, count(s.cache_read)), h("td", {}, hitRate(s)), h("td", {}, n(s.calls)), h("td", {}, money(s))))))));
+}
+
+const KIND = {
+  subagent: () => L("子代理", "Sub-agent"), background: () => L("后台任务", "Background run"), compact: () => L("压缩上下文", "Compaction"),
+};
+/** Every single request, newest first; click one for its details. */
+function requestTable(r, head) {
+  const u = S.use;
+  head.append(h("span", { class: "sp" }), h("span", { class: "fsel" },
+    h("select", { id: "req-model", class: "pick", "aria-label": L("模型", "Model"), onchange: (e) => pickUsage({ model: e.target.value }) },
+      h("option", { value: "" }, L("全部模型", "All models")),
+      [...new Set([...r.models.map((m) => m.model || NO_MODEL), ...(u.model ? [u.model] : [])])].map((m) => h("option", { value: m, selected: u.model === m }, m === NO_MODEL ? modelLabel("") : m))),
+    h("select", { id: "req-sort", class: "pick", "aria-label": L("排序", "Sort"), onchange: (e) => pickUsage({ sort: e.target.value }) },
+      [["newest", L("最近的在前", "Newest first")], ["tokens", L("token 最多", "Most tokens")], ["slowest", L("耗时最长", "Slowest")]]
+        .map(([v, l]) => h("option", { value: v, selected: u.sort === v }, l)))));
+  if (!u.reqs) return h("section", { class: "card" }, head, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+  const { items, total } = u.reqs;
+  if (!items.length) return h("section", { class: "card" }, head, h("div", { class: "empty" }, h("span", { class: "h" }, L("没有符合的请求", "No matching requests"))));
+  const cols = [L("模型", "Model"), L("时间", "Time"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("耗时", "Took"), L("牌价", "List price")];
+  const rows = items.flatMap((q) => {
+    const open = u.open === q.id;
+    const flip = () => { u.open = open ? "" : q.id; paint(); const b = $("req-" + q.id); if (b) b.focus({ preventScroll: true }); };
+    const row = h("tr", { class: "rq" + (open ? " open" : ""), onclick: () => { if (!String(getSelection())) flip(); } },
+      h("th", { scope: "row" }, h("button", { type: "button", id: "req-" + q.id, class: "nm", "aria-expanded": String(open), onclick: stop(flip) }, modelLabel(q.model)),
+        h("span", { class: "sub" }, [AG[q.agent].name, q.effort, KIND[q.kind] && KIND[q.kind](), q.title].filter(Boolean).join(" · "))),
+      h("td", {}, reqTime(q.ts)),
+      h("td", {}, count(q.input)), h("td", {}, count(q.output)), h("td", {}, count(q.cache_read)), h("td", {}, took(q.ms)), h("td", {}, reqCost(q)));
+    return open ? [row, h("tr", { class: "rq-detail" }, h("td", { colspan: String(cols.length) }, requestDetail(q)))] : [row];
+  });
+  return h("section", { class: "card" }, head,
+    h("div", { class: "table-wrap" }, h("table", { class: "utable reqs" },
+      h("thead", {}, h("tr", {}, cols.map((c) => h("th", { scope: "col" }, c)))), h("tbody", {}, rows))),
+    h("div", { class: "more" }, h("span", {}, L(`${n(items.length)} / ${n(total)} 个请求`, `${n(items.length)} of ${requestsEn(total)}`)),
+      items.length < total && u.limit < 500
+        ? h("button", { type: "button", id: "usage-more", class: "btn ghost", onclick: () => pickUsage({ limit: Math.min(500, u.limit + 100), open: u.open }) }, L("再显示一些", "Show more")) : null));
+}
+/** Single requests cost fractions of a cent: keep enough digits. */
+const reqCost = (q) => (q.unpriced_calls ? "—" : q.cost > 0 && q.cost < 0.00005 ? "<$0.0001" : "$" + q.cost.toFixed(q.cost < 1 ? 4 : 2));
+function reqTime(ms) {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString("en-GB");
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" })} ${time}`;
+}
+function requestDetail(q) {
+  const lang = S.lang === "zh" ? "zh-CN" : "en-US";
+  const prompt = q.input + q.cache_read;
+  const pairs = [
+    [L("模型", "Model"), modelLabel(q.model) + (q.raw_model && q.raw_model !== q.model ? L(`（记录里写的是 ${q.raw_model}）`, ` (recorded as ${q.raw_model})`) : "")],
+    [L("时间", "Time"), new Date(q.ts).toLocaleString(lang)],
+    [L("来源", "From"), [AG[q.agent].name, KIND[q.kind] ? KIND[q.kind]() : L("主对话", "Main conversation")].join(" · ")],
+    [L("思考强度", "Effort"), q.effort + (q.fast ? L(" · 快速模式", " · fast mode") : "")],
+    [L("发送的上下文", "Context sent"), L(`${n(prompt)} token，${hitRate(q)} 来自缓存`, `${n(prompt)} tokens, ${hitRate(q)} from cache`)],
+    [L("新输入", "New input"), n(q.input - q.cache_write)],
+    [L("缓存写入", "Cache write"), q.cache_write ? n(q.cache_write) + (q.cache_write_1h ? L(`（${n(q.cache_write_1h)} 保留 1 小时）`, ` (${n(q.cache_write_1h)} kept for 1 hour)`) : "") : ""],
+    [L("缓存读取", "Cache read"), n(q.cache_read)],
+    [L("输出", "Output"), n(q.output) + (q.reasoning ? L(`（思考 ${n(q.reasoning)}）`, ` (${n(q.reasoning)} thinking)`) : "")],
+    [L("耗时（含等待和重试）", "Took, waits and retries included"), q.ms == null ? "" : took(q.ms) + (q.ms >= 500 && q.output * 1000 >= q.ms ? L(`，平均每秒 ${n(Math.round(q.output / (q.ms / 1000)))} token`, `, ${n(Math.round(q.output / (q.ms / 1000)))} tokens per second overall`) : "")],
+    [L("牌价", "List price"), reqCost(q)],
+    [L("请求 ID", "Request ID"), q.request],
+  ].filter(([, v]) => v);
+  return h("div", { class: "rq-box" },
+    h("dl", {}, pairs.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+    h("div", { class: "acts" },
+      q.title ? h("button", { type: "button", class: "btn ghost", onclick: () => go("sessions", { q: q.session.slice(q.session.indexOf(":") + 1), seg: "all", agent: "", device: "" }) }, L(`打开会话「${short(q.title)}」`, `Open session “${short(q.title)}”`)) : null,
+      S.use.session ? null : h("button", { type: "button", class: "btn ghost", onclick: () => { pickUsage({ session: { key: q.session, title: q.title }, range: "all" }); $("pane").scrollTop = 0; } }, L("只看这个会话的请求", "Only this session's requests"))));
+}
+const short = (t) => (t.length > 28 ? t.slice(0, 27) + "…" : t);
+
 // ----------------------------------------------------------------- router
 function go(page, patch) {
   Object.assign(S, patch || {});
@@ -999,6 +1298,7 @@ function go(page, patch) {
   paint();
   if (page === "sessions") loadRows();
   if (page === "settings") loadSettings();
+  if (page === "usage") loadUsage();
 }
 function paint() {
   paintChrome();
@@ -1009,7 +1309,7 @@ function paint() {
   const y = pane.scrollTop;
   const ae = document.activeElement;
   const fid = ae && ae.id && main.contains(ae) ? ae.id : null;
-  const view = S.page === "sessions" ? sessions() : S.page === "settings" ? settings() : home();
+  const view = S.page === "sessions" ? sessions() : S.page === "settings" ? settings() : S.page === "usage" ? usagePage() : home();
   main.replaceChildren(...view.flat().filter(Boolean));
   placeSegs(main);
   if (same) pane.scrollTop = y;
@@ -1048,7 +1348,8 @@ async function loadSettings() {
   } catch (e) { toast(e.message, "err"); }
   if (S.page === "settings") paint();
 }
-async function refresh() {
+/** `auto`: a timer's, which mustn't clear a form being filled in. */
+async function refresh(auto) {
   try {
     [S.ov, S.requests, S.devices, S.settings] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
       S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings]);
@@ -1065,9 +1366,11 @@ async function refresh() {
   if (S.ov.lang) S.lang = S.ov.lang;
   // While the first scan runs, keep the numbers moving.
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
-    S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(); }, 1500);
+    S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 1500);
   }
   if (S.page === "sessions") { await loadRows(); return; }
+  if (S.page === "usage") { paintChrome(); paintRun(); await loadUsage(); return; }
+  if (auto && S.page === "settings" && S.addDest) { paintChrome(); paintRun(); return; }
   paint();
 }
 
@@ -1164,5 +1467,5 @@ document.addEventListener("scroll", hideTip, true);
   await refresh();
   const j = await api("/api/job").catch(() => null);
   if (j && j.running) pollJob();
-  setInterval(() => { if (!(S.job && S.job.running) && document.visibilityState === "visible") refresh(); }, 60000);
+  setInterval(() => { if (!(S.job && S.job.running) && document.visibilityState === "visible") refresh(true); }, 60000);
 })();

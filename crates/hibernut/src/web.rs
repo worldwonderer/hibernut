@@ -9,6 +9,7 @@ use crate::config::{Config, Destination, DestinationKind, Paths};
 use crate::engine::{ArchiveMode, Engine, PathGone, RestoreOpts};
 use crate::i18n::s;
 use crate::index::{Filter, State};
+use crate::usage::{self, Range, RequestFilter, Sort};
 use crate::util::now_ms;
 use anyhow::{Context, Result};
 use axum::{
@@ -58,6 +59,8 @@ type Shared = Arc<App>;
 #[derive(Clone, Default, Serialize)]
 pub struct ScanState {
     pub running: bool,
+    /// "scan" (the session list) or "usage" (token counts).
+    pub stage: String,
     pub done: usize,
     pub total: usize,
     #[serde(skip)]
@@ -81,19 +84,23 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
     let app = app.clone();
     std::thread::spawn(move || {
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
-        let progress = |_: &str, done: usize, total: usize, _: &str| {
+        let progress = |stage: &str, done: usize, total: usize, _: &str| {
             let mut s = app.scan.lock().unwrap();
+            if s.stage != stage {
+                s.stage = stage.into();
+            }
             s.done = done;
             s.total = total;
         };
         let res = Engine::open_at(paths).and_then(|mut e| {
             // The first scan is what the window is waiting for; later ones
             // just keep the list fresh and shouldn't make the machine feel slow.
-            if e.index.kv_get("last_scan")?.is_some() {
+            if e.index.kv_get("last_scan")?.is_some() && e.usage_ready() {
                 crate::util::background_thread();
             }
             e.scan(&progress)?;
             e.index.kv_set("last_scan", &now_ms().to_string())?;
+            e.scan_usage(&progress)?;
             Ok(())
         });
         if let Err(e) = res {
@@ -193,6 +200,8 @@ pub fn router(app: Shared) -> Router {
     let api = Router::new()
         .route("/api/ping", get(|| async { "ok" }))
         .route("/api/overview", get(overview))
+        .route("/api/usage", get(usage_report))
+        .route("/api/usage/requests", get(usage_requests))
         .route("/api/sessions", get(sessions))
         .route("/api/session/:key", get(session_detail))
         .route("/api/session/:key/transcript", get(transcript))
@@ -408,6 +417,60 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
 }
 
 #[derive(Deserialize)]
+struct UsageQ {
+    /// "today", "7d", "30d", "all"…
+    range: Option<String>,
+    agent: Option<String>,
+    /// One session's key.
+    session: Option<String>,
+    // Below: only for the list of requests.
+    model: Option<String>,
+    /// "newest" (default), "tokens" or "slowest"
+    sort: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+fn usage_range(q: &UsageQ) -> Result<Range> {
+    let range = q.range.as_deref().unwrap_or("30d");
+    Range::parse(range).with_context(|| crate::t!("不认识的时间范围 {range}", "Unknown range {range}"))
+}
+
+async fn usage_requests(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
+    read(&app, move |e| {
+        let f = RequestFilter {
+            range: Some(usage_range(&q)?),
+            agent: q.agent.as_deref().and_then(AgentKind::parse),
+            session: q.session.filter(|s| !s.is_empty()),
+            model: q.model,
+            sort: match q.sort.as_deref() {
+                Some("tokens") => Sort::Tokens,
+                Some("slowest") => Sort::Slowest,
+                _ => Sort::Newest,
+            },
+            limit: q.limit.unwrap_or(50).min(500),
+            offset: q.offset.unwrap_or(0),
+        };
+        let (items, total) = usage::requests(&e.index, &f, now_ms())?;
+        Ok(json!({"items": items, "total": total}))
+    })
+    .await
+}
+
+async fn usage_report(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
+    kick_scan(&app);
+    read(&app, move |e| {
+        let range = usage_range(&q)?;
+        let agent = q.agent.as_deref().and_then(AgentKind::parse);
+        let session = q.session.as_deref().filter(|s| !s.is_empty());
+        let mut v = serde_json::to_value(usage::report(&e.index, range, agent, session, now_ms())?)?;
+        v["ready"] = json!(e.usage_ready());
+        Ok(v)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 struct SessQ {
     agent: Option<String>,
     state: Option<String>,
@@ -471,6 +534,8 @@ async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<Strin
         v["device_label"] = json!(e.device_label(&r.device));
         v["here"] = json!(r.device == e.cfg.device_id);
         v["versions"] = serde_json::to_value(versions)?;
+        let used = usage::report(&e.index, Range::All, None, Some(&key), now_ms())?;
+        v["usage"] = json!({"total": used.total, "models": used.models});
         v["resume"] = json!(agents::resume_command(r.agent, &r.session_id, &r.meta.project));
         v["project_exists"] = json!(!r.meta.project.is_empty() && std::path::Path::new(&r.meta.project).exists());
         Ok(v)
@@ -821,6 +886,8 @@ fn scheduler_loop(app: Shared) {
             // Scheduled work shouldn't make the machine feel slow.
             crate::util::background_thread();
             let mut out = json!({"backup": e.backup(None, "auto", p)?});
+            // Before anything is hibernated here or cleaned up by its tool.
+            let _ = e.scan_usage(p);
             if let Some(days) = e.cfg.auto_archive_days {
                 let keys: Vec<String> = e.archive_candidates(days as i64 * 86_400_000)?.into_iter().map(|r| r.key).collect();
                 if !keys.is_empty() {
@@ -1010,6 +1077,15 @@ fn urldec(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Building the routes panics when two of them overlap.
+    #[test]
+    fn routes_fit_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
+        let engine = Engine::open_at(paths).unwrap();
+        let app = App { reader: Mutex::new(engine), job: Default::default(), scan: Default::default(), token: "t".into(), port: 0 };
+        let _ = router(Arc::new(app));
+    }
     #[cfg(feature = "remote")]
     #[test]
     fn pkce_helpers() {

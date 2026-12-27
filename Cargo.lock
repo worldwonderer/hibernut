@@ -1867,6 +1867,7 @@ dependencies = [
  "hostname",
  "libc",
  "libmimalloc-sys",
+ "memchr",
  "mimalloc",
  "opendal",
  "rand 0.8.8",

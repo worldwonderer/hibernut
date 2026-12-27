@@ -62,6 +62,8 @@ hibernut archive                           # 收起 7 天没打开的会话
 hibernut archive --move                    # ……或者移走
 hibernut restore 2c81                      # 放回一个会话（id 只输前几位）
 hibernut search "支付回调"                  # 搜索全部会话
+hibernut usage                             # 最近 30 天用了多少 token，按模型分
+hibernut usage --by request                # 最近的每个请求，用了哪个模型
 hibernut service install                   # 在后台自动备份
 ```
 
@@ -90,6 +92,10 @@ hibernut service install                   # 在后台自动备份
 ### 多台电脑
 
 在另一台电脑上添加同一个备份位置，hibernut 会用上存在那里的密钥，不用输入任何东西。每台电脑的会话都能看到，想在这台接着聊就复制过来。只同步对话，登录信息不出本机。
+
+### 看 token 花在哪
+
+「用量」页按模型、工具和日期统计 token：输入、输出、缓存命中率、请求数，再按各家 API 牌价估算费用。「请求」一栏逐个列出每次请求：用的哪个模型、思考强度、输入输出、耗时、费用、来自哪个会话。数字直接从本机的会话文件里读，同一次请求只算一次，子代理和 `codex exec` 也算在内。价格表内置在程序里，不联网。会话收起、移走或删除后，数字还在。
 
 ### 让 AI 查你的历史
 
