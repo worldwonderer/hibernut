@@ -456,6 +456,17 @@ impl Index {
         Ok(())
     }
 
+    /// `set_state`, only if it is still in `from`. Says whether it was.
+    pub fn change_state(&self, key: &str, from: State, to: State) -> Result<bool> {
+        let tx = self.begin()?;
+        let ok = self.session_state(key)? == Some(from);
+        if ok {
+            self.set_state(key, to)?;
+        }
+        tx.commit()?;
+        Ok(ok)
+    }
+
     pub fn set_backed_up(&self, key: &str, snapshot: &str, at: i64) -> Result<()> {
         self.conn.execute("UPDATE sessions SET snapshot=?2, backed_up=?3 WHERE key=?1", params![key, snapshot, at])?;
         Ok(())

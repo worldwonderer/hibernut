@@ -710,3 +710,489 @@ fn counted_before_a_hibernated_session_moves_out() {
     assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Moved);
     assert_eq!(report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls, 1);
 }
+
+/// Run `change` after a scan has listed the files, but before it can write
+/// what it found.
+fn during_a_scan(scanning: &mut Engine, other: &mut Engine, change: impl FnOnce(&mut Engine)) {
+    other.index.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|s| {
+        let (send, started) = std::sync::mpsc::channel();
+        let scan = s.spawn(move || {
+            scanning
+                .scan(&|_, _, _, _| {
+                    let _ = send.send(());
+                })
+                .unwrap();
+        });
+        // Once when it starts, and once when the files are listed.
+        started.recv().unwrap();
+        started.recv().unwrap();
+        assert!(!scan.is_finished(), "the scan should be waiting for the index");
+        change(other);
+        other.index.conn.execute_batch("COMMIT").unwrap();
+        scan.join().unwrap();
+    });
+}
+
+/// Sessions that come back, or go, while a scan is running.
+#[test]
+fn waking_and_deleting_during_a_scan() {
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let id = "55555555-5555-4555-8555-555555555555";
+    let file = claude.join(format!("p/{id}.jsonl"));
+    write(&file, (json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string() + "\n").as_bytes());
+    age_file(&file, 10);
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    let mut a = w.engine("a");
+    let mut b = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    let state = |e: &Engine, key: &str| e.index.session(key).unwrap().map(|r| r.state);
+
+    // Woken: here, not lost.
+    assert_eq!(a.archive(keys, ArchiveMode::Keep, false, &no_progress).unwrap().archived, keys);
+    during_a_scan(&mut b, &mut a, |a| {
+        a.restore(&key, &RestoreOpts::default()).unwrap();
+    });
+    assert!(file.exists());
+    assert_eq!(state(&a, &key), Some(State::Local));
+
+    // Saved as a new session, which has no backup yet: still listed.
+    let mut copy = String::new();
+    during_a_scan(&mut b, &mut a, |a| {
+        copy = a.restore(&key, &RestoreOpts { as_new: true, ..Default::default() }).unwrap().key;
+    });
+    assert_eq!(state(&a, &copy), Some(State::Local));
+
+    // Deleted: doesn't come back.
+    let copy_file = claude.join(format!("p/{}.jsonl", copy.strip_prefix("claude:").unwrap()));
+    during_a_scan(&mut b, &mut a, |a| {
+        std::fs::remove_file(&copy_file).unwrap();
+        a.index.remove_session(&copy).unwrap();
+    });
+    assert_eq!(state(&a, &copy), None);
+
+    // Really gone is still noticed.
+    std::fs::remove_file(&file).unwrap();
+    a.scan(&no_progress).unwrap();
+    assert_eq!(state(&a, &key), Some(State::Gone));
+}
+
+/// A session that came back while it was about to change between hibernated
+/// and moved out stays as it is.
+#[test]
+fn waking_while_shifting() {
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let id = "66666666-6666-4666-8666-666666666666";
+    let file = claude.join(format!("p/{id}.jsonl"));
+    let body = json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string() + "\n";
+    let put = || {
+        write(&file, body.as_bytes());
+        age_file(&file, 10);
+    };
+    put();
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    let b = std::sync::Mutex::new(w.engine("a"));
+    for (first, then) in [(ArchiveMode::Keep, ArchiveMode::Move), (ArchiveMode::Move, ArchiveMode::Keep)] {
+        assert_eq!(a.archive(keys, first, false, &no_progress).unwrap().archived, keys);
+        assert!(!file.exists());
+        // It was chosen for shifting; put it back right before its turn.
+        let rep = a
+            .archive(keys, then, false, &|stage, _, _, k| {
+                if stage == "archive" && k == key {
+                    put();
+                    b.lock().unwrap().scan(&no_progress).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(file.exists());
+        assert!(rep.archived.is_empty(), "{:?}", rep.archived);
+        assert_eq!(rep.skipped_other.len(), 1);
+        assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
+        assert!(!a.index.change_state(&key, State::Archived, State::Moved).unwrap());
+        assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
+    }
+}
+
+/// Run `work` while another process holds the lock, and `finish` what that
+/// process was doing before it lets go.
+fn while_another_process_works<T: Send>(paths: &Paths, work: impl FnOnce() -> T + Send, finish: impl FnOnce()) -> T {
+    #[cfg(unix)]
+    let other = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let other = std::process::id() + 1;
+    std::fs::write(paths.lock_file(), other.to_string()).unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(work);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!h.is_finished(), "should wait for the other process");
+        finish();
+        std::fs::remove_file(paths.lock_file()).unwrap();
+        h.join().unwrap()
+    })
+}
+
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(files_in(&e.path()));
+        } else {
+            out.push(e.path());
+        }
+    }
+    out
+}
+
+/// An engine with one old session, `id`, and a folder to back up to.
+fn with_destination(w: &World, id: &str) -> Engine {
+    let (claude, ..) = w.agent_dirs("a");
+    let f = write(&claude.join(format!("p/{id}.jsonl")), (json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string() + "\n").as_bytes());
+    age_file(&f, 10);
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    w.engine("a")
+}
+
+/// A backup uploads a pack first and lists it in index.db after; it can also
+/// be killed in between. A sync must not take the pack for a deleted one.
+#[test]
+fn syncing_before_a_pack_is_recorded() {
+    let w = World::new();
+    let id = "77777777-7777-4777-8777-777777777777";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let nas = w.base.join("nas/hibernut-store/packs");
+    let packs = files_in(&nas);
+    assert_eq!(packs.len(), 1);
+    a.index.remove_pack(packs[0].file_name().unwrap().to_str().unwrap()).unwrap();
+    let rep = w.engine("a").sync(&no_progress).unwrap().remove(0);
+    assert_eq!((rep.error, rep.deleted), (None, 0));
+    assert_eq!(files_in(&nas), packs);
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{id}.jsonl"))).unwrap();
+    assert_eq!(a.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// Losing index.db must not make the next sync delete what's only stored in
+/// the destination.
+#[test]
+fn syncing_after_the_index_was_lost() {
+    let w = World::new();
+    let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    drop(a);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    assert!(a.index.session(&key).unwrap().is_none());
+    assert_eq!(a.sync(&no_progress).unwrap()[0].deleted, 0);
+    a.reindex(&no_progress).unwrap();
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// Remove everything hibernut keeps on this computer except its settings.
+fn lose_the_data(w: &World, a: Engine) -> Engine {
+    let device = a.cfg.device_id.clone();
+    let recovery = a.store.keys().recovery_key();
+    drop(a);
+    std::fs::remove_dir_all(&w.paths("a").data_dir).unwrap();
+    Engine::recover(&w.paths("a"), &recovery).unwrap();
+    let a = w.engine("a");
+    assert_eq!(a.cfg.device_id, device);
+    a
+}
+
+/// This computer lost its data folder but kept its settings. The first sync
+/// must bring the backups back, not take them for deleted.
+#[test]
+fn syncing_after_the_data_was_lost() {
+    // Also when 0.1.4 did the sync before the drive was back.
+    for old in [false, true] {
+        let w = World::new();
+        let id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let mut a = with_destination(&w, id);
+        let key = format!("claude:{id}");
+        assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+        let (nas, unplugged) = (w.base.join("nas"), w.base.join("unplugged"));
+        let mut a = lose_the_data(&w, a);
+        // First with the drive unplugged, so an empty folder is in its place.
+        std::fs::rename(&nas, &unplugged).unwrap();
+        std::fs::create_dir_all(&nas).unwrap();
+        a.sync(&no_progress).unwrap();
+        let noted = |k: &str| a.index.kv_get(k).unwrap().is_some();
+        assert_eq!((noted("sync:nas"), noted("synced:nas")), (true, true));
+        if old {
+            a.index.conn.execute("DELETE FROM kv WHERE k='synced:nas'", []).unwrap();
+        }
+        std::fs::remove_dir_all(&nas).unwrap();
+        std::fs::rename(&unplugged, &nas).unwrap();
+        for _ in 0..2 {
+            let rep = a.sync(&no_progress).unwrap().remove(0);
+            assert_eq!((rep.error, rep.deleted), (None, 0));
+        }
+        assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    }
+}
+
+/// The same, with the drive plugged in while that first sync is running.
+#[test]
+fn plugging_in_during_the_first_sync() {
+    let w = World::new();
+    let id = "15151515-1515-4515-8515-151515151515";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    let (nas, unplugged) = (w.base.join("nas"), w.base.join("unplugged"));
+    let mut a = lose_the_data(&w, a);
+    std::fs::rename(&nas, &unplugged).unwrap();
+    std::fs::create_dir_all(&nas).unwrap();
+    // Something to upload, so there is a moment to plug it in.
+    let f = w.agent_dirs("a").0.join("p/16161616-1616-4616-8616-161616161616.jsonl");
+    write(&f, b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"new\"}}\n");
+    age_file(&f, 9);
+    // Kept here for now, not put in the empty folder.
+    a.store.remotes.clear();
+    a.backup(None, "auto", &no_progress).unwrap();
+    let mut a = w.engine("a");
+    let plugged = std::sync::atomic::AtomicBool::new(false);
+    let _ = a.sync(&|stage, _, _, _| {
+        if stage == "upload" && !plugged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            std::fs::remove_dir_all(&nas).unwrap();
+            std::fs::rename(&unplugged, &nas).unwrap();
+        }
+    });
+    assert!(plugged.into_inner());
+    let rep = a.sync(&no_progress).unwrap().remove(0);
+    assert_eq!((rep.error, rep.deleted), (None, 0));
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// A deletion there was cut short: the pack is gone, its list is not. After
+/// losing the data here, that list must not count as a backup.
+#[test]
+fn a_list_without_its_pack_is_not_imported() {
+    let w = World::new();
+    let id = "13131313-1313-4313-8313-131313131313";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let store = w.base.join("nas/hibernut-store");
+    std::fs::remove_file(&files_in(&store.join("packs"))[0]).unwrap();
+    files_in(&store.join("snapshots")).iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    let mut a = lose_the_data(&w, a);
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    a.backup(None, "auto", &no_progress).unwrap();
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{id}.jsonl"))).unwrap();
+    assert_eq!(a.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// Deleted with 0.1.4 while the drive was unplugged, then updated: still
+/// deleted there on the next sync.
+#[test]
+fn deletions_from_before_the_update_still_count() {
+    let w = World::new();
+    let id = "14141414-1414-4414-8414-141414141414";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    a.store.remotes.clear();
+    a.delete(&[format!("claude:{id}")], &no_progress).unwrap();
+    a.index.conn.execute("DELETE FROM kv WHERE k LIKE 'synced:%'", []).unwrap();
+    let rep = w.engine("a").sync(&no_progress).unwrap().remove(0);
+    assert_eq!((rep.error, rep.imported_snapshots), (None, 0));
+    assert!(files_in(&w.base.join("nas/hibernut-store/packs")).is_empty());
+}
+
+/// A backup killed after writing a pack, before its list of chunks.
+#[test]
+fn a_pack_without_its_list_is_uploaded_once() {
+    let w = World::new();
+    let mut a = with_destination(&w, "ffffffff-ffff-4fff-8fff-ffffffffffff");
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let there = files_in(&w.base.join("nas/hibernut-store/packs")).remove(0);
+    let orphan = format!("{}-orphan", a.cfg.device_id);
+    let folder = there.parent().unwrap().file_name().unwrap().to_owned();
+    write(&w.paths("a").data_dir.join("store/packs").join(folder).join(orphan), b"x");
+    let moved: Vec<_> = (0..4).map(|_| a.sync(&no_progress).unwrap().remove(0)).map(|r| (r.uploaded, r.deleted)).collect();
+    assert_eq!(moved, [(1, 0), (0, 0), (0, 0), (0, 0)]);
+}
+
+/// Rebuilding the index leaves hibernated and moved-out sessions as they are.
+#[test]
+fn reindexing_keeps_sessions_put_away() {
+    let w = World::new();
+    let id = "12121212-1212-4212-8212-121212121212";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    for (mode, state) in [(ArchiveMode::Keep, State::Archived), (ArchiveMode::Move, State::Moved)] {
+        assert_eq!(a.archive(keys, mode, false, &no_progress).unwrap().archived, keys);
+        a.reindex(&no_progress).unwrap();
+        assert_eq!(a.index.session(&key).unwrap().unwrap().state, state);
+    }
+}
+
+/// A session deleted while another sync is uploading stays deleted, there too.
+#[test]
+fn deleting_during_a_sync() {
+    let w = World::new();
+    let id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    // Something else to upload.
+    let f = w.agent_dirs("a").0.join("p/dddddddd-dddd-4ddd-8ddd-dddddddddddd.jsonl");
+    write(&f, b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"another one\"}}\n");
+    age_file(&f, 9);
+    a.backup(None, "auto", &no_progress).unwrap();
+    let key = format!("claude:{id}");
+    // Its own sync, which cleans the destination, hasn't run yet.
+    let mut b = w.engine("a");
+    b.store.remotes.clear();
+    let b = std::sync::Mutex::new(Some(b));
+    let rep = a
+        .sync(&|stage, _, _, _| {
+            if stage == "upload" {
+                if let Some(mut b) = b.lock().unwrap().take() {
+                    assert_eq!(b.delete(std::slice::from_ref(&key), &no_progress).unwrap().deleted.len(), 1);
+                }
+            }
+        })
+        .unwrap()
+        .remove(0);
+    assert!(b.lock().unwrap().is_none(), "nothing was uploaded");
+    assert_eq!((rep.error, rep.imported_snapshots, rep.imported_packs), (None, 0, 0));
+    assert!(a.index.session(&key).unwrap().is_none());
+    a.sync(&no_progress).unwrap();
+    assert!(a.index.session(&key).unwrap().is_none());
+    assert_eq!(files_in(&w.base.join("nas/hibernut-store/snapshots")).len(), 1);
+}
+
+/// Making room must wait while another process brings a session's copy back.
+#[test]
+fn making_room_while_a_copy_comes_back() {
+    let w = World::new();
+    let id = "88888888-8888-4888-8888-888888888888";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    let here = w.paths("a").data_dir.join("store/packs");
+    assert!(files_in(&here).is_empty());
+    let (pack, ..) = a.index.packs().unwrap().remove(0);
+    a.store.ensure_local(&pack).unwrap();
+    let b = w.engine("a");
+    // `Engine` isn't `Sync`, so let the thread own it.
+    while_another_process_works(&w.paths("a"), move || b.offload_local().unwrap(), || {
+        assert!(a.index.change_state(&key, State::Moved, State::Archived).unwrap());
+    });
+    assert_eq!(files_in(&here).len(), 1);
+}
+
+/// The scheduled job backs up, then thins out old versions. That must leave
+/// the copies of hibernated sessions on this computer.
+#[test]
+fn pruning_keeps_hibernated_copies_here() {
+    let w = World::new();
+    let id = "99999999-9999-4999-8999-999999999999";
+    let other = "99999999-9999-4999-8999-000000000000";
+    let mut a = with_destination(&w, id);
+    let (claude, ..) = w.agent_dirs("a");
+    let noise = |seed: u64| -> Vec<u8> {
+        let mut x = seed;
+        (0..3_000_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    let main = write(&claude.join(format!("p/{other}.jsonl")), b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"other\"}}\n");
+    age_file(&main, 9);
+    let big = claude.join(format!("p/{other}/tool-results/x.bin"));
+    write(&big, &noise(7));
+    age_file(&big, 9);
+    a.cfg.retention.daily = 1;
+    a.cfg.retention.weekly = 0;
+    a.cfg.retention.monthly = 0;
+    a.save_config().unwrap();
+    a.backup(None, "auto", &no_progress).unwrap();
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    a.sync(&no_progress).unwrap();
+    write(&big, &noise(99));
+    age_file(&big, 8);
+    a.backup(None, "auto", &no_progress).unwrap();
+    assert_eq!(a.prune(false, &no_progress).unwrap().packs_rewritten, 1);
+    a.sync(&no_progress).unwrap();
+    // The destination is unplugged; it still wakes.
+    std::fs::rename(w.base.join("nas"), w.base.join("unplugged")).unwrap();
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// This computer listed a session before it joined a destination that already
+/// has its backup. When the tool deletes it, the backup is still offered.
+#[test]
+fn a_backup_from_before_joining_is_found() {
+    let w = World::new();
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let mut a = with_destination(&w, id);
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    Engine::recover(&w.paths("b"), &a.store.keys().recovery_key()).unwrap();
+    let from = w.agent_dirs("a").0.join(format!("p/{id}.jsonl"));
+    let to = write(&w.agent_dirs("b").0.join(format!("p/{id}.jsonl")), &std::fs::read(&from).unwrap());
+    std::fs::File::options().write(true).open(&to).unwrap().set_modified(from.metadata().unwrap().modified().unwrap()).unwrap();
+    let mut b = w.engine("b");
+    b.scan(&no_progress).unwrap();
+    b.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    b.save_config().unwrap();
+    let mut b = w.engine("b");
+    b.sync(&no_progress).unwrap();
+    std::fs::remove_file(&to).unwrap();
+    b.scan(&no_progress).unwrap();
+    let key = format!("claude:{id}");
+    assert_eq!(b.index.session(&key).unwrap().map(|r| r.state), Some(State::Gone));
+    assert_eq!(b.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    assert!(to.exists());
+}
+
+/// A lock file without a pid is one being created, unless it's old.
+#[test]
+fn a_lock_being_created_is_respected() {
+    let w = World::new();
+    let a = w.engine("a");
+    let path = w.paths("a").lock_file();
+    write(&path, b"");
+    std::thread::scope(|s| {
+        let h = s.spawn(move || a.lock().map(|_| ()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(!h.is_finished());
+        std::fs::remove_file(&path).unwrap();
+        h.join().unwrap();
+    });
+    let f = write(&w.paths("a").lock_file(), b"");
+    age_file(&f, 1);
+    let t = std::time::Instant::now();
+    drop(w.engine("a").lock().unwrap());
+    assert!(t.elapsed().as_secs() < 5);
+    // Nowhere to put it: say so at once.
+    let t = std::time::Instant::now();
+    assert!(hibernut::engine::FileLock::acquire(&w.base.join("missing/hibernut.lock")).is_err());
+    assert!(t.elapsed().as_secs() < 5);
+}

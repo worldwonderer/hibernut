@@ -387,6 +387,7 @@ impl Engine {
             let _ = self.estimate_ratio_from(&all_found);
         }
         let total = all_found.len();
+        progress("scan", 0, total, "");
         let mut tx = Some(self.index.begin()?);
         let mut committed = std::time::Instant::now();
         // Commit now and then so readers (the web UI) see sessions appear
@@ -403,10 +404,10 @@ impl Engine {
             };
         }
         // The files were listed before taking the write lock: one may have been
-        // hibernated or moved out since. Don't call it local again.
+        // hibernated, moved out or deleted since. Don't call it local again.
         let left = |root: &Root, f: &Found, key: &str| -> Result<bool> {
-            let away = matches!(self.index.session_state(key)?, Some(State::Archived | State::Moved));
-            Ok(away && !f.files.iter().any(|s| root.path.join(&s.rel).exists()))
+            let local = self.index.session_state(key)? == Some(State::Local);
+            Ok(!local && !f.files.iter().any(|s| root.path.join(&s.rel).exists()))
         };
         // Unchanged sessions only need their size and time refreshed.
         let mut todo: Vec<usize> = vec![];
@@ -468,21 +469,47 @@ impl Engine {
         }
         rep.found = total;
         // Sessions that were here but disappeared.
-        let enabled: HashSet<String> = roots.iter().map(|r| r.label.clone()).collect();
+        let mut missing: Vec<(String, SessionRow)> = vec![];
         for key in self.index.local_keys(&device)? {
             if seen.contains(&key) {
                 continue;
             }
             let Some(row) = self.index.session(&key)? else { continue };
-            if !enabled.contains(&row.root) {
+            if roots.iter().any(|r| r.label == row.root) {
+                missing.push((key, row));
+            }
+        }
+        // One may have been woken after the files were listed, so look again.
+        // Waking writes the files before the index, so these must be there.
+        // Let others write meanwhile: listing can be slow on a network home.
+        if !missing.is_empty() {
+            if let Some(t) = tx.take() {
+                t.commit()?;
+            }
+        }
+        let back: HashSet<String> = roots
+            .iter()
+            .filter(|r| missing.iter().any(|(_, row)| row.root == r.label))
+            .flat_map(|r| agents::discover(r).unwrap_or_default())
+            .map(|f| session_key(&f.root, &f.id))
+            .collect();
+        if tx.is_none() {
+            tx = Some(self.index.begin()?);
+        }
+        for (key, row) in missing {
+            if back.contains(&key) || self.index.session_state(&key)? != Some(State::Local) {
                 continue;
             }
             if row.snapshot.is_empty() {
-                self.index.remove_session(&key)?;
-            } else {
-                self.index.set_state(&key, State::Gone)?;
-                rep.gone += 1;
+                // A backup made before this computer joined isn't on the row.
+                let Some(s) = self.index.latest_snapshot(&row.root, &row.session_id)? else {
+                    self.index.remove_session(&key)?;
+                    continue;
+                };
+                self.index.set_backed_up(&key, &s.id, s.created)?;
             }
+            self.index.set_state(&key, State::Gone)?;
+            rep.gone += 1;
         }
         if let Some(t) = tx.take() {
             t.commit()?;
@@ -1073,6 +1100,7 @@ impl Engine {
     /// folder changes.
     fn shift(&mut self, keys: &[String], mode: ArchiveMode, rep: &mut ArchiveReport, progress: Progress) -> Result<()> {
         let before = self.store.local.usage().unwrap_or(0);
+        let (from, to) = if mode == ArchiveMode::Move { (State::Archived, State::Moved) } else { (State::Moved, State::Archived) };
         let present = if mode == ArchiveMode::Move {
             let reps = self.sync(progress)?;
             if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
@@ -1098,13 +1126,13 @@ impl Engine {
                                 anyhow::ensure!(set.contains(&pack_key(p)), "{}", crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first"));
                             }
                         }
-                        self.index.set_state(key, State::Moved)?;
                     } else {
                         for p in &packs {
                             rep.fetched += self.store.ensure_local(p)?;
                         }
-                        self.index.set_state(key, State::Archived)?;
                     }
+                    // It may have been woken while this was syncing or fetching.
+                    anyhow::ensure!(self.index.change_state(key, from, to)?, "{}", crate::t!("状态刚刚变了，先跳过", "It changed in the meantime; skipped"));
                     Ok(())
                 })();
                 match r {
@@ -1347,6 +1375,22 @@ impl Engine {
             return Ok(0);
         }
         let sets = self.remote_pack_sets()?;
+        if self.evictable(&sets)?.is_empty() {
+            return Ok(0);
+        }
+        // Not while another process is fetching packs for a session it is about
+        // to call hibernated. If that one stays busy, the next sync makes room.
+        let Ok(_lock) = FileLock::acquire_within(&self.paths.lock_file(), 20) else { return Ok(0) };
+        let mut freed = 0;
+        for (id, size) in self.evictable(&sets)? {
+            self.store.evict(&id)?;
+            freed += size;
+        }
+        Ok(freed)
+    }
+
+    /// Packs here that every destination has and no hibernated session needs.
+    fn evictable(&self, sets: &[HashSet<String>]) -> Result<Vec<(String, u64)>> {
         let mut need: HashSet<String> = HashSet::new();
         let f = Filter { states: vec![State::Archived], device: Some(self.cfg.device_id.clone()), ..Default::default() };
         for r in self.index.list_sessions(&f)?.0 {
@@ -1355,17 +1399,15 @@ impl Engine {
             }
         }
         let sizes: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
-        let mut freed = 0;
+        let mut out = vec![];
         for k in self.store.local.list("packs")? {
             let id = k.rsplit('/').next().unwrap_or("").to_string();
             let Some(size) = sizes.get(&id) else { continue };
-            if need.contains(&id) || !sets.iter().all(|s| s.contains(&k)) {
-                continue;
+            if !need.contains(&id) && sets.iter().all(|s| s.contains(&k)) {
+                out.push((id, *size));
             }
-            self.store.evict(&id)?;
-            freed += size;
         }
-        Ok(freed)
+        Ok(out)
     }
 
     /// Rough zstd ratio of this computer's sessions, from a sample of the
@@ -1607,6 +1649,7 @@ impl Engine {
         progress("sync", 0, 1, &rep.destination);
         // Same key on both sides?
         self.store.check_remote(remote.as_ref())?;
+        let place = place_of(remote.as_ref())?;
         let remote_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
             .iter()
             .map(|p| remote.list(p))
@@ -1652,18 +1695,39 @@ impl Engine {
             rep.uploaded += 1;
         }
         // Remove what this device deleted (prune, 删除), never other devices' data.
-        // Decided by the index, not by what's on disk here: packs that live only
-        // in the destinations are missing locally on purpose.
-        let mut removed: HashSet<String> = HashSet::new();
-        for k in remote_keys.iter().filter(|k| !local_keys.contains(*k) && mine(k)) {
+        // A pack may be stored only there, but its list of chunks (index/<id>)
+        // is kept here until the pack is deleted. If neither that nor index.db
+        // knows it, it was deleted. index.db alone isn't enough: it may have
+        // been lost, or a backup may not have written to it yet. Ask again each
+        // time, since another process may be deleting right now.
+        // On the first sync with a destination nothing counts as deleted: this
+        // computer may have lost its data, and all it has may be there.
+        // The place counts, not its name: an unplugged drive's empty folder, or
+        // another folder added under the same name, is a different one.
+        let place_key = format!("synced:{}", rep.destination);
+        let synced = match self.index.kv_get(&place_key)? {
+            Some(p) => p == place,
+            // Up to 0.1.4 only the time was noted. After losing its data this
+            // computer has a new hibernut.json, so that note proves nothing.
+            None => self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some() && place == place_of(self.store.local.as_ref())?,
+        };
+        let used = |k: &str| -> Result<bool> {
             let id = k.rsplit('/').next().unwrap_or("");
-            let still_used = if k.starts_with("packs/") || k.starts_with("index/") { self.index.has_pack(id)? } else { self.index.has_snapshot(id)? };
-            if still_used || k.starts_with("devices/") {
-                continue;
+            Ok(if k.starts_with("snapshots/") {
+                self.index.has_snapshot(id)? || self.store.local.exists(k)?
+            } else {
+                // The pack itself, if a backup was killed before writing the list.
+                self.index.has_pack(id)? || self.store.local.exists(&format!("index/{id}"))? || self.store.local.exists(k)?
+            })
+        };
+        let deleted_here = |k: &str| -> Result<bool> { Ok(synced && mine(k) && !k.starts_with("devices/") && !used(k)?) };
+        let mut removed: HashSet<String> = HashSet::new();
+        for k in &remote_keys {
+            if deleted_here(k)? {
+                remote.delete(k)?;
+                removed.insert(k.clone());
+                rep.deleted += 1;
             }
-            remote.delete(k)?;
-            removed.insert(k.clone());
-            rep.deleted += 1;
         }
         // Everything below reads what's left there.
         let remote_keys: HashSet<String> = remote_keys.into_iter().filter(|k| !removed.contains(k)).collect();
@@ -1678,6 +1742,11 @@ impl Engine {
             let entries: Vec<(String, u64, u64)> = serde_json::from_value(idx["chunks"].clone())?;
             let raw = idx["raw"].as_u64().unwrap_or(0);
             let dev = id.split('-').next().unwrap_or("").to_string();
+            // Without its pack (a deletion was cut short) it would only promise
+            // chunks that don't exist.
+            if deleted_here(k)? || self.index.has_pack(&id)? || !remote_keys.contains(&pack_key(&id)) {
+                continue;
+            }
             self.index.add_pack(&id, 0, raw, &dev, &entries)?;
             rep.imported_packs += 1;
         }
@@ -1690,6 +1759,9 @@ impl Engine {
             }
             progress("download", n, total, k);
             let m: Manifest = serde_json::from_slice(&self.store.keys().decrypt(&remote.get(k)?)?)?;
+            if deleted_here(k)? {
+                continue;
+            }
             self.import_manifest(&m)?;
             rep.imported_snapshots += 1;
         }
@@ -1707,6 +1779,10 @@ impl Engine {
                 }
             }
         }
+        // Unless the drive was plugged in, or out, halfway.
+        if place_of(remote.as_ref())? == place {
+            self.index.kv_set(&place_key, &place)?;
+        }
         progress("sync", 1, 1, &rep.destination);
         Ok(rep)
     }
@@ -1714,17 +1790,24 @@ impl Engine {
     /// Record a manifest from elsewhere (another device, or this device before a reinstall).
     pub fn import_manifest(&self, m: &Manifest) -> Result<()> {
         let json = serde_json::to_string(m)?;
+        // One step, so a session woken meanwhile isn't called gone.
+        let tx = self.index.begin()?;
         self.index.add_snapshot(&snapshot_row(m), &json)?;
         let key = session_key(&m.root, &m.session_id);
         let existing = self.index.session(&key)?;
         let newer = existing.as_ref().map(|e| e.backed_up <= m.created).unwrap_or(true);
         if let Some(e) = &existing {
             if e.state == State::Local {
-                return Ok(());
+                return Ok(tx.commit()?);
             }
         }
         if newer {
-            let state = if m.device == self.cfg.device_id { State::Gone } else { State::Remote };
+            let state = match &existing {
+                // Known to be put away (`reindex` gets here): it still is.
+                Some(e) if e.device == m.device && matches!(e.state, State::Archived | State::Moved) => e.state,
+                _ if m.device == self.cfg.device_id => State::Gone,
+                _ => State::Remote,
+            };
             self.index.upsert_from_snapshot(
                 &m.root, &m.agent, &m.session_id, &m.device, state, &m.meta, m.size(), m.mtime(), m.files.len() as u32, &m.fingerprint, &m.id, m.created,
             )?;
@@ -1732,7 +1815,7 @@ impl Engine {
                 self.index.set_text(&key, &m.meta.title, &format!("{}\n{}", m.meta.first_user, m.meta.last_reply))?;
             }
         }
-        Ok(())
+        Ok(tx.commit()?)
     }
 
     /// Rebuild the local index from the local store (e.g. after deleting index.db).
@@ -1763,6 +1846,9 @@ impl Engine {
     /// Thin out old versions per the retention policy, then reclaim space.
     pub fn prune(&mut self, dry_run: bool, progress: Progress) -> Result<PruneReport> {
         let _lock = self.lock()?;
+        // A backup just before may have left this on. Rewritten packs stay here
+        // first: hibernated sessions may need them (see `offload_local`).
+        self.store.offload.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut rep = PruneReport { dry_run, ..Default::default() };
         let me = self.cfg.device_id.clone();
         let mut by_session: HashMap<(String, String), Vec<SnapshotRow>> = HashMap::new();
@@ -2045,6 +2131,11 @@ fn is_session_dir(root: &Root, dir: &Path, id: &str) -> bool {
 }
 
 /// Write the packer's buffered chunks out as one pack and record it.
+/// Tells one store from another: when each was set up is in its hibernut.json.
+fn place_of(store: &dyn crate::backend::Backend) -> Result<String> {
+    Ok(blake3::hash(&store.get("hibernut.json")?).to_hex().to_string())
+}
+
 fn flush_pack(store: &Store, index: &Index, packer: &mut Packer, rep: &mut BackupReport) -> Result<()> {
     if let Some(p) = packer.flush(store)? {
         index.add_pack(&p.id, p.stored, p.raw, &packer.device, &p.entries)?;
@@ -2210,28 +2301,62 @@ pub struct FileLock {
 
 impl FileLock {
     pub fn acquire(path: &Path) -> Result<FileLock> {
-        for _ in 0..600 {
+        Self::acquire_within(path, 600)
+    }
+
+    /// Try every half second, `tries` times.
+    pub fn acquire_within(path: &Path, tries: u32) -> Result<FileLock> {
+        for n in 0..tries {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(mut f) => {
                     use std::io::Write;
                     let _ = write!(f, "{}", std::process::id());
                     return Ok(FileLock { path: path.to_path_buf() });
                 }
-                Err(_) => {
-                    let pid: Option<u32> = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok());
-                    if pid == Some(std::process::id()) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if lock_owner(path) == Some(std::process::id()) {
                         // Re-entrant use within this process: share it.
                         return Ok(FileLock { path: PathBuf::new() });
                     }
-                    if pid.map(|p| !pid_alive(p)).unwrap_or(true) {
-                        let _ = std::fs::remove_file(path);
+                    if left_behind(path) && Self::clear(path)? {
                         continue;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
+                // Windows says this for a moment while the file is being deleted.
+                Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && n < 10 => {}
+                Err(e) => return Err(e).with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", path.display())),
             }
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
         bail!("{}", crate::t!("另一个 hibernut 进程正在运行，请稍后再试", "Another hibernut process is running. Try again in a moment."))
+    }
+
+    /// Remove a lock whose process is gone. One process at a time: a second
+    /// one would remove the new lock of the first.
+    fn clear(path: &Path) -> Result<bool> {
+        let guard = std::fs::File::create(path.with_extension("lock-takeover"))?;
+        guard.lock()?;
+        let stale = left_behind(path);
+        if stale {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(stale)
+    }
+}
+
+fn lock_owner(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn left_behind(path: &Path) -> bool {
+    match lock_owner(path) {
+        Some(p) => !pid_alive(p),
+        // Just created, its owner is about to write its pid; unless it never
+        // got to.
+        None => std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|t| t.elapsed().map_or(true, |d| d.as_secs() >= 10))
+            .unwrap_or(false),
     }
 }
 
