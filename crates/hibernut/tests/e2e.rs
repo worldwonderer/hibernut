@@ -710,3 +710,112 @@ fn counted_before_a_hibernated_session_moves_out() {
     assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Moved);
     assert_eq!(report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls, 1);
 }
+
+/// Run `change` after a scan has listed the files, but before it can write
+/// what it found.
+fn during_a_scan(scanning: &mut Engine, other: &mut Engine, change: impl FnOnce(&mut Engine)) {
+    other.index.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|s| {
+        let (send, started) = std::sync::mpsc::channel();
+        let scan = s.spawn(move || {
+            scanning
+                .scan(&|_, _, _, _| {
+                    let _ = send.send(());
+                })
+                .unwrap();
+        });
+        started.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!scan.is_finished(), "the scan should be waiting for the index");
+        change(other);
+        other.index.conn.execute_batch("COMMIT").unwrap();
+        scan.join().unwrap();
+    });
+}
+
+/// Sessions that come back, or go, while a scan is running.
+#[test]
+fn waking_and_deleting_during_a_scan() {
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let id = "55555555-5555-4555-8555-555555555555";
+    let file = claude.join(format!("p/{id}.jsonl"));
+    write(&file, (json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string() + "\n").as_bytes());
+    age_file(&file, 10);
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    let mut a = w.engine("a");
+    let mut b = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    let state = |e: &Engine, key: &str| e.index.session(key).unwrap().map(|r| r.state);
+
+    // Woken: here, not lost.
+    assert_eq!(a.archive(keys, ArchiveMode::Keep, false, &no_progress).unwrap().archived, keys);
+    during_a_scan(&mut b, &mut a, |a| {
+        a.restore(&key, &RestoreOpts::default()).unwrap();
+    });
+    assert!(file.exists());
+    assert_eq!(state(&a, &key), Some(State::Local));
+
+    // Saved as a new session, which has no backup yet: still listed.
+    let mut copy = String::new();
+    during_a_scan(&mut b, &mut a, |a| {
+        copy = a.restore(&key, &RestoreOpts { as_new: true, ..Default::default() }).unwrap().key;
+    });
+    assert_eq!(state(&a, &copy), Some(State::Local));
+
+    // Deleted: doesn't come back.
+    let copy_file = claude.join(format!("p/{}.jsonl", copy.strip_prefix("claude:").unwrap()));
+    during_a_scan(&mut b, &mut a, |a| {
+        std::fs::remove_file(&copy_file).unwrap();
+        a.index.remove_session(&copy).unwrap();
+    });
+    assert_eq!(state(&a, &copy), None);
+
+    // Really gone is still noticed.
+    std::fs::remove_file(&file).unwrap();
+    a.scan(&no_progress).unwrap();
+    assert_eq!(state(&a, &key), Some(State::Gone));
+}
+
+/// A session that came back while it was about to change between hibernated
+/// and moved out stays as it is.
+#[test]
+fn waking_while_shifting() {
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let id = "66666666-6666-4666-8666-666666666666";
+    let file = claude.join(format!("p/{id}.jsonl"));
+    let body = json!({"type":"user","message":{"role":"user","content":"hi"}}).to_string() + "\n";
+    let put = || {
+        write(&file, body.as_bytes());
+        age_file(&file, 10);
+    };
+    put();
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    let b = std::sync::Mutex::new(w.engine("a"));
+    for (first, then) in [(ArchiveMode::Keep, ArchiveMode::Move), (ArchiveMode::Move, ArchiveMode::Keep)] {
+        assert_eq!(a.archive(keys, first, false, &no_progress).unwrap().archived, keys);
+        assert!(!file.exists());
+        // It was chosen for shifting; put it back right before its turn.
+        let rep = a
+            .archive(keys, then, false, &|stage, _, _, k| {
+                if stage == "archive" && k == key {
+                    put();
+                    b.lock().unwrap().scan(&no_progress).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(file.exists());
+        assert!(rep.archived.is_empty(), "{:?}", rep.archived);
+        assert_eq!(rep.skipped_other.len(), 1);
+        assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
+        assert!(!a.index.change_state(&key, State::Archived, State::Moved).unwrap());
+        assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
+    }
+}

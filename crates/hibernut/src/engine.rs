@@ -403,10 +403,10 @@ impl Engine {
             };
         }
         // The files were listed before taking the write lock: one may have been
-        // hibernated or moved out since. Don't call it local again.
+        // hibernated, moved out or deleted since. Don't call it local again.
         let left = |root: &Root, f: &Found, key: &str| -> Result<bool> {
-            let away = matches!(self.index.session_state(key)?, Some(State::Archived | State::Moved));
-            Ok(away && !f.files.iter().any(|s| root.path.join(&s.rel).exists()))
+            let local = self.index.session_state(key)? == Some(State::Local);
+            Ok(!local && !f.files.iter().any(|s| root.path.join(&s.rel).exists()))
         };
         // Unchanged sessions only need their size and time refreshed.
         let mut todo: Vec<usize> = vec![];
@@ -468,13 +468,27 @@ impl Engine {
         }
         rep.found = total;
         // Sessions that were here but disappeared.
-        let enabled: HashSet<String> = roots.iter().map(|r| r.label.clone()).collect();
+        let mut missing: Vec<(String, SessionRow)> = vec![];
         for key in self.index.local_keys(&device)? {
             if seen.contains(&key) {
                 continue;
             }
             let Some(row) = self.index.session(&key)? else { continue };
-            if !enabled.contains(&row.root) {
+            if roots.iter().any(|r| r.label == row.root) {
+                missing.push((key, row));
+            }
+        }
+        // One may have been woken after the files were listed, so look again.
+        // Whoever wakes it writes the files before the index, and nobody else
+        // can write the index now: what's still missing is really gone.
+        let back: HashSet<String> = roots
+            .iter()
+            .filter(|r| missing.iter().any(|(_, row)| row.root == r.label))
+            .flat_map(|r| agents::discover(r).unwrap_or_default())
+            .map(|f| session_key(&f.root, &f.id))
+            .collect();
+        for (key, row) in missing {
+            if back.contains(&key) {
                 continue;
             }
             if row.snapshot.is_empty() {
@@ -1073,6 +1087,8 @@ impl Engine {
     /// folder changes.
     fn shift(&mut self, keys: &[String], mode: ArchiveMode, rep: &mut ArchiveReport, progress: Progress) -> Result<()> {
         let before = self.store.local.usage().unwrap_or(0);
+        let (from, to) = if mode == ArchiveMode::Move { (State::Archived, State::Moved) } else { (State::Moved, State::Archived) };
+        let changed = || crate::t!("状态刚刚变了，先跳过", "It changed in the meantime; skipped");
         let present = if mode == ArchiveMode::Move {
             let reps = self.sync(progress)?;
             if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
@@ -1090,6 +1106,8 @@ impl Engine {
                 progress("archive", i, keys.len(), key);
                 let r = (|| -> Result<()> {
                     let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+                    // It may have been woken while this was waiting or syncing.
+                    anyhow::ensure!(row.state == from, "{}", changed());
                     let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?;
                     let packs = self.packs_of(&self.manifest(&snap.id)?)?;
                     if mode == ArchiveMode::Move {
@@ -1098,13 +1116,13 @@ impl Engine {
                                 anyhow::ensure!(set.contains(&pack_key(p)), "{}", crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first"));
                             }
                         }
-                        self.index.set_state(key, State::Moved)?;
                     } else {
                         for p in &packs {
                             rep.fetched += self.store.ensure_local(p)?;
                         }
-                        self.index.set_state(key, State::Archived)?;
                     }
+                    // Again: scans don't take the lock, and fetching can take long.
+                    anyhow::ensure!(self.index.change_state(key, from, to)?, "{}", changed());
                     Ok(())
                 })();
                 match r {
