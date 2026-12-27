@@ -1699,15 +1699,19 @@ impl Engine {
         // knows it, it was deleted. index.db alone isn't enough: it may have
         // been lost, or a backup may not have written to it yet. Ask again each
         // time, since another process may be deleting right now.
+        // On the first sync with a destination nothing counts as deleted: this
+        // computer may have lost its data, and all it has may be there.
+        let synced = self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some();
         let used = |k: &str| -> Result<bool> {
             let id = k.rsplit('/').next().unwrap_or("");
             Ok(if k.starts_with("snapshots/") {
                 self.index.has_snapshot(id)? || self.store.local.exists(k)?
             } else {
-                self.index.has_pack(id)? || self.store.local.exists(&format!("index/{id}"))?
+                // The pack itself, if a backup was killed before writing the list.
+                self.index.has_pack(id)? || self.store.local.exists(&format!("index/{id}"))? || self.store.local.exists(k)?
             })
         };
-        let deleted_here = |k: &str| -> Result<bool> { Ok(mine(k) && !k.starts_with("devices/") && !used(k)?) };
+        let deleted_here = |k: &str| -> Result<bool> { Ok(synced && mine(k) && !k.starts_with("devices/") && !used(k)?) };
         let mut removed: HashSet<String> = HashSet::new();
         for k in &remote_keys {
             if deleted_here(k)? {
@@ -1783,7 +1787,12 @@ impl Engine {
             }
         }
         if newer {
-            let state = if m.device == self.cfg.device_id { State::Gone } else { State::Remote };
+            let state = match &existing {
+                // Known to be put away (`reindex` gets here): it still is.
+                Some(e) if e.device == m.device && matches!(e.state, State::Archived | State::Moved) => e.state,
+                _ if m.device == self.cfg.device_id => State::Gone,
+                _ => State::Remote,
+            };
             self.index.upsert_from_snapshot(
                 &m.root, &m.agent, &m.session_id, &m.device, state, &m.meta, m.size(), m.mtime(), m.files.len() as u32, &m.fingerprint, &m.id, m.created,
             )?;

@@ -870,6 +870,7 @@ fn syncing_before_a_pack_is_recorded() {
     let id = "77777777-7777-4777-8777-777777777777";
     let mut a = with_destination(&w, id);
     a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
     let nas = w.base.join("nas/hibernut-store/packs");
     let packs = files_in(&nas);
     assert_eq!(packs.len(), 1);
@@ -899,6 +900,60 @@ fn syncing_after_the_index_was_lost() {
     assert_eq!(a.sync(&no_progress).unwrap()[0].deleted, 0);
     a.reindex(&no_progress).unwrap();
     assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// This computer lost its data folder but kept its settings. The first sync
+/// must bring the backups back, not take them for deleted.
+#[test]
+fn syncing_after_the_data_was_lost() {
+    let w = World::new();
+    let id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    a.sync(&no_progress).unwrap();
+    let device = a.cfg.device_id.clone();
+    let recovery = a.store.keys().recovery_key();
+    drop(a);
+    std::fs::remove_dir_all(&w.paths("a").data_dir).unwrap();
+    Engine::recover(&w.paths("a"), &recovery).unwrap();
+    let mut a = w.engine("a");
+    assert_eq!(a.cfg.device_id, device);
+    for _ in 0..2 {
+        let rep = a.sync(&no_progress).unwrap().remove(0);
+        assert_eq!((rep.error, rep.deleted), (None, 0));
+    }
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// A backup killed after writing a pack, before its list of chunks.
+#[test]
+fn a_pack_without_its_list_is_uploaded_once() {
+    let w = World::new();
+    let mut a = with_destination(&w, "ffffffff-ffff-4fff-8fff-ffffffffffff");
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let there = files_in(&w.base.join("nas/hibernut-store/packs")).remove(0);
+    let orphan = format!("{}-orphan", a.cfg.device_id);
+    let folder = there.parent().unwrap().file_name().unwrap().to_owned();
+    write(&w.paths("a").data_dir.join("store/packs").join(folder).join(orphan), b"x");
+    let moved: Vec<_> = (0..4).map(|_| a.sync(&no_progress).unwrap().remove(0)).map(|r| (r.uploaded, r.deleted)).collect();
+    assert_eq!(moved, [(1, 0), (0, 0), (0, 0), (0, 0)]);
+}
+
+/// Rebuilding the index leaves hibernated and moved-out sessions as they are.
+#[test]
+fn reindexing_keeps_sessions_put_away() {
+    let w = World::new();
+    let id = "12121212-1212-4212-8212-121212121212";
+    let mut a = with_destination(&w, id);
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    for (mode, state) in [(ArchiveMode::Keep, State::Archived), (ArchiveMode::Move, State::Moved)] {
+        assert_eq!(a.archive(keys, mode, false, &no_progress).unwrap().archived, keys);
+        a.reindex(&no_progress).unwrap();
+        assert_eq!(a.index.session(&key).unwrap().unwrap().state, state);
+    }
 }
 
 /// A session deleted while another sync is uploading stays deleted, there too.
