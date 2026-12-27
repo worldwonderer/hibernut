@@ -244,6 +244,14 @@ function paintChrome() {
     ind.style.setProperty("--y", active.offsetTop + "px");
     if (first) requestAnimationFrame(() => requestAnimationFrame(() => ind.classList.remove("still")));
   }
+  const up = S.update;
+  const pill = $("update-pill");
+  const showUp = !!(up && up.available && !(S.settings && S.settings.check_updates === false));
+  pill.hidden = !showUp;
+  if (showUp) {
+    pill.replaceChildren(h("span", {}, L(`有新版本 ${up.latest}`, `hibernut ${up.latest} is out`)), h("small", {}, L("点击更新", "Click to update")));
+    pill.onclick = openUpdate;
+  }
   const bn = $("backup-now");
   bn.hidden = !hasDest();
   bn.dataset.tip = L("立即备份", "Back up now");
@@ -268,6 +276,10 @@ function paintRun() {
       request: L("正在执行", "Working"), scan: L("正在读取", "Reading"), usage: L("正在统计 token", "Counting tokens"), upload: L("正在上传", "Uploading"),
       download: L("正在下载", "Downloading"), delete: L("正在删除", "Deleting"),
     };
+    if (j.kind === "update") {
+      txt.textContent = L("正在下载更新", "Downloading update") + (j.total > 0 ? ` ${Math.round((j.done / j.total) * 100)}%` : "…");
+      return;
+    }
     const label = (["archive", "delete", "restore"].includes(j.kind) ? names[j.kind] : names[j.stage] || names[j.kind]) || L("正在处理", "Working");
     txt.textContent = j.total > 0 ? `${label} ${j.done} / ${j.total}` : label + "…";
   } else if (o && o.scanning && o.scanning.running) {
@@ -319,6 +331,8 @@ function home() {
     backupTile));
 
   if (o.sessions) out.push(oldCard(o));
+  const hc = hibernatedCard(o);
+  if (hc) out.push(hc);
 
   if (o.agents.length) {
     out.push(h("span", { class: "label" }, L("各工具", "By tool")));
@@ -380,7 +394,7 @@ function oldCard(o) {
     const skipped = (r.skipped_in_use || []).length;
     const other = (r.skipped_other || []).length;
     const what = f.action === "keep"
-      ? L(`已收起 ${count} 个会话，本机省出 ${bytes(r.freed)}。随时能在「会话」里放回。`, `Hibernated ${sessionsN(count)}, freeing ${bytes(r.freed)}. Wake them anytime from Sessions.`)
+      ? L(`已收起 ${count} 个会话，本机省出 ${bytes(r.freed)}。压缩后存在 ${tilde(S.ov && S.ov.store_dir)}，随时能在「会话」里放回。`, `Hibernated ${sessionsN(count)}, freeing ${bytes(r.freed)}. Stored compressed in ${tilde(S.ov && S.ov.store_dir)}; wake them anytime from Sessions.`)
       : f.action === "move"
         ? L(`已把 ${count} 个会话移到 ${destName()}，本机省出 ${bytes(r.freed)}。`, `Moved ${sessionsN(count)} to ${destName()}, freeing ${bytes(r.freed)}.`)
         : L(`已删除 ${count} 个会话，省出 ${bytes(r.freed)}。`, `Deleted ${sessionsN(count)}, freeing ${bytes(r.freed)}.`);
@@ -440,6 +454,41 @@ async function confirmOld(action) {
     S.free = { stage: "confirm", action, preview: p };
     paint();
   } catch (e) { toast(e.message, "err"); }
+}
+// Hibernated sessions: where they are, and the next step from there.
+function hibernatedCard(o) {
+  if (!o.archived || S.free.stage !== "idle") return null;
+  const at = tilde(o.store_dir);
+  const title = L(`已收起 ${o.archived} 个会话，在本机占 ${bytes(o.store_local_bytes)}`, `${sessionsN(o.archived)} hibernating, using ${bytes(o.store_local_bytes)} here`);
+  const view = h("button", { class: "btn ghost", onclick: () => go("sessions", { seg: "archived", agent: "" }) }, L("查看", "View"));
+  if (!o.destinations.length) {
+    return h("section", { class: "card" }, h("div", { class: "free" },
+      h("span", { class: "grow" }, h("span", { class: "t" }, title),
+        h("span", { class: "sub" }, L(`压缩后只存在 ${at}，还没有别的备份。添加备份位置后会自动备一份，也能再移走腾出空间。`, `Compressed in ${at} only, with no other backup yet. Add a backup location to copy them there, or to move them out and free the space.`))),
+      view,
+      h("button", { class: "btn", onclick: () => go("settings", { addDest: "folder" }) }, L("添加备份位置", "Add a backup location"))));
+  }
+  const moveAll = async () => {
+    const yes = await ask({
+      title: L(`把 ${o.archived} 个已收起的会话移到 ${destName()}？`, `Move ${sessionsN(o.archived)} to ${destName()}?`),
+      body: L(`本机的压缩副本会删掉，省出约 ${bytes(o.store_local_bytes)}。确认 ${destName()} 里的备份完整后才删。之后放回时从 ${destName()} 取，需要它连着。`,
+        `The compressed copies here are removed, freeing about ${bytes(o.store_local_bytes)}, only after the copy in ${destName()} checks out. Waking them later needs ${destName()} connected.`),
+      ok: L("全部移走", "Move them all"),
+    });
+    if (!yes) return;
+    S.free = { stage: "running", action: "move" };
+    runJob("/api/archive", { hibernated: true, mode: "move" }, (j) => {
+      const err = jobError(j);
+      if (err) { S.free = { stage: "idle" }; toast(err.msg || L("没有完成", "Didn't finish"), "err"); return; }
+      S.free = { stage: "done", action: "move", result: j.result };
+    });
+    paint();
+  };
+  return h("section", { class: "card" }, h("div", { class: "free" },
+    h("span", { class: "grow" }, h("span", { class: "t" }, title),
+      h("span", { class: "sub" }, L(`压缩后存在 ${at}，${destName()} 里也有一份。想再省空间，可以全部移到 ${destName()}。`, `Compressed in ${at}, with a copy in ${destName()}. To free more space, move them all to ${destName()}.`))),
+    view,
+    h("button", { class: "btn ghost", onclick: moveAll }, L("全部移走", "Move all out"))));
 }
 function doOld(action, keys) {
   S.free = { stage: "running", action };
@@ -630,12 +679,15 @@ function detail(r) {
   const box = h("div", { class: "detail" });
   const where = {
     local: L("原文件在本机", "The files are on this computer"),
-    archived: L("已收起：压缩存在这台电脑", "Hibernating: compressed on this computer"),
-    moved: L(`已移走 · 只存在 ${destName() || "备份位置"}`, `Moved out · only in ${destName() || "the backup location"}`),
+    archived: hasDest()
+      ? L(`已收起：压缩后存在 ${tilde(S.ov && S.ov.store_dir)}，${destName()} 里也有一份`, `Hibernating: compressed in ${tilde(S.ov && S.ov.store_dir)}, with a copy in ${destName()}`)
+      : L(`已收起：压缩后只存在 ${tilde(S.ov && S.ov.store_dir)}，还没有别的备份`, `Hibernating: compressed in ${tilde(S.ov && S.ov.store_dir)} only, no other backup yet`),
+    moved: L(`已移走 · 只存在 ${destName() || "备份位置"}，本机不占空间`, `Moved out · only in ${destName() || "the backup location"}, nothing on this computer`),
     gone: L("原文件已被工具删除，但备份还在", "Deleted by the tool, but the backup is safe"),
     remote: L(`原文件在 ${r.device_label}`, `Originals are on ${r.device_label}`),
   }[st];
   box.append(h("span", { class: "meta" }, [a.name, r.meta.model, r.account_label, r.meta.turns ? L(`${r.meta.turns} 轮`, `${r.meta.turns} turn${r.meta.turns === 1 ? "" : "s"}`) : null, where].filter(Boolean).join(" · ")));
+  if (st === "archived") box.append(h("span", { class: "meta" }, h("a", { class: "link", style: "padding:0", onclick: stop(() => reveal("store")) }, L("打开这个文件夹", "Show this folder"))));
   if (r.meta.project) box.append(h("span", { class: "meta mono" }, r.meta.project));
   if (d && d.usage && d.usage.total.calls) {
     box.append(h("span", { class: "meta" }, usageLine(d.usage), " · ",
@@ -656,8 +708,17 @@ function detail(r) {
     const act = S.mode.slice(8);
     const ks = keepSaves(r.size);
     const text = {
-      keep: L(`压缩后留在本机${ks ? `，约省 ${bytes(ks)}` : ""}。随时能放回。`, `Compressed and kept here${ks ? `, saving about ${bytes(ks)}` : ""}. Wake it anytime.`),
-      move: L(`只存在 ${destName()}，本机不留，可省 ${bytes(r.size)}。`, `Stored only in ${destName()}, freeing ${bytes(r.size)} locally.`),
+      keep: st === "moved"
+        ? (S.shiftFetch == null ? L("正在计算要占多少空间…", "Working out the space needed…")
+          : !S.shiftFetch ? L(`压缩副本已经在本机，不另占空间。之后不连 ${destName()} 也能放回。`, `Its compressed copy is already here, so it takes no extra space. You can then wake it without ${destName()}.`)
+          : L(`从 ${destName()} 取回压缩副本存在本机，要占 ${bytes(S.shiftFetch)}${S.shiftFetch > r.size ? "（和别的会话压缩在同一批里，会一起取回）" : ""}。之后不连 ${destName()} 也能放回。`,
+              `Brings the compressed copy back from ${destName()}, using ${bytes(S.shiftFetch)} here${S.shiftFetch > r.size ? " (it's packed with other sessions, which come back too)" : ""}. You can then wake it without ${destName()}.`))
+        : L(`压缩后留在本机${ks ? `，约省 ${bytes(ks)}` : ""}。随时能放回。`, `Compressed and kept here${ks ? `, saving about ${bytes(ks)}` : ""}. Wake it anytime.`),
+      move: st === "archived"
+        ? (S.shiftFreed == null ? L("正在计算能省多少…", "Working out the space saved…")
+          : S.shiftFreed > 0 ? L(`删掉本机的压缩副本，只留在 ${destName()}，省出 ${bytes(S.shiftFreed)}。放回时从 ${destName()} 取。`, `Removes the compressed copy here and keeps it only in ${destName()}, freeing ${bytes(S.shiftFreed)}. Waking it fetches it from there.`)
+          : L(`只留在 ${destName()}，放回时从那里取。它和别的已收起会话压缩在同一批里，等那些也移走才腾出空间，现在本机不会变小。`, `Keeps it only in ${destName()}; waking fetches it from there. It's packed together with other hibernating sessions, so no space frees up until those move out too.`))
+        : L(`只存在 ${destName()}，本机不留，可省 ${bytes(r.size)}。`, `Stored only in ${destName()}, freeing ${bytes(r.size)} locally.`),
       delete: L("原文件和所有备份都会删掉，找不回来。", "Removes the originals and all backup versions. Can't be undone."),
       restore: st === "remote" ? L(`复制一份到这台电脑的 ${a.name}，${r.device_label} 上的原文件不动。`, `Copies it to ${a.name} on this computer. The copy on ${r.device_label} stays untouched.`) : L(`放回 ${a.name} 的会话列表，本机重新占用 ${bytes(r.size)}。`, `Wakes it back into ${a.name}, using ${bytes(r.size)} locally.`),
     }[act];
@@ -667,7 +728,7 @@ function detail(r) {
       box.append(h("span", { class: "warn" }, L(`原来的项目目录不见了（${S.pathAsk.old}）。这个会话要关联到哪个目录？只用来定位项目，不会往里写文件。`, `The original project folder is missing (${S.pathAsk.old}). Pick a folder to link this session to — nothing will be written there.`)), inp);
       S.pathAsk.input = inp;
     }
-    const label = { keep: L("收起", "Hibernate"), move: L("移走", "Move out"), delete: L("确认删除", "Delete"), restore: st === "remote" ? L("取过来", "Copy here") : L("放回", "Wake up") }[act];
+    const label = { keep: st === "moved" ? L("改为收起", "Hibernate instead") : L("收起", "Hibernate"), move: st === "archived" ? L("改为移走", "Move out instead") : L("移走", "Move out"), delete: L("确认删除", "Delete"), restore: st === "remote" ? L("取过来", "Copy here") : L(`放回 ${a.name}`, `Wake in ${a.name}`) }[act];
     box.append(h("div", { class: "actions" },
       h("button", { class: "btn" + (act === "delete" ? " danger" : ""), disabled: busy, onclick: stop(() => doAction(r, act)) }, label),
       h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "idle"; S.pathAsk = null; paintRows(); }) }, L("取消", "Cancel"))));
@@ -686,14 +747,24 @@ function detail(r) {
       h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "idle"; paintRows(); }) }, L("取消", "Cancel"))));
     return box;
   }
-  const ask = (act) => stop(() => { S.mode = "confirm:" + act; paintRows(); });
+  const ask = (act) => stop(() => {
+    S.mode = "confirm:" + act;
+    if ((act === "move" && st === "archived") || (act === "keep" && st === "moved")) {
+      S.shiftFreed = S.shiftFetch = null;
+      api("/api/archive/preview", { body: { keys: [r.key] } })
+        .then((p) => { S.shiftFreed = p.move_freed || 0; S.shiftFetch = p.keep_fetch || 0; paintRows(); })
+        .catch(() => { S.shiftFreed = S.shiftFetch = 0; paintRows(); });
+    }
+    paintRows();
+  });
   const mine = r.here || st === "archived" || st === "moved" || st === "gone";
   box.append(h("div", { class: "actions" },
     st === "local" && r.here ? [
       h("button", { class: "btn", disabled: busy, onclick: ask("keep") }, L("收起", "Hibernate")),
       hasDest() ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("move") }, L("移走", "Move out")) : null,
     ] : null,
-    st !== "local" ? h("button", { class: "btn", disabled: busy, onclick: ask("restore") }, st === "remote" ? L("在这台电脑继续", "Continue here") : L("放回本机", "Wake up")) : null,
+    st !== "local" ? h("button", { class: "btn", disabled: busy, onclick: ask("restore") }, st === "remote" ? L("在这台电脑继续", "Continue here") : L(`放回 ${a.name}`, `Wake in ${a.name}`)) : null,
+    st === "archived" && hasDest() ? h("button", { class: "btn ghost", disabled: busy, onclick: ask("move") }, L("改为移走", "Move out instead")) : null,
     d && d.versions.length > 1 ? h("button", { class: "btn ghost", onclick: stop(() => { S.mode = "versions"; S.ver = ""; paintRows(); }) }, L(`历史版本 ${d.versions.length}`, `${d.versions.length} versions`)) : null,
     h("button", { class: "btn ghost", onclick: stop(() => openTranscript(r)) }, L("看完整对话", "Read it")),
     h("a", { class: "btn ghost", href: "/api/session/" + encodeURIComponent(r.key) + "/export", download: true, onclick: (e) => e.stopPropagation() }, L("导出 Markdown", "Export Markdown")),
@@ -712,7 +783,7 @@ function doAction(r, act) {
       if (res.skipped_in_use.length) return fail(L("这个会话正在使用，请先关闭再试", "This session is in use. Close it first, then try again."));
       if (res.skipped_other.length) return fail(res.skipped_other[0][1]);
       S.mode = "done";
-      S.done = { title: act === "keep" ? L(`已收起，本机省出 ${bytes(res.freed)}`, `Hibernated, freeing ${bytes(res.freed)}`) : L(`已移到 ${destName()}，本机省出 ${bytes(res.freed)}`, `Moved to ${destName()}, freeing ${bytes(res.freed)}`) };
+      S.done = { title: act === "keep" && r.state === "moved" ? L("已改为收起，压缩副本存在本机", "Now hibernating, with the compressed copy on this computer") : act === "keep" ? L(`已收起，本机省出 ${bytes(res.freed)}`, `Hibernated, freeing ${bytes(res.freed)}`) : L((res.freed ? `已移到 ${destName()}，本机省出 ${bytes(res.freed)}` : `已移到 ${destName()}`), res.freed ? `Moved to ${destName()}, freeing ${bytes(res.freed)}` : `Moved to ${destName()}`) };
     });
   } else if (act === "delete") {
     runJob("/api/delete", { keys: [r.key] }, (j) => {
@@ -863,9 +934,6 @@ function settings() {
     L("支持移动硬盘、NAS、WebDAV 网盘和对象存储（S3 / R2 / OSS / COS），上传前会在本地加密。", "External drive, NAS, WebDAV, or object storage (S3 / R2 / OSS / COS). Encrypted before upload."),
     S.addDest ? null : h("button", { class: c.destinations.length ? "btn ghost sm" : "btn sm", onclick: () => { S.addDest = "folder"; paint(); } }, L("添加", "Add"))));
   if (S.addDest) dests.push(destForm());
-  dests.push(row(L("自动备份", "Automatic backup"),
-    c.destinations.length ? L(`每 ${c.backup_interval_min} 分钟自动备份有变化的会话`, `Back up changed sessions every ${c.backup_interval_min} minutes`) : L("添加备份位置后才会开始", "Starts once there's a backup location"),
-    toggle("auto-backup", c.auto_backup && c.destinations.length > 0, !c.destinations.length)));
   const keyRow = S.keyShown && S.keyShown !== "load"
     ? h("div", { class: "row stack" },
         h("span", { class: "t" }, L("恢复密钥", "Recovery key")),
@@ -877,6 +945,9 @@ function settings() {
     : row(L("恢复密钥", "Recovery key"), c.destinations.length ? L("已和备份存在一起，换电脑时自动用上", "Stored with your backups — picked up automatically on a new computer") : L("添加备份位置后，会和备份存在一起", "Saved with your backups once you add a backup location"),
         h("button", { class: "btn ghost sm", onclick: showKey }, L("查看", "Show")));
   dests.push(keyRow);
+  dests.push(row(L("自动备份", "Automatic backup"),
+    c.destinations.length ? L(`每 ${c.backup_interval_min} 分钟自动备份有变化的会话`, `Back up changed sessions every ${c.backup_interval_min} minutes`) : L("添加备份位置后才会开始", "Starts once there's a backup location"),
+    autoToggle(c)));
   out.push(...group(L("备份", "Backup"), dests));
 
   // Old sessions
@@ -885,6 +956,11 @@ function settings() {
       select("old-after", String(c.old_after_days || 7), [["7", L("7 天", "7 days")], ["14", L("14 天", "14 days")], ["30", L("30 天", "30 days")], ["90", L("90 天", "90 days")]])),
     row(L("自动收起", "Hibernate automatically"), L("自动收起旧会话（压缩后留在本机，随时放回）", "Auto-hibernate old sessions (compressed locally, wake anytime)"),
       toggle("auto-archive", !!c.auto_archive_days)),
+    row(L("收起的会话存在哪", "Where hibernated sessions are"),
+      h("span", { class: "sub wrap" }, h("span", { class: "mono", "data-tip": S.ov && S.ov.store_dir }, tilde(S.ov && S.ov.store_dir)),
+        L(` · ${S.ov && S.ov.store_local_bytes ? bytes(S.ov.store_local_bytes) : "还没有"}。压缩加密存放，用 hibernut 放回，不要手动改动。`,
+          ` · ${S.ov && S.ov.store_local_bytes ? bytes(S.ov.store_local_bytes) : "empty"}. Compressed and encrypted; wake sessions from hibernut, don't edit these files.`)),
+      h("button", { class: "btn ghost sm", onclick: () => reveal("store") }, L("打开", "Open"))),
   ]));
 
   // Devices
@@ -897,20 +973,28 @@ function settings() {
   // AI
   out.push(...group(L("让 AI 帮你查会话", "Let AI look things up"), [
     row(L("允许 AI 搜索和阅读会话", "Let AI search and read sessions"), L("AI 只能读，放回或收起要你在这里确认", "Read-only. Waking or hibernating asks for your OK here."), toggle("ai", c.ai.enabled)),
+    row(L("发给 AI 前遮掉密钥", "Mask secrets for AI"), L("把 API key、token 和密码替换成 ***", "Replace API keys, tokens, and passwords with ***"), toggle("ai-mask", c.ai.mask_secrets)),
     row(L("接入 AI 工具", "Connect AI tools"), L("在 Claude Code 或 Codex 里添加 hibernut 的 MCP 服务", "Add hibernut's MCP server to Claude Code or Codex"), h("span", { class: "actions" },
       h("button", { class: "btn ghost sm", onclick: () => mcpInstall(["claude"]) }, "Claude Code"),
       h("button", { class: "btn ghost sm", onclick: () => mcpInstall(["codex"]) }, "Codex"))),
-    row(L("发给 AI 前遮掉密钥", "Mask secrets for AI"), L("把 API key、token 和密码替换成 ***", "Replace API keys, tokens, and passwords with ***"), toggle("ai-mask", c.ai.mask_secrets)),
   ]));
 
   // General
   const roots = c.roots.filter((x) => x.exists);
+  const up = S.update || {};
+  const upSub = up.available ? L(`当前 ${up.current}，有新版本 ${up.latest}`, `You have ${up.current}; ${up.latest} is out`)
+    : up.checked ? L(`${up.current || ""} · 已是最新 · ${ago(up.checked)}检查`, `${up.current || ""} · up to date · checked ${ago(up.checked)}`)
+    : (up.current || "");
   out.push(...group(L("通用", "General"), [
     row(L("语言", "Language"), null, select("language", /^zh/i.test(c.language) ? "zh" : /^en/i.test(c.language) ? "en" : "auto", [["auto", L("跟随系统", "System")], ["zh", "简体中文"], ["en", "English"]])),
-    row(L("暂停", "Pause"), L("暂停所有自动备份和同步", "Pause all automatic backup and sync"), toggle("paused", c.paused)),
+    row(L("自动检查更新", "Check for updates"), L("每天向 GitHub 查一次有没有新版本，不发送任何会话内容", "Asks GitHub once a day whether there's a new version. Nothing about your sessions is sent."), toggle("check-updates", c.check_updates !== false)),
     row(L("会话在哪", "Where sessions are"), roots.length
       ? h("div", { class: "paths" }, roots.flatMap((x) => [h("span", { class: "k" }, rootLabel(x)), h("span", { class: "p mono", "data-tip": x.path }, tilde(x.path))]))
       : h("span", { class: "sub" }, L("没找到 Claude Code、Codex 或 Antigravity 的会话目录", "No Claude Code, Codex, or Antigravity session folders found")), null),
+    row(L("版本", "Version"), h("span", { class: "sub wrap" }, upSub, up.available && up.url ? [" · ", h("a", { class: "link", style: "padding:0", href: up.url, target: "_blank" }, L("更新内容", "What's new"))] : null),
+      up.available
+        ? h("button", { class: "btn sm", disabled: S.job && S.job.running, onclick: openUpdate }, L(`更新到 ${up.latest}`, `Update to ${up.latest}`))
+        : h("button", { class: "btn ghost sm", disabled: !!S.checkingUpdate, onclick: checkUpdate }, S.checkingUpdate ? L("检查中…", "Checking…") : L("检查更新", "Check now"))),
   ]));
 
   const advChev = h("span", { class: "chev" + (S.advWas ? " down" : "") }, IC.chev());
@@ -936,12 +1020,70 @@ function settings() {
   if (S.keyShown === "load") showKey();
   return out;
 }
+async function reveal(what) {
+  try { await api("/api/reveal", { body: { what } }); } catch (e) { toast(e.message, "err"); }
+}
 async function showKey() {
   try {
     const k = await api("/api/key");
     S.keyShown = k.key;
     paint();
   } catch (e) { toast(e.message, "err"); }
+}
+// Automatic backup. A pause set from the menu bar shows as off here, and
+// turning it on lifts the pause too.
+function autoToggle(c) {
+  const has = c.destinations.length > 0;
+  const on = has && c.auto_backup && !c.paused;
+  return h("button", { type: "button", role: "switch", "aria-checked": String(on), class: "switch" + (on ? " on" : ""), disabled: !has,
+    onclick: async () => {
+      if (on) return setKey("auto-backup", "off");
+      try { if (c.paused) await api("/api/settings", { body: { key: "paused", value: "off" } }); } catch (e) { return toast(e.message, "err"); }
+      setKey("auto-backup", "on");
+    } }, h("span"));
+}
+// ------------------------------------------------------------------ update
+async function checkUpdate() {
+  S.checkingUpdate = true;
+  paint();
+  try { S.update = await api("/api/update/check", { body: {} }); } catch (e) { toast(e.message, "err"); }
+  S.checkingUpdate = false;
+  if (S.update && S.update.error) toast(L("检查更新失败：", "Couldn't check for updates: ") + S.update.error, "err");
+  else if (S.update && !S.update.available) toast(L(`已经是最新版本（${S.update.current}）`, `You're up to date (${S.update.current})`), "ok");
+  paint();
+}
+async function openUpdate() {
+  const u = S.update;
+  if (!u || !u.available) return;
+  const yes = await ask({
+    title: L(`更新到 ${u.latest}？`, `Update to ${u.latest}?`),
+    body: u.kind === "cli"
+      ? L("会下载新版，校验无误后替换 hibernut 程序，重新启动后生效。会话、备份和设置都不受影响。", "Downloads the new version, checks it, then replaces the hibernut program. It takes effect next time hibernut starts. Sessions, backups and settings stay as they are.")
+      : L("会下载新版，校验无误后安装，hibernut 会自动重新打开。会话、备份和设置都不受影响。", "Downloads the new version, checks it, then installs it. hibernut reopens by itself. Sessions, backups and settings stay as they are."),
+    ok: L("更新", "Update"),
+  });
+  if (!yes) return;
+  runJob("/api/update/install", {}, (j) => {
+    if (j.error) return toast(L("更新失败：", "Update failed: ") + j.error, "err");
+    const r = j.result || {};
+    if (r.kind !== "cli") { S.restarting = r.version; waitForRestart(); }
+    else toast(L(`已更新到 ${r.version}，重新启动 hibernut 后生效`, `Updated to ${r.version}. Restart hibernut to use it.`), "ok");
+  });
+}
+// The app is restarting into the new version: wait, then reload the page.
+async function waitForRestart() {
+  if (S.waiting) return;
+  S.waiting = true;
+  document.body.append(h("div", { class: "restarting" }, h("span", { class: "spin" }), L(`正在打开 hibernut ${S.restarting}…`, `Opening hibernut ${S.restarting}…`)));
+  await new Promise((r) => setTimeout(r, 2500));
+  for (let i = 0; i < 120; i++) {
+    try {
+      const st = await api("/api/update");
+      if (st.current === S.restarting) { location.reload(); return; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  location.reload();
 }
 async function setKey(key, value) {
   try {
@@ -968,6 +1110,26 @@ async function mcpInstall(targets) {
     toast(r.lines.join(L("；", "; ")));
   } catch (e) { toast(e.message, "err"); }
 }
+function folderField(f) {
+  f.path = h("input", { type: "text", placeholder: L("选一个文件夹，或粘贴路径", "Choose a folder, or paste a path"), autocomplete: "off" });
+  if (S.pickedPath) f.path.value = S.pickedPath;
+  const choose = h("button", { type: "button", class: "btn ghost", onclick: async () => {
+    choose.disabled = true;
+    try {
+      const r = await api("/api/pick-folder", { body: {} });
+      if (r.path) { f.path.value = r.path; S.pickedPath = r.path; }
+    } catch (e) { toast(e.message, "err"); }
+    choose.disabled = false;
+  } }, L("选择…", "Choose…"));
+  const drives = h("span", { class: "drives" });
+  api("/api/volumes").then((vs) => {
+    if (!vs.length) return;
+    drives.append(h("span", { class: "muted" }, L("检测到：", "Found: ")),
+      ...vs.map((v) => h("button", { type: "button", class: "btn ghost sm", "data-tip": v.path, onclick: () => { f.path.value = v.path; S.pickedPath = v.path; } }, v.name)));
+  }).catch(() => {});
+  return h("label", { class: "field full" }, L("文件夹", "Folder"),
+    h("span", { class: "pickrow" }, f.path, choose), drives);
+}
 function destForm() {
   const kinds = [["folder", L("文件夹 / 移动硬盘 / NAS", "Folder / external drive / NAS")], ["webdav", "WebDAV"], ["s3", L("对象存储（S3 / R2 / OSS / COS）", "Object storage (S3 / R2 / OSS / COS)")]];
   const f = {};
@@ -977,7 +1139,7 @@ function destForm() {
   };
   const opt = L("（可选）", " (optional)");
   const fields = {
-    folder: [input("path", L("文件夹路径", "Folder path"), L("/Volumes/备份盘", "/Volumes/Backup"), "text", true)],
+    folder: [folderField(f)],
     webdav: [input("endpoint", L("地址", "URL"), "https://dav.example.com/remote.php/dav/files/me/", "text", true), input("username", L("账号", "Username")), input("password", L("密码", "Password"), "", "password"), input("root", L("子目录", "Subfolder") + opt, "hibernut-store")],
     s3: [input("endpoint", "Endpoint", "https://<account>.r2.cloudflarestorage.com", "text", true), input("bucket", "Bucket"), input("region", "Region" + opt, "auto"), input("access_key_id", "Access Key ID"), input("secret_access_key", "Secret Access Key", "", "password"), input("root", L("子目录", "Subfolder") + opt, "hibernut-store")],
   }[S.addDest];
@@ -990,6 +1152,7 @@ function destForm() {
     try {
       const r = await api("/api/destinations", { body });
       S.addDest = "";
+      S.pickedPath = "";
       toast(r.joined ? L("找到之前的备份，正在读取…", "Found existing backups. Loading them…") : L("已添加，正在第一次备份…", "Added. Running the first backup…"), "info");
       runJob("/api/backup", {}, (j) => toast(j.error ? L("备份出错：", "Backup failed: ") + j.error : L("第一次备份完成", "First backup done"), j.error ? "err" : "ok"));
     } catch (err) {
@@ -1002,7 +1165,7 @@ function destForm() {
     h("label", { class: "field" }, L("名称", "Name"), name),
     fields,
     h("span", { class: "full muted small selectable" }, L("上传前已在本地加密，云端看不到内容。Google Drive 请在终端添加：", "Encrypted locally before upload. For Google Drive, run: "), h("span", { class: "cmd" }, "hibernut dest add gdrive")),
-    h("div", { class: "full actions end" }, h("button", { class: "btn ghost", onclick: () => { S.addDest = ""; paint(); } }, L("取消", "Cancel")), h("button", { class: "btn", onclick: save }, L("测试并添加", "Test and add"))));
+    h("div", { class: "full actions end" }, h("button", { class: "btn ghost", onclick: () => { S.addDest = ""; S.pickedPath = ""; paint(); } }, L("取消", "Cancel")), h("button", { class: "btn", onclick: save }, L("测试并添加", "Test and add"))));
 }
 
 // ------------------------------------------------------------------ usage
@@ -1351,9 +1514,11 @@ async function loadSettings() {
 /** `auto`: a timer's, which mustn't clear a form being filled in. */
 async function refresh(auto) {
   try {
-    [S.ov, S.requests, S.devices, S.settings] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
-      S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings]);
+    [S.ov, S.requests, S.devices, S.settings, S.update] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
+      S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings,
+      api("/api/update").catch(() => S.update)]);
   } catch (e) {
+    if (S.restarting) return waitForRestart();
     paintChrome();
     $("run-dot").className = "dot red";
     $("run-text").textContent = L("未连接", "Not connected");

@@ -78,6 +78,8 @@ pub struct Config {
     /// The recovery key was exported (copied, downloaded or saved) at least once.
     pub recovery_key_saved: bool,
     pub language: String,
+    /// Look for a new version once a day (asks GitHub for the latest release).
+    pub check_updates: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +184,7 @@ impl Default for Config {
             paused: false,
             recovery_key_saved: false,
             language: "auto".into(),
+            check_updates: true,
         }
     }
 }
@@ -269,11 +272,12 @@ impl Config {
             "web-port" => self.web.port = value.parse()?,
             "paused" => self.paused = b()?,
             "language" => self.language = value.to_string(),
+            "check-updates" => self.check_updates = b()?,
             _ => anyhow::bail!(
                 "{}",
                 crate::t!(
-                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language",
-                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language"
+                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates",
+                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates"
                 )
             ),
         }

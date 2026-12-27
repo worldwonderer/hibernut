@@ -219,6 +219,12 @@ pub fn router(app: Shared) -> Router {
         .route("/api/destinations", get(list_dest).post(add_dest))
         .route("/api/destinations/:name", delete(remove_dest))
         .route("/api/key", get(get_key))
+        .route("/api/reveal", post(reveal))
+        .route("/api/volumes", get(volumes))
+        .route("/api/update", get(update_status))
+        .route("/api/update/check", post(update_check))
+        .route("/api/update/install", post(update_install))
+        .route("/api/pick-folder", post(pick_folder))
         .route("/api/key/saved", post(key_saved))
         .route("/api/requests", get(list_requests))
         .route("/api/requests/:id/:action", post(decide_request))
@@ -384,6 +390,7 @@ fn job_label(k: &str) -> &'static str {
         "sync" => s("同步", "syncing"),
         "prune" => s("清理", "cleaning up"),
         "verify" => s("校验", "verifying"),
+        "update" => s("更新", "updating"),
         _ => s("工作", "working"),
     }
 }
@@ -606,11 +613,17 @@ struct ArchiveReq {
     agent: Option<String>,
     #[serde(default)]
     mode: ArchiveMode,
+    /// Every hibernating session (to move them all out).
+    #[serde(default)]
+    hibernated: bool,
 }
 
 fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
     if let Some(k) = r.keys.as_ref().filter(|k| !k.is_empty()) {
         return Ok(k.clone());
+    }
+    if r.hibernated {
+        return e.hibernated_keys();
     }
     let days = r.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64);
     let agent = r.agent.as_deref().and_then(AgentKind::parse);
@@ -625,7 +638,7 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
         let moved = (!e.cfg.destinations.is_empty()).then(|| e.archive(&keys, ArchiveMode::Move, true, &crate::engine::no_progress)).transpose()?;
         let raw: u64 = keep.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
         Ok(json!({"sessions": keep.archived.len(), "keys": keep.archived, "raw": raw, "keep_freed": keep.freed,
-                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "ratio_estimate": e.ratio_or_estimate()}))
+                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "keep_fetch": keep.fetched, "ratio_estimate": e.ratio_or_estimate()}))
     })
     .await
 }
@@ -867,6 +880,9 @@ fn scheduler_loop(app: Shared) {
         std::thread::sleep(std::time::Duration::from_secs(30));
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let Ok(cfg) = Config::load_or_init(&paths) else { continue };
+        if cfg.check_updates && crate::update::due(&paths) {
+            crate::update::check(&paths);
+        }
         // Backing up onto the same disk only costs space; wait for a destination.
         if cfg.paused || !cfg.auto_backup || cfg.destinations.is_empty() {
             continue;
@@ -1097,4 +1113,85 @@ mod tests {
         assert_eq!(urldec("4%2F0Ab+c"), "4/0Ab c");
         assert_eq!(urlenc("a b/c"), "a%20b%2Fc");
     }
+}
+
+#[derive(Deserialize)]
+struct RevealReq {
+    what: String,
+}
+
+/// Open one of hibernut's own folders in the file manager. Only fixed
+/// folders, never a path from the page.
+async fn reveal(AxState(app): AxState<Shared>, Json(r): Json<RevealReq>) -> ApiResult {
+    read(&app, move |e| {
+        let p = match r.what.as_str() {
+            "store" => e.paths.store_dir(),
+            "data" => e.paths.data_dir.clone(),
+            _ => anyhow::bail!("unknown folder"),
+        };
+        std::fs::create_dir_all(&p)?;
+        crate::util::open_folder(&p);
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn volumes() -> ApiResult {
+    let v = tokio::task::spawn_blocking(crate::util::backup_volumes).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(v.into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect::<Vec<_>>())))
+}
+
+/// The system folder picker. Runs without holding the engine, since the
+/// dialog stays open as long as you like.
+async fn pick_folder() -> ApiResult {
+    let prompt = s("选择备份位置", "Choose a backup location").to_string();
+    let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({"path": p})))
+}
+
+// ----------------------------------------------------------------- update
+
+static UPDATE_CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn app_paths(app: &Shared) -> Paths {
+    app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone()
+}
+
+/// What we know; starts a check in the background when one is due.
+async fn update_status(AxState(app): AxState<Shared>) -> ApiResult {
+    let paths = app_paths(&app);
+    let enabled = Config::load_or_init(&paths).map(|c| c.check_updates).unwrap_or(true);
+    if enabled && crate::update::due(&paths) && !UPDATE_CHECKING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let p = paths.clone();
+        std::thread::spawn(move || {
+            crate::update::check(&p);
+            UPDATE_CHECKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    let mut v = serde_json::to_value(crate::update::cached(&paths)).map_err(anyhow::Error::from)?;
+    v["checking"] = json!(UPDATE_CHECKING.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(Json(v))
+}
+
+async fn update_check(AxState(app): AxState<Shared>) -> ApiResult {
+    let paths = app_paths(&app);
+    let st = tokio::task::spawn_blocking(move || crate::update::check(&paths)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(st).map_err(anyhow::Error::from)?))
+}
+
+async fn update_install(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "update", move |e, p| {
+        let paths = e.paths.clone();
+        let done = crate::update::install(&paths, &|d, t| p("download", (d >> 10) as usize, (t >> 10) as usize, ""))?;
+        if done.kind != "cli" {
+            // Let the page read the result, then make way for the new version:
+            // the app reopens by itself, and a service manager restarts a
+            // daemon that exits non-zero.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::process::exit(75);
+            });
+        }
+        Ok(serde_json::to_value(done)?)
+    })
 }

@@ -60,11 +60,13 @@ hibernut                                   # 有多少会话、能腾出多少�
 hibernut dest add folder /Volumes/备份盘    # 备份存到哪（也可以 webdav、s3、gdrive）
 hibernut archive                           # 收起 7 天没打开的会话
 hibernut archive --move                    # ……或者移走
+hibernut archive --move --hibernated       # 把已收起的也移走
 hibernut restore 2c81                      # 放回一个会话（id 只输前几位）
 hibernut search "支付回调"                  # 搜索全部会话
 hibernut usage                             # 最近 30 天用了多少 token，按模型分
 hibernut usage --by request                # 最近的每个请求，用了哪个模型
 hibernut service install                   # 在后台自动备份
+hibernut update                            # 更新到最新版本
 ```
 
 其余命令（导出、历史版本、删除、同步、校验、mcp、tui）见 `hibernut --help`。
@@ -78,6 +80,8 @@ hibernut service install                   # 在后台自动备份
 | **收起** | 压缩后留在本机 | 一部分（会话里多是截图，约 10–30%） | 点一下，断网也行 |
 | **移走** | 只在备份位置 | 全部 | 点一下，从备份位置取回 |
 | **删除** | 哪都没有，备份也删 | 全部 | 找不回来 |
+
+收起的会话压缩后放在 hibernut 的数据文件夹里（设置里能看到位置），备份位置也会存一份。之后可以改主意：已收起的可以再移走，把空间也腾出来。
 
 副本读回来、逐个核对哈希无误，才删原文件。30 分钟内用过的会话会跳过。磁盘快满时分批处理，空间不够就先停下。
 
@@ -116,7 +120,7 @@ hibernut service install                   # 在后台自动备份
 - 只读取会话。收起、移走都要等副本校验通过才删原文件。
 - 不读取、不复制任何登录凭据（`~/.codex/auth.json`、OAuth token、`~/.claude.json` 里的账号信息）。
 - 备份用 age（X25519）加密。密钥存在本机，也和备份放在一起，新电脑才能打开。请选只有你能访问的备份位置：自己的硬盘、NAS 或私有存储桶。
-- 没有 hibernut 服务器。除了你添加的备份位置，什么都不会发出去。
+- 没有 hibernut 服务器。除了你添加的备份位置，只会每天向 GitHub 查一次有没有新版本（不带任何关于你或会话的信息，可以在设置里关掉）。更新安装前会核对发布页的 SHA-256 校验值。
 
 ## 常见问题
 

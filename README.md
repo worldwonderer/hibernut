@@ -60,11 +60,13 @@ hibernut                                   # what's here and what you can free
 hibernut dest add folder /Volumes/Backup   # where backups go (also webdav, s3, gdrive)
 hibernut archive                           # hibernate sessions not opened for 7 days
 hibernut archive --move                    # …or move them out
+hibernut archive --move --hibernated       # move out what's already hibernating
 hibernut restore 2c81                      # wake one up (ids can be shortened)
 hibernut search "payment callback"         # search everything
 hibernut usage                             # tokens used in the last 30 days, by model
 hibernut usage --by request                # the latest requests, one by one, with their models
 hibernut service install                   # back up in the background
+hibernut update                            # update to the latest version
 ```
 
 `hibernut --help` lists the rest: export, versions, delete, sync, verify, mcp, tui.
@@ -78,6 +80,8 @@ hibernut service install                   # back up in the background
 | **Hibernate** | Compressed, on this computer | Some (sessions are mostly screenshots, so about 10–30%) | One click, works offline |
 | **Move out** | Only in your backup location | All of it | One click, from the backup location |
 | **Delete** | Nowhere, backups included | All of it | Gone for good |
+
+Hibernated sessions sit compressed in hibernut's data folder (Settings shows where), and a copy goes to your backup location too. You can change your mind later and move a hibernating session out to free its space too.
 
 Originals are removed only after the copy has been read back and matched hash for hash. Sessions used in the last 30 minutes are skipped. When the disk is nearly full, the work runs in batches and stops before space runs out.
 
@@ -116,7 +120,7 @@ Only the conversations each tool lists count as sessions: `codex exec` runs and 
 - Sessions are only read. Hibernate and move out remove files only after a verified copy exists.
 - hibernut never reads or copies credentials (`~/.codex/auth.json`, OAuth tokens, `~/.claude.json` account data).
 - Backups are encrypted with age (X25519). The key is stored on your computer and next to your backups, so a new computer can open them. Pick a backup location only you can read: your own drive or NAS, or a private bucket.
-- There is no hibernut server. Nothing is sent anywhere except the backup locations you add.
+- There is no hibernut server. Nothing is sent anywhere except the backup locations you add, plus a once-a-day check with GitHub for a new version (it sends nothing about you or your sessions, and you can turn it off in Settings). Updates are checked against the release's SHA-256 checksums before they install.
 
 ## FAQ
 

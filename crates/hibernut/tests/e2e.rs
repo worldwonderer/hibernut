@@ -375,7 +375,12 @@ fn walkdir(d: PathBuf) -> usize {
 fn keep_move_delete() {
     let w = World::new();
     let files = w.seed();
+    for f in &files {
+        age_file(f, 20);
+    }
     let originals = snapshot_bytes(&files);
+    let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis();
+    let times: Vec<(PathBuf, u128)> = files.iter().map(|p| (p.clone(), mtime(p))).collect();
     let nas = w.base.join("nas");
     let mut a = w.engine("a");
     a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
@@ -423,7 +428,43 @@ fn keep_move_delete() {
     for (p, bytes) in originals.iter().filter(|(p, _)| *p == codex_file || *p == files[0]) {
         assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} restored exactly", p.display());
     }
+    // A woken session keeps its own time, so it doesn't look new.
+    for (p, t) in times.iter().filter(|(p, _)| *p == codex_file || *p == files[0]) {
+        assert_eq!(mtime(p), *t, "{} keeps its modification time", p.display());
+    }
+    let row = a.index.session(&claude_key).unwrap().unwrap();
+    assert!(row.mtime < hibernut::util::now_ms() - 10 * 86_400_000, "still counted as old after waking");
     // Nothing needs local packs any more.
+    a.sync(&no_progress).unwrap();
+    assert_eq!(pack_files(&local_store), 0);
+
+    // ---- 收起 → 移走 → 存回本机 → 放回: the compressed copy changes place,
+    // the session stays put away the whole time.
+    let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert!(pack_files(&local_store) > 0, "hibernated: compressed copy here");
+    assert_eq!(a.hibernated_keys().unwrap(), vec![claude_key.clone()]);
+    let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Moved);
+    assert_eq!(pack_files(&local_store), 0, "moved out: nothing left here");
+    assert!(r.freed > 0);
+    let again = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Move, false, &no_progress).unwrap();
+    assert!(again.archived.is_empty() && again.skipped_other.len() == 1, "already moved out");
+    let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Archived);
+    assert!(pack_files(&local_store) > 0, "kept here again");
+    // It wakes from the local copy even with the NAS gone.
+    std::fs::rename(&nas, w.base.join("nas-away")).unwrap();
+    a.restore(&claude_key, &RestoreOpts::default()).unwrap();
+    std::fs::rename(w.base.join("nas-away"), &nas).unwrap();
+    for (p, bytes) in originals.iter().filter(|(p, _)| *p == files[0]) {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes, "{} restored exactly", p.display());
+    }
+    for (p, t) in times.iter().filter(|(p, _)| *p == files[0]) {
+        assert_eq!(mtime(p), *t, "{} keeps its time", p.display());
+    }
     a.sync(&no_progress).unwrap();
     assert_eq!(pack_files(&local_store), 0);
 
@@ -641,4 +682,31 @@ fn scanning_while_hibernating() {
     a.scan(&no_progress).unwrap();
     let lost: Vec<_> = ids.iter().filter(|id| a.index.session(&format!("claude:{id}")).unwrap().unwrap().state != State::Archived).collect();
     assert!(lost.is_empty(), "{lost:?}");
+}
+
+/// Moving out a session that was hibernated before tokens were counted: its
+/// copy leaves this computer, so it's counted first.
+#[test]
+fn counted_before_a_hibernated_session_moves_out() {
+    use hibernut::usage::{report, Range};
+    let w = World::new();
+    let (claude, ..) = w.agent_dirs("a");
+    let id = "44444444-4444-4444-8444-444444444444";
+    let line = json!({"type":"assistant","timestamp":"2026-11-01T10:00:05Z","requestId":"r","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":1}}});
+    let f = write(&claude.join(format!("p/{id}.jsonl")), format!("{line}\n").as_bytes());
+    age_file(&f, 10);
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    a.backup(None, "auto", &no_progress).unwrap();
+    a.sync(&no_progress).unwrap();
+    let key = format!("claude:{id}");
+    let keys = std::slice::from_ref(&key);
+    assert_eq!(a.archive(keys, ArchiveMode::Keep, false, &no_progress).unwrap().archived, vec![key.clone()]);
+    a.index.conn.execute_batch("DELETE FROM usage_events; DELETE FROM usage_files;").unwrap();
+    let ar = a.archive(keys, ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Moved);
+    assert_eq!(report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls, 1);
 }

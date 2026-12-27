@@ -113,7 +113,7 @@ enum Cmd {
     },
     /// Hibernate old sessions: compress and verify, then remove the originals; wake them anytime
     Archive {
-        /// Sessions to hibernate (leave out to pick by --older-than)
+        /// Sessions to hibernate or move out (leave out to pick by --older-than). A hibernating session can be moved out, and a moved-out one kept here again
         ids: Vec<String>,
         /// Sessions not opened for this long, e.g. 7d or 12h
         #[arg(long, default_value = "7d")]
@@ -124,6 +124,9 @@ enum Cmd {
         /// Move out instead: keep them only in your backup locations, nothing left on this computer
         #[arg(long = "move")]
         move_away: bool,
+        /// With --move: move out every hibernating session
+        #[arg(long, requires = "move_away")]
+        hibernated: bool,
         /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
@@ -234,6 +237,15 @@ enum Cmd {
     },
     /// Terminal UI
     Tui,
+    /// Update hibernut to the latest version
+    Update {
+        /// Only check, don't install
+        #[arg(long)]
+        check: bool,
+        /// Don't ask before installing
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Approve a request from an AI (no id: list pending requests)
     Approve {
         /// Request id
@@ -529,6 +541,7 @@ fn language_pref() -> String {
 }
 
 pub fn main() {
+    crate::update::clean_old_exe();
     crate::i18n::set(&language_pref());
     let mut cmd = cli_command();
     let matches = cmd.get_matches_mut();
@@ -568,6 +581,46 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         }
         let _ = std::io::stderr().flush();
     }
+}
+
+fn update(check_only: bool, yes: bool) -> Result<()> {
+    let paths = Paths::resolve()?;
+    crate::update::clean_leftovers(&paths);
+    let st = crate::update::check(&paths);
+    if !st.error.is_empty() {
+        bail!("{}", st.error);
+    }
+    let (cur, new) = (st.current.clone(), st.latest.clone());
+    if !st.available {
+        println!("{}", t!("已经是最新版本（{cur}）", "Up to date ({cur})"));
+        return Ok(());
+    }
+    println!("{}", t!("有新版本：{cur} → {new}", "New version: {cur} → {new}"));
+    if !st.url.is_empty() {
+        println!("  {}", st.url);
+    }
+    if check_only {
+        return Ok(());
+    }
+    if !yes && !confirm(s("下载并安装？", "Download and install?")) {
+        return Ok(());
+    }
+    let last = std::sync::atomic::AtomicU64::new(0);
+    let done = crate::update::install(&paths, &|d, t| {
+        let step = d >> 20;
+        if step != last.swap(step, std::sync::atomic::Ordering::Relaxed) || d == t {
+            eprint!("\r{} {} / {}   ", s("下载", "Downloading"), human_bytes(d), human_bytes(t));
+            let _ = std::io::stderr().flush();
+        }
+    })?;
+    eprintln!();
+    let v = done.version;
+    match (done.kind.as_str(), done.restarting) {
+        ("installer", _) => println!("{}", t!("✓ 已下载 {v}，正在后台安装，几秒后完成", "✓ Downloaded {v}. Installing in the background; it takes a few seconds.")),
+        ("app", true) => println!("{}", t!("✓ 已更新到 {v}，hibernut 正在重新打开", "✓ Updated to {v}. hibernut is reopening.")),
+        _ => println!("{}", t!("✓ 已更新到 {v}", "✓ Updated to {v}")),
+    }
+    Ok(())
 }
 
 fn confirm(q: &str) -> bool {
@@ -677,11 +730,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Archive { ids, older_than, agent, move_away, dry_run, yes } => {
+        Cmd::Archive { ids, older_than, agent, move_away, hibernated, dry_run, yes } => {
             let mode = if move_away { crate::engine::ArchiveMode::Move } else { crate::engine::ArchiveMode::Keep };
             let mut e = Engine::open()?;
             e.scan(&progress)?;
-            let keys: Vec<String> = if ids.is_empty() {
+            let keys: Vec<String> = if hibernated {
+                e.hibernated_keys()?
+            } else if ids.is_empty() {
                 let ms = parse_duration_ms(&older_than)?;
                 let agent = agent.as_deref().map(parse_agent).transpose()?;
                 e.archive_candidates(ms)?.into_iter().filter(|r| agent.map(|a| a == r.agent).unwrap_or(true)).map(|r| r.key).collect()
@@ -723,6 +778,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", t!("✓ 已移走 {n} 个会话，本机省出 {freed}", "✓ Moved out {n} sessions, freeing {freed} locally"));
             } else {
                 println!("{}", t!("✓ 已收起 {n} 个会话，本机省出 {freed}", "✓ Hibernated {n} sessions, freeing {freed} locally"));
+                let at = crate::util::tilde(&e.paths.store_dir());
+                println!("{}", t!("  压缩后存在 {at}，用 hibernut restore <id> 放回", "  Stored compressed in {at}; wake one with hibernut restore <id>"));
             }
             for (k, why) in &rep.skipped_other {
                 println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
@@ -965,6 +1022,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Daemon => crate::web::run_daemon(),
         Cmd::Service { cmd } => service(cmd),
         Cmd::Web { no_open } => crate::web::run_foreground(!no_open),
+        Cmd::Update { check, yes } => update(check, yes),
         Cmd::Mcp { cmd } => match cmd {
             None => crate::mcp::serve(),
             Some(McpCmd::Install { targets, dry_run }) => {
@@ -1206,6 +1264,18 @@ fn status(json: bool) -> Result<()> {
                 o.archive_days
             )
         );
+    }
+    if o.archived > 0 {
+        let (n, sn, at, size) = (o.archived, pl(o.archived), crate::util::tilde(&e.paths.store_dir()), human_bytes(o.store_local_bytes));
+        println!("{}", t!("\n  已收起的 {n} 个会话压缩存在 {at}（{size}）", "\n  {n} hibernating session{sn} stored compressed in {at} ({size})"));
+        if !o.destinations.is_empty() {
+            println!("{}", s("    想把这部分也腾出来：hibernut archive --move --hibernated", "    To free that too: hibernut archive --move --hibernated"));
+        }
+    }
+    let up = crate::update::cached(&e.paths);
+    if up.available && e.cfg.check_updates {
+        let (cur, new) = (up.current, up.latest);
+        println!("{}", t!("\n  有新版本 {new}（当前 {cur}），运行 hibernut update 更新", "\n  hibernut {new} is out (you have {cur}). Run hibernut update"));
     }
     let problems: Vec<_> = o.destinations.iter().filter(|d| !d.error.is_empty()).collect();
     if !problems.is_empty() {
