@@ -214,6 +214,8 @@ impl Ui {
     }
 
     fn act(&mut self, action: char, key: &str) -> Result<String> {
+        // Backup locations may have been added or removed in the app.
+        let _ = self.engine.reload();
         match action {
             'a' => {
                 let rep = self.engine.archive(&[key.to_string()], crate::engine::ArchiveMode::Keep, false, &no_progress)?;

@@ -37,6 +37,7 @@ fastcdc = "3"
 age = "0.11"
 rusqlite = { version = "0.32", features = ["bundled"] }
 walkdir = "2"
+same-file = "1"
 dirs = "5"
 # Hands freed memory back to the system (the system allocator on macOS keeps
 # hundreds of MB after a first scan of big sessions).

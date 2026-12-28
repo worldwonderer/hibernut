@@ -420,15 +420,14 @@ for p in $HIBERNUT_PIDS; do kill -9 "$p" 2>/dev/null; done
     Ok(())
 }
 
-/// Run the setup program silently into the same folder, then start the app
-/// again if it was running. The installer stops the running app itself; the
-/// wait lets this process (maybe `hibernut.exe`, which gets replaced) exit.
-fn run_installer(home: &Path, setup: &Path, log: &Path) -> Result<()> {
+/// Runs the setup program, then starts the app again if it was running.
+/// `is_app`: it's the app that asks.
+fn install_script(home: &Path, setup: &Path, log: &Path, is_app: bool) -> String {
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
-    let script = format!(
+    format!(
         "$ErrorActionPreference = 'Continue'\r\n\
          Start-Transcript -Path '{log}' -Force | Out-Null\r\n\
-         $r = @(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Count -gt 0\r\n\
+         $r = ${is_app} -or @(Get-Process hibernut-desktop -ErrorAction SilentlyContinue).Count -gt 0\r\n\
          Write-Output \"app running: $r\"\r\n\
          Start-Sleep -Seconds 3\r\n\
          $p = Start-Process -FilePath '{setup}' -ArgumentList '/S','/D={home}' -Wait -PassThru\r\n\
@@ -439,7 +438,16 @@ fn run_installer(home: &Path, setup: &Path, log: &Path) -> Result<()> {
         setup = q(setup),
         home = home.display(),
         app = q(&home.join("hibernut-desktop.exe")),
-    );
+    )
+}
+
+/// Run the setup program silently into the same folder, then start the app
+/// again if it was running. The installer stops the running app itself; the
+/// wait lets this process (maybe `hibernut.exe`, which gets replaced) exit.
+fn run_installer(home: &Path, setup: &Path, log: &Path) -> Result<()> {
+    // The app itself is gone 1.5 s from now, PowerShell can take longer to start.
+    let is_app = std::env::current_exe().is_ok_and(|exe| exe.file_stem().is_some_and(|n| n == "hibernut-desktop"));
+    let script = install_script(home, setup, log, is_app);
     let ps1 = setup.with_file_name("install.ps1");
     // A BOM so Windows PowerShell reads non-ASCII paths right.
     std::fs::write(&ps1, [&[0xEF, 0xBB, 0xBF][..], script.as_bytes()].concat())?;
@@ -525,6 +533,14 @@ mod tests {
         assert_eq!(r.body, "");
         assert_eq!(r.assets.len(), 1);
         assert_eq!(r.assets[0].size, 735);
+    }
+
+    /// The app may be gone before the script looks for it.
+    #[test]
+    fn the_app_that_asks_is_opened_again() {
+        let p = Path::new("x");
+        assert!(install_script(p, p, p, true).contains("$r = $true -or @("));
+        assert!(install_script(p, p, p, false).contains("$r = $false -or @("));
     }
 
     #[test]

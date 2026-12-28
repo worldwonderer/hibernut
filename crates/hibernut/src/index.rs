@@ -151,6 +151,7 @@ CREATE INDEX IF NOT EXISTS usage_events_session ON usage_events(session);
 CREATE TABLE IF NOT EXISTS usage_files(root TEXT NOT NULL, rel TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
   PRIMARY KEY(root, rel)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deleted(id TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
 "#;
 
 const SESSION_COLS: &str = "key, root, agent, session_id, device, state, title, project, model, account, provider, origin, turns, first_user, last_reply, started, size, mtime, files, fingerprint, snapshot, backed_up, archived_at";
@@ -238,9 +239,61 @@ impl Index {
         Ok(())
     }
 
+    pub fn kv_remove(&self, k: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM kv WHERE k=?", [k])?;
+        Ok(())
+    }
+    /// Entries whose key starts with `prefix`.
+    pub fn kv_with(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare_cached("SELECT k, v FROM kv WHERE substr(k, 1, length(?1))=?1")?;
+        let rows = st.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---------- deleted snapshots and packs ----------
+    /// Note what a deletion record (`deleted/…` in the store) lists.
+    pub fn add_deleted(&self, record: &str, ids: &[String]) -> Result<()> {
+        let tx = self.begin()?;
+        {
+            let mut st = tx.prepare("INSERT OR IGNORE INTO deleted(id, record) VALUES(?,?)")?;
+            // The record itself too, so it's read only once.
+            st.execute([record, record])?;
+            for id in ids {
+                st.execute([id.as_str(), record])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+    /// Whether a snapshot or pack was deleted (or a record is known already).
+    pub fn is_deleted(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.prepare_cached("SELECT 1 FROM deleted WHERE id=?")?.query_row([id], |_| Ok(())).optional()?.is_some())
+    }
+    pub fn deleted_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT id FROM deleted")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    pub fn deleted_snapshots_here(&self) -> Result<Vec<SnapshotRow>> {
+        self.snap_rows(
+            "SELECT id, device, root, agent, session_id, created, size, fingerprint, reason, pinned, turns FROM snapshots WHERE id IN (SELECT id FROM deleted)",
+            &[],
+        )
+    }
+    pub fn deleted_packs_here(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT id FROM packs WHERE id IN (SELECT id FROM deleted) ORDER BY id")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ---------- chunks & packs ----------
+    /// Whether a chunk is backed up, in a pack that isn't about to go.
     pub fn has_chunk(&self, hash: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT 1 FROM chunks WHERE hash=?", [hash], |_| Ok(())).optional()?.is_some())
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM chunks WHERE hash=? AND NOT EXISTS(SELECT 1 FROM deleted WHERE id=chunks.pack)")?
+            .query_row([hash], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
     pub fn chunk(&self, hash: &str) -> Result<Option<(String, u64, u64)>> {
         Ok(self
@@ -257,12 +310,27 @@ impl Index {
             params![id, bytes as i64, raw as i64, device, crate::util::now_ms()],
         )?;
         {
-            let mut st = tx.prepare("INSERT OR IGNORE INTO chunks(hash, pack, off, len) VALUES(?,?,?,?)")?;
+            // A chunk stays where it was first found, unless that pack is going.
+            let mut st = tx.prepare(
+                "INSERT INTO chunks(hash, pack, off, len) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(hash) DO UPDATE SET pack=excluded.pack, off=excluded.off, len=excluded.len
+                 WHERE EXISTS(SELECT 1 FROM deleted WHERE id=chunks.pack) AND NOT EXISTS(SELECT 1 FROM deleted WHERE id=excluded.pack)",
+            )?;
             for (h, off, len) in entries {
                 st.execute(params![h, id, *off as i64, *len as i64])?;
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+    /// Note where a chunk is, if that isn't known.
+    pub fn add_chunk(&self, hash: &str, pack: &str, off: u64, len: u64) -> Result<()> {
+        self.conn.prepare_cached("INSERT OR IGNORE INTO chunks(hash, pack, off, len) VALUES(?,?,?,?)")?.execute(params![hash, pack, off as i64, len as i64])?;
+        Ok(())
+    }
+    /// Use the copy of a chunk in this pack from now on.
+    pub fn move_chunk(&self, hash: &str, pack: &str, off: u64, len: u64) -> Result<()> {
+        self.conn.prepare_cached("INSERT OR REPLACE INTO chunks(hash, pack, off, len) VALUES(?,?,?,?)")?.execute(params![hash, pack, off as i64, len as i64])?;
         Ok(())
     }
     pub fn has_pack(&self, id: &str) -> Result<bool> {
@@ -273,10 +341,18 @@ impl Index {
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64, r.get(3)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+    /// Packs made elsewhere (their stored size isn't known) and found since `t`.
+    pub fn packs_found_since(&self, t: i64) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT id FROM packs WHERE bytes=0 AND created>=?")?;
+        let rows = st.query_map([t], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
     pub fn remove_pack(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM chunks WHERE pack=?", [id])?;
-        self.conn.execute("DELETE FROM packs WHERE id=?", [id])?;
-        Ok(())
+        self.atomically(|| {
+            self.conn.execute("DELETE FROM chunks WHERE pack=?", [id])?;
+            self.conn.execute("DELETE FROM packs WHERE id=?", [id])?;
+            Ok(())
+        })
     }
     pub fn chunks_in_pack(&self, id: &str) -> Result<Vec<(String, u64, u64)>> {
         let mut st = self.conn.prepare("SELECT hash, off, len FROM chunks WHERE pack=?")?;
@@ -333,9 +409,17 @@ impl Index {
     }
     pub fn snapshots_of(&self, root: &str, session_id: &str) -> Result<Vec<SnapshotRow>> {
         self.snap_rows(
-            "SELECT id, device, root, agent, session_id, created, size, fingerprint, reason, pinned, turns FROM snapshots WHERE root=? AND session_id=? ORDER BY created DESC",
+            "SELECT id, device, root, agent, session_id, created, size, fingerprint, reason, pinned, turns FROM snapshots WHERE root=? AND session_id=? ORDER BY created DESC, pinned DESC, id DESC",
             &[&root, &session_id],
         )
+    }
+    /// `snapshots_of` for people: a version and its copies (protected when
+    /// hibernating, or made by another computer) are one, `me`'s if there is.
+    pub fn versions_of(&self, root: &str, session_id: &str, me: &str) -> Result<Vec<SnapshotRow>> {
+        let all = self.snapshots_of(root, session_id)?;
+        let rank = |s: &SnapshotRow| (s.device == me, s.pinned, s.id.clone());
+        let copied = |s: &SnapshotRow| all.iter().any(|c| c.created == s.created && rank(c) > rank(s));
+        Ok(all.iter().filter(|s| !copied(s)).cloned().collect())
     }
     pub fn all_snapshots(&self) -> Result<Vec<SnapshotRow>> {
         self.snap_rows(
@@ -476,6 +560,18 @@ impl Index {
         let mut st = self.conn.prepare("SELECT key FROM sessions WHERE state='local' AND device=?")?;
         let rows = st.query_map([device], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Drop other computers' sessions that have no version left.
+    pub fn forget_empty_sessions(&self, me: &str) -> Result<()> {
+        let mut st = self.conn.prepare(
+            "SELECT key FROM sessions s WHERE state='remote' AND device<>?
+             AND NOT EXISTS(SELECT 1 FROM snapshots n WHERE n.root=s.root AND n.session_id=s.session_id)",
+        )?;
+        for key in st.query_map([me], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()? {
+            self.remove_session(&key)?;
+        }
+        Ok(())
     }
 
     pub fn remove_session(&self, key: &str) -> Result<()> {

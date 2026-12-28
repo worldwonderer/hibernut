@@ -927,7 +927,15 @@ function settings() {
     const where = d.type === "folder" ? tilde(d.path) : d.type === "webdav" ? d.endpoint : d.type === "s3" ? `${d.endpoint} / ${d.bucket}` : "Google Drive";
     dests.push(row(d.name, `${where} · ${st.error ? L("出错：", "Error: ") + st.error.slice(0, 60) : st.last_sync ? L(`${ago(st.last_sync)}同步`, `synced ${ago(st.last_sync)}`) : L("还没同步", "not synced yet")}`,
       h("span", { class: "actions" },
-        h("button", { class: "btn ghost sm", onclick: () => runJob("/api/sync", {}, (j) => toast(j.error ? j.error : L("已同步", "Synced"), j.error ? "err" : "ok")) }, L("同步", "Sync")),
+        h("button", { class: "btn ghost sm", onclick: () => runJob("/api/sync", {}, (j) => {
+          const bad = (j.result || []).filter((r) => r.error);
+          const most = (what) => Math.max(0, ...(j.result || []).map((r) => r[what] || 0));
+          const damaged = most("damaged"), newer = most("newer");
+          const err = j.error || bad.map((r) => `${r.destination}: ${r.error}`).join("\n")
+            || (damaged ? L(`已同步，但有 ${damaged} 个版本的记录已损坏。请在你的其他电脑上各同步一次，会自动修复`, `Synced, but ${damaged} version(s) can't be read: their record is damaged. Sync once on each of your other computers to repair it`) : "")
+            || (newer ? L(`已同步，但有 ${newer} 个版本来自更新的 hibernut，请更新这台电脑上的 hibernut`, `Synced, but ${newer} version(s) were made by a newer hibernut. Update hibernut on this computer`) : "");
+          toast(err || L("已同步", "Synced"), err ? "err" : "ok");
+        }) }, L("同步", "Sync")),
         h("button", { class: "btn ghost sm", onclick: () => removeDest(d.name) }, L("移除", "Remove")))));
   }
   dests.push(row(c.destinations.length ? L("再加一个备份位置", "Add another location") : L("添加备份位置", "Add a backup location"),

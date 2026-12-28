@@ -447,11 +447,9 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::Zoom) => window.set_maximized(!window.is_maximized()),
             Event::UserEvent(UserEvent::Status(text)) => new_status = Some(text),
-            Event::UserEvent(UserEvent::Update(latest)) => {
-                if latest != update_latest {
-                    update_item.set_text(if latest.is_empty() { s("检查更新…", "Check for Updates…").to_string() } else { hibernut::t!("更新到 {latest}…", "Update to {latest}…") });
-                    update_latest = latest;
-                }
+            Event::UserEvent(UserEvent::Update(latest)) if latest != update_latest => {
+                update_item.set_text(if latest.is_empty() { s("检查更新…", "Check for Updates…").to_string() } else { hibernut::t!("更新到 {latest}…", "Update to {latest}…") });
+                update_latest = latest;
             }
             Event::WindowEvent { event: WindowEvent::Resized(_) | WindowEvent::Focused(_) | WindowEvent::ScaleFactorChanged { .. }, .. } => place_traffic_lights(&window),
             #[cfg(target_os = "macos")]

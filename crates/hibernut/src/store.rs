@@ -7,11 +7,19 @@
 //! ```text
 //! hibernut.json                  format + public key (not secret)
 //! hibernut-key                   the key, so a new computer can open these backups
+//! hibernut-place                 random, tells one destination from another
 //! packs/<xx>/<pack-id>           age(zstd(chunk ‖ chunk ‖ …))
 //! index/<pack-id>                age(json: chunk → offset, length)
 //! snapshots/<device>/<snap-id>   age(json Manifest)
 //! devices/<device>               age(json Device)
+//! deleted/<device>-<time id>     age(json [snapshot and pack ids])
 //! ```
+//!
+//! A sync never takes something for deleted because it isn't here: this
+//! computer may have lost its data, run from an older copy of it, or share it
+//! with another one. Only what a `deleted/` record lists is removed. Records
+//! travel to every destination, and a listed pack goes only once no snapshot
+//! needs it (see `Engine::sync_one`).
 
 use crate::agents::{FileStat, Meta};
 use crate::backend::Backend;
@@ -24,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const KEY_FILE: &str = "hibernut-key";
+const PLACE_FILE: &str = "hibernut-place";
 pub const PACK_TARGET: usize = 32 * 1024 * 1024;
 pub const CHUNK_MIN: u32 = 16 * 1024;
 pub const CHUNK_AVG: u32 = 64 * 1024;
@@ -103,6 +112,11 @@ pub struct Store {
     pub offload: AtomicBool,
 }
 
+/// Tells one destination from another.
+pub fn place_of(remote: &dyn Backend) -> Result<String> {
+    Ok(String::from_utf8_lossy(&remote.get(PLACE_FILE)?).into_owned())
+}
+
 pub fn pack_key(id: &str) -> String {
     let rand_part = id.rsplit('-').next().unwrap_or(id);
     format!("packs/{}/{}", &rand_part[..2.min(rand_part.len())], id)
@@ -178,11 +192,26 @@ impl Store {
         if !remote.exists(KEY_FILE)? {
             remote.put(KEY_FILE, self.keys.file_text().as_bytes())?;
         }
+        if !remote.exists(PLACE_FILE)? {
+            remote.put(PLACE_FILE, uuid::Uuid::new_v4().to_string().as_bytes())?;
+        }
         Ok(())
     }
 
     pub fn pack_is_local(&self, id: &str) -> bool {
         self.local.exists(&pack_key(id)).unwrap_or(false)
+    }
+
+    /// Keep a pack's list here too, if it can be had: without it, nobody can
+    /// read this copy once the destination is gone.
+    pub fn ensure_list(&self, id: &str) -> Result<()> {
+        let k = format!("index/{id}");
+        if !self.local.exists(&k)? {
+            if let Ok(list) = self.fetch_raw(&k) {
+                self.local.put(&k, &list)?;
+            }
+        }
+        Ok(())
     }
 
     /// Bring a pack back onto this computer (for sessions kept here).
@@ -192,6 +221,7 @@ impl Store {
             return Ok(0);
         }
         let b = self.fetch_raw(&k).with_context(|| crate::t!("找不到备份包 {id}，请检查备份位置", "Backup pack {id} not found — check your backup location"))?;
+        self.ensure_list(id)?;
         self.local.put(&k, &b)?;
         Ok(b.len() as u64)
     }
@@ -219,9 +249,9 @@ impl Store {
         let sealed = self.keys.encrypt(&compressed)?;
         let pk = pack_key(id);
         let ik = format!("index/{id}");
+        // The list first: a pack without one would never be cleaned up.
+        self.local.put(&ik, &self.seal_pack_index(id, raw.len() as u64, entries.to_vec())?)?;
         self.local.put(&pk, &sealed)?;
-        let idx = PackIndex { pack: id.to_string(), raw: raw.len() as u64, chunks: entries.to_vec() };
-        self.put_object(&ik, &serde_json::to_vec(&idx)?)?;
         if self.offload.load(Ordering::Relaxed) && !self.remotes.is_empty() {
             // Any failure just leaves the local copy; the next sync uploads it.
             let idx_sealed = self.local.get(&ik)?;
@@ -231,6 +261,37 @@ impl Store {
             }
         }
         Ok(sealed.len() as u64)
+    }
+
+    fn open_pack(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+        let compressed = self.keys.decrypt(sealed)?;
+        let mut dec = zstd::stream::Decoder::new(&compressed[..])?;
+        dec.window_log_max(WINDOW_LOG + 1)?;
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).with_context(|| crate::t!("备份包解压失败", "Couldn't decompress the backup pack"))?;
+        Ok(raw)
+    }
+
+    /// Replace a pack that is damaged here by a whole one, if a destination
+    /// has that. An error if that can't be told now.
+    pub fn mend_pack(&self, id: &str) -> Result<Option<Arc<Vec<u8>>>> {
+        let k = pack_key(id);
+        let mut unknown = None;
+        for r in &self.remotes {
+            let sealed = match r.exists(&k).and_then(|there| there.then(|| r.get(&k)).transpose()) {
+                Ok(Some(sealed)) => sealed,
+                Ok(None) => continue,
+                Err(e) => {
+                    unknown.get_or_insert(e);
+                    continue;
+                }
+            };
+            if let Ok(raw) = self.open_pack(&sealed) {
+                self.local.put(&k, &sealed)?;
+                return Ok(Some(Arc::new(raw)));
+            }
+        }
+        unknown.map_or(Ok(None), Err)
     }
 
     /// Decrypted, decompressed pack contents (small LRU cache).
@@ -245,12 +306,7 @@ impl Store {
             }
         }
         let sealed = self.fetch_raw(&pack_key(id)).with_context(|| crate::t!("找不到备份包 {id}，请检查备份位置", "Backup pack {id} not found — check your backup location"))?;
-        let compressed = self.keys.decrypt(&sealed)?;
-        let mut dec = zstd::stream::Decoder::new(&compressed[..])?;
-        dec.window_log_max(WINDOW_LOG + 1)?;
-        let mut raw = Vec::new();
-        dec.read_to_end(&mut raw).with_context(|| crate::t!("备份包解压失败", "Couldn't decompress the backup pack"))?;
-        let raw = Arc::new(raw);
+        let raw = Arc::new(self.open_pack(&sealed)?);
         let mut c = self.cache.lock().unwrap();
         c.push((id.to_string(), raw.clone()));
         if c.len() > 3 {
@@ -260,7 +316,17 @@ impl Store {
     }
 
     pub fn read_pack_index(&self, id: &str) -> Result<(u64, Vec<(String, u64, u64)>)> {
-        let idx: PackIndex = serde_json::from_slice(&self.get_object(&format!("index/{id}"))?)?;
+        self.open_pack_index(&self.fetch_raw(&format!("index/{id}"))?)
+    }
+
+    /// The `index/…` object of a pack.
+    pub fn seal_pack_index(&self, id: &str, raw: u64, chunks: Vec<(String, u64, u64)>) -> Result<Vec<u8>> {
+        self.keys.encrypt(&serde_json::to_vec(&PackIndex { pack: id.to_string(), raw, chunks })?)
+    }
+
+    /// What a pack holds, from its `index/…` object: raw size, chunks.
+    pub fn open_pack_index(&self, sealed: &[u8]) -> Result<(u64, Vec<(String, u64, u64)>)> {
+        let idx: PackIndex = serde_json::from_slice(&self.keys.decrypt(sealed)?)?;
         Ok((idx.raw, idx.chunks))
     }
 

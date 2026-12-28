@@ -46,15 +46,22 @@ impl Backend for LocalBackend {
         std::fs::read(self.path(key)).with_context(|| crate::t!("无法读取 {key}，请检查连接和权限", "Couldn't read {key} — check connection and permissions"))
     }
     fn exists(&self, key: &str) -> Result<bool> {
-        Ok(self.path(key).exists())
+        self.path(key).try_exists().with_context(|| crate::t!("无法读取 {key}，请检查连接和权限", "Couldn't read {key} — check connection and permissions"))
     }
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let base = self.root.join(prefix);
         let mut out = vec![];
-        if !base.exists() {
+        if !base.try_exists().with_context(|| crate::t!("无法读取 {prefix}，请检查连接和权限", "Couldn't read {prefix} — check connection and permissions"))? {
             return Ok(out);
         }
-        for e in walkdir::WalkDir::new(&base).into_iter().flatten() {
+        for e in walkdir::WalkDir::new(&base) {
+            // A list with holes would make backups look deleted. Only what went
+            // away meanwhile may be missing.
+            let e = match e {
+                Ok(e) => e,
+                Err(e) if e.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
+                Err(e) => return Err(e).with_context(|| crate::t!("无法读取 {prefix}，请检查连接和权限", "Couldn't read {prefix} — check connection and permissions")),
+            };
             if e.file_type().is_file() {
                 let name = e.file_name().to_string_lossy();
                 if name.contains(".tmp-") {
