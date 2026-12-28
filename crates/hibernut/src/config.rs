@@ -118,7 +118,7 @@ pub struct WebSettings {
     pub port: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Destination {
     /// Short name, e.g. "gdrive", "webdav", "nas".
     pub name: String,
@@ -126,7 +126,7 @@ pub struct Destination {
     pub kind: DestinationKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum DestinationKind {
     /// Another folder (external disk, NAS mount, Dropbox/iCloud/Syncthing folder).

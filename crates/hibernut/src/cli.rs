@@ -707,6 +707,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Show { id, tools, version } => {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
+            let version = version.map(|v| resolve_version(&e, &row, &v)).transpose()?;
             let (row, turns) = e.transcript(&row.key, version.as_deref())?;
             println!("{} · {} · {}", row.meta.title, row.agent.name(), row.meta.project);
             println!("{}", "─".repeat(60));
@@ -858,7 +859,7 @@ fn run(cli: Cli) -> Result<()> {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
             println!("{}", t!("「{}」的历史版本：", "Versions of “{}”:", row.meta.title));
-            for (i, s) in e.index.snapshots_of(&row.root, &row.session_id)?.iter().enumerate() {
+            for (i, s) in e.index.versions_of(&row.root, &row.session_id, &e.cfg.device_id)?.iter().enumerate() {
                 let when = chrono::DateTime::from_timestamp_millis(s.created)
                     .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
@@ -930,7 +931,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Prune { dry_run } => {
             let mut e = Engine::open()?;
             let rep = e.prune(dry_run, &progress)?;
-            let (snaps, packs, rewritten, freed) = (rep.snapshots_removed, rep.packs_removed, rep.packs_rewritten, human_bytes(rep.bytes_freed));
+            let (snaps, packs, rewritten, freed) = (rep.versions_removed, rep.packs_removed, rep.packs_rewritten, human_bytes(rep.bytes_freed));
             if dry_run {
                 println!(
                     "{}",
@@ -1087,16 +1088,20 @@ fn state_tag(e: &Engine, r: &crate::index::SessionRow) -> String {
 }
 
 fn resolve_version(e: &Engine, row: &crate::index::SessionRow, v: &str) -> Result<String> {
-    let snaps = e.index.snapshots_of(&row.root, &row.session_id)?;
+    let snaps = e.index.versions_of(&row.root, &row.session_id, &e.cfg.device_id)?;
     if let Ok(n) = v.parse::<usize>() {
         if n >= 1 && n <= snaps.len() && v.len() < 4 {
             return Ok(snaps[n - 1].id.clone());
         }
     }
+    // One that was listed before may have a copy since, which is listed instead.
+    let listed = |s: &crate::index::SnapshotRow| snaps.iter().find(|c| c.created == s.created).cloned();
     snaps
         .iter()
         .find(|s| s.id.starts_with(v))
-        .map(|s| s.id.clone())
+        .cloned()
+        .or(e.index.snapshots_of(&row.root, &row.session_id)?.iter().find(|s| s.id.starts_with(v)).and_then(listed))
+        .map(|s| s.id)
         .context(s("找不到这个版本，运行 `hibernut versions` 查看可用版本", "Version not found. Run `hibernut versions` to list them."))
 }
 
@@ -1319,7 +1324,8 @@ fn status(json: bool) -> Result<()> {
 }
 
 fn sync_print(e: &mut Engine) -> Result<()> {
-    for r in e.sync(&progress)? {
+    for r in e.sync_fully(&progress)? {
+        let (damaged, newer) = (r.damaged, r.newer);
         match r.error {
             Some(err) => println!("{}", t!("  ✗ {}：{err}", "  ✗ {}: {err}", r.destination)),
             None => println!(
@@ -1333,6 +1339,12 @@ fn sync_print(e: &mut Engine) -> Result<()> {
                     r.imported_snapshots
                 )
             ),
+        }
+        if damaged > 0 {
+            println!("    {}", crate::engine::damaged_text(damaged));
+        }
+        if newer > 0 {
+            println!("    {}", crate::engine::newer_text(newer));
         }
     }
     Ok(())
@@ -1458,6 +1470,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
             anyhow::ensure!(b.get("hibernut-check")? == b"ok", s("读回测试失败", "Read-back test failed"));
             b.delete("hibernut-check")?;
             let joined = e.adopt_key_from(b.as_ref())?;
+            e.forget_destination(&d.name)?;
             e.cfg.destinations.push(d);
             e.save_config()?;
             if joined {

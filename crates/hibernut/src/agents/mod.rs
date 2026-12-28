@@ -284,13 +284,17 @@ pub(crate) fn stat(root: &Path, path: &Path) -> Option<FileStat> {
 /// All regular files under `dir` (recursively), relative to `root`.
 pub(crate) fn walk_files(root: &Path, dir: &Path, out: &mut Vec<FileStat>) {
     for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file() {
+        if entry.file_type().is_file() && !entry.file_name().to_string_lossy().starts_with(ASIDE) {
             if let Some(s) = stat(root, entry.path()) {
                 out.push(s);
             }
         }
     }
 }
+
+/// Files hibernut puts next to a session's own while it wakes or hibernates
+/// it. Never part of the session.
+pub(crate) const ASIDE: &str = ".hibernut-";
 
 #[cfg(test)]
 mod tests {

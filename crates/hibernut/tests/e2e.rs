@@ -824,17 +824,20 @@ fn waking_while_shifting() {
 /// Run `work` while another process holds the lock, and `finish` what that
 /// process was doing before it lets go.
 fn while_another_process_works<T: Send>(paths: &Paths, work: impl FnOnce() -> T + Send, finish: impl FnOnce()) -> T {
-    #[cfg(unix)]
-    let other = std::os::unix::process::parent_id();
-    #[cfg(not(unix))]
-    let other = std::process::id() + 1;
-    std::fs::write(paths.lock_file(), other.to_string()).unwrap();
+    let mut other = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" })
+        .args(if cfg!(windows) { vec!["-n", "60", "127.0.0.1"] } else { vec!["60"] })
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(paths.lock_file(), other.id().to_string()).unwrap();
     std::thread::scope(|s| {
         let h = s.spawn(work);
         std::thread::sleep(std::time::Duration::from_millis(1500));
         assert!(!h.is_finished(), "should wait for the other process");
         finish();
         std::fs::remove_file(paths.lock_file()).unwrap();
+        other.kill().unwrap();
+        other.wait().unwrap();
         h.join().unwrap()
     })
 }
@@ -999,21 +1002,32 @@ fn a_list_without_its_pack_is_not_imported() {
     assert_eq!(a.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
 }
 
-/// Deleted with 0.1.4 while the drive was unplugged, then updated: still
-/// deleted there on the next sync.
+/// Deleted with 0.1.5, which kept no records, while the drive was unplugged.
+/// Nothing tells that from data lost here, so it comes back, as a backup only.
+/// Deleting it once more is final.
 #[test]
-fn deletions_from_before_the_update_still_count() {
+fn deletions_from_before_the_update_can_be_repeated() {
     let w = World::new();
     let id = "14141414-1414-4414-8414-141414141414";
+    let key = format!("claude:{id}");
     let mut a = with_destination(&w, id);
     a.backup(None, "auto", &no_progress).unwrap();
     a.sync(&no_progress).unwrap();
     a.store.remotes.clear();
-    a.delete(&[format!("claude:{id}")], &no_progress).unwrap();
-    a.index.conn.execute("DELETE FROM kv WHERE k LIKE 'synced:%'", []).unwrap();
-    let rep = w.engine("a").sync(&no_progress).unwrap().remove(0);
-    assert_eq!((rep.error, rep.imported_snapshots), (None, 0));
-    assert!(files_in(&w.base.join("nas/hibernut-store/packs")).is_empty());
+    a.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+    a.index.conn.execute_batch("DELETE FROM kv WHERE k LIKE 'synced:%'; DELETE FROM deleted;").unwrap();
+    std::fs::remove_dir_all(w.paths("a").data_dir.join("store/deleted")).unwrap();
+    let mut a = w.engine("a");
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Gone);
+    a.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+    for _ in 0..2 {
+        assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    }
+    assert!(a.index.session(&key).unwrap().is_none());
+    for dir in ["packs", "index", "snapshots"] {
+        assert!(files_in(&w.base.join("nas/hibernut-store").join(dir)).is_empty(), "{dir}");
+    }
 }
 
 /// A backup killed after writing a pack, before its list of chunks.
@@ -1195,4 +1209,2025 @@ fn a_lock_being_created_is_respected() {
     let t = std::time::Instant::now();
     assert!(hibernut::engine::FileLock::acquire(&w.base.join("missing/hibernut.lock")).is_err());
     assert!(t.elapsed().as_secs() < 5);
+}
+
+// ------------------------------------------------ copies, clones, computers
+
+fn copy_dir(from: &Path, to: &Path) {
+    for f in files_in(from) {
+        let t = to.join(f.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+        std::fs::copy(&f, &t).unwrap();
+    }
+}
+
+/// Write a one-line session that was last used `days` ago.
+fn session(w: &World, who: &str, id: &str, text: &str, days: u64) -> PathBuf {
+    let f = w.agent_dirs(who).0.join(format!("p/{id}.jsonl"));
+    write(&f, (json!({"type":"user","message":{"role":"user","content":text}}).to_string() + "\n").as_bytes());
+    age_file(&f, days);
+    f
+}
+
+/// Back up and sync, as the scheduled job does.
+fn round(e: &mut Engine) -> hibernut::engine::SyncReport {
+    let b = e.backup(None, "auto", &no_progress).unwrap();
+    assert!(b.failed.is_empty(), "{:?}", b.failed);
+    let r = e.sync(&no_progress).unwrap().remove(0);
+    assert_eq!(r.error, None);
+    r
+}
+
+fn state(e: &Engine, key: &str) -> Option<State> {
+    e.index.session(key).unwrap().map(|r| r.state)
+}
+
+/// Computer `who` with the same key and destination as "a".
+fn joined(w: &World, a: &Engine, who: &str) -> Engine {
+    Engine::recover(&w.paths(who), &a.store.keys().recovery_key()).unwrap();
+    let mut e = w.engine(who);
+    e.cfg.destinations = a.cfg.destinations.clone();
+    e.save_config().unwrap();
+    w.engine(who)
+}
+
+fn all_well(e: &Engine) {
+    let v = e.verify(true, &no_progress).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+}
+
+const OLD: &str = "21212121-2121-4121-8121-212121212121";
+const NEW: &str = "23232323-2323-4323-8323-232323232323";
+
+/// The data folder is put back as it was some time ago (Time Machine, a disk
+/// image). Backups made since stay, and come back here.
+#[test]
+fn restoring_an_older_data_folder() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    drop(a);
+    let (home, saved) = (w.base.join("a-home"), w.base.join("saved"));
+    copy_dir(&home, &saved);
+    let mut a = w.engine("a");
+    session(&w, "a", NEW, "made later", 9);
+    let key = format!("claude:{NEW}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    // Deleted later too: that isn't undone.
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    drop(a);
+    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::rename(&saved, &home).unwrap();
+    let mut a = w.engine("a");
+    assert_eq!(state(&a, &key), None);
+    // Cleaning up first, with what it knew then.
+    a.prune(false, &no_progress).unwrap();
+    for _ in 0..2 {
+        assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    }
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    assert_eq!(files_in(&w.base.join("nas/hibernut-store/snapshots")).len(), 1);
+    a.scan(&no_progress).unwrap();
+    assert_eq!(state(&a, &format!("claude:{OLD}")), None);
+    all_well(&a);
+}
+
+/// The backup drive was cloned some time ago. After losing the data here, the
+/// clone is plugged in first, then the drive itself.
+#[test]
+fn an_older_clone_of_the_drive_first() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let (nas, clone, away) = (w.base.join("nas"), w.base.join("clone"), w.base.join("away"));
+    copy_dir(&nas, &clone);
+    session(&w, "a", NEW, "made later", 9);
+    let key = format!("claude:{NEW}");
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    let mut a = lose_the_data(&w, a);
+    std::fs::rename(&nas, &away).unwrap();
+    std::fs::rename(&clone, &nas).unwrap();
+    round(&mut a);
+    std::fs::rename(&nas, &clone).unwrap();
+    std::fs::rename(&away, &nas).unwrap();
+    assert_eq!(round(&mut a).deleted, 0);
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    // The clone gets what it lacked.
+    std::fs::rename(&nas, &away).unwrap();
+    std::fs::rename(&clone, &nas).unwrap();
+    round(&mut a);
+    let names = |d: &Path| files_in(&d.join("hibernut-store/snapshots")).iter().map(|f| f.file_name().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+    assert!(names(&nas).is_superset(&names(&away)));
+}
+
+/// Two computers with a copy of one data folder (one was set up from the
+/// other) count as the same device. Neither may delete what the other makes.
+#[test]
+fn two_computers_with_the_same_data_folder() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let old = format!("claude:{OLD}");
+    round(&mut a);
+    let (from, to) = (w.agent_dirs("a").0, w.agent_dirs("c").0);
+    session(&w, "c", OLD, "hi", 10);
+    std::fs::File::options()
+        .write(true)
+        .open(to.join(format!("p/{OLD}.jsonl")))
+        .unwrap()
+        .set_modified(from.join(format!("p/{OLD}.jsonl")).metadata().unwrap().modified().unwrap())
+        .unwrap();
+    drop(a);
+    copy_dir(&w.base.join("a-home"), &w.base.join("c-home"));
+    let (mut a, mut c) = (w.engine("a"), w.engine("c"));
+    assert_eq!(a.cfg.device_id, c.cfg.device_id);
+
+    // Each makes one of its own, and both go on with the shared one.
+    let ids = [NEW, "24242424-2424-4424-8424-242424242424"];
+    session(&w, "a", ids[0], "only on a", 9);
+    session(&w, "c", ids[1], "only on c", 9);
+    session(&w, "a", OLD, "a went on", 8);
+    session(&w, "c", OLD, "c went on differently", 8);
+    for _ in 0..3 {
+        round(&mut a);
+        round(&mut c);
+    }
+    let count = |e: &Engine| e.index.all_snapshots().unwrap().len();
+    assert_eq!((count(&a), count(&c)), (5, 5), "2 + 3 versions of the shared one, and no more each round");
+    for (e, id) in [(&mut a, ids[1]), (&mut c, ids[0])] {
+        assert_eq!(state(e, &format!("claude:{id}")), Some(State::Gone));
+        assert_eq!(e.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
+        all_well(e);
+    }
+
+    // Hibernated on one, cleaned up on the other: wakes as it was.
+    let file = to.join(format!("p/{OLD}.jsonl"));
+    let body = std::fs::read(&file).unwrap();
+    assert_eq!(c.archive(std::slice::from_ref(&old), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    session(&w, "a", OLD, "a went on once more", 7);
+    for _ in 0..2 {
+        for e in [&mut c, &mut a] {
+            e.prune(false, &no_progress).unwrap();
+            round(e);
+        }
+    }
+    assert_eq!(state(&c, &old), Some(State::Archived));
+    c.restore(&old, &RestoreOpts::default()).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), body);
+    all_well(&a);
+    all_well(&c);
+
+    // Deleted on one: gone on the other, unless its files are there.
+    a.delete(&[format!("claude:{}", ids[0])], &no_progress).unwrap();
+    std::fs::remove_file(to.join(format!("p/{}.jsonl", ids[0]))).unwrap();
+    round(&mut c);
+    round(&mut a);
+    for e in [&a, &c] {
+        assert_eq!(state(e, &format!("claude:{}", ids[0])), None);
+        all_well(e);
+    }
+}
+
+/// Another computer has the same session, so its backup here relies on theirs.
+/// They delete it, and clean up, before they know of this one.
+#[test]
+fn another_computer_deletes_a_shared_session() {
+    for late in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        let mut b = joined(&w, &a, "b");
+        b.sync(&no_progress).unwrap();
+        // The same words, but a session of its own here.
+        let file = session(&w, "b", NEW, "hi", 9);
+        let key = format!("claude:{NEW}");
+        let body = std::fs::read(&file).unwrap();
+        if late {
+            // "a" deletes it while "b" uploads its backup: it has looked at the
+            // records already, and "a" doesn't see the backup yet.
+            b.backup(None, "auto", &no_progress).unwrap();
+            let a = std::sync::Mutex::new(Some(&mut a));
+            b.sync(&|stage, _, _, k| {
+                if stage == "upload" && k.starts_with("snapshots/") {
+                    if let Some(a) = a.lock().unwrap().take() {
+                        a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+            assert!(a.lock().unwrap().is_none());
+        }
+        // The files are still here if anything has to be read again.
+        assert_eq!(b.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+        a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+        // Started again, so it has nothing left in memory.
+        drop(b);
+        let mut b = w.engine("b");
+        for _ in 0..3 {
+            round(&mut a);
+            round(&mut b);
+            a.prune(false, &no_progress).unwrap();
+        }
+        assert_eq!(state(&b, &format!("claude:{OLD}")), None, "not listed any more");
+        all_well(&a);
+        all_well(&b);
+        assert_eq!(b.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        // What only "a" needed is gone.
+        assert_eq!(files_in(&w.base.join("nas/hibernut-store/packs")).len(), 1);
+    }
+}
+
+/// The very same session on two computers, hibernated on one: that one has its
+/// own backup, and keeps it when the other deletes the session.
+#[test]
+fn a_hibernated_session_outlives_the_other_computers() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let from = w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"));
+    let to = session(&w, "b", OLD, "hi", 10);
+    std::fs::File::options().write(true).open(&to).unwrap().set_modified(from.metadata().unwrap().modified().unwrap()).unwrap();
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    let key = format!("claude:{OLD}");
+    assert_eq!(b.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    a.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+    for _ in 0..2 {
+        round(&mut a);
+        round(&mut b);
+    }
+    assert_eq!(state(&b, &key), Some(State::Moved));
+    assert_eq!(b.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    all_well(&b);
+}
+
+/// Two computers went on with the same session differently. That's no reason
+/// to back it up over and over.
+#[test]
+fn different_versions_on_two_computers_settle() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    session(&w, "b", OLD, "hi, and went on", 9);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    for _ in 0..3 {
+        round(&mut a);
+        round(&mut b);
+    }
+    assert_eq!(a.index.all_snapshots().unwrap().len(), 2);
+    assert_eq!(b.index.all_snapshots().unwrap().len(), 2);
+}
+
+/// Deleted while the drive was away, which then comes back under another name.
+#[test]
+fn deletions_reach_a_renamed_destination() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    a.cfg.destinations.clear();
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    a.cfg.destinations.push(Destination { name: "drive".into(), kind: DestinationKind::Folder { path: w.base.join("nas") } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    round(&mut a);
+    assert_eq!(state(&a, &format!("claude:{OLD}")), None);
+    assert!(files_in(&w.base.join("nas/hibernut-store/packs")).is_empty());
+    assert!(files_in(&w.base.join("nas/hibernut-store/snapshots")).is_empty());
+}
+
+/// Another computer uses only one of the two destinations here.
+#[test]
+fn a_destination_the_other_computer_doesnt_use() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.cfg.destinations.push(Destination { name: "own".into(), kind: DestinationKind::Folder { path: w.base.join("own") } });
+    b.save_config().unwrap();
+    let mut b = w.engine("b");
+    let key = format!("claude:{OLD}");
+    for _ in 0..3 {
+        round(&mut b);
+        assert_eq!(state(&b, &key), Some(State::Remote));
+        b.transcript(&key, None).unwrap();
+    }
+}
+
+/// Both copies of a pack's content disappear from every destination: the
+/// session, still here, is backed up again.
+#[test]
+fn a_lost_pack_is_made_again() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    round(&mut a);
+    let packs = w.base.join("nas/hibernut-store/packs");
+    std::fs::remove_file(&files_in(&packs)[0]).unwrap();
+    for _ in 0..2 {
+        round(&mut a);
+    }
+    assert_eq!(files_in(&packs).len(), 1);
+    all_well(&a);
+}
+
+/// Waking needs a file the backup location can't give: nothing changes here.
+#[test]
+fn waking_is_all_or_nothing() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let (claude, ..) = w.agent_dirs("a");
+    let extra = write(&claude.join(format!("p/{OLD}/tool-results/r.txt")), b"result");
+    age_file(&extra, 10);
+    let key = format!("claude:{OLD}");
+    let before: Vec<_> = files_in(&claude);
+    assert_eq!(before.len(), 2);
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    assert!(files_in(&claude).is_empty());
+    // A later pack for the attachment only, then lose it.
+    a.restore(&key, &RestoreOpts::default()).unwrap();
+    write(&extra, b"another result");
+    age_file(&extra, 9);
+    assert_eq!(a.archive(std::slice::from_ref(&key), ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    let (nas, m) = (w.base.join("nas/hibernut-store"), a.manifest(&a.index.session(&key).unwrap().unwrap().snapshot).unwrap());
+    let part = m.files.iter().find(|f| f.stat.rel.ends_with("r.txt")).unwrap();
+    let (pack, ..) = a.index.chunk(&part.chunks[0]).unwrap().unwrap();
+    let there = files_in(&nas.join("packs")).into_iter().find(|f| f.ends_with(&pack)).unwrap();
+    std::fs::rename(&there, w.base.join("kept")).unwrap();
+    let mut a = w.engine("a");
+    assert!(a.restore(&key, &RestoreOpts::default()).is_err());
+    assert!(files_in(&claude).is_empty(), "{:?}", files_in(&claude));
+    a.scan(&no_progress).unwrap();
+    assert_eq!(state(&a, &key), Some(State::Moved));
+    std::fs::rename(w.base.join("kept"), &there).unwrap();
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 2);
+    assert_eq!(files_in(&claude).len(), 2);
+}
+
+// ------------------------------------------- destinations that come and go
+
+fn place(w: &World, name: &str) -> Destination {
+    Destination { name: name.into(), kind: DestinationKind::Folder { path: w.base.join(name) } }
+}
+
+fn with_places(w: &World, mut e: Engine, who: &str, names: &[&str]) -> Engine {
+    e.cfg.destinations = names.iter().map(|n| place(w, n)).collect();
+    e.save_config().unwrap();
+    w.engine(who)
+}
+
+fn hibernate(e: &mut Engine, key: &str, mode: ArchiveMode) {
+    let r = e.archive(std::slice::from_ref(&key.to_string()), mode, false, &no_progress).unwrap();
+    assert_eq!(r.archived, [key], "{:?}", r.skipped_other);
+}
+
+/// Wakes a session and gives back its text.
+fn wake(w: &World, e: &mut Engine, who: &str, id: &str) -> String {
+    e.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap();
+    std::fs::read_to_string(w.agent_dirs(who).0.join(format!("p/{id}.jsonl"))).unwrap()
+}
+
+/// An empty folder where the drive was isn't the drive; nor is one that an
+/// older version already started over in.
+#[test]
+fn an_unplugged_drives_folder_isnt_the_drive() {
+    for claimed_before in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        let (nas, away) = (w.base.join("nas"), w.base.join("unplugged"));
+        std::fs::rename(&nas, &away).unwrap();
+        std::fs::create_dir_all(nas.join("hibernut-store")).unwrap();
+        if claimed_before {
+            for f in ["hibernut.json", "hibernut-key"] {
+                std::fs::copy(away.join("hibernut-store").join(f), nas.join("hibernut-store").join(f)).unwrap();
+            }
+        }
+        let file = session(&w, "a", NEW, "written meanwhile", 9);
+        assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
+        let r = a.archive(&[format!("claude:{NEW}")], ArchiveMode::Move, false, &no_progress).unwrap();
+        assert!(r.archived.is_empty() && file.exists());
+        std::fs::remove_dir_all(&nas).unwrap();
+        std::fs::rename(&away, &nas).unwrap();
+        round(&mut a);
+        hibernate(&mut a, &format!("claude:{NEW}"), ArchiveMode::Move);
+        assert!(wake(&w, &mut a, "a", NEW).contains("written meanwhile"));
+        all_well(&a);
+    }
+}
+
+/// The drive broke. Added again, a new one gets the sessions that are here.
+#[test]
+fn a_new_drive_in_place_of_a_broken_one() {
+    for name in ["nas", "new"] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+        a.remove_destination("nas").unwrap();
+        let mut a = with_places(&w, a, "a", &[name]);
+        for _ in 0..3 {
+            round(&mut a);
+        }
+        hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+        all_well(&a);
+    }
+}
+
+/// A computer's versions rely on a pack of another computer that doesn't use
+/// its second destination: that one is complete too, and can stay alone.
+#[test]
+fn a_second_destination_is_complete() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    session(&w, "b", NEW, "hi", 9);
+    let b = joined(&w, &a, "b");
+    let mut b = with_places(&w, b, "b", &["nas", "own"]);
+    let key = format!("claude:{NEW}");
+    hibernate(&mut b, &key, ArchiveMode::Move);
+    // Not while it's incomplete, though.
+    let hidden = w.base.join("hidden");
+    std::fs::rename(w.base.join("own/hibernut-store/packs"), &hidden).unwrap();
+    assert!(b.remove_destination("nas").is_err());
+    std::fs::rename(&hidden, w.base.join("own/hibernut-store/packs")).unwrap();
+    b.remove_destination("nas").unwrap();
+    // The other computer deletes its pack: this one makes its own, and nothing
+    // of the old one stays.
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    let mut b = with_places(&w, b, "b", &["nas", "own"]);
+    for _ in 0..3 {
+        round(&mut b);
+        round(&mut a);
+    }
+    let packs = files_in(&w.base.join("own/hibernut-store/packs"));
+    assert!(packs.len() == 1 && packs[0].file_name().unwrap().to_str().unwrap().starts_with(&b.cfg.device_id), "{packs:?}");
+    let mut b = with_places(&w, b, "b", &["own"]);
+    assert!(wake(&w, &mut b, "b", NEW).contains("hi"));
+}
+
+/// Something this computer relies on is gone from one destination while the
+/// other isn't at hand: syncing goes on, and it's put right afterwards.
+#[test]
+fn a_lost_pack_doesnt_stop_syncing() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    session(&w, "b", NEW, "hi", 9);
+    let b = joined(&w, &a, "b");
+    let mut b = with_places(&w, b, "b", &["nas", "usb"]);
+    b.sync(&no_progress).unwrap();
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    b.backup(None, "auto", &no_progress).unwrap();
+    let (usb, away) = (w.base.join("usb"), w.base.join("unplugged"));
+    std::fs::rename(&usb, &away).unwrap();
+    std::fs::write(&usb, b"").unwrap();
+    let mut b = w.engine("b");
+    for _ in 0..2 {
+        let r = b.sync(&no_progress).unwrap();
+        assert!(r[0].error.is_none() && r[1].error.is_some(), "{r:?}");
+    }
+    std::fs::remove_file(&usb).unwrap();
+    std::fs::rename(&away, &usb).unwrap();
+    let mut b = w.engine("b");
+    for _ in 0..3 {
+        round(&mut b);
+    }
+    all_well(&b);
+    hibernate(&mut b, &format!("claude:{NEW}"), ArchiveMode::Move);
+}
+
+/// Finder leaves its files everywhere.
+#[test]
+fn other_files_in_a_destination_are_ignored() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    let nas = w.base.join("nas/hibernut-store");
+    for dir in ["deleted", "snapshots", "index", "devices", "packs"] {
+        write(&nas.join(dir).join(".DS_Store"), b"Finder's");
+    }
+    write(&nas.join("deleted/notes.txt"), b"someone's");
+    let mut b = joined(&w, &a, "b");
+    for e in [&mut a, &mut b] {
+        round(e);
+        assert!(files_in(&e.paths.data_dir.join("store/deleted")).iter().all(|f| !f.ends_with(".DS_Store") && !f.ends_with("notes.txt")));
+    }
+}
+
+// --------------------------------------------- one computer against another
+
+/// Deleted by a second process here while this one uploads, and another
+/// computer moves out a session that relies on the same pack at that moment.
+#[test]
+fn deleting_during_an_upload_while_another_computer_moves_out() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    session(&w, "b", NEW, "hi", 9);
+    session(&w, "a", CLAUDE_ID, "something to upload", 9);
+    a.backup(None, "auto", &no_progress).unwrap();
+    let mut second = w.engine("a");
+    second.store.remotes.clear();
+    let once = std::sync::Mutex::new(Some((&mut second, &mut b)));
+    let rep = a.sync(&|stage, _, _, _| {
+        if stage == "upload" {
+            if let Some((second, b)) = once.lock().unwrap().take() {
+                hibernate(b, &format!("claude:{NEW}"), ArchiveMode::Move);
+                assert_eq!(second.delete(&[format!("claude:{OLD}")], &no_progress).unwrap().deleted.len(), 1);
+            }
+        }
+    });
+    assert_eq!(rep.unwrap()[0].error, None);
+    // Started again, so it has nothing left in memory.
+    drop(b);
+    let mut b = w.engine("b");
+    for _ in 0..2 {
+        round(&mut a);
+        round(&mut b);
+    }
+    assert!(wake(&w, &mut b, "b", NEW).contains("hi"));
+}
+
+/// Another computer deleted what a session here relies on, but this one can't
+/// take note yet: it doesn't move the session out.
+#[test]
+fn nothing_moves_out_before_deletions_are_known() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    let file = session(&w, "b", NEW, "hi", 9);
+    round(&mut b);
+    a.store.remotes.clear();
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    for f in files_in(&w.paths("a").data_dir.join("store/deleted")) {
+        write(&w.base.join("nas/hibernut-store/deleted").join(f.file_name().unwrap()), &std::fs::read(&f).unwrap());
+    }
+    let mut other = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" })
+        .args(if cfg!(windows) { vec!["-n", "60", "127.0.0.1"] } else { vec!["60"] })
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let (lock, pid) = (w.paths("b").lock_file(), other.id().to_string());
+    let r = b.archive(&[format!("claude:{NEW}")], ArchiveMode::Move, false, &|stage, n, _, _| {
+        // Busy during the sync only.
+        match (stage, n) {
+            ("sync", 0) => std::fs::write(&lock, &pid).unwrap(),
+            ("archive", _) => _ = std::fs::remove_file(&lock),
+            _ => {}
+        }
+    });
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let _ = std::fs::remove_file(&lock);
+    assert!(r.unwrap().archived.is_empty() && file.exists());
+    round(&mut b);
+    hibernate(&mut b, &format!("claude:{NEW}"), ArchiveMode::Move);
+}
+
+/// A deleted pack stays while another computer's version needs it. A computer
+/// that comes later can read that version too.
+#[test]
+fn a_new_computer_reads_what_was_kept_for_another() {
+    for reinstalled in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        let mut b = joined(&w, &a, "b");
+        b.sync(&no_progress).unwrap();
+        session(&w, "b", NEW, "hi", 9);
+        hibernate(&mut b, &format!("claude:{NEW}"), ArchiveMode::Move);
+        a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+        round(&mut a);
+        let who = if reinstalled { "b" } else { "c" };
+        let mut c = if reinstalled { lose_data_of(&w, b, "b") } else { joined(&w, &a, "c") };
+        for _ in 0..2 {
+            round(&mut c);
+        }
+        all_well(&c);
+        assert!(wake(&w, &mut c, who, NEW).contains("hi"));
+    }
+}
+
+fn lose_data_of(w: &World, e: Engine, who: &str) -> Engine {
+    let data = w.paths(who).data_dir;
+    let key = std::fs::read(w.paths(who).identity_file()).unwrap();
+    drop(e);
+    std::fs::remove_dir_all(&data).unwrap();
+    write(&w.paths(who).identity_file(), &key);
+    w.engine(who)
+}
+
+/// Put away here: whatever another computer does with the session, it stays
+/// put away, with its copy here, and is this computer's to wake or delete.
+#[test]
+fn sessions_put_away_stay_this_computers() {
+    let key = format!("claude:{OLD}");
+    for (mode, put_away) in [(ArchiveMode::Keep, State::Archived), (ArchiveMode::Move, State::Moved)] {
+        for text in ["hi", "went on there"] {
+            let w = World::new();
+            let mut a = with_destination(&w, OLD);
+            hibernate(&mut a, &key, mode);
+            round(&mut a);
+            let mut b = joined(&w, &a, "b");
+            b.sync(&no_progress).unwrap();
+            b.restore(&key, &RestoreOpts::default()).unwrap();
+            session(&w, "b", OLD, text, 8);
+            round(&mut b);
+            let here = files_in(&w.paths("a").data_dir.join("store/packs"));
+            round(&mut a);
+            assert_eq!(state(&a, &key), Some(put_away));
+            assert_eq!(files_in(&w.paths("a").data_dir.join("store/packs")), here);
+            assert!(wake(&w, &mut a, "a", OLD).contains("\"hi\""));
+            assert_eq!(a.delete(std::slice::from_ref(&key), &no_progress).unwrap().skipped_other, []);
+        }
+    }
+}
+
+/// One data folder on two computers: a session put away on one with a version
+/// that the other cleans up.
+#[test]
+fn a_clean_up_elsewhere_leaves_sessions_put_away() {
+    for mode in [ArchiveMode::Keep, ArchiveMode::Move] {
+        let w = World::new();
+        let key = format!("claude:{OLD}");
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        drop(a);
+        copy_dir(&w.base.join("a-home"), &w.base.join("c-home"));
+        let (mut a, mut c) = (w.engine("a"), w.engine("c"));
+        session(&w, "c", OLD, "precious", 9);
+        round(&mut c);
+        round(&mut a);
+        hibernate(&mut c, &key, mode);
+        // The protected copy isn't listed twice.
+        let row = c.index.session(&key).unwrap().unwrap();
+        assert_eq!(c.index.versions_of(&row.root, &row.session_id, &c.cfg.device_id).unwrap().len(), 2);
+        session(&w, "a", OLD, "later that day", 8);
+        round(&mut a);
+        assert_eq!(a.prune(false, &no_progress).unwrap().snapshots_removed, 1);
+        for _ in 0..2 {
+            round(&mut a);
+            round(&mut c);
+        }
+        assert!(wake(&w, &mut c, "c", OLD).contains("precious"));
+    }
+}
+
+/// Up to 0.1.5 a session deleted elsewhere stayed in the list, without any
+/// version to open.
+#[test]
+fn entries_without_a_version_go() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    round(&mut b);
+    b.index.conn.execute("DELETE FROM snapshots", []).unwrap();
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    round(&mut b);
+    assert_eq!(state(&b, &format!("claude:{OLD}")), None);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+}
+
+/// Three computers do anything in any order, with a drive that comes and goes.
+/// Sessions put away wake as they were, and in the end all is quiet and whole.
+/// More seeds: HIBERNUT_SEEDS=from,count
+#[test]
+fn anything_in_any_order() {
+    let seeds = std::env::var("HIBERNUT_SEEDS").unwrap_or("1,8".into());
+    let (from, count) = seeds.split_once(',').map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())).unwrap();
+    for seed in from..from + count {
+        // Every other time, "c" runs a copy of the data folder of "a".
+        any_order(seed, seed % 2 == 0);
+    }
+}
+
+fn any_order(seed: u64, copy: bool) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let w = World::new();
+    let a = with_destination(&w, OLD);
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    let mut c = if copy {
+        copy_dir(&w.base.join("a-home"), &w.base.join("c-home"));
+        w.engine("c")
+    } else {
+        joined(&w, &a, "c")
+    };
+    c.sync(&no_progress).unwrap();
+    let (names, mut all) = (["a", "b", "c"], [a, b, c]);
+    let (usb, unplugged) = (w.base.join("usb"), w.base.join("unplugged"));
+    let mut log: Vec<String> = vec![];
+    let mut put_away: std::collections::HashMap<(usize, String), String> = Default::default();
+    for step in 0..40 {
+        let (n, id) = (rng.below(3), format!("3131313{}-2121-4121-8121-212121212121", rng.below(5)));
+        let (who, key, e) = (names[n], format!("claude:{id}"), &mut all[n]);
+        let file = w.agent_dirs(who).0.join(format!("p/{id}.jsonl"));
+        let away = put_away.contains_key(&(n, id.clone()));
+        let op = rng.below(if step == 39 { 1 } else { 12 });
+        log.push(format!("{who} {op} {id:.8}"));
+        match op {
+            0..=2 if !away => _ = session(&w, who, &id, &format!("text {}", rng.below(6)), 9 + rng.below(20) as u64),
+            3 | 4 => {
+                e.backup(None, "auto", &no_progress).unwrap();
+                e.sync(&no_progress).unwrap();
+            }
+            5 => _ = e.prune(false, &no_progress).unwrap(),
+            6 | 7 if file.exists() => {
+                let text = std::fs::read_to_string(&file).unwrap();
+                let mode = [ArchiveMode::Keep, ArchiveMode::Move][rng.below(2)];
+                e.archive(&[key], mode, false, &no_progress).unwrap();
+                if !file.exists() {
+                    put_away.insert((n, id), text);
+                }
+            }
+            8 if !e.delete(&[key], &no_progress).unwrap().deleted.is_empty() => {
+                // The copies of one data folder delete for each other.
+                put_away.retain(|(m, i), _| !(*i == id && (*m == n || (copy && n != 1 && *m != 1))));
+            }
+            9 | 10 if away && !unplugged.exists() => {
+                assert_eq!(wake(&w, e, who, &id), put_away.remove(&(n, id)).unwrap(), "seed {seed}: {log:?}");
+            }
+            11 => {
+                if unplugged.exists() {
+                    std::fs::remove_file(&usb).unwrap();
+                    std::fs::rename(&unplugged, &usb).unwrap();
+                } else {
+                    std::fs::rename(&usb, &unplugged).unwrap();
+                    std::fs::write(&usb, b"").unwrap();
+                }
+                all = names.map(|n| w.engine(n));
+            }
+            _ => {}
+        }
+        // A backup counts once it's synced; until then it can lose what it
+        // shares with a session deleted elsewhere.
+        if op != 11 && step % 2 == 0 {
+            all[n].backup(None, "auto", &no_progress).unwrap();
+            all[n].sync(&no_progress).unwrap();
+        }
+    }
+    if unplugged.exists() {
+        std::fs::remove_file(&usb).unwrap();
+        std::fs::rename(&unplugged, &usb).unwrap();
+    }
+    all = names.map(|n| w.engine(n));
+    for last in [false, false, false, false, false, false, false, true] {
+        for (n, e) in all.iter_mut().enumerate() {
+            e.backup(None, "auto", &no_progress).unwrap();
+            e.prune(false, &no_progress).unwrap();
+            for r in e.sync(&no_progress).unwrap() {
+                assert_eq!(r.error, None, "seed {seed}: {log:?}");
+                assert!(!last || r.uploaded + r.deleted == 0, "seed {seed}, {} never settles: {r:?} {log:?}", names[n]);
+            }
+        }
+    }
+    for e in &all {
+        let v = e.verify(true, &no_progress).unwrap();
+        assert!(v.problems.is_empty(), "seed {seed}: {:?} {log:?}", v.problems);
+    }
+    for ((n, id), text) in put_away {
+        assert_eq!(wake(&w, &mut all[n], names[n], &id), text, "seed {seed}: {log:?}");
+    }
+}
+
+// ----------------------------------------------------- files in their place
+
+/// `--force` replaces only what is backed up, also with the tool switched off.
+#[test]
+fn replacing_needs_a_backup_first() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let key = format!("claude:{OLD}");
+    let file = session(&w, "a", OLD, "newer work", 5);
+    a.cfg.agents.claude = false;
+    let force = RestoreOpts { force: true, ..Default::default() };
+    assert!(a.restore(&key, &force).is_err());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("newer work"));
+    a.cfg.agents.claude = true;
+    a.restore(&key, &force).unwrap();
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("newer work"));
+    let texts = a.index.all_snapshots().unwrap().len();
+    assert_eq!(texts, 2, "the newer work is a version");
+}
+
+/// Antigravity was killed, so its write-ahead log is still there: an older
+/// version doesn't get mixed with it.
+#[test]
+fn an_older_database_without_the_newer_log() {
+    let w = World::new();
+    w.seed();
+    let db = w.agent_dirs("a").2.join(format!("conversations/{AGY_ID}.db"));
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let key = format!("agy-cli:{AGY_ID}");
+    let mut a = w.engine("a");
+    a.backup(None, "manual", &no_progress).unwrap();
+    let (first, bytes) = (a.index.session(&key).unwrap().unwrap().snapshot, std::fs::read(&db).unwrap());
+    write(&db, &[&bytes[..], b"newer"].concat());
+    write(&wal, b"newer log");
+    [&db, &wal].iter().for_each(|f| age_file(f, 5));
+    let older = |force| RestoreOpts { snapshot: Some(first.clone()), force, ..Default::default() };
+    assert!(a.restore(&key, &older(false)).is_err());
+    a.restore(&key, &older(true)).unwrap();
+    assert!(std::fs::read(&db).unwrap() == bytes && !wal.exists());
+    a.restore(&key, &RestoreOpts { snapshot: Some(a.index.versions_of("agy-cli", AGY_ID, &a.cfg.device_id).unwrap()[0].id.clone()), force: true, ..Default::default() }).unwrap();
+    assert_eq!(std::fs::read(&wal).unwrap(), b"newer log");
+}
+
+/// A copy of a Codex session gets copies of the threads it started.
+#[test]
+fn a_copy_leaves_the_originals_threads() {
+    let w = World::new();
+    let (dir, kid) = (w.agent_dirs("a").1.join("sessions/2026/11/02"), "019a0000-cccc-7bbb-8ccc-cccccccccccc");
+    let line = |id: &str, source| json!({"timestamp":"2026-11-02T09:00:00Z","type":"session_meta","payload":{"id":id,"cwd":"/w/cli","source":source}}).to_string() + "\n";
+    let main = write(&dir.join(format!("rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl")), line(CODEX_ID, json!("cli")).as_bytes());
+    let thread = json!({"subagent":{"thread_spawn":{"parent_thread_id":CODEX_ID}}});
+    let child = write(&dir.join(format!("rollout-2026-11-02T09-01-00-{kid}.jsonl")), line(kid, thread).as_bytes());
+    [&main, &child].iter().for_each(|f| age_file(f, 9));
+    let mut a = w.engine("a");
+    a.backup(None, "manual", &no_progress).unwrap();
+    let r = a.restore(&format!("codex:{CODEX_ID}"), &RestoreOpts { as_new: true, ..Default::default() }).unwrap();
+    assert_eq!(r.files, 2);
+    let copies: Vec<_> = files_in(&dir).into_iter().filter(|f| *f != main && *f != child).collect();
+    assert_eq!(copies.len(), 2);
+    for f in copies {
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(!text.contains(kid) && !text.contains(CODEX_ID) && text.contains(&r.session_id), "{text}");
+    }
+    assert!(std::fs::read_to_string(&child).unwrap().contains(CODEX_ID));
+}
+
+/// Putting a session away was cut short and can't be undone yet: deleting it
+/// doesn't claim to have worked.
+#[cfg(unix)]
+#[test]
+fn an_unfinished_session_isnt_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let (key, file) = (format!("claude:{OLD}"), w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl")));
+    let dir = file.parent().unwrap();
+    let meta = file.metadata().unwrap();
+    let was = (meta.len(), meta.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64);
+    let old = dir.join(".hibernut-0-old");
+    std::fs::rename(&file, &old).unwrap();
+    let note = json!({"stage":"renaming","steps":[{"path":file,"new":null,"old":old,"was":was}]});
+    a.index.kv_set(&format!("unfinished:{key}"), &note.to_string()).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let r = a.delete(std::slice::from_ref(&key), &no_progress);
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = r.unwrap();
+    assert!(r.deleted.is_empty() && r.skipped_other.len() == 1);
+    a.scan(&no_progress).unwrap();
+    assert!(file.exists());
+    assert_eq!(a.delete(&[key], &no_progress).unwrap().deleted.len(), 1);
+    assert!(files_in(dir).is_empty());
+}
+
+/// A short session that grows was not rewritten: old versions get thinned out.
+#[test]
+fn short_sessions_are_thinned_out() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let file = w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"));
+    for day in 0..4 {
+        let more = json!({"type":"user","message":{"role":"user","content":format!("day {day}")}}).to_string() + "\n";
+        let text = std::fs::read_to_string(&file).unwrap() + &more;
+        write(&file, text.as_bytes());
+        age_file(&file, 9);
+        round(&mut a);
+    }
+    assert!(a.index.all_snapshots().unwrap().iter().all(|s| !s.pinned && s.reason != "external-change"));
+    assert_eq!(a.prune(false, &no_progress).unwrap().snapshots_removed, 3);
+    assert_eq!(a.index.all_snapshots().unwrap().len(), 1);
+}
+
+/// Text that doesn't compress, so that packs get as big as it is.
+fn noise(seed: u64, kb: usize) -> String {
+    let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let a = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/";
+    (0..kb * 1024).map(|_| a[r.below(64)] as char).collect()
+}
+
+/// The devices whose packs a session's current version is read from, and
+/// whether all of it is on this computer.
+fn read_from(e: &Engine, key: &str) -> (std::collections::BTreeSet<String>, bool) {
+    let m = e.manifest(&e.index.session(key).unwrap().unwrap().snapshot).unwrap();
+    let packs: std::collections::BTreeSet<String> = m.files.iter().flat_map(|f| &f.chunks).map(|h| e.index.chunk(h).unwrap().unwrap().0).collect();
+    (packs.iter().map(|p| p.split('-').next().unwrap().to_string()).collect(), packs.iter().all(|p| e.store.pack_is_local(p)))
+}
+
+/// Another computer moves what a hibernated session needs to a new pack: that
+/// one comes here, and what it replaces goes.
+#[test]
+fn a_hibernated_session_stays_here_when_packs_change() {
+    for same_folder in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        session(&w, "a", OLD, &noise(1, 3000), 9);
+        session(&w, "a", NEW, &noise(2, 300), 9);
+        round(&mut a);
+        let mut b = if same_folder {
+            drop(a);
+            copy_dir(&w.base.join("a-home"), &w.base.join("b-home"));
+            a = w.engine("a");
+            w.engine("b")
+        } else {
+            joined(&w, &a, "b")
+        };
+        session(&w, "b", NEW, &noise(2, 300), 9);
+        b.sync(&no_progress).unwrap();
+        round(&mut b);
+        let key = format!("claude:{NEW}");
+        hibernate(&mut b, &key, ArchiveMode::Keep);
+        round(&mut b);
+        round(&mut a);
+        a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+        for _ in 0..3 {
+            round(&mut a);
+            round(&mut b);
+            assert!(read_from(&b, &key).1, "same folder {same_folder}");
+        }
+        let here: u64 = files_in(&w.paths("b").data_dir.join("store/packs")).iter().map(|f| f.metadata().unwrap().len()).sum();
+        assert!(here < 1_000_000, "the deleted session is still here: {here}");
+        b.remove_destination("nas").unwrap();
+        std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+        let mut b = w.engine("b");
+        assert!(wake(&w, &mut b, "b", NEW).contains(&noise(2, 300)));
+    }
+}
+
+/// A sync was cut short between another computer's pack and its list.
+#[cfg(unix)]
+#[test]
+fn a_pack_without_its_list_isnt_there_yet() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    copy_dir(&w.agent_dirs("a").0, &w.agent_dirs("b").0);
+    round(&mut b);
+    let key = format!("claude:{OLD}");
+    hibernate(&mut b, &key, ArchiveMode::Move);
+    let mut b = with_places(&w, b, "b", &["nas", "usb"]);
+    let lists = w.base.join("usb/hibernut-store/index");
+    std::fs::create_dir_all(&lists).unwrap();
+    std::fs::set_permissions(&lists, std::fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(b.sync(&no_progress).unwrap()[1].error.is_some());
+    std::fs::set_permissions(&lists, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!files_in(&w.base.join("usb/hibernut-store/packs")).is_empty() && files_in(&lists).is_empty());
+    assert!(b.remove_destination("nas").is_err());
+    round(&mut b);
+    b.remove_destination("nas").unwrap();
+    std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+    let mut d = joined(&w, &w.engine("b"), "d");
+    round(&mut d);
+    all_well(&d);
+    assert!(wake(&w, &mut d, "d", OLD).contains("hi"));
+}
+
+/// The only drive with moved-out sessions broke. A new one works again once
+/// those are given up, and the messages say so.
+#[test]
+fn giving_up_a_broken_drive() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let key = format!("claude:{OLD}");
+    hibernate(&mut a, &key, ArchiveMode::Move);
+    round(&mut a);
+    let away = w.base.join("away");
+    std::fs::rename(w.base.join("nas"), &away).unwrap();
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    let why = a.sync(&no_progress).unwrap().remove(1).error.unwrap();
+    assert!(why.contains("nas") && !why.contains("usb"), "{why}");
+    let why = a.remove_destination("nas").unwrap_err().to_string();
+    assert!(why.contains(&OLD[..8]), "{why}");
+    // Plugged in again, it all goes on.
+    std::fs::rename(&away, w.base.join("nas")).unwrap();
+    round(&mut a);
+    let mut a = with_places(&w, a, "a", &["nas", "third"]);
+    std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+    assert!(a.sync(&no_progress).unwrap().iter().all(|r| r.error.is_some()));
+    a.delete(&[key], &no_progress).unwrap();
+    a.remove_destination("nas").unwrap();
+    let mut a = w.engine("a");
+    session(&w, "a", NEW, "goes on", 9);
+    round(&mut a);
+    hibernate(&mut a, &format!("claude:{NEW}"), ArchiveMode::Move);
+    all_well(&a);
+}
+
+/// 0.1.5 noted a destination by its hibernut.json, and never got over a pack
+/// that another copy of the data folder had deleted.
+#[test]
+fn a_place_noted_by_the_older_version() {
+    for unplugged in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+        session(&w, "a", NEW, "another", 9);
+        round(&mut a);
+        let (nas, away) = (w.base.join("nas/hibernut-store"), w.base.join("unplugged"));
+        std::fs::remove_file(nas.join("hibernut-place")).unwrap();
+        a.index.kv_set("synced:nas", blake3::hash(&std::fs::read(nas.join("hibernut.json")).unwrap()).to_hex().as_str()).unwrap();
+        if unplugged {
+            // The folder it was mounted at looks the same by its hibernut.json.
+            std::fs::rename(&nas, &away).unwrap();
+            std::fs::create_dir_all(&nas).unwrap();
+            for f in ["hibernut.json", "hibernut-key"] {
+                std::fs::copy(away.join(f), nas.join(f)).unwrap();
+            }
+            assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
+            assert!(a.archive(&[format!("claude:{NEW}")], ArchiveMode::Move, false, &no_progress).unwrap().archived.is_empty());
+            std::fs::remove_dir_all(&nas).unwrap();
+            std::fs::rename(&away, &nas).unwrap();
+        } else {
+            let m = a.manifest(&a.index.session(&format!("claude:{NEW}")).unwrap().unwrap().snapshot).unwrap();
+            let p = a.index.chunk(&m.files[0].chunks[0]).unwrap().unwrap().0;
+            std::fs::remove_file(nas.join(hibernut::store::pack_key(&p))).unwrap();
+            std::fs::remove_file(nas.join("index").join(&p)).unwrap();
+        }
+        let mut a = w.engine("a");
+        for _ in 0..3 {
+            round(&mut a);
+        }
+        all_well(&a);
+        assert!(wake(&w, &mut a, "a", OLD).contains("hi"));
+    }
+}
+
+/// This computer reads one session from another's pack, which has nothing to
+/// do with the deleted one next to it in its own.
+#[test]
+fn deleted_content_goes_from_a_pack_nothing_is_read_from() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    session(&w, "a", OLD, &noise(1, 300), 9);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    session(&w, "b", OLD, &noise(1, 300), 9);
+    session(&w, "b", NEW, &noise(2, 3000), 9);
+    round(&mut b);
+    round(&mut a);
+    round(&mut b);
+    // It lost its data and finds the other computer's pack first.
+    let nas = w.base.join("nas/hibernut-store");
+    let mine = files_in(&nas.join("index")).into_iter().find(|f| f.file_name().unwrap().to_str().unwrap().starts_with(&b.cfg.device_id)).unwrap();
+    b = lose_data_of(&w, b, "b");
+    std::fs::rename(&mine, w.base.join("hold")).unwrap();
+    b.sync(&no_progress).unwrap();
+    std::fs::rename(w.base.join("hold"), &mine).unwrap();
+    b.sync(&no_progress).unwrap();
+    round(&mut b);
+    assert_eq!(read_from(&b, &format!("claude:{OLD}")).0, [a.cfg.device_id.clone()].into());
+    b.delete(&[format!("claude:{NEW}")], &no_progress).unwrap();
+    for _ in 0..2 {
+        round(&mut a);
+        round(&mut b);
+        b.index.conn.execute("UPDATE packs SET created=created-40*86400000", []).unwrap();
+        b.prune(false, &no_progress).unwrap();
+        round(&mut b);
+    }
+    let sizes: Vec<u64> = files_in(&nas.join("packs")).iter().map(|f| f.metadata().unwrap().len()).collect();
+    assert!(sizes.iter().all(|s| *s < 1_000_000), "{sizes:?}");
+    round(&mut a);
+    all_well(&a);
+    all_well(&b);
+}
+
+/// Stopped between a pack and its list: no pack is left that nobody knows of.
+#[cfg(unix)]
+#[test]
+fn stopped_while_writing_a_pack() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    session(&w, "a", NEW, "more", 9);
+    let store = w.paths("a").data_dir.join("store");
+    for dir in ["index", "packs"] {
+        let before = files_in(&store.join("packs")).len();
+        std::fs::set_permissions(store.join(dir), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = a.backup(None, "archive", &no_progress);
+        std::fs::set_permissions(store.join(dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        assert_eq!(files_in(&store.join("packs")).len(), before);
+    }
+    round(&mut a);
+    all_well(&a);
+}
+
+/// One of two destinations can't even be opened: nothing moves out.
+#[cfg(feature = "remote")]
+#[test]
+fn a_destination_that_cant_be_opened() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let no = String::new;
+    a.cfg.destinations.push(Destination {
+        name: "cloud".into(),
+        kind: DestinationKind::S3 { endpoint: "http://127.0.0.1:1".into(), bucket: no(), region: no(), access_key_id: no(), secret_access_key: no(), root: no() },
+    });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+    let r = a.sync(&no_progress).unwrap();
+    assert!(r.len() == 2 && r[0].error.is_none() && r[1].destination == "cloud" && r[1].error.is_some());
+    assert!(a.archive(&[format!("claude:{OLD}")], ArchiveMode::Move, false, &no_progress).unwrap().archived.is_empty());
+    a.remove_destination("cloud").unwrap();
+    hibernate(&mut w.engine("a"), &format!("claude:{OLD}"), ArchiveMode::Move);
+}
+
+/// Sessions their tool deleted are only in the backup: a new drive gets them
+/// before the old one is removed. The only one can be removed at any time.
+#[test]
+fn sessions_only_in_the_backup_go_along() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let key = format!("claude:{OLD}");
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"))).unwrap();
+    round(&mut a);
+    assert_eq!(state(&a, &key), Some(State::Gone));
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    assert!(a.remove_destination("nas").is_err());
+    round(&mut a);
+    a.remove_destination("nas").unwrap();
+    std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+    let mut a = w.engine("a");
+    round(&mut a);
+    assert!(wake(&w, &mut a, "a", OLD).contains("hi"));
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"))).unwrap();
+    round(&mut a);
+    a.remove_destination("usb").unwrap();
+}
+
+/// The app keeps running while destinations are added and removed.
+#[test]
+fn destinations_change_while_running() {
+    let w = World::new();
+    let mut app = with_destination(&w, OLD);
+    let key = format!("claude:{OLD}");
+    let change = |app: &mut Engine, names: &[&str]| {
+        with_places(&w, w.engine("a"), "a", names);
+        app.reload().unwrap();
+        let open: Vec<String> = app.store.remotes.iter().map(|r| r.label()).collect();
+        assert_eq!(open, names);
+    };
+    round(&mut w.engine("a"));
+    change(&mut app, &["nas", "usb"]);
+    hibernate(&mut w.engine("a"), &key, ArchiveMode::Move);
+    app.reload().unwrap();
+    // Each is complete, so the other can go; an empty one isn't.
+    app.remove_destination("nas").unwrap();
+    app.reload().unwrap();
+    change(&mut app, &["usb", "empty"]);
+    assert!(app.remove_destination("usb").is_err());
+    round(&mut w.engine("a"));
+    app.remove_destination("usb").unwrap();
+    app.reload().unwrap();
+    assert_eq!(app.store.remotes.len(), 1);
+    assert!(wake(&w, &mut app, "a", OLD).contains("hi"));
+}
+
+/// What a tool left of a session it deleted doesn't keep it from being woken.
+#[test]
+fn waking_over_leftovers() {
+    let w = World::new();
+    w.seed();
+    let mut a = w.engine("a");
+    a.backup(None, "manual", &no_progress).unwrap();
+    let force = RestoreOpts { force: true, ..Default::default() };
+    let db = w.agent_dirs("a").2.join(format!("conversations/{AGY_ID}.db"));
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let key = format!("agy-cli:{AGY_ID}");
+    for (left, needs_force) in [("", false), ("log", true)] {
+        hibernate(&mut a, &key, ArchiveMode::Keep);
+        write(&wal, left.as_bytes());
+        assert_eq!(a.restore(&key, &RestoreOpts::default()).is_err(), needs_force);
+        if needs_force {
+            a.restore(&key, &force).unwrap();
+        }
+        assert!(db.exists() && !wal.exists());
+        let kept = files_in(db.parent().unwrap()).into_iter().filter(|f| f.to_string_lossy().ends_with("-wal")).map(|f| std::fs::read_to_string(f).unwrap()).collect::<Vec<_>>();
+        assert_eq!(kept, if needs_force { vec!["log"] } else { vec![] });
+    }
+    let key = format!("claude:{CLAUDE_ID}");
+    let main = files_in(&w.agent_dirs("a").0).into_iter().find(|f| f.ends_with(format!("{CLAUDE_ID}.jsonl"))).unwrap();
+    let title = main.with_extension("").join("custom-title.json");
+    std::fs::remove_file(&main).unwrap();
+    write(&title, b"{\"customTitle\":\"changed\"}");
+    a.scan(&no_progress).unwrap();
+    assert!(a.restore(&key, &RestoreOpts::default()).is_err());
+    a.restore(&key, &force).unwrap();
+    assert!(main.exists() && !std::fs::read_to_string(&title).unwrap().contains("changed"));
+    assert!(files_in(title.parent().unwrap()).iter().any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("changed"))));
+}
+
+/// Only the log has what is newer: an older version doesn't leave it there.
+#[test]
+fn the_same_database_with_a_newer_log() {
+    let w = World::new();
+    w.seed();
+    let db = w.agent_dirs("a").2.join(format!("conversations/{AGY_ID}.db"));
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let key = format!("agy-cli:{AGY_ID}");
+    let mut a = w.engine("a");
+    a.backup(None, "manual", &no_progress).unwrap();
+    let first = a.index.session(&key).unwrap().unwrap().snapshot;
+    write(&wal, b"newer log");
+    age_file(&wal, 5);
+    let older = |force| RestoreOpts { snapshot: Some(first.clone()), force, ..Default::default() };
+    assert!(a.restore(&key, &older(false)).is_err() && wal.exists());
+    assert_eq!(a.restore(&key, &older(true)).unwrap().files, 1);
+    assert!(db.exists() && !wal.exists());
+}
+
+/// Woken with what is the newest version anyway, or was before.
+#[test]
+fn a_woken_session_is_backed_up_again() {
+    let key = format!("claude:{OLD}");
+    let backed_up = |a: &Engine, what: &str| {
+        let r = a.index.session(&key).unwrap().unwrap();
+        assert!(!r.snapshot.is_empty() && r.backed_up > 0, "{what}");
+    };
+    for _ in 0..4 {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        hibernate(&mut a, &key, ArchiveMode::Keep);
+        a.reindex(&no_progress).unwrap();
+        wake(&w, &mut a, "a", OLD);
+        round(&mut a);
+        backed_up(&a, "after a reindex");
+    }
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let first = a.index.session(&key).unwrap().unwrap().snapshot;
+    let mut b = joined(&w, &a, "b");
+    round(&mut b);
+    wake(&w, &mut b, "b", OLD);
+    round(&mut b);
+    round(&mut a);
+    // Another computer's copy of a version isn't one more.
+    for e in [&a, &b] {
+        assert_eq!(e.index.snapshots_of("claude", OLD).unwrap().len(), 2);
+        let listed = e.index.versions_of("claude", OLD, &e.cfg.device_id).unwrap();
+        assert!(listed.len() == 1 && listed[0].device == e.cfg.device_id);
+    }
+    let of_b = a.index.snapshots_of("claude", OLD).unwrap().into_iter().find(|s| s.device == b.cfg.device_id).unwrap().id;
+    a.restore(&key, &RestoreOpts { snapshot: Some(of_b), ..Default::default() }).unwrap();
+    round(&mut a);
+    backed_up(&a, "another computer's");
+    session(&w, "a", OLD, "something else", 6);
+    round(&mut a);
+    for _ in 0..2 {
+        a.restore(&key, &RestoreOpts { snapshot: Some(first.clone()), force: true, ..Default::default() }).unwrap();
+        round(&mut a);
+        backed_up(&a, "an older one");
+    }
+}
+
+/// `--map` doesn't put a session in two project folders at once.
+#[test]
+fn mapping_a_session_that_is_still_here() {
+    let w = World::new();
+    w.seed();
+    let mut a = w.engine("a");
+    a.backup(None, "manual", &no_progress).unwrap();
+    let key = format!("claude:{CLAUDE_ID}");
+    let to = w.base.join("elsewhere/data-pipeline");
+    std::fs::create_dir_all(&to).unwrap();
+    let map = || RestoreOpts { map: Some((w.project.to_string_lossy().to_string(), to.to_string_lossy().to_string())), ..Default::default() };
+    assert!(a.restore(&key, &map()).is_err());
+    assert_eq!(a.backup(None, "auto", &no_progress).unwrap().snapshots, 0);
+    hibernate(&mut a, &key, ArchiveMode::Keep);
+    a.restore(&key, &map()).unwrap();
+    a.scan(&no_progress).unwrap();
+    assert_eq!(state(&a, &key), Some(State::Local));
+}
+
+/// Stopped while hibernating, and the drive with the sessions isn't there when
+/// hibernut starts again.
+#[test]
+fn an_unfinished_session_on_a_drive_that_is_away() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let key = format!("claude:{OLD}");
+    let sessions = w.agent_dirs("a").0;
+    let file = sessions.join(format!("p/{OLD}.jsonl"));
+    let old = file.with_file_name(".hibernut-1-0-old");
+    let m = file.metadata().unwrap();
+    let time = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let note = json!({"stage": "renaming", "steps": [{"path": file, "new": null, "old": old, "was": [m.len(), time]}]});
+    a.index.kv_set(&format!("unfinished:{key}"), &note.to_string()).unwrap();
+    std::fs::rename(&file, &old).unwrap();
+    std::fs::rename(&sessions, w.base.join("away")).unwrap();
+    a.scan(&no_progress).unwrap();
+    std::fs::rename(w.base.join("away"), &sessions).unwrap();
+    a.scan(&no_progress).unwrap();
+    assert_eq!(state(&a, &key), Some(State::Local));
+    assert!(file.exists() && !old.exists());
+}
+
+/// The clean-up says how many of the listed versions went.
+#[test]
+fn cleaned_up_versions_are_the_listed_ones() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let key = format!("claude:{OLD}");
+    let file = w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"));
+    for n in 0..5 {
+        let more = json!({"type":"user","message":{"role":"user","content":format!("part {n}")}}).to_string() + "\n";
+        let text = std::fs::read_to_string(&file).unwrap() + &more;
+        write(&file, text.as_bytes());
+        age_file(&file, 9);
+        round(&mut a);
+        if n == 1 {
+            hibernate(&mut a, &key, ArchiveMode::Keep);
+            wake(&w, &mut a, "a", OLD);
+        }
+    }
+    let listed = |a: &Engine| a.index.versions_of("claude", OLD, &a.cfg.device_id).unwrap().len();
+    let before = listed(&a);
+    let planned = a.prune(true, &no_progress).unwrap().versions_removed;
+    let r = a.prune(false, &no_progress).unwrap();
+    assert_eq!((r.versions_removed, planned), (before - listed(&a), before - listed(&a)));
+    assert!(r.versions_removed > 0 && r.snapshots_removed > r.versions_removed, "{r:?}");
+}
+
+/// The drive with the backups broke, and the sessions are still here: the new
+/// one is complete after one sync, not only after the next backup.
+#[test]
+fn a_new_drive_is_complete_at_once() {
+    for added_before in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+        if added_before {
+            a = with_places(&w, a, "a", &["nas", "usb"]);
+            assert!(a.sync_fully(&no_progress).unwrap().iter().all(|r| r.error.is_some()));
+        }
+        a.remove_destination("nas").unwrap();
+        let mut a = with_places(&w, a, "a", &["usb"]);
+        let r = a.sync_fully(&no_progress).unwrap().remove(0);
+        assert!(r.error.is_none() && !files_in(&w.base.join("usb/hibernut-store/packs")).is_empty(), "added before {added_before}: {r:?}");
+        all_well(&a);
+        // Nothing more to do.
+        assert_eq!(a.sync_fully(&no_progress).unwrap()[0].uploaded, 0);
+        let mut d = joined(&w, &a, "d");
+        round(&mut d);
+        assert!(wake(&w, &mut d, "d", OLD).contains("hi"));
+    }
+}
+
+/// An unplugged drive's folder, which 0.1.5 filled with what is here.
+#[test]
+fn a_folder_filled_by_the_older_version_isnt_the_drive() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let third = "25252525-2525-4525-8525-252525252525";
+    round(&mut a);
+    hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+    for (id, text) in [(NEW, "two"), (third, "three")] {
+        session(&w, "a", id, text, 9);
+        hibernate(&mut a, &format!("claude:{id}"), ArchiveMode::Keep);
+        round(&mut a);
+    }
+    let nas = w.base.join("nas/hibernut-store");
+    let info = std::fs::read(nas.join("hibernut.json")).unwrap();
+    std::fs::rename(w.base.join("nas"), w.base.join("away")).unwrap();
+    copy_dir(&w.paths("a").data_dir.join("store"), &nas);
+    write(&nas.join("hibernut.json"), &info);
+    a.index.kv_set("synced:nas", blake3::hash(&info).to_hex().as_str()).unwrap();
+    assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
+    std::fs::rename(w.base.join("nas"), w.base.join("folder")).unwrap();
+    std::fs::rename(w.base.join("away"), w.base.join("nas")).unwrap();
+    assert!(a.sync(&no_progress).unwrap()[0].error.is_none());
+    assert_eq!(a.restore(&format!("claude:{OLD}"), &RestoreOpts::default()).unwrap().files, 1);
+}
+
+/// b hibernated a session with a's pack. Whoever gets that pack gets its list.
+#[test]
+fn a_pack_from_another_computer_goes_on_with_its_list() {
+    for had_list in [true, false] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        let mut b = joined(&w, &a, "b");
+        b.sync(&no_progress).unwrap();
+        session(&w, "b", OLD, "hi", 9);
+        round(&mut b);
+        let key = format!("claude:{OLD}");
+        hibernate(&mut b, &key, ArchiveMode::Keep);
+        round(&mut b);
+        if !had_list {
+            std::fs::remove_dir_all(w.paths("b").data_dir.join("store/index")).unwrap();
+        }
+        b.remove_destination("nas").unwrap();
+        std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+        let mut b = with_places(&w, b, "b", &["usb"]);
+        round(&mut b);
+        let mut d = joined(&w, &b, "d");
+        d.sync(&no_progress).unwrap();
+        assert_eq!(d.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+    }
+}
+
+/// Stopped between a pack's list and the pack, or before index.db knew of a
+/// version.
+#[test]
+#[cfg(unix)]
+fn stopped_while_backing_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let key = format!("claude:{NEW}");
+    let file = session(&w, "a", NEW, "precious", 9);
+    let packs = w.paths("a").data_dir.join("store/packs");
+    std::fs::create_dir_all(&packs).unwrap();
+    mode(&packs, 0o555);
+    assert!(a.backup(None, "archive", &no_progress).is_err());
+    mode(&packs, 0o755);
+    a.reindex(&no_progress).unwrap();
+    assert!(a.backup(None, "archive", &no_progress).unwrap().new_bytes > 0);
+    // Its version is written, but not noted.
+    let s = a.index.session(&key).unwrap().unwrap().snapshot;
+    a.index.remove_snapshot(&s).unwrap();
+    a.index.set_backed_up(&key, "", 0).unwrap();
+    a.delete(&[format!("claude:{OLD}")], &no_progress).unwrap();
+    round(&mut a);
+    std::fs::remove_file(file).unwrap();
+    round(&mut a);
+    assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
+
+    // What a removed drive held is stored again, but the disk is full.
+    a.remove_destination("nas").unwrap();
+    let mut a = with_places(&w, a, "a", &["usb"]);
+    a.sync(&no_progress).unwrap();
+    mode(&packs, 0o555);
+    assert!(a.backup(None, "auto", &no_progress).is_err());
+    mode(&packs, 0o755);
+    round(&mut a);
+    assert_eq!(a.verify(true, &no_progress).unwrap().problems, Vec::<String>::new());
+}
+
+/// Gone here, and only in another computer's version: that isn't copied to
+/// another location, so it can't stand in the way.
+#[test]
+fn another_computers_version_doesnt_keep_a_location() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    let f = session(&w, "b", OLD, "hi", 9);
+    b.scan(&no_progress).unwrap();
+    std::fs::remove_file(f).unwrap();
+    round(&mut b);
+    assert_eq!(state(&b, &format!("claude:{OLD}")), Some(State::Gone));
+    let mut b = with_places(&w, b, "b", &["nas", "usb"]);
+    round(&mut b);
+    b.remove_destination("nas").unwrap();
+}
+
+/// The message for a lost drive says to delete what was only there.
+#[test]
+fn delete_what_was_on_a_lost_drive() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    session(&w, "a", OLD, &noise(1, 3000), 9);
+    session(&w, "a", NEW, &noise(2, 300), 9);
+    round(&mut a);
+    let key = format!("claude:{OLD}");
+    hibernate(&mut a, &key, ArchiveMode::Move);
+    std::fs::rename(w.base.join("nas"), w.base.join("lost")).unwrap();
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    a.sync(&no_progress).unwrap();
+    assert_eq!(a.delete(std::slice::from_ref(&key), &no_progress).unwrap().deleted, [key]);
+    a.remove_destination("nas").unwrap();
+}
+
+/// The only location is removed: sessions can still be hibernated here.
+#[test]
+fn hibernate_after_the_last_location_is_removed() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    a.remove_destination("nas").unwrap();
+    let mut a = w.engine("a");
+    hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Keep);
+}
+
+/// What stands in the way of removing a location, and what the message says,
+/// depends on which ones are connected.
+#[test]
+fn removing_a_location_while_others_are_away() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let key = format!("claude:{OLD}");
+    hibernate(&mut a, &key, ArchiveMode::Move);
+    let (nas, usb, away) = (w.base.join("nas"), w.base.join("usb"), w.base.join("away"));
+
+    // A new one that has nothing yet can go.
+    std::fs::rename(&nas, &away).unwrap();
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    a.sync(&no_progress).unwrap();
+    a.remove_destination("usb").unwrap();
+    std::fs::rename(&away, &nas).unwrap();
+
+    // Both have it all, but one is away: connect that, don't delete.
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    round(&mut a);
+    round(&mut a);
+    std::fs::rename(&nas, &away).unwrap();
+    let e = a.remove_destination("usb").unwrap_err().to_string();
+    assert!(e.contains("nas") && !e.contains("delete") && !e.contains("删除"), "{e}");
+
+    // Both are away: what to do if they're lost.
+    std::fs::rename(&usb, w.base.join("away2")).unwrap();
+    let e = a.remove_destination("usb").unwrap_err().to_string();
+    assert!(e.contains("delete") || e.contains("删除"), "{e}");
+    a.delete(&[key], &no_progress).unwrap();
+    a.remove_destination("usb").unwrap();
+    a.remove_destination("nas").unwrap();
+}
+
+/// Deleting is all or nothing, also when it's stopped in the middle.
+#[test]
+fn stopped_while_deleting() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let key = format!("claude:{OLD}");
+    hibernate(&mut a, &key, ArchiveMode::Keep);
+    let db = rusqlite::Connection::open(w.paths("a").data_dir.join("index.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER stop BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'stopped'); END").unwrap();
+    assert!(a.delete(std::slice::from_ref(&key), &no_progress).is_err());
+    db.execute_batch("DROP TRIGGER stop").unwrap();
+    let row = a.index.session(&key).unwrap().unwrap();
+    assert!(!a.index.snapshots_of(&row.root, &row.session_id).unwrap().is_empty());
+    a.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+    round(&mut a);
+    assert!(state(&a, &key).is_none());
+}
+
+/// Wake OLD and move it out.
+fn hibernate_again(w: &World, b: &mut Engine) {
+    assert!(wake(w, b, "b", OLD).contains("hi"));
+    hibernate(b, &format!("claude:{OLD}"), ArchiveMode::Move);
+}
+
+/// b's index knows only a part of a's pack: a list made from it would keep a's
+/// whole one away.
+#[test]
+fn only_a_whole_list_is_made_again() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    let same = noise(7, 40);
+    session(&w, "a", NEW, &same, 9);
+    round(&mut a);
+    let b = joined(&w, &a, "b");
+    // b has what's in a's other session in a pack of its own.
+    session(&w, "b", NEW, &same, 9);
+    let mut b = with_places(&w, b, "b", &[]);
+    b.backup(None, "auto", &no_progress).unwrap();
+    let mut b = with_places(&w, b, "b", &["nas"]);
+    b.sync(&no_progress).unwrap();
+    session(&w, "b", OLD, "hi", 9);
+    round(&mut b);
+    hibernate(&mut b, &format!("claude:{OLD}"), ArchiveMode::Keep);
+    round(&mut b);
+    // As 0.1.5 left it: a's pack without its list.
+    let me = b.cfg.device_id.clone();
+    for f in files_in(&w.paths("b").data_dir.join("store/index")) {
+        if !f.file_name().unwrap().to_string_lossy().starts_with(&me) {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    // The drive is lost before b was updated.
+    std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+    b.remove_destination("nas").unwrap();
+    let mut b = with_places(&w, b, "b", &["usb", "third"]);
+    let packs = |b: &Engine| files_in(&b.paths.data_dir.join("store/packs")).len();
+    let before = packs(&b);
+    for _ in 0..3 {
+        round(&mut b);
+        for r in b.sync(&no_progress).unwrap() {
+            assert_eq!(r.error, None);
+        }
+    }
+    assert!(packs(&b) <= before + 1);
+    assert_eq!(read_from(&b, &format!("claude:{OLD}")).0, [me].into());
+    hibernate_again(&w, &mut b);
+    let mut d = joined(&w, &b, "d");
+    d.sync(&no_progress).unwrap();
+    assert_eq!(d.restore(&format!("claude:{OLD}"), &RestoreOpts::default()).unwrap().files, 1);
+    b.delete(&[format!("claude:{NEW}")], &no_progress).unwrap();
+    b.sync(&no_progress).unwrap();
+    a.remove_destination("nas").unwrap();
+    let mut a = with_places(&w, a, "a", &["usb"]);
+    round(&mut a);
+    round(&mut a);
+    let mut c = joined(&w, &a, "c");
+    c.sync(&no_progress).unwrap();
+    for id in [OLD, NEW] {
+        assert_eq!(c.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap().files, 1);
+    }
+}
+
+/// The first sync after the update from 0.1.5, with a pack missing in the drive.
+#[test]
+fn an_older_note_and_a_missing_pack() {
+    for moved in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        for i in 0..5 {
+            session(&w, "a", &format!("3131313{i}-3131-4131-8131-313131313131"), &format!("more {i}"), 9);
+            round(&mut a);
+        }
+        let key = format!("claude:{OLD}");
+        let who = if moved { "a" } else { "b" };
+        let mut e = if moved {
+            hibernate(&mut a, &key, ArchiveMode::Move);
+            a
+        } else {
+            // It has no pack of its own.
+            let mut b = joined(&w, &a, "b");
+            b.sync(&no_progress).unwrap();
+            session(&w, "b", OLD, "hi", 9);
+            round(&mut b);
+            b
+        };
+        let nas = w.base.join("nas/hibernut-store");
+        let note = blake3::hash(&std::fs::read(nas.join("hibernut.json")).unwrap()).to_hex().to_string();
+        e.index.kv_set("synced:nas", &note).unwrap();
+        let m = e.manifest(&e.index.session(&key).unwrap().unwrap().snapshot).unwrap();
+        let p = e.index.chunk(&m.files[0].chunks[0]).unwrap().unwrap().0;
+        let pack = hibernut::store::pack_key(&p);
+        std::fs::remove_file(nas.join(&pack)).unwrap();
+        std::fs::remove_file(nas.join("index").join(&p)).unwrap();
+        let _ = std::fs::remove_file(w.paths(who).data_dir.join("store").join(&pack));
+        if moved {
+            // It can't be told whether this is the drive.
+            let err = e.sync(&no_progress).unwrap()[0].error.clone().unwrap();
+            assert!(err.contains(&OLD[..8]), "{err}");
+            e.delete(&[key], &no_progress).unwrap();
+        }
+        e.sync(&no_progress).unwrap();
+        assert_eq!(e.sync(&no_progress).unwrap()[0].error, None);
+    }
+}
+
+/// A version's list that was cut short, by a power cut.
+#[test]
+fn a_damaged_version_list() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    session(&w, "a", NEW, "another", 9);
+    round(&mut a);
+    let dir = w.paths("a").data_dir.join("store/snapshots").join(&a.cfg.device_id);
+    let bad = dir.join(uuid::Uuid::now_v7().simple().to_string());
+    // It doesn't get to the destination, nor in the way.
+    write(&bad, b"");
+    a.sync(&no_progress).unwrap();
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    a.prune(false, &no_progress).unwrap();
+    assert!(!bad.exists());
+    write(&bad, b"");
+    assert_eq!(a.delete(&[format!("claude:{NEW}")], &no_progress).unwrap().deleted.len(), 1);
+
+    // One that is whole in the destination comes back from there, and what
+    // it needs isn't cleaned up before.
+    let id = a.index.session(&format!("claude:{OLD}")).unwrap().unwrap().snapshot;
+    write(&dir.join(&id), b"");
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"))).unwrap();
+    drop(a);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    a.reindex(&no_progress).unwrap();
+    a.prune(false, &no_progress).unwrap();
+    round(&mut a);
+    assert!(wake(&w, &mut a, "a", OLD).contains("hi"));
+}
+
+/// An old version lost its content with a drive. That is no reason to read
+/// everything again each time.
+#[test]
+fn an_old_version_with_a_hole() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    session(&w, "a", OLD, "hi, and quite another text now", 8);
+    round(&mut a);
+    a.remove_destination("nas").unwrap();
+    std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+    let mut a = with_places(&w, a, "a", &["usb"]);
+    a.sync_fully(&no_progress).unwrap();
+    a.sync_fully(&no_progress).unwrap();
+    let mut d = joined(&w, &a, "d");
+    d.sync_fully(&no_progress).unwrap();
+    wake(&w, &mut d, "d", OLD);
+    for i in 0..3 {
+        session(&w, "d", NEW, &format!("line {i}"), 3);
+        d.backup(None, "auto", &no_progress).unwrap();
+        d.sync(&no_progress).unwrap();
+        assert_eq!(d.index.kv_get("read-again").unwrap(), None);
+    }
+}
+
+/// Removing a location that is connected but not synced since the update from
+/// 0.1.5, and one that has never been synced to the end.
+#[test]
+fn removing_a_location_that_isnt_known_yet() {
+    let w = World::new();
+    let a = with_destination(&w, OLD);
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    round(&mut a);
+    hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+    a.sync(&no_progress).unwrap();
+    let (nas, usb, away) = (w.base.join("nas"), w.base.join("usb"), w.base.join("away"));
+    let note = blake3::hash(&std::fs::read(nas.join("hibernut-store/hibernut.json")).unwrap()).to_hex().to_string();
+    a.index.kv_set("synced:nas", &note).unwrap();
+    std::fs::rename(&usb, &away).unwrap();
+    let e = a.remove_destination("nas").unwrap_err().to_string();
+    assert!(!e.contains("Neither") && !e.contains("都没有连接"), "{e}");
+    std::fs::rename(&away, &usb).unwrap();
+
+    a.sync(&no_progress).unwrap();
+    a.index.kv_remove("sync:usb").unwrap();
+    a.index.kv_remove("synced:usb").unwrap();
+    std::fs::rename(&nas, w.base.join("lost")).unwrap();
+    std::fs::rename(&usb, &away).unwrap();
+    assert!(a.remove_destination("usb").is_err());
+}
+
+/// index.db is made again after the only location was removed.
+#[test]
+fn hibernate_after_a_reindex_without_a_location() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    a.remove_destination("nas").unwrap();
+    drop(a);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    a.reindex(&no_progress).unwrap();
+    a.backup(None, "auto", &no_progress).unwrap();
+    hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Keep);
+}
+
+/// What b reads from a's pack is damaged here: that is no reason to stop
+/// syncing. A whole copy in the new location is used. Without one, a session
+/// that is still here is stored again.
+#[test]
+fn a_damaged_pack_without_its_list() {
+    for whole_there in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        session(&w, "a", NEW, &noise(7, 40), 9);
+        round(&mut a);
+        let mut b = joined(&w, &a, "b");
+        b.sync(&no_progress).unwrap();
+        let key = format!("claude:{OLD}");
+        session(&w, "b", OLD, "hi", 9);
+        round(&mut b);
+        hibernate(&mut b, &key, ArchiveMode::Keep);
+        wake(&w, &mut b, "b", OLD);
+        round(&mut b);
+        let store = b.paths.data_dir.join("store");
+        let m = b.manifest(&b.index.session(&key).unwrap().unwrap().snapshot).unwrap();
+        let pack = b.index.chunk(&m.files[0].chunks[0]).unwrap().unwrap().0;
+        let good = std::fs::read(w.base.join("nas/hibernut-store").join(hibernut::store::pack_key(&pack))).unwrap();
+        std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+        b.remove_destination("nas").unwrap();
+        let _ = std::fs::remove_file(store.join("index").join(&pack));
+        write(&store.join(hibernut::store::pack_key(&pack)), b"not a pack");
+        // It knows only a part of that pack.
+        let db = rusqlite::Connection::open(b.paths.data_dir.join("index.db")).unwrap();
+        db.execute("UPDATE packs SET raw=raw+1 WHERE id=?", [&pack]).unwrap();
+        let mut b = with_places(&w, b, "b", &["usb"]);
+        if whole_there {
+            // As if a's upload was cut short. The session is only in the backup.
+            write(&w.base.join("usb/hibernut-store").join(hibernut::store::pack_key(&pack)), &good);
+            std::fs::remove_file(w.agent_dirs("b").0.join(format!("p/{OLD}.jsonl"))).unwrap();
+        }
+        for _ in 0..3 {
+            assert_eq!(b.sync_fully(&no_progress).unwrap()[0].error, None);
+        }
+        assert_eq!(b.verify(true, &no_progress).unwrap().problems, Vec::<String>::new());
+        let mut d = joined(&w, &b, "d");
+        d.sync(&no_progress).unwrap();
+        assert!(wake(&w, &mut d, "d", OLD).contains("hi"));
+    }
+}
+
+/// index.db knows a version whose list is damaged here: it's written again
+/// before it goes to a destination, where others rely on it.
+#[test]
+fn a_damaged_list_doesnt_spread() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    session(&w, "a", NEW, "another", 9);
+    let mut a = with_places(&w, a, "a", &[]);
+    a.backup(None, "auto", &no_progress).unwrap();
+    let id = a.index.session(&format!("claude:{NEW}")).unwrap().unwrap().snapshot;
+    let of = |dir: PathBuf| dir.join("snapshots").join(&a.cfg.device_id).join(&id);
+    write(&of(w.paths("a").data_dir.join("store")), b"");
+    let there = of(w.base.join("nas/hibernut-store"));
+    let mut a = with_places(&w, a, "a", &["nas"]);
+    a.sync(&no_progress).unwrap();
+    assert_eq!(a.sync(&no_progress).unwrap()[0].error, None);
+    b.sync(&no_progress).unwrap();
+    assert_eq!(b.sync(&no_progress).unwrap()[0].error, None);
+    assert!(wake(&w, &mut b, "b", NEW).contains("another"));
+
+    // One that got damaged there stops nobody, and isn't kept quiet.
+    write(&there, b"");
+    let mut d = joined(&w, &b, "d");
+    d.sync(&no_progress).unwrap();
+    let r = d.sync(&no_progress).unwrap();
+    assert_eq!((r[0].error.clone(), r[0].damaged), (None, 1));
+    assert!(wake(&w, &mut d, "d", OLD).contains("hi"));
+    assert_eq!(d.verify(false, &no_progress).unwrap().problems.len(), 1);
+    // It isn't taken away: that would look like a deletion to b. Whoever still
+    // knows the version puts it there again, also without its computer.
+    assert!(there.exists());
+    b.sync(&no_progress).unwrap();
+    d.sync(&no_progress).unwrap();
+    assert!(d.verify(true, &no_progress).unwrap().problems.is_empty());
+    assert!(wake(&w, &mut d, "d", NEW).contains("another"));
+    assert!(files_in(&w.base.join("nas/hibernut-store/damaged")).is_empty());
+    // A full check finds it without a hint.
+    write(&there, b"");
+    a.verify(true, &no_progress).unwrap();
+    assert!(std::fs::metadata(&there).unwrap().len() > 0);
+}
+
+/// index.db is made again while the drive is away: what is only there isn't
+/// stored once more.
+#[test]
+fn a_reindex_with_the_drive_away() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    drop(a);
+    std::fs::rename(w.base.join("nas"), w.base.join("away")).unwrap();
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    a.reindex(&no_progress).unwrap();
+    assert_eq!(a.backup(None, "auto", &no_progress).unwrap().new_bytes, 0);
+    std::fs::rename(w.base.join("away"), w.base.join("nas")).unwrap();
+    round(&mut a);
+    assert_eq!(a.verify(true, &no_progress).unwrap().problems, Vec::<String>::new());
+
+    // Nor does it start over in the folder of one drive if another has it all.
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    a.sync(&no_progress).unwrap();
+    drop(a);
+    std::fs::rename(w.base.join("nas"), w.base.join("away")).unwrap();
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
+    }
+    let mut a = w.engine("a");
+    a.reindex(&no_progress).unwrap();
+    let r = a.sync(&no_progress).unwrap();
+    assert!(r[0].error.is_some() && r[1].error.is_none());
+    assert_eq!(files_in(&w.base.join("nas")).len(), 0);
+    // A known time stays.
+    let time = a.index.kv_get("sync:usb").unwrap();
+    std::fs::rename(w.base.join("usb"), w.base.join("away2")).unwrap();
+    a.reindex(&no_progress).unwrap();
+    assert_eq!(a.index.kv_get("sync:usb").unwrap(), time);
+}
+
+/// b's copy of a pack is damaged, and a whole one can't be read just now: it
+/// isn't given up.
+#[test]
+#[cfg(unix)]
+fn a_whole_copy_that_cant_be_read_now() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    session(&w, "a", NEW, &noise(7, 40), 9);
+    round(&mut a);
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    let key = format!("claude:{OLD}");
+    session(&w, "b", OLD, "hi", 9);
+    round(&mut b);
+    hibernate(&mut b, &key, ArchiveMode::Keep);
+    round(&mut b);
+    let m = b.manifest(&b.index.session(&key).unwrap().unwrap().snapshot).unwrap();
+    let pack = b.index.chunk(&m.files[0].chunks[0]).unwrap().unwrap().0;
+    let k = hibernut::store::pack_key(&pack);
+    let (here, there) = (b.paths.data_dir.join("store").join(&k), w.base.join("usb/hibernut-store").join(&k));
+    write(&there, &std::fs::read(&here).unwrap());
+    write(&here, b"not a pack");
+    std::fs::remove_dir_all(w.base.join("nas")).unwrap();
+    b.remove_destination("nas").unwrap();
+    std::fs::remove_file(b.paths.data_dir.join("store/index").join(&pack)).unwrap();
+    // It knows only a part of that pack.
+    let db = rusqlite::Connection::open(b.paths.data_dir.join("index.db")).unwrap();
+    db.execute("UPDATE packs SET raw=raw+1 WHERE id=?", [&pack]).unwrap();
+    let mut b = with_places(&w, b, "b", &["usb"]);
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(b.sync(&no_progress).unwrap()[0].error.is_some());
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(b.sync(&no_progress).unwrap()[0].error, None);
+    assert!(wake(&w, &mut b, "b", OLD).contains("hi"));
+}
+
+/// One location can't read its copy of a pack just now, another has a whole one.
+#[test]
+#[cfg(unix)]
+fn one_copy_cant_be_read_and_another_can() {
+    use std::os::unix::fs::PermissionsExt;
+    for places in [["disk", "usb"], ["usb", "disk"]] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        let pack = {
+            let m = a.manifest(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap().snapshot).unwrap();
+            a.index.chunk(&m.files[0].chunks[0]).unwrap().unwrap().0
+        };
+        let k = hibernut::store::pack_key(&pack);
+        let good = std::fs::read(w.base.join("nas/hibernut-store").join(&k)).unwrap();
+        let mut a = with_places(&w, a, "a", &places);
+        round(&mut a);
+        for place in places {
+            write(&w.base.join(place).join("hibernut-store").join(&k), &good);
+        }
+        write(&a.paths.data_dir.join("store").join(&k), b"not a pack");
+        let locked = w.base.join("disk/hibernut-store").join(&k);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(a.store.mend_pack(&pack).unwrap().is_some(), "{places:?}");
+        assert!(a.store.read_pack(&pack).is_ok());
+        // Without a whole one, it's not known to be lost.
+        std::fs::remove_file(w.base.join("usb/hibernut-store").join(&k)).unwrap();
+        assert!(a.store.mend_pack(&pack).is_err());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+/// The same log here and in the backup, e.g. an empty one that the tool left:
+/// it isn't taken for one that has just appeared.
+#[test]
+fn an_older_version_with_the_same_log() {
+    for log in ["", "same"] {
+        let w = World::new();
+        w.seed();
+        let db = w.agent_dirs("a").2.join(format!("conversations/{AGY_ID}.db"));
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        let key = format!("agy-cli:{AGY_ID}");
+        write(&wal, log.as_bytes());
+        age_file(&wal, 9);
+        let mut a = w.engine("a");
+        a.backup(None, "manual", &no_progress).unwrap();
+        let first = a.index.session(&key).unwrap().unwrap().snapshot;
+        let older = std::fs::read(&db).unwrap();
+        write(&db, &[&older[..], b"newer"].concat());
+        a.restore(&key, &RestoreOpts { snapshot: Some(first), force: true, ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(&db).unwrap(), older);
+        assert_eq!(std::fs::read_to_string(&wal).unwrap(), log);
+    }
 }

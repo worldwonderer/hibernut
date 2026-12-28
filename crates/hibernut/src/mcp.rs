@@ -35,10 +35,9 @@ pub fn serve() -> Result<()> {
         let method = msg["method"].as_str().unwrap_or("");
         let params = msg.get("params").cloned().unwrap_or(json!({}));
         let Some(id) = id else { continue }; // notification
-        // Follow a language change made in hibernut while we're running.
-        if let Ok(cfg) = crate::config::Config::load_or_init(&engine.paths) {
-            i18n::set(&cfg.language);
-        }
+        // Follow changes made in hibernut while we're running.
+        let _ = engine.reload();
+        i18n::set(&engine.cfg.language);
         let result: Result<Value> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL),

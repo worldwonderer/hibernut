@@ -330,10 +330,8 @@ where
         // A panic in one request must not lock every later one out (poisoned mutex).
         let mut e = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Pick up config changes made by the CLI or a finished job.
-        if let Ok(cfg) = Config::load_or_init(&e.paths) {
-            crate::i18n::set(&cfg.language);
-            e.cfg = cfg;
-        }
+        let _ = e.reload();
+        crate::i18n::set(&e.cfg.language);
         f(&mut e)
     })
     .await
@@ -535,7 +533,7 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
 async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
     read(&app, move |e| {
         let r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?;
-        let versions = e.index.snapshots_of(&r.root, &r.session_id)?;
+        let versions = e.index.versions_of(&r.root, &r.session_id, &e.cfg.device_id)?;
         let mut v = serde_json::to_value(&r)?;
         v["account_label"] = json!(e.account_label(r.agent, &r.meta));
         v["device_label"] = json!(e.device_label(&r.device));
@@ -601,7 +599,7 @@ async fn start_backup(AxState(app): AxState<Shared>) -> ApiResult {
     start_job(&app, "backup", |e, p| {
         e.require_destination()?;
         let rep = e.backup(None, "manual", p)?;
-        let sync = if e.cfg.destinations.is_empty() { vec![] } else { e.sync(p)? };
+        let sync = if e.cfg.destinations.is_empty() { vec![] } else { e.sync_fully(p)? };
         Ok(json!({"backup": rep, "sync": sync}))
     })
 }
@@ -688,7 +686,7 @@ async fn start_restore(AxState(app): AxState<Shared>, Json(r): Json<RestoreReq>)
 }
 
 async fn start_sync(AxState(app): AxState<Shared>) -> ApiResult {
-    start_job(&app, "sync", |e, p| Ok(serde_json::to_value(e.sync(p)?)?))
+    start_job(&app, "sync", |e, p| Ok(serde_json::to_value(e.sync_fully(p)?)?))
 }
 
 async fn start_prune(AxState(app): AxState<Shared>) -> ApiResult {
@@ -805,6 +803,7 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
         b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址、账号和权限", "Write test failed. Check address, credentials, and permissions."))?;
         b.delete("hibernut-check")?;
         let joined = e.adopt_key_from(b.as_ref())?;
+        e.forget_destination(&d.name)?;
         e.cfg.destinations.push(d);
         e.save_config()?;
         Ok(json!({"ok": true, "name": name, "joined": joined}))
@@ -914,7 +913,7 @@ fn scheduler_loop(app: Shared) {
                 out["prune"] = serde_json::to_value(e.prune(false, p)?)?;
             }
             if !e.cfg.destinations.is_empty() {
-                out["sync"] = serde_json::to_value(e.sync(p)?)?;
+                out["sync"] = serde_json::to_value(e.sync_fully(p)?)?;
             }
             Ok(out)
         });

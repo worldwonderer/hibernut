@@ -6,7 +6,9 @@ use crate::backend::{self, Backend, LocalBackend};
 use crate::config::{Config, Paths};
 use crate::crypto::Keys;
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
-use crate::store::{chunk_reader, pack_key, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, KEY_FILE};
+pub use crate::lock::FileLock;
+use crate::store::{chunk_reader, pack_key, place_of, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, KEY_FILE};
+use crate::swap::{size_and_time, Stage, Swap};
 use crate::usage::{self, Source};
 use crate::util::now_ms;
 use anyhow::{bail, Context, Result};
@@ -19,6 +21,12 @@ pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize, &str) + Sync);
 
 /// Bump when session parsing changes, so cached titles get refreshed.
 const META_VERSION: &str = "5";
+
+/// Notes in the index's `kv` about sessions being put away or woken.
+const UNFINISHED: &str = "unfinished:";
+
+/// In `kv`: content of some sessions is gone from the backup.
+const READ_AGAIN: &str = "read-again";
 
 /// In `usage_files`, marks a hibernated snapshot (not a file) as read.
 const USAGE_SNAPSHOT: &str = "@";
@@ -47,6 +55,8 @@ pub struct Engine {
     pub cfg: Config,
     pub index: Index,
     pub store: Store,
+    /// The destinations `store` was opened with.
+    connected: Vec<crate::config::Destination>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -152,12 +162,18 @@ pub struct SyncReport {
     pub deleted: usize,
     pub imported_snapshots: usize,
     pub imported_packs: usize,
+    /// Versions there whose list can't be read.
+    pub damaged: usize,
+    /// Versions there that only a newer hibernut can read.
+    pub newer: usize,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct PruneReport {
     pub snapshots_removed: usize,
+    /// Without those whose copy stays (see `versions_of`).
+    pub versions_removed: usize,
     pub packs_removed: usize,
     pub packs_rewritten: usize,
     pub bytes_freed: u64,
@@ -258,7 +274,18 @@ impl Engine {
         let store = Store::new(local, remotes, keys, cfg.compression_level)?;
         let index = Index::open(&paths.index_db())?;
         index.upsert_device(&cfg.device_id, &cfg.device_name, std::env::consts::OS, now_ms())?;
-        Ok(Engine { paths, cfg, index, store })
+        let connected = cfg.destinations.clone();
+        Ok(Engine { paths, cfg, index, store, connected })
+    }
+
+    /// Pick up config changes made elsewhere. Destinations may have been
+    /// added or removed, maybe by this engine itself.
+    pub fn reload(&mut self) -> Result<()> {
+        self.cfg = Config::load_or_init(&self.paths)?;
+        if self.cfg.destinations != self.connected {
+            *self = Engine::open_at(self.paths.clone())?;
+        }
+        Ok(())
     }
 
     /// Set up this computer with an existing recovery key (new computer / reinstall).
@@ -278,7 +305,7 @@ impl Engine {
                     paths.store_dir().display()
                 )
             );
-            let _ = std::fs::remove_file(paths.store_dir().join("hibernut.json"));
+            leave_old_key(&paths.store_dir());
         }
         std::fs::create_dir_all(&paths.data_dir)?;
         keys.save(&paths.identity_file())?;
@@ -321,7 +348,7 @@ impl Engine {
             )
         );
         keys.save(&self.paths.identity_file())?;
-        let _ = std::fs::remove_file(self.paths.store_dir().join("hibernut.json"));
+        leave_old_key(&self.paths.store_dir());
         *self = Engine::open_at(self.paths.clone())?;
         Ok(true)
     }
@@ -356,6 +383,7 @@ impl Engine {
 
     /// `scan`, also handing back the sessions it found on disk.
     fn scan_found(&mut self, progress: Progress) -> Result<(ScanReport, Vec<(Root, Found)>)> {
+        self.finish_interrupted()?;
         let mut rep = ScanReport::default();
         // Re-read titles etc. when the parsers improve.
         if self.index.kv_get("meta_version")?.as_deref() != Some(META_VERSION) {
@@ -405,7 +433,11 @@ impl Engine {
         }
         // The files were listed before taking the write lock: one may have been
         // hibernated, moved out or deleted since. Don't call it local again.
+        // Nor look at one while its files come or go.
         let left = |root: &Root, f: &Found, key: &str| -> Result<bool> {
+            if self.unfinished(key)? {
+                return Ok(true);
+            }
             let local = self.index.session_state(key)? == Some(State::Local);
             Ok(!local && !f.files.iter().any(|s| root.path.join(&s.rel).exists()))
         };
@@ -497,7 +529,7 @@ impl Engine {
             tx = Some(self.index.begin()?);
         }
         for (key, row) in missing {
-            if back.contains(&key) || self.index.session_state(&key)? != Some(State::Local) {
+            if back.contains(&key) || self.index.session_state(&key)? != Some(State::Local) || self.unfinished(&key)? {
                 continue;
             }
             if row.snapshot.is_empty() {
@@ -688,12 +720,25 @@ impl Engine {
 
     pub fn backup(&mut self, only: Option<&[String]>, reason: &str, progress: Progress) -> Result<BackupReport> {
         let _lock = self.lock()?;
+        if self.cfg.destinations.is_empty() {
+            // The last location was removed: what was only there is gone.
+            let mut packs = self.index.packs()?;
+            packs.retain(|p| !self.store.pack_is_local(&p.0));
+            self.drop_packs(&packs.into_iter().map(|p| p.0).collect::<Vec<_>>())?;
+        }
+        if only.is_none() {
+            self.index.kv_remove(READ_AGAIN)?;
+        }
         let (_, found) = self.scan_found(progress)?;
         // With destinations, new packs go straight there and don't stay here,
         // except for 收起, which keeps its compressed copy on this computer.
         let offload = reason != "archive"
             && !self.store.remotes.is_empty()
-            && self.store.remotes.iter().all(|r| self.store.check_remote(r.as_ref()).is_ok());
+            // Not if one may be an unplugged drive's empty folder.
+            && (0..self.store.remotes.len()).all(|i| {
+                let r = self.store.remotes[i].as_ref();
+                self.check_place(r).is_ok() && (self.never_synced(r).unwrap_or(false) || self.known_place(i).unwrap_or(false))
+            });
         self.store.offload.store(offload, std::sync::atomic::Ordering::Relaxed);
         let mut rep = BackupReport::default();
         let mut todo: Vec<(Root, Found)> = vec![];
@@ -704,30 +749,46 @@ impl Engine {
                     continue;
                 }
             }
-            let latest = self.index.latest_snapshot(&f.root, &f.id)?;
-            if latest.as_ref().map(|s| s.fingerprint == f.fingerprint()).unwrap_or(false) {
+            if self.unfinished(&key)? {
+                rep.failed.push((key.clone(), self.check_finished(&key).unwrap_err().to_string()));
+                continue;
+            }
+            if let Some(s) = self.current_snapshot(&f.root, &f.id)?.filter(|s| s.fingerprint == f.fingerprint()) {
+                let s = self.own_copy(&key, &s)?;
+                // Waking leaves this open.
+                if self.index.session(&key)?.is_some_and(|r| r.snapshot.is_empty()) {
+                    self.index.set_backed_up(&key, &s.id, s.created)?;
+                }
                 rep.unchanged += 1;
                 continue;
             }
             todo.push((root, f));
         }
+        // Put away by a version that didn't make its own copy.
+        let away = Filter { states: vec![State::Archived, State::Moved], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        for row in self.index.list_sessions(&away)?.0 {
+            if let Some(s) = self.put_away_snapshot(&row)? {
+                self.own_copy(&row.key, &s)?;
+            }
+        }
         rep.sessions = todo.len();
         let mut packer = Packer::new(self.device());
         let mut pending: Vec<Manifest> = vec![];
+        let mut same: Vec<(String, SnapshotRow)> = vec![];
         let total = todo.len();
         for (i, (root, f)) in todo.iter().enumerate() {
             let key = session_key(&f.root, &f.id);
             progress("backup", i, total, &key);
-            match self.snapshot_session(root, f, reason, &mut packer, &mut rep) {
+            match self.snapshot_session(root, f, reason, &mut packer, &mut same, &mut rep) {
                 Ok(Some(m)) => pending.push(m),
                 Ok(None) => rep.unchanged += 1,
                 Err(e) => rep.failed.push((key, format!("{e:#}"))),
             }
             if packer.is_full() {
-                self.flush(&mut packer, &mut pending, &mut rep)?;
+                self.flush(&mut packer, &mut pending, &mut same, &mut rep)?;
             }
         }
-        self.flush(&mut packer, &mut pending, &mut rep)?;
+        self.flush(&mut packer, &mut pending, &mut same, &mut rep)?;
         self.store.write_device(&DeviceInfo {
             id: self.cfg.device_id.clone(),
             name: self.cfg.device_name.clone(),
@@ -739,9 +800,16 @@ impl Engine {
         Ok(rep)
     }
 
-    /// Write the pack first, then the manifests that depend on it.
-    fn flush(&mut self, packer: &mut Packer, pending: &mut Vec<Manifest>, rep: &mut BackupReport) -> Result<()> {
+    /// Write the pack first, then the manifests that depend on it. `same`:
+    /// versions that were read again, maybe because what they held was gone.
+    fn flush(&mut self, packer: &mut Packer, pending: &mut Vec<Manifest>, same: &mut Vec<(String, SnapshotRow)>, rep: &mut BackupReport) -> Result<()> {
         flush_pack(&self.store, &self.index, packer, rep)?;
+        for (key, s) in same.drain(..) {
+            // Remember the new fingerprint so we don't re-read it every time.
+            self.index.set_snapshot_fingerprint(&s.id, &s.fingerprint)?;
+            self.index.set_backed_up(&key, &s.id, now_ms())?;
+            self.own_copy(&key, &s)?;
+        }
         for m in pending.drain(..) {
             self.store.write_manifest(&m)?;
             let json = serde_json::to_string(&m)?;
@@ -753,16 +821,77 @@ impl Engine {
         Ok(())
     }
 
+    /// The version that has what a session here had when it was last looked at.
+    /// Another computer, or another copy of this data folder, may have backed
+    /// up something newer that isn't in these files.
+    fn current_snapshot(&self, root: &str, session_id: &str) -> Result<Option<SnapshotRow>> {
+        let all = self.index.snapshots_of(root, session_id)?;
+        let last = self.index.session(&session_key(root, session_id))?.map(|r| r.snapshot).unwrap_or_default();
+        let mine = |s: &&SnapshotRow| s.device == self.cfg.device_id;
+        let best = all.iter().filter(mine).find(|s| s.id == last).or_else(|| all.iter().find(mine)).or(all.first());
+        Ok(best.cloned())
+    }
+
+    /// The version a hibernated or moved-out session wakes from.
+    fn put_away_snapshot(&self, row: &SessionRow) -> Result<Option<SnapshotRow>> {
+        let all = self.index.snapshots_of(&row.root, &row.session_id)?;
+        Ok(all.iter().find(|s| s.id == row.snapshot).or(all.first()).cloned())
+    }
+
+    /// Sessions here count as backed up by a version this computer keeps, not
+    /// by another computer's, which goes when they delete theirs. The content
+    /// is the same, so only the list of it is written.
+    fn own_copy(&self, key: &str, s: &SnapshotRow) -> Result<SnapshotRow> {
+        if s.device == self.cfg.device_id {
+            return Ok(s.clone());
+        }
+        self.copy_version(key, s, false)
+    }
+
+    /// Protect the version a session is about to be put away with. One that
+    /// other computers may have is final, so they get a protected copy: a copy
+    /// of this data folder would clean up the other one.
+    fn pin(&self, key: &str) -> Result<()> {
+        let Some(row) = self.index.session(key)? else { return Ok(()) };
+        let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.device == self.cfg.device_id && !s.pinned);
+        let Some(s) = snap else { return Ok(()) };
+        if !self.cfg.destinations.is_empty() {
+            self.copy_version(key, &s, true)?;
+            return Ok(());
+        }
+        let mut m = self.manifest(&s.id)?;
+        m.pinned = true;
+        self.store.write_manifest(&m)?;
+        self.index.set_pinned(&s.id, true)
+    }
+
+    /// Only the list of what's in it is written again.
+    fn copy_version(&self, key: &str, s: &SnapshotRow, pinned: bool) -> Result<SnapshotRow> {
+        let mut m = self.manifest(&s.id)?;
+        m.id = uuid::Uuid::now_v7().simple().to_string();
+        m.device = self.cfg.device_id.clone();
+        m.device_name = self.cfg.device_name.clone();
+        m.pinned = pinned;
+        // What the index has, in case the files were only touched.
+        m.fingerprint = s.fingerprint.clone();
+        self.store.write_manifest(&m)?;
+        let row = snapshot_row(&m);
+        self.index.add_snapshot(&row, &serde_json::to_string(&m)?)?;
+        self.index.set_backed_up(key, &m.id, m.created)?;
+        Ok(row)
+    }
+
     fn snapshot_session(
         &mut self,
         root: &Root,
         f: &Found,
         reason: &str,
         packer: &mut Packer,
+        unchanged: &mut Vec<(String, SnapshotRow)>,
         rep: &mut BackupReport,
     ) -> Result<Option<Manifest>> {
         let key = session_key(&f.root, &f.id);
-        let prev = self.index.latest_snapshot(&f.root, &f.id)?;
+        let prev = self.current_snapshot(&f.root, &f.id)?;
         let prev_manifest: Option<Manifest> = match &prev {
             Some(p) => self.index.snapshot_manifest(&p.id)?.and_then(|j| serde_json::from_str(&j).ok()),
             None => None,
@@ -778,19 +907,22 @@ impl Engine {
             let same = pm.files.len() == entries.len()
                 && entries.iter().all(|e| pm.files.iter().any(|p| p.stat.rel == e.stat.rel && p.hash == e.hash));
             if same {
-                // Only touched: remember the new fingerprint so we don't re-read it every time.
-                self.index.set_snapshot_fingerprint(&pm.id, &f.fingerprint())?;
-                self.index.set_backed_up(&key, &pm.id, now_ms())?;
+                // Only touched, or read again.
+                unchanged.extend(prev.map(|s| (key, SnapshotRow { fingerprint: f.fingerprint(), ..s })));
                 return Ok(None);
             }
         }
         let meta = self.index.session(&key)?.map(|r| r.meta).unwrap_or_default();
+        // `pin` does the same for sessions that didn't change.
+        let pinned = matches!(reason, "archive" | "move");
         let mut reason = reason.to_string();
         // Was a transcript rewritten rather than appended to (e.g. another tool edited it)?
-        if let Some(pm) = &prev_manifest {
+        if let Some(pm) = prev_manifest.as_ref().filter(|pm| pm.device == self.cfg.device_id) {
+            // A short one is a single chunk, which grows with it.
+            let appended = |p: &FileEntry| p.chunks.len() == 1 && hash_start(&root.path.join(&p.stat.rel), p.stat.size).is_ok_and(|h| h == p.hash);
             let rewritten = pm.files.iter().filter(|p| p.stat.rel.ends_with(".jsonl")).any(|p| {
                 entries.iter().find(|e| e.stat.rel == p.stat.rel).map(|e| {
-                    e.stat.size < p.stat.size || (p.stat.size > 0 && !p.chunks.is_empty() && e.chunks.first() != p.chunks.first())
+                    e.stat.size < p.stat.size || (p.stat.size > 0 && !p.chunks.is_empty() && e.chunks.first() != p.chunks.first() && !appended(p))
                 }).unwrap_or(false)
             });
             if rewritten {
@@ -813,7 +945,7 @@ impl Engine {
             meta,
             files: entries,
             reason,
-            pinned: false,
+            pinned,
         };
         Ok(Some(m))
     }
@@ -1014,7 +1146,7 @@ impl Engine {
                 let mut need: HashSet<String> = HashSet::new();
                 for (k, _) in &shift {
                     if let Some(row) = self.index.session(k)? {
-                        if let Some(s) = self.index.latest_snapshot(&row.root, &row.session_id)? {
+                        if let Some(s) = self.put_away_snapshot(&row)? {
                             need.extend(self.packs_of(&self.manifest(&s.id)?)?);
                         }
                     }
@@ -1059,6 +1191,10 @@ impl Engine {
                 i += 1;
             }
             self.backup(Some(&batch), if mode == ArchiveMode::Keep { "archive" } else { "move" }, progress)?;
+            {
+                let _lock = self.lock()?;
+                batch.iter().try_for_each(|key| self.pin(key))?;
+            }
             let present = if mode == ArchiveMode::Move {
                 let reps = self.sync(progress)?;
                 if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
@@ -1118,14 +1254,12 @@ impl Engine {
                 progress("archive", i, keys.len(), key);
                 let r = (|| -> Result<()> {
                     let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
-                    let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?;
-                    let packs = self.packs_of(&self.manifest(&snap.id)?)?;
+                    let snap = self.put_away_snapshot(&row)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?;
+                    let m = self.manifest(&snap.id)?;
+                    self.check_complete(&m)?;
+                    let packs = self.packs_of(&m)?;
                     if mode == ArchiveMode::Move {
-                        for set in &present {
-                            for p in &packs {
-                                anyhow::ensure!(set.contains(&pack_key(p)), "{}", crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first"));
-                            }
-                        }
+                        self.check_present(&packs, &present)?;
                     } else {
                         for p in &packs {
                             rep.fetched += self.store.ensure_local(p)?;
@@ -1155,7 +1289,7 @@ impl Engine {
     fn freed_if_moved(&self, keys: &[String]) -> Result<u64> {
         let packs_of_key = |k: &str| -> Result<HashSet<String>> {
             let Some(row) = self.index.session(k)? else { return Ok(HashSet::new()) };
-            let Some(s) = self.index.latest_snapshot(&row.root, &row.session_id)? else { return Ok(HashSet::new()) };
+            let Some(s) = self.put_away_snapshot(&row)? else { return Ok(HashSet::new()) };
             self.packs_of(&self.manifest(&s.id)?)
         };
         let moving: HashSet<&String> = keys.iter().collect();
@@ -1197,8 +1331,10 @@ impl Engine {
             "{}",
             crate::t!("数据库正在使用（存在 -wal 文件），请关闭工具后再试", "Database is still open (-wal file) — close the tool first")
         );
-        let snap = self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("还没有备份，请先备份再收起", "Not backed up yet — back up before hibernating"))?;
+        let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.device == self.cfg.device_id);
+        let snap = snap.with_context(|| crate::t!("还没有备份，请先备份再收起", "Not backed up yet — back up before hibernating"))?;
         let m = self.manifest(&snap.id)?;
+        self.check_complete(&m)?;
         let packs = self.packs_of(&m)?;
         match mode {
             // Its compressed copy must live on this computer.
@@ -1208,17 +1344,7 @@ impl Engine {
                 }
             }
             // Every destination must hold every piece before the original goes.
-            ArchiveMode::Move => {
-                for set in present.unwrap_or(&[]) {
-                    for p in &packs {
-                        anyhow::ensure!(
-                            set.contains(&pack_key(p)),
-                            "{}",
-                            crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first")
-                        );
-                    }
-                }
-            }
+            ArchiveMode::Move => self.check_present(&packs, present.unwrap_or(&[]))?,
         }
         // Every file on disk must be in the snapshot, byte for byte, and restorable.
         for stat in &found.files {
@@ -1229,22 +1355,105 @@ impl Engine {
             let n = std::io::copy(&mut self.file_reader(e), &mut std::io::sink()).with_context(|| crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel))?;
             anyhow::ensure!(n == e.stat.size, "{}", crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel));
         }
-        self.index.set_pinned(&snap.id, true)?;
-        let mut pinned = m.clone();
-        pinned.pinned = true;
-        self.store.write_manifest(&pinned)?;
-        let freed = self.remove_originals(&root, &row, &found)?;
-        self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })?;
-        Ok(freed)
+        self.remove_originals(&root, &row, &found, || {
+            self.index.set_backed_up(key, &snap.id, row.backed_up.max(snap.created))?;
+            self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })
+        })
     }
 
-    /// Delete a session's files from the agent's folder.
-    fn remove_originals(&self, root: &Root, row: &SessionRow, found: &Found) -> Result<u64> {
+    fn unfinished(&self, key: &str) -> Result<bool> {
+        Ok(self.index.kv_get(&format!("{UNFINISHED}{key}"))?.is_some())
+    }
+
+    fn check_finished(&self, key: &str) -> Result<()> {
+        if !self.unfinished(key)? {
+            return Ok(());
+        }
+        // See `recover_unfinished`.
+        if let Some(r) = key.split(':').next().and_then(|label| self.root(label)).filter(|r| !r.path.exists()) {
+            bail!(
+                "{}",
+                crate::t!(
+                    "上次放回或收起没有完成，而 {} 现在不在。如果它在移动硬盘上，请先连接；否则请先打开一次该工具，再试一次",
+                    "Waking or hibernating it was interrupted, and {} isn't there now. If it's on an external drive, connect that. Otherwise open the tool once, then try again.",
+                    r.path.display()
+                )
+            );
+        }
+        bail!("{}", crate::t!("上次放回或收起没有完成，请关闭正在使用它的工具后再试", "Waking or hibernating it was interrupted. Close the tool that uses it and try again."))
+    }
+
+    fn note_unfinished(&self, key: &str, swap: &Swap) -> Result<()> {
+        self.index.kv_set(&format!("{UNFINISHED}{key}"), &serde_json::to_string(swap)?)
+    }
+
+    fn note_finished(&self, key: &str) -> Result<()> {
+        self.index.kv_remove(&format!("{UNFINISHED}{key}"))
+    }
+
+    /// Complete or undo what hibernut was doing with a session's files when it
+    /// was stopped. Scans and backups leave such a session alone until then.
+    fn finish_interrupted(&self) -> Result<()> {
+        if self.index.kv_with(UNFINISHED)?.is_empty() {
+            return Ok(());
+        }
+        match FileLock::alone(&self.paths.lock_file())? {
+            Some(_lock) => self.recover_unfinished(),
+            // Whoever has it may be at work on them.
+            None => Ok(()),
+        }
+    }
+
+    /// Only with a fresh lock: then whoever wrote the notes is gone.
+    fn recover_unfinished(&self) -> Result<()> {
+        for (k, v) in self.index.kv_with(UNFINISHED)? {
+            // On a drive that isn't there now: nothing can be told yet.
+            let label = k[UNFINISHED.len()..].split(':').next().unwrap_or_default();
+            if self.root(label).is_some_and(|r| !r.path.exists()) {
+                continue;
+            }
+            // One that doesn't work now (a file is open) is tried again next time.
+            if let Ok(mut swap) = serde_json::from_str::<Swap>(&v) {
+                if swap.settle().is_err() {
+                    continue;
+                }
+                self.index.kv_set(&k, &serde_json::to_string(&swap)?)?;
+                if swap.clean().is_err() {
+                    continue;
+                }
+            }
+            self.index.kv_remove(&k)?;
+        }
+        Ok(())
+    }
+
+    /// Delete a session's files from the agent's folder: all of them, together
+    /// with `commit`, or none.
+    fn remove_originals(&self, root: &Root, row: &SessionRow, found: &Found, commit: impl FnOnce() -> Result<()>) -> Result<u64> {
+        self.check_finished(&row.key)?;
+        let mut swap = Swap::new(found.files.iter().map(|s| (root.path.join(&s.rel), false, Some((s.size, s.mtime)))));
+        swap.stage = Stage::Renaming;
+        self.note_unfinished(&row.key, &swap)?;
+        let done = swap.run().and_then(|()| {
+            let tx = self.index.begin()?;
+            commit()?;
+            swap.stage = Stage::Done;
+            self.note_unfinished(&row.key, &swap)?;
+            Ok(tx.commit()?)
+        });
+        if let Err(e) = done {
+            // If this fails too, the note stays for `finish_interrupted`.
+            swap.undo()?;
+            self.note_finished(&row.key)?;
+            return Err(e);
+        }
+        if swap.clean().is_ok() {
+            self.note_finished(&row.key)?;
+        }
         let mut freed = 0;
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         for stat in &found.files {
             let p = root.path.join(&stat.rel);
-            std::fs::remove_file(&p).with_context(|| crate::t!("无法删除 {}", "Couldn't delete {}", p.display()))?;
             freed += stat.size;
             let mut d = p.parent().map(Path::to_path_buf);
             while let Some(dir) = d {
@@ -1274,17 +1483,24 @@ impl Engine {
     /// version. Destinations drop them at the next sync.
     pub fn delete(&mut self, keys: &[String], progress: Progress) -> Result<DeleteReport> {
         let mut rep = DeleteReport::default();
+        let lock = self.lock()?;
         self.scan(progress)?;
+        self.note_own_versions()?;
         // What a deleted session used was still used: keep its counts (numbers only).
         let _ = self.count_sessions(keys);
         let me = self.cfg.device_id.clone();
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         let before = self.store.local.usage().unwrap_or(0);
+        let mut freed = HashSet::new();
         {
-            let _lock = self.lock()?;
+            let _lock = lock;
             let total = keys.len();
             for (i, key) in keys.iter().enumerate() {
                 progress("delete", i, total, key);
+                if let Err(e) = self.check_finished(key) {
+                    rep.skipped_other.push((key.clone(), format!("{e:#}")));
+                    continue;
+                }
                 let Some(row) = self.index.session(key)? else {
                     rep.skipped_other.push((key.clone(), crate::t!("找不到", "Not found")));
                     continue;
@@ -1300,7 +1516,7 @@ impl Engine {
                             rep.skipped_in_use.push(key.clone());
                             continue;
                         }
-                        match self.remove_originals(&root, &row, &found) {
+                        match self.remove_originals(&root, &row, &found, || Ok(())) {
                             Ok(n) => rep.freed += n,
                             Err(e) => {
                                 rep.skipped_other.push((key.clone(), format!("{e:#}")));
@@ -1309,20 +1525,24 @@ impl Engine {
                         }
                     }
                 }
-                for s in self.index.snapshots_of(&row.root, &row.session_id)? {
-                    if s.device == me {
-                        self.store.delete_manifest(&s.device, &s.id)?;
-                        self.index.remove_snapshot(&s.id)?;
-                    }
+                let mine: Vec<SnapshotRow> = self.index.snapshots_of(&row.root, &row.session_id)?.into_iter().filter(|s| s.device == me).collect();
+                self.record_deleted(&mine.iter().map(|s| s.id.clone()).collect::<Vec<_>>())?;
+                // All of it or nothing, if hibernut is stopped here.
+                let tx = self.index.begin()?;
+                for s in mine {
+                    freed.extend(self.packs_of(&self.manifest(&s.id)?)?);
+                    self.store.delete_manifest(&s.device, &s.id)?;
+                    self.index.remove_snapshot(&s.id)?;
                 }
                 self.index.remove_session(key)?;
+                tx.commit()?;
                 rep.deleted.push(key.clone());
             }
             progress("delete", total, total, "");
         }
         if !rep.deleted.is_empty() {
             // Reclaim the backup space now; sync then removes it from destinations.
-            self.prune(false, progress)?;
+            self.reclaim(freed, false, progress)?;
             if !self.store.remotes.is_empty() {
                 let _ = self.sync(progress);
             }
@@ -1346,8 +1566,103 @@ impl Engine {
                 "{moved} moved-out sessions exist only here. Wake or delete them first."
             )
         );
+        self.fetch_for_hibernated()?;
+        let at_hand = self.store.remotes.iter().position(|r| r.label() == name).is_some_and(|i| self.known_place(i).unwrap_or(false));
+        let kept = self.store.remotes.iter().filter(|r| r.label() != name);
+        let all_open = kept.clone().count() == others;
+        // Other locations that may have it all, but aren't connected.
+        let mut away = self.not_connected()?;
+        let connected = !away.iter().any(|d| d == name);
+        away.retain(|d| d != name);
+        let away = away.join(", ");
+        let new = self.index.kv_get(&format!("sync:{name}"))?.is_none();
+        let mut holds = None;
+        let mut present = None;
+        let mut only_here = vec![];
+        let f = Filter { states: vec![State::Moved, State::Archived, State::Gone], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        for row in self.index.list_sessions(&f)?.0 {
+            // Those a tool deleted don't stand in the way of removing the only
+            // location, or a lost one.
+            if row.state == State::Gone && (others == 0 || !at_hand) {
+                continue;
+            }
+            let Some(s) = self.put_away_snapshot(&row)? else { continue };
+            // Syncing copies only this computer's versions to the others.
+            if row.state == State::Gone && s.device != self.cfg.device_id {
+                continue;
+            }
+            let m = self.manifest(&s.id)?;
+            let packs = self.packs_of(&m)?;
+            let whole = self.check_complete(&m).is_ok();
+            // Nor do those that can't be woken from here either.
+            if row.state == State::Gone && !whole || row.state == State::Archived && packs.iter().all(|p| self.store.pack_is_local(p)) {
+                continue;
+            }
+            if present.is_none() {
+                let it = self.store.remotes.iter().find(|r| r.label() == name && (at_hand || new && r.exists("hibernut.json").unwrap_or(false)));
+                holds = it.and_then(|r| pack_set(r.as_ref()).ok());
+                present = Some(kept.clone().map(|r| pack_set(r.as_ref())).collect::<Result<Vec<_>>>()?);
+            }
+            // It has nothing of this one: nothing is lost with it.
+            if holds.as_ref().is_some_and(|h| whole && packs.iter().all(|p| !h.contains(&pack_key(p)))) {
+                continue;
+            }
+            let there = present.as_deref().unwrap_or_default();
+            if !all_open || there.is_empty() || !whole || self.check_present(&packs, there).is_err() {
+                only_here.push(short_name(&row));
+            }
+        }
+        let n = only_here.len();
+        let list = some_of(only_here);
+        anyhow::ensure!(
+            n == 0 || away.is_empty() || connected,
+            "{}",
+            crate::t!(
+                "{name} 和 {away} 都没有连接，有 {n} 个会话可能只在其中一处。请先连接 {away}，再移除 {name}。如果它们都已经彻底丢失，请先删除这些会话：{list}",
+                "Neither {name} nor {away} is connected, and {n} session(s) may exist in only one of them. Connect {away} first, then remove {name}. If all of them are lost for good, delete these sessions first: {list}"
+            )
+        );
+        anyhow::ensure!(
+            n == 0 || away.is_empty(),
+            "{}",
+            crate::t!(
+                "{away} 没有连接，无法确认其中有没有这 {n} 个会话的完整备份。请先连接 {away}，再移除 {name}：{list}",
+                "{away} isn't connected, so hibernut can't tell whether it has a full backup of {n} session(s). Connect {away} first, then remove {name}: {list}"
+            )
+        );
+        anyhow::ensure!(
+            n == 0,
+            "{}",
+            crate::t!(
+                "有 {n} 个会话还没有完整复制到其他备份位置。请先同步，再移除。如果 {name} 已经彻底丢失，请先删除这些会话：{list}",
+                "Not yet fully copied to your other backup locations: {n} session(s). Sync first, then remove this one. If {name} is lost for good, delete them first: {list}"
+            )
+        );
         self.cfg.destinations.retain(|d| d.name != name);
-        self.save_config()
+        self.save_config()?;
+        self.forget_destination(name)
+    }
+
+    /// Another destination may get the same name later.
+    pub fn forget_destination(&self, name: &str) -> Result<()> {
+        ["sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
+    }
+
+    /// Every piece of this version is in some pack.
+    fn check_complete(&self, m: &Manifest) -> Result<()> {
+        for h in m.files.iter().flat_map(|f| &f.chunks) {
+            anyhow::ensure!(self.index.chunk(h)?.is_some(), "{}", crate::t!("备份缺少数据块 {}，请检查备份位置", "Missing chunk {} — check your backup location", &h[..12]));
+        }
+        Ok(())
+    }
+
+    /// Every destination has these packs, for good.
+    fn check_present(&self, packs: &HashSet<String>, present: &[HashSet<String>]) -> Result<()> {
+        for p in packs {
+            let ok = present.iter().all(|set| set.contains(&pack_key(p))) && !self.index.is_deleted(p)?;
+            anyhow::ensure!(ok, "{}", crate::t!("备份位置还没有完整副本，请先完成备份", "Backup copy isn't complete yet — run a backup first"));
+        }
+        Ok(())
     }
 
     /// Packs holding any chunk of this manifest.
@@ -1365,7 +1680,7 @@ impl Engine {
 
     /// Pack keys each destination holds.
     fn remote_pack_sets(&self) -> Result<Vec<HashSet<String>>> {
-        self.store.remotes.iter().map(|r| Ok(r.list("packs")?.into_iter().collect())).collect()
+        self.store.remotes.iter().map(|r| pack_set(r.as_ref())).collect()
     }
 
     /// Drop local copies of packs every destination holds, except those that
@@ -1389,21 +1704,47 @@ impl Engine {
         Ok(freed)
     }
 
-    /// Packs here that every destination has and no hibernated session needs.
-    fn evictable(&self, sets: &[HashSet<String>]) -> Result<Vec<(String, u64)>> {
+    /// Packs that the sessions hibernating here wake from.
+    fn hibernated_packs(&self) -> Result<HashSet<String>> {
         let mut need: HashSet<String> = HashSet::new();
         let f = Filter { states: vec![State::Archived], device: Some(self.cfg.device_id.clone()), ..Default::default() };
         for r in self.index.list_sessions(&f)?.0 {
-            if let Some(s) = self.index.latest_snapshot(&r.root, &r.session_id)? {
+            if let Some(s) = self.put_away_snapshot(&r)? {
                 need.extend(self.packs_of(&self.manifest(&s.id)?)?);
             }
         }
+        Ok(need)
+    }
+
+    /// Another computer may have put what a hibernated session needs into a
+    /// new pack and deleted the one that's here: get the new one.
+    fn fetch_for_hibernated(&self) -> Result<()> {
+        let need = self.hibernated_packs()?;
+        for p in need.iter().filter(|p| self.store.pack_is_local(p)) {
+            // Up to 0.1.5 they were kept without their list.
+            let _ = self.store.ensure_list(p);
+        }
+        if need.iter().all(|p| self.store.pack_is_local(p)) {
+            return Ok(());
+        }
+        let Ok(_lock) = FileLock::acquire_within(&self.paths.lock_file(), 20) else { return Ok(()) };
+        for p in self.hibernated_packs()? {
+            // Where it is may not be at hand. Next time, then.
+            let _ = self.store.ensure_local(&p);
+        }
+        Ok(())
+    }
+
+    /// Packs here that every destination has and no hibernated session needs.
+    fn evictable(&self, sets: &[HashSet<String>]) -> Result<Vec<(String, u64)>> {
+        let need = self.hibernated_packs()?;
         let sizes: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
         let mut out = vec![];
         for k in self.store.local.list("packs")? {
             let id = k.rsplit('/').next().unwrap_or("").to_string();
             let Some(size) = sizes.get(&id) else { continue };
-            if !need.contains(&id) && sets.iter().all(|s| s.contains(&k)) {
+            // One that's about to go there may be needed to save what's in it.
+            if !need.contains(&id) && sets.iter().all(|s| s.contains(&k)) && !self.index.is_deleted(&id)? {
                 out.push((id, *size));
             }
         }
@@ -1501,14 +1842,20 @@ impl Engine {
         if agent == AgentKind::Claude && !project.is_empty() && opts.map.is_none() && !Path::new(&project).exists() {
             return Err(PathGone { project }.into());
         }
-        let new_id_c = new_id.clone();
         let mut rep = RestoreReport { key: session_key(&m.root, &new_id), session_id: new_id.clone(), project: project.clone(), dry_run: opts.dry_run, ..Default::default() };
-        let sid_old = m.session_id.clone();
-        let rewrite = move |line: &str, as_new: bool, map: &Option<(String, String)>| -> String {
-            let mut s = line.to_string();
-            if as_new {
-                s = s.replace(&sid_old, &new_id_c);
+        let mut new_ids = vec![(m.session_id.clone(), new_id.clone())];
+        if opts.as_new && agent == AgentKind::Codex {
+            // The threads it started are files with ids of their own.
+            for e in &m.files {
+                let id = agents::codex::id_from_name(e.stat.rel.rsplit('/').next().unwrap_or_default());
+                if let Some(id) = id.filter(|id| new_ids.iter().all(|(old, _)| old != id)) {
+                    new_ids.push((id, uuid::Uuid::now_v7().to_string()));
+                }
             }
+        }
+        let renamed = |s: &str| new_ids.iter().fold(s.to_string(), |s, (old, new)| s.replace(old, new));
+        let rewrite = |line: &str, as_new: bool, map: &Option<(String, String)>| -> String {
+            let mut s = if as_new { renamed(line) } else { line.to_string() };
             if let Some((from, to)) = map {
                 // Paths sit inside JSON strings, so match their escaped form (Windows backslashes).
                 s = s.replace(&format!("\"cwd\":\"{}", json_inner(from)), &format!("\"cwd\":\"{}", json_inner(to)));
@@ -1527,11 +1874,12 @@ impl Engine {
                 Ok(())
             }
         };
-        let mut writes: Vec<(PathBuf, &FileEntry, bool)> = vec![];
+        let mut writes: Vec<(PathBuf, &FileEntry, bool, Option<(u64, i64)>)> = vec![];
+        let mut same_logs = vec![];
         for e in &m.files {
             let mut rel = e.stat.rel.clone();
             if opts.as_new {
-                rel = rel.replace(&m.session_id, &new_id);
+                rel = renamed(&rel);
             }
             if agent == AgentKind::Claude && opts.map.is_some() {
                 // First path component is the project folder name.
@@ -1542,7 +1890,8 @@ impl Engine {
             let text_like = rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst");
             let transform = text_like && (opts.as_new || opts.map.is_some());
             let target = root.path.join(&rel);
-            if target.exists() {
+            let was = size_and_time(&target);
+            if was.is_some() {
                 let want = if transform {
                     let mut h = blake3::Hasher::new();
                     produce(self, e, true, &mut h)?;
@@ -1552,65 +1901,163 @@ impl Engine {
                 };
                 if hash_file(&target)? == want {
                     rep.skipped_same += 1;
+                    if rel.ends_with(".db-wal") || rel.ends_with(".db-shm") {
+                        same_logs.push((target, e, transform, was));
+                    }
                     continue;
                 }
                 if !opts.force {
-                    bail!(
-                        "{}",
-                        crate::t!(
-                            "本机已有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会自动备份）。",
-                            "A different version of this session already exists locally ({}). Save as a new session, or pass --force to replace it (backed up first).",
-                            rel
-                        )
-                    );
+                    return Err(differs(&rel));
                 }
             }
             rep.bytes += e.stat.size;
-            writes.push((target, e, transform));
+            writes.push((target, e, transform, was));
         }
-        rep.files = writes.len();
+        // A log goes with its database, also if it's the same.
+        for l in same_logs {
+            let db = l.0.with_extension("db");
+            if writes.iter().any(|w| w.0 == db) {
+                writes.push(l);
+            }
+        }
+        // In two project folders at once, it would be one session with two contents.
+        if agent == AgentKind::Claude && opts.map.is_some() && !opts.as_new {
+            let there = format!("{}/", agents::claude::project_dir_name(&project));
+            let elsewhere = agents::discover(&root)?.into_iter().filter(|f| f.id == new_id).flat_map(|f| f.files).find(|f| !f.rel.starts_with(&there));
+            if let Some(f) = elsewhere {
+                bail!(
+                    "{}",
+                    crate::t!(
+                        "这个会话还在本机的原位置（{}）。请先休眠它再放回，或加 --as-new 另存为新会话。",
+                        "This session is still here in its old place ({}). Hibernate it first, or add --as-new to save it as a new session.",
+                        f.rel
+                    )
+                );
+            }
+        }
+        // Its database would take in a newer log that is still lying there.
+        let mut logs: Vec<(PathBuf, Option<(u64, i64)>)> = vec![];
+        let db = format!("conversations/{}.db", m.session_id);
+        if agent == AgentKind::Agy && m.files.iter().any(|e| e.stat.rel == db) {
+            let comes = writes.iter().any(|w| w.0 == root.path.join(&db));
+            for end in ["-wal", "-shm"] {
+                let rel = format!("conversations/{}.db{end}", m.session_id);
+                let path = root.path.join(&rel);
+                let was = size_and_time(&path);
+                // An empty one says nothing.
+                let log = end == "-wal" && was.is_some_and(|w| w.0 > 0);
+                if was.is_some() && (log || comes || !logs.is_empty()) && m.files.iter().all(|e| e.stat.rel != rel) {
+                    if log && !opts.force {
+                        return Err(differs(&rel));
+                    }
+                    logs.push((path, was));
+                }
+            }
+        }
+        rep.files = writes.len() + logs.len();
         rep.resume = agents::resume_command(agent, &new_id, &project);
         if opts.dry_run {
             return Ok(rep);
         }
-        if opts.force && writes.iter().any(|(t, _, _)| t.exists()) {
-            drop(_lock);
-            self.backup(Some(&[key.to_string()]), "before-restore", &no_progress)?;
-        }
-        for (target, e, transform) in &writes {
-            let tmp = tmp_path(target);
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
+        let replaced: Vec<&PathBuf> = writes.iter().filter(|w| w.3.is_some()).map(|w| &w.0).chain(logs.iter().map(|l| &l.0)).collect();
+        // Not in the backup, but kept beside.
+        let mut keep: Vec<PathBuf> = vec![];
+        if !replaced.is_empty() {
+            let rep = self.backup(Some(&[key.to_string()]), "before-restore", &no_progress)?;
+            if let Some((_, why)) = rep.failed.first() {
+                bail!("{why}");
             }
-            let res = (|| -> Result<()> {
-                let mut file = std::fs::File::create(&tmp)?;
-                produce(self, e, *transform, &mut file)?;
-                file.sync_all()?;
-                // Keep the session's own time: tools (and hibernut) sort and
-                // age sessions by it, so a woken session must not look new.
-                if e.stat.mtime > 0 {
-                    let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(e.stat.mtime as u64);
-                    let _ = file.set_modified(t);
+            // It only looks at tools that are switched on.
+            let own = self.current_snapshot(&m.root, &m.session_id)?.filter(|s| s.device == self.cfg.device_id);
+            let kept: HashSet<String> = match own {
+                Some(s) => self.manifest(&s.id)?.files.into_iter().map(|e| e.hash).collect(),
+                None => HashSet::new(),
+            };
+            // Backups don't see what is left of a session without its main file.
+            let rest = self.find_on_disk(&root, &m.session_id).is_none();
+            for p in replaced.into_iter().filter(|p| !p.to_string_lossy().ends_with(".db-shm")) {
+                if kept.contains(&hash_file(p)?) || size_and_time(p).is_some_and(|s| s.0 == 0) {
+                    continue;
                 }
-                Ok(())
-            })();
-            if let Err(err) = res {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err.context(crate::t!("写入失败：{}", "Couldn't write {}", target.display())));
+                if !rest {
+                    bail!(
+                        "{}",
+                        crate::t!(
+                            "本机的 {} 还没能备份，所以没有覆盖。如果在设置里关闭了这个工具，请先打开。",
+                            "{} here couldn't be backed up, so nothing was replaced. If its tool is switched off in Settings, switch it on first.",
+                            p.display()
+                        )
+                    );
+                }
+                keep.push(p.clone());
             }
-            std::fs::rename(&tmp, target).with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", target.display()))?;
-            set_mode(target, e.mode);
         }
+        // Read everything first: until it's all here, nothing changes.
+        let k = session_key(&root.label, &new_id);
+        self.check_finished(&k)?;
+        // The logs go first: an older database never lies beside a newer log.
+        let mut swap = Swap::new(logs.into_iter().map(|(path, was)| (path, false, was)).chain(writes.iter().map(|w| (w.0.clone(), true, w.3))));
+        for s in swap.steps.iter_mut().filter(|s| keep.contains(&s.path)) {
+            s.keep = Some(crate::swap::beside(&s.path));
+        }
+        self.note_unfinished(&k, &swap)?;
+        let done = (|| -> Result<()> {
+            for (step, (target, e, transform, _)) in swap.steps.iter().filter(|s| s.new.is_some()).zip(&writes) {
+                let Some(new) = &step.new else { continue };
+                let write = || -> Result<()> {
+                    if let Some(p) = target.parent() {
+                        std::fs::create_dir_all(p)?;
+                    }
+                    let mut file = std::fs::File::create(new)?;
+                    produce(self, e, *transform, &mut file)?;
+                    file.sync_all()?;
+                    // Keep the session's own time: tools (and hibernut) sort and
+                    // age sessions by it, so a woken session must not look new.
+                    if e.stat.mtime > 0 {
+                        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(e.stat.mtime as u64);
+                        let _ = file.set_modified(t);
+                    }
+                    drop(file);
+                    set_mode(new, e.mode);
+                    Ok(())
+                };
+                write().with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", target.display()))?;
+            }
+            swap.ready();
+            self.note_unfinished(&k, &swap)?;
+            swap.run()
+        })();
+        if let Err(e) = done {
+            // If this fails too, the note stays for `finish_interrupted`.
+            if swap.stage == Stage::Renaming {
+                swap.undo()?;
+            }
+            swap.drop_new();
+            swap.clean()?;
+            self.note_finished(&k)?;
+            return Err(e);
+        }
+        swap.stage = Stage::Done;
+        self.note_unfinished(&k, &swap)?;
+        let cleaned = swap.clean().is_ok();
         // Refresh this session's row.
         if let Some(found) = self.find_on_disk(&root, &new_id) {
             let (meta, text) = agents::describe(&root, &found);
-            let k = session_key(&root.label, &new_id);
             let dev = self.cfg.device_id.clone();
             self.index.upsert_local(&root.label, agent, &new_id, &dev, Some(&meta), found.size(), found.mtime(), found.files.len() as u32, &found.fingerprint())?;
             self.index.set_text(&k, &meta.title, &text)?;
             if !opts.as_new {
-                self.index.set_backed_up(&k, &m.id, m.created)?;
+                // An older version, or another computer's: the next backup
+                // makes it this computer's newest one.
+                let newest = self.index.snapshots_of(&m.root, &m.session_id)?.into_iter().find(|s| s.device == self.cfg.device_id);
+                match newest {
+                    Some(s) if s.id != m.id => self.index.set_backed_up(&k, "", 0)?,
+                    _ => self.index.set_backed_up(&k, &m.id, m.created)?,
+                }
             }
+        }
+        if cleaned {
+            self.note_finished(&k)?;
         }
         Ok(rep)
     }
@@ -1618,15 +2065,35 @@ impl Engine {
     // ------------------------------------------------------------------ sync
 
     /// Push new objects to every destination and pull other devices' backups.
+    /// `sync`, and if that finds content of sessions here to be gone, e.g. with
+    /// a drive that was removed, back those up again right away.
+    pub fn sync_fully(&mut self, progress: Progress) -> Result<Vec<SyncReport>> {
+        let rep = self.sync(progress)?;
+        if self.index.kv_get(READ_AGAIN)?.is_none() || rep.iter().any(|r| r.error.is_some()) {
+            return Ok(rep);
+        }
+        self.backup(None, "auto", progress)?;
+        let mut again = self.sync(progress)?;
+        for (a, r) in again.iter_mut().zip(&rep) {
+            a.uploaded += r.uploaded;
+            a.uploaded_bytes += r.uploaded_bytes;
+            a.deleted += r.deleted;
+            a.imported_packs += r.imported_packs;
+            a.imported_snapshots += r.imported_snapshots;
+        }
+        Ok(again)
+    }
+
     pub fn sync(&mut self, progress: Progress) -> Result<Vec<SyncReport>> {
         let mut out = vec![];
+        let mut seen = vec![];
         for i in 0..self.store.remotes.len() {
             let name = self.store.remotes[i].label();
-            let r = self.sync_one(i, progress);
-            let rep = match r {
-                Ok(rep) => {
+            let rep = match self.sync_one(i, progress) {
+                Ok((rep, keys)) => {
                     self.index.kv_set(&format!("sync:{name}"), &now_ms().to_string())?;
                     self.index.kv_set(&format!("sync-error:{name}"), "")?;
+                    seen.extend(keys);
                     rep
                 }
                 Err(e) => {
@@ -1636,143 +2103,307 @@ impl Engine {
             };
             out.push(rep);
         }
-        // Everything is safely in every destination: this computer can let go.
+        self.fetch_for_hibernated()?;
+        // One that couldn't even be opened has nothing new either.
+        for d in &self.cfg.destinations {
+            if !self.store.remotes.iter().any(|r| r.label() == d.name) {
+                let why = crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", d.name);
+                self.index.kv_set(&format!("sync-error:{}", d.name), &why)?;
+                out.push(SyncReport { destination: d.name.clone(), error: Some(why), ..Default::default() });
+            }
+        }
         if !out.is_empty() && out.iter().all(|r| r.error.is_none()) {
+            // Only with every destination at hand can something be called gone.
+            if seen.len() == self.cfg.destinations.len() {
+                self.forget_what_is_gone(&seen)?;
+            }
+            self.index.forget_empty_sessions(&self.cfg.device_id)?;
+            // Everything is safely in every destination: this computer can let go.
             self.offload_local()?;
         }
         Ok(out)
     }
 
-    fn sync_one(&mut self, i: usize, progress: Progress) -> Result<SyncReport> {
+    /// One destination. Also hands back what it holds, unless this is the
+    /// first sync with it.
+    ///
+    /// Other computers use the same destination, some maybe under this
+    /// computer's name (a copied data folder), and nothing there can be locked.
+    /// What keeps a pack from going while someone starts to rely on it is the
+    /// order: whoever deletes writes the record first and then reads the
+    /// snapshots, and whoever backs up writes the snapshot first and then
+    /// reads the records. So at least one of them sees the other.
+    fn sync_one(&mut self, i: usize, progress: Progress) -> Result<(SyncReport, Option<HashSet<String>>)> {
         let remote = &self.store.remotes[i];
         let mut rep = SyncReport { destination: remote.label(), ..Default::default() };
         progress("sync", 0, 1, &rep.destination);
         // Same key on both sides?
-        self.store.check_remote(remote.as_ref())?;
+        self.check_place(remote.as_ref())?;
+        // Not just its name: an unplugged drive's empty folder, or another
+        // folder added under the same name, is a different place.
         let place = place_of(remote.as_ref())?;
-        let remote_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
-            .iter()
-            .map(|p| remote.list(p))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        let local_keys: HashSet<String> = ["packs", "index", "snapshots", "devices"]
-            .iter()
-            .map(|p| self.store.local.list(p))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut known_place = self.known_place(i)?;
+        let new_place = self.never_synced(remote.as_ref())?;
+        // Only what is deleted by now: its record is there before what's there
+        // is listed. Another process may delete more meanwhile.
+        let deleted = self.index.deleted_ids()?;
+        let mut applied = self.exchange_records(remote.as_ref(), 20)?;
+
+        let list = |b: &dyn Backend| -> Result<HashSet<String>> {
+            let mut out = HashSet::new();
+            for p in ["packs", "index", "snapshots", "devices"] {
+                out.extend(b.list(p)?.into_iter().filter(|k| !hidden(k)));
+            }
+            Ok(out)
+        };
+        let mut there = list(remote.as_ref())?;
+        // Up to 0.1.5 the note was a hash of hibernut.json, which an unplugged
+        // drive's folder may have too. The drive has most of the packs.
+        let mut not_there = vec![];
+        let noted = format!("synced:{}", rep.destination);
+        let last = self.index.kv_get(&noted)?.filter(|_| !known_place);
+        if last.is_some() && last == Some(blake3::hash(&remote.get("hibernut.json")?).to_hex().to_string()) {
+            // Those that are here too prove nothing: they may have been put into
+            // that folder since. What moved-out sessions need must be there.
+            let mut packs = self.index.packs()?;
+            packs.retain(|p| !self.store.pack_is_local(&p.0));
+            if packs.iter().any(|p| p.3 == self.cfg.device_id) {
+                packs.retain(|p| p.3 == self.cfg.device_id);
+            }
+            let most = packs.iter().filter(|p| there.contains(&pack_key(&p.0))).count() * 2 >= packs.len().max(1);
+            let f = Filter { states: vec![State::Moved], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+            for row in self.index.list_sessions(&f)?.0 {
+                let Some(s) = self.put_away_snapshot(&row)? else { continue };
+                if self.packs_of(&self.manifest(&s.id)?)?.iter().any(|p| !there.contains(&pack_key(p))) {
+                    not_there.push(short_name(&row));
+                }
+            }
+            if most && not_there.is_empty() {
+                self.index.kv_set(&noted, &place)?;
+                known_place = true;
+            }
+        }
+        let here = list(self.store.local.as_ref())?;
         let me = self.cfg.device_id.clone();
         let mine = |k: &str| -> bool {
-            k == format!("devices/{me}")
-                || k.starts_with(&format!("snapshots/{me}/"))
-                || k.rsplit('/').next().map(|n| n.starts_with(&format!("{me}-"))).unwrap_or(false)
+            k == format!("devices/{me}") || k.starts_with(&format!("snapshots/{me}/")) || id_of(k).starts_with(&format!("{me}-"))
         };
         // Upload what's missing (manifests last, so they never point at missing packs).
-        let mut uploads: Vec<&String> = local_keys.iter().filter(|k| !remote_keys.contains(*k)).collect();
+        let mut uploads: Vec<&String> = here.iter().filter(|k| !there.contains(*k)).collect();
         uploads.sort_by_key(|k| (k.starts_with("snapshots/"), k.starts_with("index/"), (*k).clone()));
         let total = uploads.len();
-        for (n, k) in uploads.iter().enumerate() {
-            progress("upload", n, total, k);
-            let data = self.store.local.get(k)?;
-            rep.uploaded_bytes += data.len() as u64;
-            remote.put(k, &data)?;
-            rep.uploaded += 1;
-        }
-        // Packs that live only in other destinations (offloaded earlier): copy
-        // them here too, so every destination holds a complete backup.
-        for (id, _, _, dev) in self.index.packs()? {
-            let k = pack_key(&id);
-            if dev != me || remote_keys.contains(&k) || local_keys.contains(&k) {
+        let mut new_snapshots = false;
+        let mut done = vec![];
+        for (n, k) in uploads.into_iter().enumerate() {
+            if self.index.is_deleted(id_of(k))? {
                 continue;
             }
-            progress("upload", 0, 0, &k);
-            let data = self.store.fetch_raw(&k)?;
-            rep.uploaded_bytes += data.len() as u64;
-            remote.put(&k, &data)?;
-            rep.uploaded += 1;
-        }
-        // Remove what this device deleted (prune, 删除), never other devices' data.
-        // A pack may be stored only there, but its list of chunks (index/<id>)
-        // is kept here until the pack is deleted. If neither that nor index.db
-        // knows it, it was deleted. index.db alone isn't enough: it may have
-        // been lost, or a backup may not have written to it yet. Ask again each
-        // time, since another process may be deleting right now.
-        // On the first sync with a destination nothing counts as deleted: this
-        // computer may have lost its data, and all it has may be there.
-        // The place counts, not its name: an unplugged drive's empty folder, or
-        // another folder added under the same name, is a different one.
-        let place_key = format!("synced:{}", rep.destination);
-        let synced = match self.index.kv_get(&place_key)? {
-            Some(p) => p == place,
-            // Up to 0.1.4 only the time was noted. After losing its data this
-            // computer has a new hibernut.json, so that note proves nothing.
-            None => self.index.kv_get(&format!("sync:{}", rep.destination))?.is_some() && place == place_of(self.store.local.as_ref())?,
-        };
-        let used = |k: &str| -> Result<bool> {
-            let id = k.rsplit('/').next().unwrap_or("");
-            Ok(if k.starts_with("snapshots/") {
-                self.index.has_snapshot(id)? || self.store.local.exists(k)?
+            progress("upload", n, total, k);
+            let data = match self.store.local.get(k) {
+                // Deleted since it was listed.
+                Err(_) if !self.store.local.exists(k)? => continue,
+                r => r?,
+            };
+            // Damaged here: other computers couldn't read it either.
+            let data = if k.starts_with("snapshots/") && self.read_version(&data).is_none() {
+                if !self.index.has_snapshot(id_of(k))? {
+                    continue;
+                }
+                self.store.write_manifest(&self.manifest(id_of(k))?)?;
+                self.store.local.get(k)?
             } else {
-                // The pack itself, if a backup was killed before writing the list.
-                self.index.has_pack(id)? || self.store.local.exists(&format!("index/{id}"))? || self.store.local.exists(k)?
-            })
-        };
-        let deleted_here = |k: &str| -> Result<bool> { Ok(synced && mine(k) && !k.starts_with("devices/") && !used(k)?) };
-        let mut removed: HashSet<String> = HashSet::new();
-        for k in &remote_keys {
-            if deleted_here(k)? {
-                remote.delete(k)?;
-                removed.insert(k.clone());
+                data
+            };
+            remote.put(k, &data)?;
+            rep.uploaded_bytes += data.len() as u64;
+            rep.uploaded += 1;
+            new_snapshots |= k.starts_with("snapshots/");
+            done.push(k.clone());
+        }
+        there.extend(done);
+        // Packs that live only in other destinations (offloaded earlier): copy
+        // them here too, so every destination holds a complete backup. Another
+        // computer's too, if this one's versions rely on them.
+        let mut lacking = vec![];
+        for (id, _, _, dev) in self.index.packs()? {
+            let whole = there.contains(&pack_key(&id)) && there.contains(&format!("index/{id}"));
+            if !whole && !self.index.is_deleted(&id)? {
+                lacking.push((id, dev));
+            }
+        }
+        let (own, others): (Vec<_>, Vec<_>) = lacking.into_iter().partition(|(_, dev)| *dev == me);
+        let mut lacking: Vec<String> = own.into_iter().map(|p| p.0).collect();
+        let others: Vec<String> = others.into_iter().map(|p| p.0).collect();
+        let relied_on = format!("relied-on:{}", rep.destination);
+        let checked = if others.is_empty() { None } else { Some(self.with_own_versions(&others)?) };
+        if let Some(checked) = checked.filter(|c| self.index.kv_get(&relied_on).ok().flatten().as_ref() != Some(c)) {
+            let mut packs = HashSet::new();
+            for h in self.needed_chunks(|d| d == me)? {
+                packs.extend(self.index.chunk(&h)?.map(|c| c.0));
+            }
+            let before = lacking.len();
+            lacking.extend(others.into_iter().filter(|id| packs.contains(id)));
+            if lacking.len() == before {
+                self.index.kv_set(&relied_on, &checked)?;
+            }
+        }
+        let mut unlisted = vec![];
+        for id in lacking {
+            // Another computer's pack that is here without its list. One made
+            // from index.db will do, but only if it has everything: its owner
+            // wouldn't replace it.
+            let list = format!("index/{id}");
+            if !there.contains(&list) && self.nowhere(&list)? && !self.nowhere(&pack_key(&id))? {
+                let raw = self.index.packs()?.into_iter().find(|p| p.0 == id).map_or(0, |p| p.2);
+                let chunks = self.index.chunks_in_pack(&id)?;
+                if chunks.iter().map(|c| c.2).sum::<u64>() != raw {
+                    unlisted.push(id);
+                    continue;
+                }
+                self.store.local.put(&list, &self.store.seal_pack_index(&id, raw, chunks)?)?;
+            }
+            // Without its list, nobody else can read a pack.
+            for k in [pack_key(&id), format!("index/{id}")] {
+                if there.contains(&k) {
+                    continue;
+                }
+                progress("upload", 0, 0, &k);
+                let data = match self.store.fetch_raw(&k) {
+                    Ok(d) => d,
+                    // Nowhere any more, e.g. deleted by another copy of this data
+                    // folder. See `forget_what_is_gone`.
+                    Err(_) if self.nowhere(&k)? => break,
+                    Err(e) => {
+                        let away = self.not_connected()?.join(", ");
+                        return Err(if !away.is_empty() {
+                            e.context(crate::t!(
+                                "有一部分备份只存在 {away} 里。请先连接 {away}，再同步。如果 {away} 已经彻底丢失，请移除这个备份位置",
+                                "Some backups are only in {away}. Connect {away} first, then sync again. If {away} is lost for good, remove that backup location"
+                            ))
+                        } else if !known_place && !not_there.is_empty() {
+                            e.context(crate::t!(
+                                "{} 里缺少一部分备份，其中有已移走的会话：{}。请检查连接的磁盘或文件夹是否正确。如果就是原来的那个，这些会话的内容已经丢失，请删除它们，再同步",
+                                "Some backups are missing in {}, also of moved-out sessions: {}. Check that the right drive or folder is connected. If it is, the content of these sessions is lost: delete them, then sync again",
+                                rep.destination,
+                                some_of(not_there)
+                            ))
+                        } else if !known_place {
+                            e.context(crate::t!(
+                                "{} 里缺少一部分备份。如果换了新的磁盘或文件夹，请移除这个备份位置再重新添加",
+                                "Some backups are missing in {}. If this is a new drive or folder, remove this backup location and add it again",
+                                rep.destination
+                            ))
+                        } else {
+                            e
+                        });
+                    }
+                };
+                remote.put(&k, &data)?;
+                rep.uploaded_bytes += data.len() as u64;
+                rep.uploaded += 1;
+                there.insert(k);
+            }
+        }
+        for id in self.take_over(&unlisted)? {
+            for k in [pack_key(&id), format!("index/{id}")] {
+                let data = self.store.fetch_raw(&k)?;
+                remote.put(&k, &data)?;
+                rep.uploaded_bytes += data.len() as u64;
+                rep.uploaded += 1;
+                there.insert(k);
+            }
+        }
+        // Remove the versions this device deleted, never other devices' data.
+        for k in there.clone() {
+            if k.starts_with("snapshots/") && mine(&k) && deleted.contains(id_of(&k)) && !self.index.has_snapshot(id_of(&k))? {
+                remote.delete(&k)?;
+                there.remove(&k);
                 rep.deleted += 1;
             }
         }
-        // Everything below reads what's left there.
-        let remote_keys: HashSet<String> = remote_keys.into_iter().filter(|k| !removed.contains(k)).collect();
-        // Pull: pack indexes, manifests and devices we don't know yet.
-        let known_packs: HashSet<String> = self.index.packs()?.into_iter().map(|p| p.0).collect();
-        let mut new_index: Vec<&String> = remote_keys.iter().filter(|k| k.starts_with("index/")).collect();
-        new_index.retain(|k| !known_packs.contains(k.trim_start_matches("index/")));
-        for k in new_index {
-            let id = k.trim_start_matches("index/").to_string();
-            let data = self.store.keys().decrypt(&remote.get(k)?)?;
-            let idx: serde_json::Value = serde_json::from_slice(&data)?;
-            let entries: Vec<(String, u64, u64)> = serde_json::from_value(idx["chunks"].clone())?;
-            let raw = idx["raw"].as_u64().unwrap_or(0);
-            let dev = id.split('-').next().unwrap_or("").to_string();
+        // Pull: pack indexes, manifests and devices we don't know yet. This
+        // device's own too: it may have lost them, or another copy of its data
+        // folder made them. Those are kept like the ones made here.
+        for k in there.iter().filter(|k| k.starts_with("index/")) {
+            let id = id_of(k);
             // Without its pack (a deletion was cut short) it would only promise
             // chunks that don't exist.
-            if deleted_here(k)? || self.index.has_pack(&id)? || !remote_keys.contains(&pack_key(&id)) {
+            if self.index.has_pack(id)? || self.index.is_deleted(id)? || !there.contains(&pack_key(id)) {
                 continue;
             }
-            self.index.add_pack(&id, 0, raw, &dev, &entries)?;
+            let sealed = remote.get(k)?;
+            let (raw, entries) = self.store.open_pack_index(&sealed)?;
+            // Another process may have deleted it, or finished writing it.
+            if self.index.is_deleted(id)? || self.index.has_pack(id)? {
+                continue;
+            }
+            if mine(k) {
+                self.store.local.put(k, &sealed)?;
+            }
+            self.index.add_pack(id, 0, raw, id.split('-').next().unwrap_or(""), &entries)?;
             rep.imported_packs += 1;
         }
-        let remote_snaps: Vec<&String> = remote_keys.iter().filter(|k| k.starts_with("snapshots/")).collect();
-        let total = remote_snaps.len();
-        for (n, k) in remote_snaps.iter().enumerate() {
-            let id = k.rsplit('/').next().unwrap_or("");
-            if self.index.has_snapshot(id)? {
+        self.mend_versions(remote.as_ref())?;
+        let snapshots: Vec<&String> = there.iter().filter(|k| k.starts_with("snapshots/")).collect();
+        let total = snapshots.len();
+        let all_found = self.index.kv_get("chunks-found")?.is_some();
+        let mut needed = HashSet::new();
+        for (n, k) in snapshots.into_iter().enumerate() {
+            let id = id_of(k);
+            if self.index.has_snapshot(id)? || self.index.is_deleted(id)? {
                 continue;
             }
             progress("download", n, total, k);
-            let m: Manifest = serde_json::from_slice(&self.store.keys().decrypt(&remote.get(k)?)?)?;
-            if deleted_here(k)? {
+            let sealed = remote.get(k)?;
+            // One that is damaged there must not stop everything else.
+            let Some(m) = self.read_version(&sealed) else {
+                if self.store.keys().decrypt(&sealed).is_ok() {
+                    rep.newer += 1;
+                    continue;
+                }
+                rep.damaged += 1;
+                // For a computer that knows it. See `mend_versions`.
+                remote.put(&format!("damaged/{id}"), b"damaged")?;
                 continue;
+            };
+            self.index.kv_remove("chunks-found")?;
+            if self.index.is_deleted(id)? {
+                continue;
+            }
+            if mine(k) {
+                self.store.local.put(k, &sealed)?;
             }
             self.import_manifest(&m)?;
             rep.imported_snapshots += 1;
+            needed.extend(m.files.into_iter().flat_map(|f| f.chunks));
         }
-        // Other devices' snapshots that were pruned remotely.
-        let remote_ids: HashSet<&str> = remote_snaps.iter().filter_map(|k| k.rsplit('/').next()).collect();
-        for s in self.index.all_snapshots()? {
-            if s.device != me && !remote_ids.contains(s.id.as_str()) {
-                self.index.remove_snapshot(&s.id)?;
+        if !all_found {
+            needed = self.needed_chunks(|_| true)?;
+        }
+        if !all_found || rep.imported_snapshots > 0 {
+            self.find_chunks(needed, remote.as_ref(), &there, &mine)?;
+        }
+        self.index.kv_set(&format!("damaged:{}", rep.destination), &rep.damaged.to_string())?;
+        // With every snapshot known, deleted packs can go.
+        rep.deleted += self.remove_deleted_packs(remote.as_ref(), &mut there, &mine, &deleted)?;
+        // Did anyone start deleting packs the new snapshots rely on?
+        if new_snapshots {
+            applied = self.exchange_records(remote.as_ref(), if applied { 20 } else { 1 })?;
+        } else if !applied {
+            applied = self.apply_records(1)?;
+        }
+        // Without them, a session could be moved out relying on such a pack.
+        anyhow::ensure!(applied, "{}", crate::t!("另一个 hibernut 进程正在运行，请稍后再试", "Another hibernut process is running. Try again in a moment."));
+        for id in self.save_from_deleted_packs()? {
+            for k in [pack_key(&id), format!("index/{id}")] {
+                let data = self.store.fetch_raw(&k)?;
+                remote.put(&k, &data)?;
+                rep.uploaded_bytes += data.len() as u64;
+                rep.uploaded += 1;
+                there.insert(k);
             }
         }
-        for k in remote_keys.iter().filter(|k| k.starts_with("devices/")) {
+        for k in there.iter().filter(|k| k.starts_with("devices/")) {
             if let Ok(plain) = self.store.keys().decrypt(&remote.get(k)?) {
                 if let Ok(d) = serde_json::from_slice::<DeviceInfo>(&plain) {
                     self.index.upsert_device(&d.id, &d.name, &d.os, d.updated)?;
@@ -1780,11 +2411,569 @@ impl Engine {
             }
         }
         // Unless the drive was plugged in, or out, halfway.
-        if place_of(remote.as_ref())? == place {
-            self.index.kv_set(&place_key, &place)?;
+        let same = place_of(remote.as_ref())? == place;
+        if same {
+            self.index.kv_set(&format!("synced:{}", rep.destination), &place)?;
         }
         progress("sync", 1, 1, &rep.destination);
-        Ok(rep)
+        Ok((rep, (same && (known_place || new_place)).then_some(there)))
+    }
+
+    /// Same key there? And if there were backups before, are there still? An
+    /// empty folder is most likely where an unplugged drive belongs: starting
+    /// over in it would fill this disk, and look like a backup.
+    fn check_place(&self, remote: &dyn Backend) -> Result<()> {
+        let name = remote.label();
+        anyhow::ensure!(
+            self.never_synced(remote)? || remote.exists("hibernut.json")?,
+            "{}",
+            crate::t!(
+                "{name} 里没有备份了。请检查它是否已连接；如果换了新的磁盘或文件夹，请移除这个备份位置再重新添加。",
+                "The backups in {name} are gone. Check that it's connected. If this is a new drive or folder, remove this backup location and add it again."
+            )
+        );
+        self.store.check_remote(remote)
+    }
+
+    fn never_synced(&self, remote: &dyn Backend) -> Result<bool> {
+        Ok(self.index.kv_get(&format!("sync:{}", remote.label()))?.is_none())
+    }
+
+    /// Whether a destination is there, and the same one as at the last sync.
+    fn known_place(&self, i: usize) -> Result<bool> {
+        let r = &self.store.remotes[i];
+        let last = self.index.kv_get(&format!("synced:{}", r.label()))?;
+        Ok(last.is_some() && place_of(r.as_ref()).ok() == last)
+    }
+
+    /// Destinations with backups that can't be read now, e.g. an unplugged drive.
+    fn not_connected(&self) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for d in &self.cfg.destinations {
+            let there = match self.store.remotes.iter().find(|r| r.label() == d.name) {
+                Some(r) => self.never_synced(r.as_ref())? || r.exists("hibernut.json").unwrap_or(false),
+                None => false,
+            };
+            if !there {
+                out.push(d.name.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    fn all_at_hand(&self) -> bool {
+        self.store.remotes.iter().filter(|r| r.exists("hibernut.json").unwrap_or(false)).count() == self.cfg.destinations.len()
+    }
+
+    /// Every destination is at hand, and none has this.
+    fn nowhere(&self, k: &str) -> Result<bool> {
+        if self.store.remotes.len() != self.cfg.destinations.len() || self.store.local.exists(k)? {
+            return Ok(false);
+        }
+        for (i, r) in self.store.remotes.iter().enumerate() {
+            if !(self.known_place(i)? || self.never_synced(r.as_ref())?) || r.exists(k)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Write down that these snapshots or packs are deleted, before deleting
+    /// them. Without that, the next sync brings them back.
+    fn record_deleted(&self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let record = format!("deleted/{}-{}", self.cfg.device_id, uuid::Uuid::now_v7().simple());
+        self.store.put_object(&record, &serde_json::to_vec(ids)?)?;
+        self.index.add_deleted(&record, ids)
+    }
+
+    /// Give a destination the deletion records it lacks, take the ones it has,
+    /// and act on them. False if that has to wait for another process.
+    fn exchange_records(&self, remote: &dyn Backend, tries: u32) -> Result<bool> {
+        let here: HashSet<String> = self.store.local.list("deleted")?.into_iter().collect();
+        let mut there: HashSet<String> = remote.list("deleted")?.into_iter().collect();
+        let mut gave = false;
+        for k in here.difference(&there) {
+            let sealed = self.store.local.get(k)?;
+            if self.read_record(k, &sealed).is_some() {
+                remote.put(k, &sealed)?;
+                gave = true;
+            }
+        }
+        if gave {
+            // Of two computers that delete at once, one sees the other's.
+            there = remote.list("deleted")?.into_iter().collect();
+        }
+        for k in there.difference(&here) {
+            let sealed = remote.get(k)?;
+            if self.read_record(k, &sealed).is_some() {
+                self.store.local.put(k, &sealed)?;
+            }
+        }
+        self.apply_records(tries)
+    }
+
+    /// Versions whose list another computer couldn't read in a destination: put
+    /// it there again, if it's known here. The damaged one isn't removed until
+    /// then: a version that is in no destination counts as deleted.
+    fn mend_versions(&self, remote: &dyn Backend) -> Result<()> {
+        for k in remote.list("damaged")? {
+            let id = id_of(&k);
+            if self.index.is_deleted(id)? {
+                remote.delete(&k)?;
+            } else if self.index.has_snapshot(id)? {
+                let m = self.manifest(id)?;
+                self.mend_version(remote, &format!("snapshots/{}/{id}", m.device), &m)?;
+                remote.delete(&k)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mend_version(&self, remote: &dyn Backend, k: &str, m: &Manifest) -> Result<()> {
+        if remote.get(k).is_ok_and(|sealed| self.store.keys().decrypt(&sealed).is_ok()) {
+            return Ok(());
+        }
+        remote.put(k, &self.store.keys().encrypt(&serde_json::to_vec(m)?)?)
+    }
+
+    /// The same without a hint, for each version that is known here.
+    fn check_versions(&self, remote: &dyn Backend) -> Result<()> {
+        for k in remote.list("snapshots")? {
+            if !hidden(&k) && self.index.has_snapshot(id_of(&k))? {
+                self.mend_version(remote, &k, &self.manifest(id_of(&k))?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// None if it's damaged, e.g. because the power went while it was written.
+    fn read_version(&self, sealed: &[u8]) -> Option<Manifest> {
+        serde_json::from_slice(&self.store.keys().decrypt(sealed).ok()?).ok()
+    }
+
+    /// What a deletion record lists, unless it's some other file (.DS_Store).
+    fn read_record(&self, k: &str, sealed: &[u8]) -> Option<Vec<String>> {
+        if hidden(k) {
+            return None;
+        }
+        serde_json::from_slice(&self.store.keys().decrypt(sealed).ok()?).ok()
+    }
+
+    /// Drop the versions here that a record from elsewhere lists.
+    fn apply_records(&self, tries: u32) -> Result<bool> {
+        let mut new = vec![];
+        for k in self.store.local.list("deleted")? {
+            if !self.index.is_deleted(&k)? {
+                new.extend(self.read_record(&k, &self.store.local.get(&k)?).map(|ids| (k, ids)));
+            }
+        }
+        if new.is_empty() && self.index.deleted_snapshots_here()?.is_empty() {
+            return Ok(true);
+        }
+        // Not while another process is about to remove a session's files
+        // because one of these versions has them.
+        let Ok(_lock) = FileLock::acquire_within(&self.paths.lock_file(), tries) else { return Ok(false) };
+        for (k, ids) in new {
+            self.index.add_deleted(&k, &ids)?;
+        }
+        for s in self.index.deleted_snapshots_here()? {
+            self.forget_snapshot(&s)?;
+        }
+        Ok(true)
+    }
+
+    /// Drop a version that was deleted elsewhere, and show its session as what
+    /// it is without it.
+    fn forget_snapshot(&self, s: &SnapshotRow) -> Result<()> {
+        let key = session_key(&s.root, &s.session_id);
+        let row = self.index.session(&key)?;
+        let away = |r: &SessionRow| r.device == self.cfg.device_id && matches!(r.state, State::Archived | State::Moved);
+        if let Some(r) = &row {
+            // Put away here: it wakes as it was, whoever deleted this.
+            if r.snapshot == s.id && away(r) {
+                self.copy_version(&key, s, true)?;
+            }
+        }
+        self.store.delete_manifest(&s.device, &s.id)?;
+        self.index.remove_snapshot(&s.id)?;
+        let Some(row) = self.index.session(&key)?.filter(|r| r.snapshot == s.id) else { return Ok(()) };
+        let rest = self.index.snapshots_of(&s.root, &s.session_id)?;
+        if row.state == State::Local {
+            return self.index.set_backed_up(&key, "", 0);
+        }
+        self.index.remove_session(&key)?;
+        if let Some(r) = rest.first() {
+            self.import_manifest(&self.manifest(&r.id)?)?;
+        }
+        Ok(())
+    }
+
+    /// Look for chunks that some version needs and that aren't in a known pack:
+    /// in every pack there, also deleted ones that stayed for that version.
+    fn find_chunks(&self, needed: HashSet<String>, remote: &dyn Backend, there: &HashSet<String>, mine: &dyn Fn(&str) -> bool) -> Result<()> {
+        let mut missing = std::collections::BTreeSet::new();
+        for h in needed {
+            if self.index.chunk(&h)?.is_none() {
+                missing.insert(h);
+            }
+        }
+        if missing.is_empty() {
+            return self.index.kv_set("chunks-found", "1");
+        }
+        let mut lists: Vec<&String> = there.iter().filter(|k| k.starts_with("index/")).collect();
+        lists.sort();
+        // Not again if nothing changed.
+        let looked_for = format!("looked-for:{}", remote.label());
+        let checked = blake3::hash(format!("{missing:?}{lists:?}").as_bytes()).to_hex().to_string();
+        if self.index.kv_get(&looked_for)?.as_ref() == Some(&checked) {
+            return Ok(());
+        }
+        for k in lists {
+            let id = id_of(k);
+            let known = self.index.has_pack(id)?;
+            // `remove_deleted_packs` decides about this device's.
+            if !there.contains(&pack_key(id)) || (!known && mine(k)) {
+                continue;
+            }
+            let (raw, entries) = self.store.open_pack_index(&remote.get(k)?)?;
+            if !entries.iter().any(|e| missing.contains(&e.0)) {
+                continue;
+            }
+            if !known {
+                self.index.add_pack(id, 0, raw, id.split('-').next().unwrap_or(""), &[])?;
+            }
+            for (h, off, len) in entries.iter().filter(|e| missing.contains(&e.0)) {
+                self.index.add_chunk(h, id, *off, *len)?;
+            }
+        }
+        self.read_incomplete_again()?;
+        self.index.kv_set(&looked_for, &checked)
+    }
+
+    /// A session that is still here isn't backed up by a version that lacks
+    /// something, though its files haven't changed since.
+    fn read_incomplete_again(&self) -> Result<()> {
+        let f = Filter { states: vec![State::Local], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        for r in self.index.list_sessions(&f)?.0 {
+            let Some(s) = self.current_snapshot(&r.root, &r.session_id)?.filter(|s| !s.fingerprint.is_empty()) else { continue };
+            if self.check_complete(&self.manifest(&s.id)?).is_err() {
+                self.index.set_snapshot_fingerprint(&s.id, "")?;
+                self.index.kv_set(READ_AGAIN, "1")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take deleted packs out of a destination, except those that hold
+    /// something a version there still needs. (Its owner then saves that; see
+    /// `save_from_deleted_packs`.) `deleted`: listed in records that are there.
+    fn remove_deleted_packs(&self, remote: &dyn Backend, there: &mut HashSet<String>, mine: &dyn Fn(&str) -> bool, deleted: &HashSet<String>) -> Result<usize> {
+        let mut going: Vec<String> = vec![];
+        for k in there.iter().filter(|k| k.starts_with("packs/") || k.starts_with("index/")) {
+            let id = id_of(k);
+            if !deleted.contains(id) {
+                continue;
+            }
+            // Each device removes its own, but one that doesn't use this
+            // destination can't: another put its pack here.
+            let owner = id.split('-').next().unwrap_or("");
+            if if mine(k) { !self.index.has_pack(id)? } else { !there.contains(&format!("devices/{owner}")) } {
+                going.push(id.to_string());
+            }
+        }
+        going.sort();
+        going.dedup();
+        if going.is_empty() {
+            return Ok(0);
+        }
+        let mut needed = HashSet::new();
+        for j in self.index.all_manifests()? {
+            let m: Manifest = serde_json::from_str(&j)?;
+            if m.device == self.cfg.device_id || there.contains(&format!("snapshots/{}/{}", m.device, m.id)) {
+                needed.extend(m.files.into_iter().flat_map(|f| f.chunks));
+            }
+        }
+        let mut n = 0;
+        for id in going {
+            let (pk, ik) = (pack_key(&id), format!("index/{id}"));
+            if there.contains(&pk) && there.contains(&ik) {
+                let (raw, entries) = self.store.open_pack_index(&remote.get(&ik)?)?;
+                let mut keep = false;
+                for (h, ..) in entries.iter().filter(|e| needed.contains(&e.0)) {
+                    // Unless another pack there has it too, and stays.
+                    keep |= match self.index.chunk(h)? {
+                        Some((p, ..)) => !there.contains(&pack_key(&p)) || self.index.is_deleted(&p)?,
+                        None => true,
+                    };
+                }
+                if keep {
+                    if mine(&ik) {
+                        self.index.add_pack(&id, 0, raw, self.device(), &entries)?;
+                    }
+                    continue;
+                }
+            }
+            for k in [pk, ik] {
+                if there.remove(&k) {
+                    remote.delete(&k)?;
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// Stands for these packs and this device's versions, to notice changes.
+    fn with_own_versions(&self, packs: &[String]) -> Result<String> {
+        let mine: Vec<String> = self.index.all_snapshots()?.into_iter().filter(|s| s.device == self.cfg.device_id).map(|s| s.id).collect();
+        Ok(blake3::hash(format!("{packs:?}{mine:?}").as_bytes()).to_hex().to_string())
+    }
+
+    /// Chunks that versions made by some devices consist of.
+    fn needed_chunks(&self, by: impl Fn(&str) -> bool) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        for j in self.index.all_manifests()? {
+            let m: Manifest = serde_json::from_str(&j)?;
+            if by(&m.device) {
+                out.extend(m.files.into_iter().flat_map(|f| f.chunks));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Put what this computer's versions need from these packs into packs of
+    /// its own, for destinations where nobody could read the others.
+    fn take_over(&self, packs: &[String]) -> Result<Vec<String>> {
+        let mut out = vec![];
+        if packs.is_empty() {
+            return Ok(out);
+        }
+        let _lock = FileLock::acquire_within(&self.paths.lock_file(), 20)?;
+        let needed = self.needed_chunks(|d| d == self.cfg.device_id)?;
+        // The new ones stay here until every destination has them.
+        let offload = self.store.offload.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let mut packer = Packer::new(self.device());
+        let mut damaged = vec![];
+        let mut flush = |packer: &mut Packer| -> Result<()> {
+            let Some(p) = packer.flush(&self.store)? else { return Ok(()) };
+            self.index.add_pack(&p.id, p.stored, p.raw, self.device(), &p.entries)?;
+            let tx = self.index.begin()?;
+            for (h, off, len) in &p.entries {
+                self.index.move_chunk(h, &p.id, *off, *len)?;
+            }
+            tx.commit()?;
+            out.push(p.id);
+            Ok(())
+        };
+        let done = (|| -> Result<()> {
+            for id in packs {
+                let data = match self.store.read_pack(id) {
+                    Ok(d) => d,
+                    // Damaged here. Maybe not in a destination.
+                    Err(e) if self.store.local.exists(&pack_key(id))? => match self.store.mend_pack(id)? {
+                        Some(d) => d,
+                        None if self.all_at_hand() => {
+                            damaged.push(id.clone());
+                            continue;
+                        }
+                        None => return Err(e),
+                    },
+                    Err(e) => return Err(e),
+                };
+                for (h, off, len) in self.index.chunks_in_pack(id)?.into_iter().filter(|c| needed.contains(&c.0)) {
+                    match data.get(off as usize..(off + len) as usize).filter(|d| blake3::hash(d).to_hex().as_str() == h) {
+                        Some(d) => packer.add(h, d),
+                        None => damaged.push(id.clone()),
+                    }
+                }
+                if packer.is_full() {
+                    flush(&mut packer)?;
+                }
+            }
+            flush(&mut packer)
+        })();
+        self.store.offload.store(offload, std::sync::atomic::Ordering::Relaxed);
+        done?;
+        self.drop_packs(&damaged)?;
+        Ok(out)
+    }
+
+    /// Some of this device's versions may rely on packs that are deleted, or
+    /// about to be: put what they need into new packs. Hands back their ids.
+    fn save_from_deleted_packs(&self) -> Result<Vec<String>> {
+        let packs = self.index.deleted_packs_here()?;
+        if packs.is_empty() {
+            return Ok(vec![]);
+        }
+        // They may stay for long, if another computer that needs them is off.
+        let checked = self.with_own_versions(&packs)?;
+        if self.index.kv_get("deleted-packs-checked")?.as_deref() == Some(&checked) {
+            return Ok(vec![]);
+        }
+        let _lock = FileLock::acquire_within(&self.paths.lock_file(), 20)?;
+        let needed = self.needed_chunks(|d| d == self.cfg.device_id)?;
+        self.use_other_copies(&packs, &needed)?;
+        let mut packer = Packer::new(self.device());
+        let mut out = vec![];
+        let mut lost = vec![];
+        let mut unsure = false;
+        // The new pack stays here until every destination has it.
+        let offload = self.store.offload.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let mut flush = |packer: &mut Packer| -> Result<()> {
+            if let Some(p) = packer.flush(&self.store)? {
+                self.index.add_pack(&p.id, p.stored, p.raw, self.device(), &p.entries)?;
+                out.push(p.id);
+            }
+            Ok(())
+        };
+        let saved = (|| -> Result<()> {
+            for id in &packs {
+                let chunks: Vec<_> = self.index.chunks_in_pack(id)?.into_iter().filter(|c| needed.contains(&c.0)).collect();
+                if chunks.is_empty() {
+                    continue;
+                }
+                match self.store.read_pack(id) {
+                    Ok(data) => {
+                        for (h, off, len) in chunks {
+                            let piece = data.get(off as usize..(off + len) as usize).filter(|d| blake3::hash(d).to_hex().as_str() == h);
+                            match piece {
+                                Some(d) => packer.add(h, d),
+                                None => lost.push(id.clone()),
+                            }
+                        }
+                        if packer.is_full() {
+                            flush(&mut packer)?;
+                        }
+                    }
+                    Err(_) if self.nowhere(&pack_key(id))? => lost.push(id.clone()),
+                    // Maybe where it is isn't at hand. Next time, then.
+                    Err(_) => unsure = true,
+                }
+            }
+            flush(&mut packer)
+        })();
+        self.store.offload.store(offload, std::sync::atomic::Ordering::Relaxed);
+        saved?;
+        if !lost.is_empty() {
+            self.drop_packs(&lost)?;
+        } else if !unsure {
+            self.index.kv_set("deleted-packs-checked", &checked)?;
+        }
+        Ok(out)
+    }
+
+    /// Read what's needed from these packs from others of this device instead,
+    /// where they have it too.
+    fn use_other_copies(&self, going: &[String], needed: &HashSet<String>) -> Result<()> {
+        let mut wanted = HashSet::new();
+        for id in going {
+            wanted.extend(self.index.chunks_in_pack(id)?.into_iter().map(|c| c.0).filter(|h| needed.contains(h)));
+        }
+        let mut packs = self.index.packs()?;
+        packs.retain(|p| p.3 == self.cfg.device_id && !going.contains(&p.0));
+        packs.sort();
+        for (id, ..) in packs {
+            if wanted.is_empty() {
+                break;
+            }
+            let Ok((_, entries)) = self.store.read_pack_index(&id) else { continue };
+            // Here first: a hibernated session may need it.
+            if !entries.iter().any(|e| wanted.contains(&e.0)) || self.store.ensure_local(&id).is_err() {
+                continue;
+            }
+            for (h, off, len) in &entries {
+                if wanted.remove(h) {
+                    self.index.move_chunk(h, &id, *off, *len)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Other devices' versions, and packs, that no destination has any more.
+    /// `seen`: what each of them holds.
+    fn forget_what_is_gone(&self, seen: &[HashSet<String>]) -> Result<()> {
+        let gone = |k: &str| !seen.iter().any(|s| s.contains(k));
+        let snapshots: Vec<SnapshotRow> =
+            self.index.all_snapshots()?.into_iter().filter(|s| s.device != self.cfg.device_id && gone(&format!("snapshots/{}/{}", s.device, s.id))).collect();
+        let packs: Vec<String> = self.index.packs()?.into_iter().map(|p| p.0).filter(|id| gone(&pack_key(id))).collect();
+        if snapshots.is_empty() && packs.is_empty() {
+            return Ok(());
+        }
+        let Ok(_lock) = FileLock::acquire_within(&self.paths.lock_file(), 20) else { return Ok(()) };
+        for s in &snapshots {
+            self.forget_snapshot(s)?;
+        }
+        let mut lost = vec![];
+        let mut left = vec![];
+        for id in packs {
+            // It may have been made after the destinations were listed.
+            if self.nowhere(&pack_key(&id))? {
+                lost.push(id);
+            } else if self.index.is_deleted(&id)? {
+                left.push(id);
+            }
+        }
+        // A copy that is only here of a pack deleted by another computer: once
+        // nothing is read from it any more, it can go too.
+        if !left.is_empty() && self.hibernated_packs()?.iter().all(|p| self.store.pack_is_local(p)) {
+            let needed = self.needed_chunks(|_| true)?;
+            for id in left {
+                if !self.index.chunks_in_pack(&id)?.iter().any(|c| needed.contains(&c.0)) {
+                    self.store.delete_pack(&id)?;
+                    lost.push(id);
+                }
+            }
+        }
+        self.drop_packs(&lost)
+    }
+
+    /// These packs don't exist any more. What they held may be in others too;
+    /// what isn't has to be backed up again.
+    fn drop_packs(&self, ids: &[String]) -> Result<()> {
+        let mut held: HashSet<String> = HashSet::new();
+        for id in ids {
+            held.extend(self.index.chunks_in_pack(id)?.into_iter().map(|c| c.0));
+            self.index.remove_pack(id)?;
+        }
+        if held.is_empty() {
+            return Ok(());
+        }
+        let needed = self.needed_chunks(|_| true)?;
+        held.retain(|h| needed.contains(h));
+        if held.is_empty() {
+            return Ok(());
+        }
+        // Those that stay first; one that's about to go is better than none.
+        let going: HashSet<String> = self.index.deleted_packs_here()?.into_iter().collect();
+        let mut packs: Vec<String> = self.index.packs()?.into_iter().map(|p| p.0).collect();
+        packs.sort_by_key(|id| going.contains(id));
+        for id in packs {
+            let Ok((_, entries)) = self.store.read_pack_index(&id) else { continue };
+            for (h, off, len) in entries.iter().filter(|e| held.contains(&e.0)) {
+                self.index.add_chunk(h, &id, *off, *len)?;
+            }
+        }
+        let mut missing: HashSet<String> = HashSet::new();
+        for h in held {
+            if self.index.chunk(&h)?.is_none() {
+                missing.insert(h);
+            }
+        }
+        if !missing.is_empty() {
+            self.index.kv_set(READ_AGAIN, "1")?;
+        }
+        // The next backup reads the sessions that are still here once more.
+        for j in self.index.all_manifests()? {
+            let m: Manifest = serde_json::from_str(&j)?;
+            if m.files.iter().flat_map(|f| &f.chunks).any(|h| missing.contains(h)) {
+                self.index.set_snapshot_fingerprint(&m.id, "")?;
+            }
+        }
+        Ok(())
     }
 
     /// Record a manifest from elsewhere (another device, or this device before a reinstall).
@@ -1795,9 +2984,14 @@ impl Engine {
         self.index.add_snapshot(&snapshot_row(m), &json)?;
         let key = session_key(&m.root, &m.session_id);
         let existing = self.index.session(&key)?;
-        let newer = existing.as_ref().map(|e| e.backed_up <= m.created).unwrap_or(true);
+        // The same version under two devices: this one's own first.
+        let first = |e: &SessionRow| m.device == e.device || m.device == self.cfg.device_id;
+        let newer = existing.as_ref().is_none_or(|e| e.backed_up < m.created || (e.backed_up == m.created && first(e)));
         if let Some(e) = &existing {
-            if e.state == State::Local {
+            // Put away here: it wakes as it was, whatever another computer did
+            // with it since.
+            let away = matches!(e.state, State::Archived | State::Moved) && self.index.has_snapshot(&e.snapshot)?;
+            if e.state == State::Local || (away && e.snapshot != m.id) {
                 return Ok(tx.commit()?);
             }
         }
@@ -1820,10 +3014,24 @@ impl Engine {
 
     /// Rebuild the local index from the local store (e.g. after deleting index.db).
     pub fn reindex(&mut self, progress: Progress) -> Result<usize> {
+        // Deleted ones may have files left here, if that was cut short.
+        self.apply_records(20)?;
         let ids: Vec<String> = self.store.local.list("index")?;
+        // Whether index.db doesn't know any more what was synced.
+        let mut lost = self.index.packs()?.is_empty();
+        // A list is written before its pack, so one may be left without it. If
+        // the pack is only in a destination that's away, the next sync finds it.
+        let mut packs = pack_set(self.store.local.as_ref())?;
+        for r in &self.store.remotes {
+            packs.extend(pack_set(r.as_ref()).unwrap_or_default());
+        }
         for k in &ids {
             let id = k.trim_start_matches("index/");
-            if self.index.has_pack(id)? {
+            if self.index.has_pack(id)? || self.index.is_deleted(id)? {
+                continue;
+            }
+            if !packs.contains(&pack_key(id)) {
+                lost = true;
                 continue;
             }
             let (raw, entries) = self.store.read_pack_index(id)?;
@@ -1834,10 +3042,24 @@ impl Engine {
         let total = snaps.len();
         for (i, k) in snaps.iter().enumerate() {
             progress("reindex", i, total, k);
-            let m: Manifest = serde_json::from_slice(&self.store.get_object(k)?)?;
+            if self.index.is_deleted(id_of(k))? {
+                continue;
+            }
+            // A damaged one comes back from a destination.
+            let Some(m) = self.read_version(&self.store.local.get(k)?) else { continue };
             self.import_manifest(&m)?;
         }
         self.scan(progress)?;
+        // Unless what is missing is only in a destination that's away.
+        for r in self.store.remotes.iter().filter(|r| !r.exists("hibernut.json").unwrap_or(false)) {
+            // It probably isn't new: don't start over in an unplugged drive's folder.
+            if lost && total > 0 && self.never_synced(r.as_ref())? {
+                self.index.kv_set(&format!("sync:{}", r.label()), "0")?;
+            }
+        }
+        if self.all_at_hand() {
+            self.read_incomplete_again()?;
+        }
         Ok(total)
     }
 
@@ -1845,12 +3067,72 @@ impl Engine {
 
     /// Thin out old versions per the retention policy, then reclaim space.
     pub fn prune(&mut self, dry_run: bool, progress: Progress) -> Result<PruneReport> {
+        self.reclaim(HashSet::new(), dry_run, progress)
+    }
+
+    /// Take in versions written here that index.db doesn't know, because
+    /// hibernut was stopped in between. Otherwise their packs would look unused.
+    /// Only with the lock, so that nobody is writing one now.
+    ///
+    /// False if one is damaged here, but may be whole in a destination that
+    /// isn't at hand. Until then its packs have to stay.
+    fn note_own_versions(&self) -> Result<bool> {
+        let mut all = true;
+        for k in self.store.local.list("snapshots")? {
+            if hidden(&k) || self.index.has_snapshot(id_of(&k))? || self.index.is_deleted(id_of(&k))? {
+                continue;
+            }
+            let m = match self.read_version(&self.store.local.get(&k)?) {
+                Some(m) => m,
+                None => match self.version_from_destination(&k) {
+                    Ok(Some(m)) => m,
+                    // Nobody has it.
+                    Ok(None) => {
+                        self.store.local.delete(&k)?;
+                        continue;
+                    }
+                    Err(_) => {
+                        all = false;
+                        continue;
+                    }
+                },
+            };
+            self.index.kv_remove("chunks-found")?;
+            self.import_manifest(&m)?;
+        }
+        Ok(all)
+    }
+
+    /// Put a whole copy of a damaged version list here. An error if that can't
+    /// be told now, because a destination isn't at hand.
+    fn version_from_destination(&self, k: &str) -> Result<Option<Manifest>> {
+        let mut all = self.store.remotes.len() == self.cfg.destinations.len();
+        for (i, r) in self.store.remotes.iter().enumerate() {
+            if !r.exists("hibernut.json").unwrap_or(false) || !(self.known_place(i)? || self.never_synced(r.as_ref())?) {
+                all = false;
+            } else if r.exists(k)? {
+                let sealed = r.get(k)?;
+                if let Some(m) = self.read_version(&sealed) {
+                    self.store.local.put(k, &sealed)?;
+                    return Ok(Some(m));
+                }
+            }
+        }
+        anyhow::ensure!(all);
+        Ok(None)
+    }
+
+    /// `freed`: packs that versions deleted just before were in.
+    fn reclaim(&mut self, mut freed: HashSet<String>, dry_run: bool, progress: Progress) -> Result<PruneReport> {
         let _lock = self.lock()?;
         // A backup just before may have left this on. Rewritten packs stay here
         // first: hibernated sessions may need them (see `offload_local`).
         self.store.offload.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut rep = PruneReport { dry_run, ..Default::default() };
         let me = self.cfg.device_id.clone();
+        if !dry_run && !self.note_own_versions()? {
+            return Ok(rep);
+        }
         let mut by_session: HashMap<(String, String), Vec<SnapshotRow>> = HashMap::new();
         for s in self.index.all_snapshots()? {
             if s.device == me {
@@ -1859,7 +3141,7 @@ impl Engine {
         }
         let protected: HashSet<String> = {
             let (rows, _) = self.index.list_sessions(&Filter::default())?;
-            rows.into_iter().filter(|r| r.state != State::Local).map(|r| r.snapshot).collect()
+            rows.into_iter().map(|r| r.snapshot).collect()
         };
         let mut doomed = vec![];
         for (_, mut snaps) in by_session {
@@ -1872,8 +3154,15 @@ impl Engine {
             }
         }
         rep.snapshots_removed = doomed.len();
+        let going: HashSet<&str> = doomed.iter().map(|s| s.id.as_str()).collect();
+        for s in &doomed {
+            let stays = self.index.snapshots_of(&s.root, &s.session_id)?.iter().any(|c| c.created == s.created && !going.contains(c.id.as_str()));
+            rep.versions_removed += usize::from(!stays);
+        }
         if !dry_run {
+            self.record_deleted(&doomed.iter().map(|s| s.id.clone()).collect::<Vec<_>>())?;
             for s in &doomed {
+                freed.extend(self.packs_of(&self.manifest(&s.id)?)?);
                 self.store.delete_manifest(&s.device, &s.id)?;
                 self.index.remove_snapshot(&s.id)?;
             }
@@ -1894,23 +3183,50 @@ impl Engine {
         }
         let packs: Vec<_> = self.index.packs()?.into_iter().filter(|p| p.3 == me).collect();
         let total = packs.len();
+        // A copy of this data folder uploads packs first and the versions that
+        // are in them later. Until then they look like nobody needs them.
+        let new = self.index.packs_found_since(now_ms() - 30 * 86_400_000)?;
         let mut packer = Packer::new(&me);
         let mut retired: Vec<String> = vec![];
+        let mut dead: Vec<String> = vec![];
         for (n, (id, bytes, raw, _)) in packs.iter().enumerate() {
             progress("prune", n, total, id);
+            if new.contains(id) && !freed.contains(id) && !self.index.is_deleted(id)? {
+                continue;
+            }
             let chunks = self.index.chunks_in_pack(id)?;
             let live_bytes: u64 = chunks.iter().filter(|c| live.contains(&c.0)).map(|c| c.2).sum();
             if live_bytes == 0 {
+                if !self.is_spare(id, &live)? {
+                    // Keep what a copy of this data folder may read from it,
+                    // but not the rest.
+                    let Ok((_, entries)) = self.store.read_pack_index(id) else { continue };
+                    let kept: Vec<_> = entries.into_iter().filter(|e| live.contains(&e.0)).collect();
+                    let kept_bytes: u64 = kept.iter().map(|e| e.2).sum();
+                    if (kept_bytes as f64) < 0.3 * (*raw as f64) && *raw > 1_000_000 {
+                        if !dry_run {
+                            // Where it is may not be at hand. Next time, then.
+                            let Ok(data) = self.store.read_pack(id) else { continue };
+                            for (h, off, len) in kept {
+                                if !packer.has(&h) {
+                                    packer.add(h, &data[off as usize..(off + len) as usize]);
+                                }
+                            }
+                            retired.push(id.clone());
+                            if packer.is_full() {
+                                self.repack_flush(&mut packer, &mut retired, &mut rep)?;
+                            }
+                        }
+                        rep.packs_rewritten += 1;
+                    }
+                    continue;
+                }
                 rep.packs_removed += 1;
                 rep.bytes_freed += bytes;
-                if !dry_run {
-                    self.store.delete_pack(id)?;
-                    self.index.remove_pack(id)?;
-                }
+                dead.push(id.clone());
             } else if (live_bytes as f64) < 0.3 * (*raw as f64) && *raw > 1_000_000 {
-                rep.packs_rewritten += 1;
                 if !dry_run {
-                    let data = self.store.read_pack(id)?;
+                    let Ok(data) = self.store.read_pack(id) else { continue };
                     for (h, off, len) in chunks.iter().filter(|c| live.contains(&c.0)) {
                         if !packer.has(h) {
                             packer.add(h.clone(), &data[*off as usize..(*off + *len) as usize]);
@@ -1921,27 +3237,63 @@ impl Engine {
                         self.repack_flush(&mut packer, &mut retired, &mut rep)?;
                     }
                 }
+                rep.packs_rewritten += 1;
             }
         }
         if !dry_run {
             self.repack_flush(&mut packer, &mut retired, &mut rep)?;
+            let mut new = vec![];
+            for id in &dead {
+                // One may have come back because someone needed it.
+                if !self.index.is_deleted(id)? {
+                    new.push(id.clone());
+                }
+            }
+            self.record_deleted(&new)?;
+            for id in &dead {
+                self.index.remove_pack(id)?;
+            }
+            // Those, and any left when an earlier run was cut short.
+            for k in self.store.local.list("index")?.into_iter().chain(self.store.local.list("packs")?) {
+                let id = id_of(&k);
+                if self.index.is_deleted(id)? && !self.index.has_pack(id)? {
+                    self.store.delete_pack(id)?;
+                }
+            }
         }
         Ok(rep)
     }
 
+    /// Whether a pack that this computer doesn't read from can go. What it
+    /// holds may be in another pack too. If a copy of this data folder reads
+    /// from this one, both must agree on which to keep: the first by name.
+    fn is_spare(&self, id: &str, live: &HashSet<String>) -> Result<bool> {
+        if self.index.is_deleted(id)? {
+            return Ok(true);
+        }
+        let Ok((_, entries)) = self.store.read_pack_index(id) else { return Ok(true) };
+        for (h, ..) in entries.iter().filter(|e| live.contains(&e.0)) {
+            let Some((other, ..)) = self.index.chunk(h)? else { return Ok(false) };
+            if !other.starts_with(&format!("{}-", self.device())) || other.as_str() > id || self.index.is_deleted(&other)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn repack_flush(&mut self, packer: &mut Packer, retired: &mut Vec<String>, rep: &mut PruneReport) -> Result<()> {
         if let Some(p) = packer.flush(&self.store)? {
-            // Move chunk rows to the new pack, then drop the old packs.
-            for old in retired.iter() {
-                let (bytes, _) = self.index.packs()?.into_iter().find(|x| &x.0 == old).map(|x| (x.1, x.2)).unwrap_or((0, 0));
-                rep.bytes_freed += bytes;
-                self.index.remove_pack(old)?;
-            }
+            // Once the old packs are recorded as deleted, adding the new one
+            // moves their chunks to it.
+            self.record_deleted(retired)?;
+            let sizes: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
             self.index.add_pack(&p.id, p.stored, p.raw, &self.cfg.device_id, &p.entries)?;
-            rep.bytes_freed = rep.bytes_freed.saturating_sub(p.stored);
             for old in retired.drain(..) {
+                rep.bytes_freed += sizes.get(&old).copied().unwrap_or(0);
+                self.index.remove_pack(&old)?;
                 self.store.delete_pack(&old)?;
             }
+            rep.bytes_freed = rep.bytes_freed.saturating_sub(p.stored);
         }
         Ok(())
     }
@@ -1990,6 +3342,19 @@ impl Engine {
             }
         }
         rep.problems.dedup();
+        if deep {
+            for (i, r) in self.store.remotes.iter().enumerate() {
+                if self.known_place(i)? {
+                    if let Err(e) = self.check_versions(r.as_ref()) {
+                        rep.problems.push(format!("{}: {e:#}", r.label()));
+                    }
+                }
+            }
+        }
+        let damaged = self.index.kv_with("damaged:")?.into_iter().filter_map(|(_, n)| n.parse().ok()).max().unwrap_or(0);
+        if damaged > 0 {
+            rep.problems.push(damaged_text(damaged));
+        }
         Ok(rep)
     }
 
@@ -2100,8 +3465,45 @@ impl Engine {
 
     /// Serialize mutating work across processes (CLI, daemon, desktop app).
     pub fn lock(&self) -> Result<FileLock> {
-        FileLock::acquire(&self.paths.lock_file())
+        FileLock::acquire_then(&self.paths.lock_file(), || self.recover_unfinished())
     }
+}
+
+/// Drop what an empty store has that only the key it was made with opens.
+fn leave_old_key(store: &Path) {
+    let _ = std::fs::remove_file(store.join("hibernut.json"));
+    for dir in ["deleted", "devices"] {
+        let _ = std::fs::remove_dir_all(store.join(dir));
+    }
+}
+
+pub fn newer_text(n: usize) -> String {
+    crate::t!("有 {n} 个版本来自更新的 hibernut，请更新这台电脑上的 hibernut", "{n} version(s) were made by a newer hibernut. Update hibernut on this computer")
+}
+
+/// What to do about versions that can't be read in a destination.
+pub fn damaged_text(n: usize) -> String {
+    crate::t!(
+        "备份位置里有 {n} 个版本的记录已损坏，暂时无法读取。请在你的其他电脑上各同步一次，还保留着这些记录的电脑会自动修复",
+        "{n} version(s) can't be read, because their record in the backup location is damaged. Sync once on each of your other computers: one that still knows them repairs it"
+    )
+}
+
+/// A session as messages list it.
+fn short_name(r: &SessionRow) -> String {
+    format!("{} {}", agents::short_id(&r.session_id), crate::util::one_line(&r.meta.title, 30))
+}
+
+/// The first few of them.
+fn some_of(names: Vec<String>) -> String {
+    let more = if names.len() > 5 { "…" } else { "" };
+    names.into_iter().take(5).collect::<Vec<_>>().join(crate::i18n::s("、", ", ")) + more
+}
+
+/// The packs a destination has together with their lists.
+fn pack_set(r: &dyn Backend) -> Result<HashSet<String>> {
+    let lists: HashSet<String> = r.list("index")?.into_iter().collect();
+    Ok(r.list("packs")?.into_iter().filter(|k| lists.contains(&format!("index/{}", id_of(k)))).collect())
 }
 
 fn m_agent(m: &Manifest) -> AgentKind {
@@ -2130,12 +3532,28 @@ fn is_session_dir(root: &Root, dir: &Path, id: &str) -> bool {
     rel.components().any(|c| c.as_os_str().to_string_lossy().contains(id))
 }
 
-/// Write the packer's buffered chunks out as one pack and record it.
-/// Tells one store from another: when each was set up is in its hibernut.json.
-fn place_of(store: &dyn crate::backend::Backend) -> Result<String> {
-    Ok(blake3::hash(&store.get("hibernut.json")?).to_hex().to_string())
+/// The id in `packs/<xx>/<id>`, `index/<id>` or `snapshots/<device>/<id>`.
+fn id_of(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
 }
 
+/// Not one of ours: .DS_Store and the like.
+fn hidden(key: &str) -> bool {
+    id_of(key).starts_with('.')
+}
+
+fn differs(rel: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        crate::t!(
+            "本机已有这个会话的另一个版本（{}）。可以另存为新会话，或加 --force 覆盖（覆盖前会自动备份）。",
+            "A different version of this session already exists locally ({}). Save as a new session, or pass --force to replace it (backed up first).",
+            rel
+        )
+    )
+}
+
+/// Write the packer's buffered chunks out as one pack and record it.
 fn flush_pack(store: &Store, index: &Index, packer: &mut Packer, rep: &mut BackupReport) -> Result<()> {
     if let Some(p) = packer.flush(store)? {
         index.add_pack(&p.id, p.stored, p.raw, &packer.device, &p.entries)?;
@@ -2199,9 +3617,11 @@ fn json_inner(s: &str) -> String {
     j[1..j.len() - 1].to_string()
 }
 
-fn tmp_path(target: &Path) -> PathBuf {
-    let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    target.with_file_name(format!(".{name}.hibernut-tmp-{}", std::process::id()))
+/// blake3 of a file's first bytes.
+fn hash_start(path: &Path, len: u64) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    std::io::copy(&mut std::io::Read::take(std::fs::File::open(path)?, len), &mut h)?;
+    Ok(h.finalize().to_hex().to_string())
 }
 
 /// blake3 of a file on disk, streamed.
@@ -2292,97 +3712,6 @@ fn set_mode(p: &Path, mode: u32) {
     }
     #[cfg(not(unix))]
     let _ = (p, mode);
-}
-
-/// A simple cross-process lock file holding our pid.
-pub struct FileLock {
-    path: PathBuf,
-}
-
-impl FileLock {
-    pub fn acquire(path: &Path) -> Result<FileLock> {
-        Self::acquire_within(path, 600)
-    }
-
-    /// Try every half second, `tries` times.
-    pub fn acquire_within(path: &Path, tries: u32) -> Result<FileLock> {
-        for n in 0..tries {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id());
-                    return Ok(FileLock { path: path.to_path_buf() });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if lock_owner(path) == Some(std::process::id()) {
-                        // Re-entrant use within this process: share it.
-                        return Ok(FileLock { path: PathBuf::new() });
-                    }
-                    if left_behind(path) && Self::clear(path)? {
-                        continue;
-                    }
-                }
-                // Windows says this for a moment while the file is being deleted.
-                Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied && n < 10 => {}
-                Err(e) => return Err(e).with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", path.display())),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        bail!("{}", crate::t!("另一个 hibernut 进程正在运行，请稍后再试", "Another hibernut process is running. Try again in a moment."))
-    }
-
-    /// Remove a lock whose process is gone. One process at a time: a second
-    /// one would remove the new lock of the first.
-    fn clear(path: &Path) -> Result<bool> {
-        let guard = std::fs::File::create(path.with_extension("lock-takeover"))?;
-        guard.lock()?;
-        let stale = left_behind(path);
-        if stale {
-            let _ = std::fs::remove_file(path);
-        }
-        Ok(stale)
-    }
-}
-
-fn lock_owner(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn left_behind(path: &Path) -> bool {
-    match lock_owner(path) {
-        Some(p) => !pid_alive(p),
-        // Just created, its owner is about to write its pid; unless it never
-        // got to.
-        None => std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map_or(true, |d| d.as_secs() >= 10))
-            .unwrap_or(false),
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
 }
 
 /// Bytes under a folder (0 if it doesn't exist).
