@@ -1218,6 +1218,9 @@ fn copy_dir(from: &Path, to: &Path) {
         let t = to.join(f.strip_prefix(from).unwrap());
         std::fs::create_dir_all(t.parent().unwrap()).unwrap();
         std::fs::copy(&f, &t).unwrap();
+        // Not everywhere does a copy keep it.
+        let modified = std::fs::metadata(&f).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&t).unwrap().set_modified(modified).unwrap();
     }
 }
 
