@@ -544,24 +544,75 @@ fn cli_exe(exe: std::path::PathBuf) -> std::path::PathBuf {
     exe
 }
 
-/// Register hibernut with AI tools' MCP config.
-pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<String>> {
+/// The tools that change something: they only file a request the user has to
+/// approve in hibernut. All the others just read.
+const ASKS_FIRST: [&str; 2] = ["restore_session", "archive_sessions"];
+
+/// Where Antigravity (app and command line alike) looks for MCP servers.
+/// https://antigravity.google/docs/mcp
+fn agy_config() -> std::path::PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".gemini").join("config").join("mcp_config.json")
+}
+
+/// Written out, as the usual order of the keys is easier to read.
+fn agy_snippet(exe: &str) -> String {
+    let exe = Value::from(exe);
+    format!("{{\n  \"mcpServers\": {{\n    \"hibernut\": {{\n      \"command\": {exe},\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}")
+}
+
+/// For the settings page: how to connect by hand, and what the tools may do.
+pub fn info() -> Result<Value> {
     let exe = cli_exe(std::env::current_exe()?).to_string_lossy().to_string();
-    let mut done = vec![];
+    let tools = tools();
+    let tools: Vec<Value> = tools.as_array().into_iter().flatten().map(|t| json!({"name": t["name"], "asks_first": ASKS_FIRST.iter().any(|n| t["name"] == *n)})).collect();
+    Ok(json!({
+        "command": exe,
+        "antigravity": {"file": agy_config(), "json": agy_snippet(&exe)},
+        "tools": tools
+    }))
+}
+
+/// What became of adding hibernut to one tool.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Installed {
+    pub ok: bool,
+    pub text: String,
+    /// To run by hand where it didn't work.
+    pub command: Option<String>,
+}
+
+impl From<String> for Installed {
+    fn from(text: String) -> Self {
+        Installed { ok: true, text, command: None }
+    }
+}
+
+/// Register hibernut with AI tools' MCP config.
+pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<Installed>> {
+    let exe = cli_exe(std::env::current_exe()?).to_string_lossy().to_string();
+    let mut done: Vec<Installed> = vec![];
     for t in targets {
         match AgentKind::parse(t) {
             Some(AgentKind::Claude) => {
                 let cmd = format!("claude mcp add --scope user hibernut -- {} mcp", agents::shell_quote(&exe));
                 if dry_run {
-                    done.push(crate::t!("会运行：{cmd}", "Would run: {cmd}"));
+                    done.push(crate::t!("会运行：{cmd}", "Would run: {cmd}").into());
                     continue;
                 }
                 let st = std::process::Command::new("claude")
                     .args(["mcp", "add", "--scope", "user", "hibernut", "--", &exe, "mcp"])
-                    .status();
+                    .output();
                 match st {
-                    Ok(st) if st.success() => done.push(s("Claude Code：已添加", "Claude Code: added").into()),
-                    _ => done.push(crate::t!("Claude Code：没能自动添加，请手动运行\n  {cmd}", "Claude Code: couldn't add automatically — run this manually:\n  {cmd}")),
+                    // It fails if there already is one of that name.
+                    Ok(o) if [&o.stdout, &o.stderr].iter().any(|t| String::from_utf8_lossy(t).contains("already exists")) => {
+                        done.push(s("Claude Code：已添加过", "Claude Code: already added").to_string().into())
+                    }
+                    Ok(o) if o.status.success() => done.push(s("Claude Code：已添加", "Claude Code: added").to_string().into()),
+                    _ => done.push(Installed {
+                        ok: false,
+                        text: s("Claude Code：没能自动添加，请在终端里运行这条命令", "Claude Code: couldn't be added automatically. Run this command in a terminal").into(),
+                        command: Some(cmd),
+                    }),
                 }
             }
             Some(AgentKind::Codex) => {
@@ -570,24 +621,32 @@ pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<String>> {
                 let block = format!("\n[mcp_servers.hibernut]\ncommand = {}\nargs = [\"mcp\"]\n", toml_str(&exe));
                 let existing = std::fs::read_to_string(&file).unwrap_or_default();
                 if existing.contains("[mcp_servers.hibernut]") {
-                    done.push(s("Codex：已添加过", "Codex: already added").into());
+                    done.push(s("Codex：已添加过", "Codex: already added").to_string().into());
                 } else if dry_run {
-                    done.push(crate::t!("将在 {} 末尾添加：{block}", "Would append to {}:{block}", file.display()));
+                    done.push(crate::t!("将在 {} 末尾添加：{block}", "Would append to {}:{block}", file.display()).into());
                 } else {
                     std::fs::create_dir_all(&dir)?;
                     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file)?;
                     f.write_all(block.as_bytes())?;
-                    done.push(crate::t!("Codex：已写入 {}", "Codex: written to {}", file.display()));
+                    done.push(crate::t!("Codex：已写入 {}", "Codex: written to {}", file.display()).into());
                 }
             }
             Some(AgentKind::Agy) => {
-                done.push(crate::t!(
-                    "Antigravity：在 MCP 设置里加入\n  {{\"mcpServers\": {{\"hibernut\": {{\"command\": {}, \"args\": [\"mcp\"]}}}}}}",
-                    "Antigravity: add this to its MCP settings\n  {{\"mcpServers\": {{\"hibernut\": {{\"command\": {}, \"args\": [\"mcp\"]}}}}}}",
-                    serde_json::to_string(&exe)?
-                ));
+                let snippet = agy_snippet(&exe);
+                done.push(
+                    crate::t!(
+                        "Antigravity：把下面这段加进 {}\n{snippet}",
+                        "Antigravity: add this to {}\n{snippet}",
+                        agy_config().display()
+                    )
+                    .into(),
+                );
             }
-            None => done.push(crate::t!("不认识的工具：{t}（可选 claude / codex / agy）", "Unknown tool: {t} (choose claude / codex / agy)")),
+            None => done.push(Installed {
+                ok: false,
+                text: crate::t!("不认识的工具：{t}（可选 claude / codex / agy）", "Unknown tool: {t} (choose claude / codex / agy)"),
+                command: None,
+            }),
         }
     }
     Ok(done)
@@ -620,6 +679,12 @@ mod cli_exe_tests {
     fn recall_memory_tool_exposed_and_respects_ai_enabled() {
         let list = tools();
         let arr = list.as_array().expect("tools array");
+        // Every tool that files a request is told apart from those that read.
+        for t in arr {
+            let asks = t["description"].as_str().unwrap().contains("request to approve") || t["description"].as_str().unwrap().contains("request the user must approve");
+            let zh = t["description"].as_str().unwrap().contains("需要用户在 hibernut 里确认");
+            assert_eq!(super::ASKS_FIRST.iter().any(|n| t["name"] == *n), asks || zh, "{}", t["name"]);
+        }
         let rm = arr.iter().find(|t| t["name"] == "recall_memory").expect("recall_memory tool registered");
         assert_eq!(rm["inputSchema"]["required"], json!(["query"]));
         assert!(rm["inputSchema"]["properties"]["neighbors"].is_object());

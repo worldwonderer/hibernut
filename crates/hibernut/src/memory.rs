@@ -109,6 +109,8 @@ pub struct RecallQuery {
     pub project: Option<String>,
     /// Exactly this folder.
     pub project_exact: Option<String>,
+    /// Only sessions of this computer (its id).
+    pub device: Option<String>,
     /// Only sessions in one of these states (any if empty).
     pub states: Vec<State>,
     pub since_ms: Option<i64>,
@@ -123,6 +125,7 @@ impl Default for RecallQuery {
             agent: None,
             project: None,
             project_exact: None,
+            device: None,
             states: vec![],
             since_ms: None,
             limit: 8,
@@ -1938,7 +1941,7 @@ struct Allowed {
 /// into the candidates.
 fn allowed_sessions(engine: &Engine, q: &RecallQuery, model: &str) -> Result<HashMap<String, Allowed>> {
     let project = q.project.as_ref().map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
-    let f = crate::index::Filter { agent: q.agent, states: q.states.clone(), project: q.project_exact.clone(), ..Default::default() };
+    let f = crate::index::Filter { agent: q.agent, states: q.states.clone(), project: q.project_exact.clone(), device: q.device.clone(), ..Default::default() };
     let sql = format!("SELECT s.key FROM sessions s JOIN memory_sources m ON m.key=s.key WHERE ?1<>'' AND m.model_id=?1 AND {CURRENT}");
     let embedded: HashSet<String> = engine.index.conn.prepare_cached(&sql)?.query_map([model], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let rows = engine.index.list_sessions(&f)?.0;

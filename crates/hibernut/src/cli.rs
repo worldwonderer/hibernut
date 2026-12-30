@@ -1107,8 +1107,11 @@ fn run(cli: Cli) -> Result<()> {
             None => crate::mcp::serve(),
             Some(McpCmd::Install { targets, dry_run }) => {
                 let t = if targets.is_empty() { vec!["claude".into(), "codex".into()] } else { targets };
-                for line in crate::mcp::install(&t, dry_run)? {
-                    println!("{line}");
+                for r in crate::mcp::install(&t, dry_run)? {
+                    println!("{}", r.text);
+                    if let Some(cmd) = r.command {
+                        println!("  {cmd}");
+                    }
                 }
                 Ok(())
             }
