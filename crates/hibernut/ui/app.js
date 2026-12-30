@@ -1864,7 +1864,7 @@ function requestsBanner() {
     h("div", { class: "req" }, IC.warn(),
       h("span", {}, h("strong", {}, L("AI 请求：", "AI request: ")), r.summary),
       h("button", { type: "button", class: "btn sm", disabled: working(), onclick: () => decide(r.id, "approve") }, L("同意", "Allow")),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => decide(r.id, "deny") }, L("拒绝", "Deny"))));
+      h("button", { type: "button", class: "btn ghost sm", disabled: Boolean(S.job && S.job.running && S.job.kind === "request"), onclick: () => decide(r.id, "deny") }, L("拒绝", "Deny"))));
 }
 
 async function decide(id, action) {
