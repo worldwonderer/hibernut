@@ -494,7 +494,13 @@ impl Engine {
             Engine::open_at(self.paths.clone())
         })();
         match opened {
-            Ok(e) => *self = e,
+            Ok(e) => {
+                // From here on, `hibernut.json` missing there means that it's away.
+                if remote.exists("hibernut.json").unwrap_or(false) {
+                    let _ = e.index.kv_set(&format!("added:{}", remote.label()), "1");
+                }
+                *self = e
+            }
             Err(e) => {
                 self.cfg = old_cfg;
                 let _ = self.save_config();
@@ -2077,7 +2083,7 @@ impl Engine {
 
     /// Another destination may get the same name later.
     pub fn forget_destination(&self, name: &str) -> Result<()> {
-        ["sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
+        ["added", "sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
     }
 
     /// Every piece of this version is in some pack.
@@ -2999,7 +3005,7 @@ impl Engine {
     fn check_place(&self, remote: &dyn Backend) -> Result<()> {
         let name = remote.label();
         anyhow::ensure!(
-            self.never_synced(remote)? || remote.exists("hibernut.json")?,
+            !self.set_up(remote)? || remote.exists("hibernut.json")?,
             "{}",
             crate::t!(
                 "{name} 里没有备份了。请检查它是否已连接；如果换了新的磁盘或文件夹，请移除这个备份位置再重新添加。",
@@ -3013,10 +3019,15 @@ impl Engine {
         Ok(self.index.kv_get(&format!("sync:{}", remote.label()))?.is_none())
     }
 
+    /// Whether hibernut has been at a destination before, if only to add it.
+    fn set_up(&self, remote: &dyn Backend) -> Result<bool> {
+        Ok(!self.never_synced(remote)? || self.index.kv_get(&format!("added:{}", remote.label()))?.is_some())
+    }
+
     /// Whether a destination answers, and still has the backups it had.
     fn reachable(&self, i: usize) -> bool {
         let r = self.store.remotes[i].as_ref();
-        r.exists("hibernut.json").is_ok_and(|there| there || self.never_synced(r).unwrap_or(false))
+        r.exists("hibernut.json").is_ok_and(|there| there || !self.set_up(r).unwrap_or(true))
     }
 
     /// Whether a destination is there, and the same one as at the last sync.
@@ -3031,7 +3042,7 @@ impl Engine {
         let mut out = vec![];
         for d in &self.cfg.destinations {
             let there = match self.store.remotes.iter().find(|r| r.label() == d.name) {
-                Some(r) => self.never_synced(r.as_ref())? || r.exists("hibernut.json").unwrap_or(false),
+                Some(r) => !self.set_up(r.as_ref())? || r.exists("hibernut.json").unwrap_or(false),
                 None => false,
             };
             if !there {
