@@ -62,14 +62,49 @@ pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
     Ok(n * mult)
 }
 
-/// Write a file atomically (temp file + rename) and create parent dirs.
-pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// For every file hibernut makes for itself: only this user can read it, from
+/// the first byte. Disks that know no such modes (exFAT, SMB) ignore it, and
+/// so does Windows, where the user's folders are private already.
+pub fn private_file() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = std::fs::File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// `create_dir_all`, but what it makes is only for this user.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(path)
+}
+
+/// Write a private file that must not exist yet, and create parent dirs.
+pub fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        private_dir(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    let mut f = private_file().write(true).create_new(true).open(path)?;
+    f.write_all(data).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Write a private file atomically (temp file + rename) and create parent dirs.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    // A name of its own each time: threads here and other computers may be
+    // writing the same file.
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+    let tmp = path.with_file_name(name);
+    write_new(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Truncate a string to at most `max` chars, adding an ellipsis.

@@ -221,7 +221,14 @@ pub fn session_key(root: &str, id: &str) -> String {
 impl Index {
     pub fn open(path: &Path) -> Result<Index> {
         if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
+            crate::util::private_dir(p)?;
+        }
+        // Made here, as SQLite would let everyone read it. Its -wal and -shm
+        // take the mode of the database. Never opened if it's there: closing it
+        // again would drop the locks other connections of this process have.
+        match crate::util::private_file().write(true).create_new(true).open(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;

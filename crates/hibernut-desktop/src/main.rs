@@ -153,7 +153,7 @@ fn first_run_autostart(paths: &Paths) {
             let _ = a.enable();
         }
     }
-    let _ = std::fs::write(marker, b"1");
+    let _ = hibernut::util::write_atomic(&marker, b"1");
 }
 
 #[cfg(target_os = "macos")]
@@ -278,13 +278,16 @@ fn main() -> anyhow::Result<()> {
     let show_flag = paths.data_dir.join("desktop-show");
     // macOS: a lock file (must be an absolute path we can write); Windows: a named mutex; Linux: a socket name.
     let lock_name = if cfg!(target_os = "macos") {
-        paths.data_dir.join("desktop.lock").to_string_lossy().to_string()
+        let lock = paths.data_dir.join("desktop.lock");
+        // Made here, so that only this user can read it.
+        let _ = hibernut::util::private_file().write(true).create(true).truncate(false).open(&lock);
+        lock.to_string_lossy().to_string()
     } else {
         format!("hibernut-desktop-{}", hibernut_hash(&paths.data_dir.to_string_lossy()))
     };
     let instance = single_instance::SingleInstance::new(&lock_name)?;
     if !instance.is_single() {
-        let _ = std::fs::write(&show_flag, b"1");
+        let _ = hibernut::util::write_atomic(&show_flag, b"1");
         return Ok(());
     }
     let _ = std::fs::remove_file(&show_flag);
