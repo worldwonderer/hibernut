@@ -384,7 +384,7 @@ impl From<anyhow::Error> for ApiError {
         if let Some(g) = e.downcast_ref::<PathGone>() {
             return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string(), None);
         }
-        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"), KeyError::of(&e).map(KeyError::code))
+        ApiError(StatusCode::BAD_REQUEST, crate::archive::plain(&e), KeyError::of(&e).map(KeyError::code))
     }
 }
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
@@ -463,7 +463,7 @@ where
                 j.code = KeyError::of(&e).map(KeyError::code).unwrap_or_default().into();
                 j.error = match e.downcast_ref::<PathGone>() {
                     Some(g) => json!({"path_gone": g.project}).to_string(),
-                    None => format!("{e:#}"),
+                    None => crate::archive::plain(&e),
                 }
             }
         }

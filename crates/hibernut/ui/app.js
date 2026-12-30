@@ -404,6 +404,7 @@ function openModal(dialogEl, onCancel) {
     if (closed) return;
     closed = true;
     if (S.dlg && S.dlg.el === modal) S.dlg = null;
+    if (!S.dlg) $("toasts").classList.remove("up");
     modal.classList.add("closing");
     setTimeout(() => modal.remove(), 140);
     if (prev && prev.focus && document.contains(prev)) prev.focus({ preventScroll: true });
@@ -424,6 +425,8 @@ function openModal(dialogEl, onCancel) {
     },
   };
   $("dialog-host").append(modal);
+  // At the bottom, a message would lie on the buttons of a dialog.
+  $("toasts").classList.add("up");
   return { modal, close };
 }
 
@@ -1439,7 +1442,8 @@ function archiveOutcome(j, req, single) {
     failed.length || skipped.length ? h("p", { class: "tally" }, L(`已归档 ${n(count)} · 跳过 ${n(skipped.length)} · 失败 ${n(failed.length)}`, `${n(count)} archived · ${n(skipped.length)} skipped · ${n(failed.length)} failed`)) : null,
     j.error ? h("p", { class: "selectable" }, j.error) : null,
     archiveGroups(failed, r, single),
-    failed.length ? h("p", { class: "muted" }, single
+    // Stopped as a whole: that is when people fear for their files the most.
+    failed.length || (j.error && !j.result) ? h("p", { class: "muted" }, single
       ? L("原文件还在原处。", "Its original file is still where it was.")
       : L("没归档成的会话，原文件都还在原处。", "Sessions that failed still have their original files where they were.")) : null,
     archiveGroups(skipped, r, single),
@@ -1623,8 +1627,10 @@ function putAwayOldNow(hibernated) {
 function fillReview(body, foot, p, move, ctl) {
   const picked = new Set(p.items.map((i) => i.key));
   const held = [...(p.skipped_in_use || []), ...(p.skipped_grace || []), ...(p.skipped || [])];
-  // Freed space is known for all together; a part gets its share.
-  const rate = p.raw > 0 ? p.freed / p.raw : 0;
+  // Freed space is known for all together; a part gets its share. More than
+  // the sessions themselves: copies kept here of restored ones go too.
+  const rate = p.raw > 0 ? Math.min(1, p.freed / p.raw) : 0;
+  const extra = Math.max(0, p.freed - p.raw);
   const boxes = [];
   const all = h("input", { type: "checkbox", id: "review-all", onchange: () => { for (const b of boxes) b.checked = all.checked; count(); } });
   const total = h("span", { class: "sheet-total", role: "status" });
@@ -1646,9 +1652,10 @@ function fillReview(body, foot, p, move, ctl) {
     const k = picked.size;
     all.checked = k === p.items.length;
     all.indeterminate = k > 0 && k < p.items.length;
-    const frees = Math.round(sum * rate);
+    const frees = Math.round(sum * rate) + extra;
     total.textContent = k
       ? L(`已选 ${n(k)} / ${n(p.items.length)} 个，共 ${bytes(sum)}`, `${n(k)} of ${n(p.items.length)} selected, ${bytes(sum)}`) + (frees > 0 ? L(`，约可释放 ${bytes(frees)}`, `, frees about ${bytes(frees)}`) : "")
+        + (extra > 0 ? L("（包括本机不再需要的旧副本）", " (including old copies no longer needed here)") : "")
       : L("没有选中会话", "Nothing selected");
     go.disabled = !k;
     go.textContent = move ? L(`移动 ${n(k)} 个会话`, `Move ${sessionsN(k)}`) : L(`归档 ${n(k)} 个会话`, `Archive ${sessionsN(k)}`);
@@ -2364,7 +2371,9 @@ async function confirmPermanentDelete(r) {
     extra: [
       facts(),
       h("div", {}, h("p", {}, L("会删除：", "This removes:")), h("ul", { class: "plain" }, gone.map((x) => h("li", {}, x)))),
-      h("p", {}, L("删除后无法恢复。只是想腾出空间的话，归档就够了：仍能搜索，也能恢复。", "It can't be undone. If you only need space, archive it instead: it stays searchable and restorable.")),
+      h("p", {}, r.state === "local"
+        ? L("删除后无法恢复。只是想腾出空间的话，归档就够了：仍能搜索，也能恢复。", "It can't be undone. If you only need space, archive it instead: it stays searchable and restorable.")
+        : L("删除后无法恢复。", "It can't be undone.")),
     ],
     ok: L("继续删除…", "Continue to delete…"),
     ghostDanger: true,
@@ -3795,10 +3804,7 @@ function settings() {
       h("button", {
         type: "button",
         class: "btn ghost sm",
-        onclick: () => runJob("/api/verify", {}, (j) => toast(
-          j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${enPl(j.result.problems.length, "issue")}`) : L(`${j.result.snapshots} 个快照全部完好`, `All ${enPl(j.result.snapshots, "snapshot")} intact`)),
-          j.error || (j.result && j.result.problems && j.result.problems.length) ? "err" : "ok",
-        )),
+        onclick: () => runJob("/api/verify", {}, verified),
       }, L("校验", "Verify")),
     ),
     row("Claude Code", L("管理 Claude Code 会话", "Manage Claude Code sessions"), toggle("agent.claude", c.agents.claude)),
@@ -4046,6 +4052,25 @@ function autoToggle(c) {
   }, h("span"));
 }
 
+/** What the full check found. Problems are listed: a mere number leaves people with nothing to go on. */
+function verified(j) {
+  const bad = (j.result && j.result.problems) || [];
+  if (j.error || !bad.length) {
+    toast(j.error || L(`${n(j.result.snapshots)} 个快照全部完好`, `All ${enPl(j.result.snapshots, "snapshot")} intact`), j.error ? "err" : "ok");
+    return;
+  }
+  ask({
+    title: L(`发现 ${n(bad.length)} 个问题`, `Found ${enPl(bad.length, "problem")}`),
+    extra: [
+      h("p", {}, L("连不上的备份位置也会算作问题。如果有，先接好它，再校验一次。", "Backup locations that can't be reached count as problems too. If there is one, connect it and verify again.")),
+      h("ul", { class: "plain selectable" }, bad.slice(0, 10).map((x) => h("li", {}, x))),
+      bad.length > 10 ? h("p", { class: "muted" }, L(`还有 ${n(bad.length - 10)} 个`, `and ${n(bad.length - 10)} more`)) : null,
+    ],
+    ok: L("知道了", "Got it"),
+    cancel: null,
+  });
+}
+
 async function checkUpdate() {
   S.checkingUpdate = true;
   paint();
@@ -4103,7 +4128,7 @@ async function setKey(key, value) {
 async function removeDest(name) {
   const yes = await ask({
     title: L(`移除备份位置「${name}」？`, `Remove backup location “${name}”?`),
-    body: L("备份盘上已有的加密文件不会删除。若有仅存于该备份盘的已归档会话，建议先恢复到本地。", "Existing encrypted files on the destination will not be deleted. Restore any sessions stored only there first."),
+    body: L("备份位置里已有的加密文件不会删除。如果有已归档的会话只存在那里，要先恢复或删除它们才能移除。", "The encrypted files already there are not deleted. If archived sessions exist only there, you have to restore or delete them before you can remove it."),
     ok: L("移除", "Remove"),
     danger: true,
   });
@@ -5267,15 +5292,17 @@ function openShareModal(scope) {
   };
   const pick = (patch) => { Object.assign(sh.scope, patch); load(); };
 
-  const copyImage = () => canvas.toBlob((blob) => {
-    if (!blob) { toast(L("生成图片失败，请再试一次", "Could not make the image. Try again"), "err"); return; }
+  const copyImage = () => {
     const instead = L("无法复制图片，请改用“下载 PNG”", "Could not copy the image. Use Download PNG instead");
     if (!(navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined")) { toast(instead, "err"); return; }
-    navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]).then(
+    // The picture is still being made when it is handed over: WebKit only lets a
+    // page write to the clipboard during the click, not once the picture is done.
+    const png = new Promise((ok, no) => canvas.toBlob((blob) => (blob ? ok(blob) : no(new Error("no image"))), "image/png"));
+    navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
       () => toast(L("图片已复制", "Image copied"), "ok"),
       () => toast(instead, "err"),
     );
-  }, "image/png");
+  };
 
   const drawFilters = () => {
     const chip = (id, label, icon, patch) => h("span", { class: "fchip" }, icon, h("span", { class: "fchip-t" }, label),

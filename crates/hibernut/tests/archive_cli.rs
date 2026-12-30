@@ -701,3 +701,34 @@ fn restored_while_archiving_stays() {
     std::thread::sleep(Duration::from_millis(5));
     assert_eq!(e.archive(&old[1..2], ArchiveMode::Keep, false, &no_progress).unwrap().archived, old[1..2]);
 }
+
+#[test]
+fn a_restore_from_an_unplugged_drive_says_which_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let proj = folder(tmp.path(), "work/app");
+    let file = pc.claude(A, &proj, "alpha question", 40);
+    let was = std::fs::read(&file).unwrap();
+    let usb = tmp.path().join("usb");
+    pc.ok(&["dest", "add", "folder", usb.to_str().unwrap(), "--name", "usb"]);
+    pc.ok(&["archive", "--yes"]);
+    assert!(!file.exists());
+    std::fs::rename(&usb, tmp.path().join("drawer")).unwrap();
+    for cmd in ["restore", "wake"] {
+        let (ok, v) = pc.json(&[cmd, A]);
+        assert!(!ok && v["code"] == "destination_unreachable", "{v}");
+        assert!(text(&v["error"]).starts_with("This session is stored only in the backup location “usb”"), "{v}");
+    }
+    assert!(!file.exists());
+    // Nor does it pass for an empty conversation, neither to a reader nor to the search index.
+    let shown = pc.run(&["show", A]);
+    assert!(!shown.status.success() && String::from_utf8_lossy(&shown.stderr).contains("stored only in the backup location “usb”"));
+    std::fs::remove_dir_all(pc.dir("home/data/store/memory")).unwrap();
+    pc.run(&["memory", "rebuild"]);
+    let m = pc.json(&["memory", "status"]).1;
+    assert_eq!(m["coverage"]["unreadable_sessions"], 1, "{m}");
+    std::fs::rename(tmp.path().join("drawer"), &usb).unwrap();
+    assert!(pc.ok(&["show", A]).contains("alpha question"));
+    assert!(pc.json(&["restore", A]).0);
+    assert_eq!(std::fs::read(&file).unwrap(), was);
+}

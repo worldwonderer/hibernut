@@ -643,7 +643,7 @@ impl Engine {
         }
         let mut out = json!({});
         let mut errors = vec![];
-        let mut failed = |step: &str, e: anyhow::Error| errors.push(json!({"step": step, "error": format!("{e:#}"), "code": code_of(&e)}));
+        let mut failed = |step: &str, e: anyhow::Error| errors.push(json!({"step": step, "error": archive::plain(&e), "code": code_of(&e)}));
         let do_auto_backup = self.cfg.auto_backup && !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty();
         if do_auto_backup {
             match self.backup(None, "auto", progress) {
@@ -1439,6 +1439,11 @@ impl Engine {
 
     /// The conversation of a session, from disk if it's here, else from its backup.
     pub fn transcript(&self, key: &str, snapshot: Option<&str>) -> Result<(SessionRow, Vec<crate::transcript::Turn>)> {
+        self.read_transcript(key, snapshot).map_err(|e| self.out_of_reach(key, snapshot, e))
+    }
+
+    /// Like `transcript`, without finding out why it failed.
+    pub(crate) fn read_transcript(&self, key: &str, snapshot: Option<&str>) -> Result<(SessionRow, Vec<crate::transcript::Turn>)> {
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         if row.state == State::Local && snapshot.is_none() {
             if let Some(root) = self.root(&row.root) {
@@ -1460,8 +1465,13 @@ impl Engine {
         let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
         let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(|| crate::t!("备份里没有对话内容", "The backup has no conversation in it"))?;
         let e = m.files.iter().find(|f| f.stat.rel == p).unwrap();
-        self.at_hand(std::iter::once(e))?;
-        let parsed = crate::transcript::parse_reader(m_agent(&m), self.file_reader(e), crate::transcript::FULL_BUDGET);
+        // The parser takes an error for the end. A copy that can't be read
+        // mustn't pass for a conversation without messages.
+        let mut r = Watched { inner: self.file_reader(e), error: None };
+        let parsed = crate::transcript::parse_reader(m_agent(&m), &mut r, crate::transcript::FULL_BUDGET);
+        if let Some(e) = r.error {
+            bail!("{e}");
+        }
         Ok((row, parsed.turns))
     }
 
@@ -2032,8 +2042,8 @@ impl Engine {
             moved == 0 || others > 0,
             "{}",
             crate::t!(
-                "还有 {moved} 个已归档的会话只存在这里。先把它们恢复到本机或删除，再移除。",
-                "{moved} archived session(s) exist only here. Restore or delete them first."
+                "还有 {moved} 个已归档的会话只存在「{name}」里。先把它们恢复到本机或删除，再移除。",
+                "Archived sessions that exist only in “{name}”: {moved}. Restore or delete them first, then remove it."
             )
         );
         self.fetch_for_hibernated()?;
@@ -2362,6 +2372,29 @@ impl Engine {
     }
 
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
+        self.restore_files(key, opts).map_err(|e| self.out_of_reach(key, opts.snapshot.as_deref(), e))
+    }
+
+    /// Why a backed-up session couldn't be read, if it is because the only copy is
+    /// in a place that isn't connected: plug it in, not the name of a missing pack.
+    fn out_of_reach(&self, key: &str, snapshot: Option<&str>, e: anyhow::Error) -> anyhow::Error {
+        if code_of(&e) != archive::OTHER || e.is::<PathGone>() {
+            return e;
+        }
+        let reach = || -> Result<()> {
+            let snap = match snapshot {
+                Some(s) => s.to_string(),
+                None => self.index.session(key)?.map(|r| r.snapshot).unwrap_or_default(),
+            };
+            self.within_reach(self.packs_of(&self.manifest(&snap)?)?.into_iter().collect())
+        };
+        match reach() {
+            Err(w) if code_of(&w) == archive::UNREACHABLE => w,
+            _ => e,
+        }
+    }
+
+    fn restore_files(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
         let _lock = self.lock()?;
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         let snap_id = match &opts.snapshot {
@@ -2698,12 +2731,12 @@ impl Engine {
                     rep
                 }
                 Err(e) => {
-                    self.index.kv_set(&format!("sync-error:{name}"), &format!("{e:#}"))?;
+                    self.index.kv_set(&format!("sync-error:{name}"), &archive::plain(&e))?;
                     let code = match code_of(&e) {
                         archive::OTHER if !self.reachable(i) => archive::UNREACHABLE,
                         c => c,
                     };
-                    SyncReport { destination: name, error: Some(format!("{e:#}")), code: Some(code), ..Default::default() }
+                    SyncReport { destination: name, error: Some(archive::plain(&e)), code: Some(code), ..Default::default() }
                 }
             };
             out.push(rep);
@@ -3098,19 +3131,37 @@ impl Engine {
         for h in files.flat_map(|e| &e.chunks) {
             packs.extend(self.index.chunk(h)?.map(|c| c.0));
         }
+        self.within_reach(packs)
+    }
+
+    /// An error that says where these packs are, if that is a place which isn't
+    /// connected or was removed: what to plug in, not the name of a missing pack.
+    fn within_reach(&self, mut packs: HashSet<String>) -> Result<()> {
         packs.retain(|p| !self.store.pack_is_local(p));
-        if packs.is_empty() {
-            return Ok(());
-        }
-        let away = self.not_connected()?;
         let there = |p: &String| self.store.remotes.iter().any(|r| r.exists(&crate::store::pack_key(p)).unwrap_or(false));
-        if away.is_empty() || packs.iter().all(there) {
+        if packs.iter().all(there) {
             return Ok(());
         }
-        let away = away.join(crate::i18n::s("、", ", "));
-        Err(archive::why(
+        if self.cfg.destinations.is_empty() {
+            return Err(why(
+                archive::UNREACHABLE,
+                crate::t!(
+                    "这台电脑上没有这个会话的备份。如果它存在一个已经移除的备份位置里，请在设置里重新添加那个位置，再试一次。",
+                    "The backup of this session isn't on this computer. If it is in a backup location you removed, add that location again in Settings, then try again."
+                ),
+            ));
+        }
+        let names = self.not_connected()?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let names = names.join(crate::i18n::s("、", ", "));
+        Err(why(
             archive::UNREACHABLE,
-            crate::t!("这个会话的备份在 {away}，现在连不上。请连接后再试", "The backup of this session is in {away}, which can't be reached now. Connect it and try again"),
+            crate::t!(
+                "这个会话只存在备份位置「{names}」，现在连不上它。接好硬盘或检查网络，再试一次。",
+                "This session is stored only in the backup location “{names}”, which can't be reached. Connect the drive or check the network, then try again."
+            ),
         ))
     }
 
@@ -4390,6 +4441,22 @@ fn flush_pack(store: &Store, index: &Index, packer: &mut Packer, rep: &mut Backu
         rep.stored_bytes += p.stored;
     }
     Ok(())
+}
+
+/// Remembers that reading failed, for a reader of it that doesn't say.
+struct Watched<R> {
+    inner: R,
+    error: Option<String>,
+}
+
+impl<R: std::io::Read> std::io::Read for Watched<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let r = self.inner.read(out);
+        if let Err(e) = &r {
+            self.error.get_or_insert_with(|| e.to_string());
+        }
+        r
+    }
 }
 
 /// Reads a backed-up file chunk by chunk, verifying each chunk and, at the end, the whole file.
