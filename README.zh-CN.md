@@ -64,7 +64,7 @@ AI 编程工具会把每个会话都留在硬盘上：完整对话、工具输�
 >
 > macOS 11 和 12 在 **系统偏好设置 → 安全性与隐私 → 通用** 里。命令行版不需要这一步。
 
-Windows 安装包会自动把 `hibernut` 加入 PATH。
+Windows 安装包会自动把 `hibernut` 命令加入 PATH。macOS 桌面版不会，想用下面的命令，还要运行一次表格里的安装命令。
 
 **2 · 第一个界面** —— 选 **只手动归档**，或者 **自动归档超过 30 天未修改的会话**；需要的话再加一个备份位置。不加的话，归档的会话加密压缩后留在这台电脑上，断网也能恢复，但没有异地副本。全文搜索马上可用；**语义搜索** 是可选的，需要下载一次 223 MB 的模型。
 
@@ -99,7 +99,7 @@ hibernut mcp install claude codex            # 让 AI 工具也能搜历史会�
 hibernut service install                     # 在后台自动备份和归档，登录时启动
 ```
 
-自动归档需要 hibernut 在后台运行：打开桌面版，或者运行 `hibernut service install`。`hibernut init` 会列出你的会话，同时也等于选择了 30 天自动归档，除非你之前设置过 `auto-archive`。`4b9e1c2a` 代表会话 ID 的开头几位，用 `hibernut sessions` 可以查到。
+自动归档需要 hibernut 在后台运行（打开桌面版，或者运行 `hibernut service install`），并且在你保存恢复密钥之后才会开始。`hibernut init` 会列出你的会话，同时也等于选择了 30 天自动归档，除非你之前设置过 `auto-archive`。`4b9e1c2a` 代表会话 ID 的开头几位，用 `hibernut sessions` 可以查到。
 
 <details>
 <summary><strong>在脚本里使用</strong></summary>
@@ -163,10 +163,10 @@ hibernut mcp install claude codex
 ### 4 · 归档、恢复和同步
 
 - **归档时做什么**：会话先切块、去重，用 `zstd` 压缩，再用 `age`（X25519）加密。存好的副本会读回来，用 BLAKE3 哈希比对，一致之后才移除原文件。中途出错的话，原文件保留，hibernut 会说明原因。
-- **存在哪里**：有备份位置时，归档的会话只存在那里，这台电脑上除了搜索索引不再占空间。在 **设置 → 归档后存在哪里** 可以改成本机也留一份压缩副本。没有备份位置时，加密压缩后留在这台电脑上。
+- **存在哪里**：有备份位置时，归档的会话只存在那里，这台电脑上除了搜索索引不再占空间。这时要恢复会话或者查看完整对话，得能连上那个位置。在 **设置 → 归档后存在哪里** 可以改成本机也留一份压缩副本。没有备份位置时，加密压缩后留在这台电脑上。
 - **哪些不动**：最近 30 分钟内改动过的会话不归档；刚恢复的会话 30 分钟内也不会自动归档。
 - **恢复**：对话、工具输出、子代理文件和 Antigravity 的 `brain` 目录都放回工具原来读取的位置，每个文件都用 BLAKE3 和备份比对。项目挪了位置，可以用 `--project-dir 目录` 或 `--map 旧路径=新路径`。
-- **多台电脑**：都指向同一个备份位置，就能互相看到、搜索和恢复会话。
+- **多台电脑**：都指向同一个备份位置，就能互相看到、搜索和恢复会话。第二台电脑要先添加这个位置，再归档或备份：两套各自独立的备份不能合并。
 
 ### 5 · 备份密码和恢复密钥
 
@@ -203,7 +203,7 @@ hibernut mcp install claude codex
 | **Codex**（桌面版、IDE、命令行） | `~/.codex/sessions`、`~/.codex/archived_sessions` | `codex resume <id>` |
 | **Antigravity**（桌面版与 `agy`） | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli` | 在 Antigravity 中打开 |
 
-只有你自己的对话会列为会话。后台 `codex exec` 和辅助线程的文件留在原处，用量计入「用量」。
+只有你自己的对话会列为会话。子代理线程跟着启动它的会话一起归档。后台 `codex exec` 的文件留在原处。两者的用量都计入「用量」。
 
 ## 隐私与安全
 
@@ -219,7 +219,7 @@ hibernut mcp install claude codex
 <details>
 <summary><strong>归档之后还能搜到吗？</strong></summary>
 
-能。会话文字留在本机的搜索索引里，「查找」页、`hibernut recall` 和 AI 工具都会把活跃和已归档的会话放在一起搜，也可以直接打开看。想在原来的工具里接着聊，才需要恢复。
+能。会话文字留在本机的搜索索引里，「查找」页、`hibernut recall` 和 AI 工具都会把活跃和已归档的会话放在一起搜，也可以直接打开看，前提是能连上存放它的备份位置。想在原来的工具里接着聊，才需要恢复。
 
 </details>
 
@@ -247,7 +247,7 @@ hibernut mcp install claude codex
 <details>
 <summary><strong>换新电脑怎么办？</strong></summary>
 
-安装 hibernut，添加同一个备份位置，输入备份密码。第一次同步完成后，所有会话都会列出来，也都能搜到，想继续哪个就恢复哪个。忘了密码的话，先运行 `hibernut key recover` 输入恢复密钥。
+安装 hibernut，在新电脑上归档之前先添加同一个备份位置，输入备份密码。第一次同步完成后，所有会话都会列出来，也都能搜到，想继续哪个就恢复哪个。忘了密码的话，先运行 `hibernut key recover` 输入恢复密钥。
 
 </details>
 

@@ -1598,6 +1598,7 @@ html[data-theme="dark"] mark { background: rgba(240, 180, 100, 0.32); }
   .col { padding: 0; }
   .receipt { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .receipt dd { margin-bottom: 8px; }
+  .modal-foot .privacy-note { flex-basis: 100%; }
 }
 </style>
 </head>
@@ -2597,7 +2598,7 @@ function paint() {
   $("nav-tabs").setAttribute("aria-label", L("主导航", "Primary"));
   $("nav-tabs").replaceChildren(...tabs.map(([id, l, icon]) => h("button", { type: "button", id: "tab-" + id, "data-tab": id, class: S.page === id ? "on" : "", "aria-current": S.page === id ? "page" : null, onclick: () => go(id) }, icon(), h("span", {}, l))));
   $("page-title").textContent = tabs.find(([id]) => id === S.page)[1];
-  const [foot, tone] = policyText();
+  const [foot, tone] = S.place ? [L("已备份 · 刚刚", "Backed up · just now"), ""] : policyText();
   $("foot-dot").className = "dot " + tone;
   $("foot-text").textContent = S.run && S.run.step ? L("正在归档…", "Archiving…") : S.first ? L("还没有选择", "Not set up yet") : foot;
   const page = { home: () => (S.first ? firstScreen() : overview()), find: findPage, usage: usagePage, settings: settingsPage }[S.page]();

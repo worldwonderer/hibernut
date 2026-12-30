@@ -64,7 +64,7 @@ Every release comes with SHA‑256 checksums: [SHA256SUMS.txt](https://github.co
 >
 > On macOS 11 and 12 the button is in **System Preferences → Security & Privacy → General**. The command‑line version doesn't need this.
 
-The Windows installer also adds `hibernut` to your PATH.
+The Windows installer also adds the `hibernut` command to your PATH. The macOS app doesn't: for the commands below, run the install line from the table as well.
 
 **2 · First screen** — Pick **Manual archive only** or **Auto‑archive sessions not modified for 30+ days**, and add a backup location if you want one. Without one, archived sessions stay on this computer, encrypted and compressed. They restore offline, but there is no second copy elsewhere. Full‑text search works right away; **semantic search** is optional and downloads a 223 MB model once.
 
@@ -99,7 +99,7 @@ hibernut mcp install claude codex            # let your AI tools search past ses
 hibernut service install                     # background backup and auto-archive, starts at login
 ```
 
-Automatic archiving needs hibernut running in the background: the desktop app, or `hibernut service install`. `hibernut init` lists your sessions and also counts as choosing auto‑archive after 30 days, unless you have set `auto-archive` before. `4b9e1c2a` stands for the start of a session id, as listed by `hibernut sessions`.
+Automatic archiving needs hibernut running in the background (the desktop app, or `hibernut service install`) and starts once you have saved the recovery key. `hibernut init` lists your sessions and also counts as choosing auto‑archive after 30 days, unless you have set `auto-archive` before. `4b9e1c2a` stands for the start of a session id, as listed by `hibernut sessions`.
 
 <details>
 <summary><strong>In scripts</strong></summary>
@@ -163,10 +163,10 @@ The **share card** is a 2400×1350 PNG of what you have filtered: period, tool, 
 ### 4 · Archive, restore, sync
 
 - **What happens to a session**: it is split into chunks, deduplicated, compressed with `zstd`, and encrypted with `age` (X25519). The stored copy is read back and compared by BLAKE3 hash. Only then is the original removed. If anything fails, the original stays and hibernut says why.
-- **Where it goes**: with a backup location, archived sessions are stored only there and take no space here apart from the search index. **Settings → Where archived sessions go** can keep a compressed copy on this computer too. Without a location, they stay here, encrypted and compressed.
-- **What is left alone**: sessions modified in the last 30 minutes, and for 30 minutes after a restore the restored session.
+- **Where it goes**: with a backup location, archived sessions are stored only there and take no space here apart from the search index. Restoring one, or reading all of it, then needs that location. **Settings → Where archived sessions go** can keep a compressed copy on this computer too. Without a location, they stay here, encrypted and compressed.
+- **What is left alone**: sessions modified in the last 30 minutes. A restored session isn't archived automatically for 30 minutes.
 - **Restore** writes the conversation, tool output, sub‑agent files, and Antigravity's `brain` folder to where the tool expects them, and compares each file with the backup by BLAKE3. If the project moved, use `--project-dir DIR` or `--map OLD=NEW`.
-- **Several computers**: point them at the same backup location. They see each other's sessions and can search and restore them.
+- **Several computers**: point them at the same backup location. They see each other's sessions and can search and restore them. Add the location before you archive or back up anything on the second computer: two separate sets of backups can't be merged.
 
 ### 5 · Backup passphrase and recovery key
 
@@ -203,7 +203,7 @@ A new process has to open the index, look for new sessions, and load the model i
 | **Codex** (app, IDE & CLI) | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume <id>` |
 | **Antigravity** (app & `agy`) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` | open in Antigravity |
 
-Only conversations of your own are listed as sessions. Headless `codex exec` runs and helper threads stay where they are, and count in **Usage**.
+Only conversations of your own are listed as sessions. Sub‑agent threads are archived together with the session that started them. Headless `codex exec` runs stay where they are. Both count in **Usage**.
 
 ## Privacy and safety
 
@@ -219,7 +219,7 @@ Only conversations of your own are listed as sessions. Headless `codex exec` run
 <details>
 <summary><strong>Can I still search archived sessions?</strong></summary>
 
-Yes. Their text stays in the search index on your computer, so **Find**, `hibernut recall`, and your AI tools search active and archived sessions together. You can also read them. Restore one only to continue it in its tool.
+Yes. Their text stays in the search index on your computer, so **Find**, `hibernut recall`, and your AI tools search active and archived sessions together. You can also open one and read it, as long as the backup location it is stored in is connected. Restore one only to continue it in its tool.
 
 </details>
 
@@ -247,7 +247,7 @@ The model is not part of the app. `hibernut memory enable` downloads it once (22
 <details>
 <summary><strong>How do I move to a new computer?</strong></summary>
 
-Install hibernut, add the same backup location, and enter the backup passphrase. All sessions are listed and searchable after the first sync. Restore the ones you want to continue. If you forgot the passphrase, run `hibernut key recover` first and enter the recovery key.
+Install hibernut, add the same backup location before you archive anything there, and enter the backup passphrase. All sessions are listed and searchable after the first sync. Restore the ones you want to continue. If you forgot the passphrase, run `hibernut key recover` first and enter the recovery key.
 
 </details>
 
