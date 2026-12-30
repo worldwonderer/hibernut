@@ -226,7 +226,11 @@ impl Ui {
                 if let Some((_, why)) = rep.skipped_other.first() {
                     anyhow::bail!("{why}");
                 }
-                Ok(crate::t!("✓ 已归档，释放 {}", "✓ Archived, freeing {}", human_bytes(rep.freed)))
+                if rep.freed > 0 {
+                    Ok(crate::t!("✓ 已归档，释放 {}", "✓ Archived, freeing {}", human_bytes(rep.freed)))
+                } else {
+                    Ok(s("✓ 已归档（已校验并归档）", "✓ Archived (verified & stored in archive)").into())
+                }
             }
             'r' => {
                 let rep = self.engine.wake(key, None, false)?;
@@ -238,7 +242,8 @@ impl Ui {
             'b' => {
                 self.engine.require_destination()?;
                 let rep = self.engine.backup(None, "manual", &no_progress)?;
-                Ok(crate::t!("✓ 已备份 {} 个会话，新增 {}", "✓ Backed up {} sessions, {} new", rep.snapshots, human_bytes(rep.new_bytes)))
+                let noun = if rep.snapshots == 1 { "session" } else { "sessions" };
+                Ok(crate::t!("✓ 已备份 {} 个会话，新增 {}", "✓ Backed up {} {noun}, {} new", rep.snapshots, human_bytes(rep.new_bytes)))
             }
             _ => Ok(String::new()),
         }
@@ -290,8 +295,13 @@ impl Ui {
                     ]))
                 })
                 .collect();
+            let count_noun = if self.rows.len() == 1 { "session" } else { "sessions" };
             let list = List::new(items)
-                .block(Block::default().borders(Borders::ALL).title(crate::t!(" {} 个会话 ", " {} sessions ", self.rows.len())))
+                .block(Block::default().borders(Borders::ALL).title(crate::t!(
+                    " {} 个会话 ",
+                    " {} {count_noun} ",
+                    self.rows.len()
+                )))
                 .highlight_style(Style::default().bg(Color::Rgb(230, 230, 234)).fg(Color::Black));
             f.render_stateful_widget(list, outer[1], &mut self.list);
         }

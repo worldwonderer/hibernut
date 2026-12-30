@@ -725,7 +725,7 @@ fn update(check_only: bool, yes: bool) -> Result<()> {
     if check_only {
         return Ok(());
     }
-    if !yes && !confirm(s("下载并安装？", "Download and install?")) {
+    if !yes && !confirm(s("下载并安装？", "Download and install?"))? {
         return Ok(());
     }
     let last = std::sync::atomic::AtomicU64::new(0);
@@ -746,12 +746,30 @@ fn update(check_only: bool, yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn confirm(q: &str) -> bool {
+fn confirm(q: &str) -> Result<bool> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "{}",
+            s(
+                "检测到非交互终端，请加上 --yes（-y）确认执行，或用 --dry-run 预览。",
+                "Non-interactive stdin detected; pass --yes (-y) to confirm, or --dry-run to preview."
+            )
+        );
+    }
     eprint!("{q} [y/N] ");
     let _ = std::io::stderr().flush();
-    let mut s = String::new();
-    let _ = std::io::stdin().read_line(&mut s);
-    matches!(s.trim().to_lowercase().as_str(), "y" | "yes" | "是")
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    Ok(matches!(buf.trim().to_lowercase().as_str(), "y" | "yes" | "是"))
+}
+
+fn en_sessions(n: usize) -> &'static str {
+    if n == 1 { "session" } else { "sessions" }
+}
+
+fn en_sessions_u64(n: u64) -> &'static str {
+    if n == 1 { "session" } else { "sessions" }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -770,11 +788,12 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
             }
+            let snap_noun = en_sessions(rep.snapshots);
             println!(
                 "{}",
                 t!(
                     "✓ 备份完成：{} 个会话有变化，新增 {}，压缩加密后 {}",
-                    "✓ Backed up {} changed sessions: {} new, {} compressed & encrypted",
+                    "✓ Backed up {} changed {snap_noun}: {} new, {} compressed & encrypted",
                     rep.snapshots,
                     human_bytes(rep.new_bytes),
                     human_bytes(rep.stored_bytes)
@@ -844,7 +863,8 @@ fn run(cli: Cli) -> Result<()> {
             let q = query.join(" ");
             let f = Filter { query: Some(q.clone()), limit: Some(limit), ..Default::default() };
             let (rows, total) = e.index.list_sessions(&f)?;
-            println!("{}", t!("找到 {total} 个会话", "Found {total} sessions"));
+            let total_noun = en_sessions(total);
+            println!("{}", t!("找到 {total} 个会话", "Found {total} {total_noun}"));
             for r in rows {
                 println!("{} {}  {}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
                 let snip = e.index.snippet(&r.key, &q)?;
@@ -880,8 +900,14 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let plan = e.archive(&keys, mode, true, &progress)?;
-            let (n, freed) = (plan.archived.len(), human_bytes(plan.freed));
-            println!("{}", t!("将归档 {n} 个会话，预计释放 {freed}。", "Will archive {n} sessions, freeing ~{freed}."));
+            let n = plan.archived.len();
+            let noun = en_sessions(n);
+            if plan.freed > 0 {
+                let freed = human_bytes(plan.freed);
+                println!("{}", t!("将归档 {n} 个会话，预计释放 {freed}。", "Will archive {n} {noun}, freeing ~{freed}."));
+            } else {
+                println!("{}", t!("将归档 {n} 个会话。", "Will archive {n} {noun}."));
+            }
             for k in &plan.skipped_in_use {
                 println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
             }
@@ -892,13 +918,25 @@ fn run(cli: Cli) -> Result<()> {
                 && !confirm(s(
                     "会先压缩/备份并校验，确认完整后才移除原文件。继续？",
                     "Sessions will be verified before originals are removed. Continue?",
-                ))
+                ))?
             {
                 return Ok(());
             }
             let rep = e.archive(&plan.archived, mode, false, &progress)?;
-            let (n, freed) = (rep.archived.len(), human_bytes(rep.freed));
-            println!("{}", t!("✓ 已归档 {n} 个会话，释放 {freed}", "✓ Archived {n} sessions, freeing {freed}"));
+            let n = rep.archived.len();
+            let noun = en_sessions(n);
+            if rep.freed > 0 {
+                let freed = human_bytes(rep.freed);
+                println!("{}", t!("✓ 已归档 {n} 个会话，释放 {freed}", "✓ Archived {n} {noun}, freeing {freed}"));
+            } else {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ 已归档 {n} 个会话（已校验并归档）",
+                        "✓ Archived {n} {noun} (verified & stored in archive)"
+                    )
+                );
+            }
             if !offloaded {
                 let at = crate::util::tilde(&e.paths.store_dir());
                 println!("{}", t!("  压缩存在 {at}，随时用 hibernut restore <id> 恢复", "  Compressed in {at}; restore anytime with hibernut restore <id>"));
@@ -919,21 +957,34 @@ fn run(cli: Cli) -> Result<()> {
             for r in &rows {
                 println!("  {}  {}", r.session_id, r.meta.title);
             }
-            if !yes
-                && !confirm(&t!(
+            let prompt = if rows.len() == 1 {
+                s(
+                    "彻底删除这 1 个会话？原文件和所有备份都会删掉，找不回来。",
+                    "Delete this 1 session permanently? Originals and all backups will be removed. This can't be undone.",
+                )
+                .to_string()
+            } else {
+                t!(
                     "彻底删除这 {} 个会话？原文件和所有备份都会删掉，找不回来。",
                     "Delete these {} sessions permanently? Originals and all backups will be removed. This can't be undone.",
                     rows.len()
-                ))
-            {
+                )
+            };
+            if !yes && !confirm(&prompt)? {
                 return Ok(());
             }
             let keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
             let rep = e.delete(&keys, &progress)?;
-            println!(
-                "{}",
-                t!("✓ 已删除 {} 个会话，本机省出 {}", "✓ Deleted {} sessions, freeing {} locally", rep.deleted.len(), human_bytes(rep.freed))
-            );
+            let dn = rep.deleted.len();
+            let dnoun = en_sessions(dn);
+            if rep.freed > 0 {
+                println!(
+                    "{}",
+                    t!("✓ 已删除 {dn} 个会话，本机释放 {}", "✓ Deleted {dn} {dnoun}, freeing {} locally", human_bytes(rep.freed))
+                );
+            } else {
+                println!("{}", t!("✓ 已删除 {dn} 个会话", "✓ Deleted {dn} {dnoun}"));
+            }
             for k in &rep.skipped_in_use {
                 println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
             }
@@ -956,12 +1007,13 @@ fn run(cli: Cli) -> Result<()> {
                 None => None,
             };
             let rep = e.restore(&row.key, &RestoreOpts { snapshot, map, as_new, force, dry_run })?;
+            let fnoun = if rep.files == 1 { "file" } else { "files" };
             if dry_run {
                 println!(
                     "{}",
                     t!(
                         "将写入 {} 个文件（{}），{} 个已是最新。",
-                        "Would restore {} files ({}), {} already up to date.",
+                        "Would restore {} {fnoun} ({}), {} already up to date.",
                         rep.files,
                         human_bytes(rep.bytes),
                         rep.skipped_same
@@ -970,7 +1022,7 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!(
                     "{}",
-                    t!("✓ 已恢复「{}」：{} 个文件，{}", "✓ Restored “{}”: {} files, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
+                    t!("✓ 已恢复「{}」：{} 个文件，{}", "✓ Restored “{}”: {} {fnoun}, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
                 );
             }
             if let Some(cmd) = rep.resume {
@@ -1174,7 +1226,8 @@ fn run(cli: Cli) -> Result<()> {
             let e = Engine::open()?;
             for (id, name, os, updated, n) in e.index.devices()? {
                 let me = if id == e.cfg.device_id { s("（这台）", " (this one)") } else { "" };
-                println!("{}", t!("{name}{me}  {os}  {n} 个会话  {}", "{name}{me}  {os}  {n} sessions  {}", ago(updated)));
+                let noun = en_sessions_u64(n);
+                println!("{}", t!("{name}{me}  {os}  {n} 个会话  {}", "{name}{me}  {os}  {n} {noun}  {}", ago(updated)));
             }
             Ok(())
         }
@@ -1272,11 +1325,43 @@ fn recovery_key_intro() -> &'static str {
 fn init(recover: bool) -> Result<()> {
     let paths = Paths::resolve()?;
     if recover {
-        eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
-        let _ = std::io::stderr().flush();
-        let mut s = String::new();
-        std::io::stdin().read_line(&mut s)?;
-        Engine::recover(&paths, &s)?;
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
+            let _ = std::io::stderr().flush();
+        } else {
+            #[cfg(unix)]
+            {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: polling STDIN_FILENO with a stack pollfd for up to 200ms so open non-TTY pipes fail fast.
+                let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+                if ready <= 0 {
+                    bail!(
+                        "{}",
+                        s(
+                            "检测到非交互终端且未通过标准输入传入恢复密钥，请在终端交互运行或通过管道传入密钥。",
+                            "Non-interactive stdin detected with no recovery key provided; pipe the recovery key on stdin or run interactively in a terminal."
+                        )
+                    );
+                }
+            }
+        }
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf)?;
+        if buf.trim().is_empty() {
+            bail!(
+                "{}",
+                s(
+                    "检测到非交互或空输入，未提供恢复密钥；请在终端交互运行或通过管道传入恢复密钥。",
+                    "No recovery key provided on stdin; run interactively in a terminal or pipe your recovery key on stdin."
+                )
+            );
+        }
+        Engine::recover(&paths, &buf)?;
         let mut e = Engine::open_at(paths)?;
         e.cfg.recovery_key_saved = true;
         e.save_config()?;
@@ -1293,7 +1378,16 @@ fn init(recover: bool) -> Result<()> {
     println!("{}", t!("hibernut 已就绪（{}）。", "hibernut is ready ({}).", e.cfg.device_name));
     let rep = e.scan(&progress)?;
     let o = e.overview()?;
-    println!("{}", t!("找到 {} 个会话，共 {}。", "Found {} sessions ({} total).", rep.found, human_bytes(o.raw_bytes)));
+    let found_noun = en_sessions(rep.found);
+    println!(
+        "{}",
+        t!(
+            "找到 {} 个会话，共 {}。",
+            "Found {} {found_noun} ({} total).",
+            rep.found,
+            human_bytes(o.raw_bytes)
+        )
+    );
     for a in &o.agents {
         println!("{}", t!("  {} {}：{} 个，{}", "  {} {}: {}, {}", agent_mark(a.agent), a.name, a.sessions, human_bytes(a.raw)));
     }
@@ -1400,18 +1494,25 @@ fn status(json: bool) -> Result<()> {
     }
     println!("hibernut · {}", e.cfg.device_name);
     println!();
-    let pl = |n: u64| if n == 1 { "" } else { "s" };
-    let (here, here_sn, local_size) = (o.here, pl(o.here), human_bytes(o.local_bytes));
-    let (put_away, freed) = (o.put_away_sessions, human_bytes(o.freed_bytes));
+    let (here, here_noun, local_size) = (o.here, en_sessions_u64(o.here), human_bytes(o.local_bytes));
+    let put_away = o.put_away_sessions;
+    let archived_part = if put_away > 0 && o.freed_bytes > 0 {
+        let freed = human_bytes(o.freed_bytes);
+        t!("已归档 {put_away} 个会话（已释放 {freed}）", "{put_away} archived ({freed} freed)")
+    } else {
+        t!("已归档 {put_away} 个会话", "{put_away} archived")
+    };
     println!(
         "{}",
         t!(
-            "  活跃 {here} 个会话（{local_size}） · 已归档 {put_away} 个会话（已释放 {freed}）",
-            "  {here} active session{here_sn} ({local_size}) · {put_away} archived ({freed} freed)"
+            "  活跃 {here} 个会话（{local_size}） · {archived_part}",
+            "  {here} active {here_noun} ({local_size}) · {archived_part}"
         )
     );
     if let Ok(ms) = e.memory_status() {
         let mode = ms.mode.label();
+        let sess_noun = en_sessions_u64(ms.total_sessions);
+        let chunk_noun = if ms.total_chunks == 1 { "passage" } else { "passages" };
         let sess_summary = if ms.model_ready && ms.embedded_sessions < ms.indexed_sessions {
             t!(
                 "{}/{} 个会话已建立语义索引（全文检索已就绪 {} 个）",
@@ -1423,7 +1524,7 @@ fn status(json: bool) -> Result<()> {
         } else {
             t!(
                 "{}/{} 个会话可检索",
-                "{}/{} searchable sessions",
+                "{}/{} searchable {sess_noun}",
                 ms.indexed_sessions,
                 ms.total_sessions
             )
@@ -1432,7 +1533,7 @@ fn status(json: bool) -> Result<()> {
             "{}",
             t!(
                 "  记忆：{sess_summary} · {} 段原话（{mode}）",
-                "  Memory: {sess_summary} · {} passages ({mode})",
+                "  Memory: {sess_summary} · {} {chunk_noun} ({mode})",
                 ms.total_chunks
             )
         );
@@ -1498,15 +1599,26 @@ fn status(json: bool) -> Result<()> {
         );
     }
     if o.put_away_ready_sessions > 0 {
-        let (n, days, est) = (o.put_away_ready_sessions, o.archive_days, human_bytes(o.put_away_ready_freed));
-        let sn = pl(n);
-        println!(
-            "{}",
-            t!(
-                "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
-                "\n  {n} session{sn} inactive for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
-            )
-        );
+        let (n, days) = (o.put_away_ready_sessions, o.archive_days);
+        let noun = en_sessions_u64(n);
+        if o.put_away_ready_freed > 0 {
+            let est = human_bytes(o.put_away_ready_freed);
+            println!(
+                "{}",
+                t!(
+                    "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                    "\n  {n} {noun} inactive for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
+                )
+            );
+        } else {
+            println!(
+                "{}",
+                t!(
+                    "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                    "\n  {n} {noun} inactive for {days} days ready to archive: hibernut archive (restore anytime with hibernut restore <id>)"
+                )
+            );
+        }
     }
     Ok(())
 }
@@ -1852,11 +1964,12 @@ fn recall_cmd(
     if res.hits.is_empty() {
         println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
         if res.indexed_sessions < res.total_sessions {
+            let idx_noun = en_sessions_u64(res.total_sessions);
             println!(
                 "{}",
                 t!(
                     "  提示：已索引 {}/{} 个会话，可运行 `hibernut memory backfill` 建立更多记忆索引。",
-                    "  Tip: {}/{} sessions indexed — run `hibernut memory backfill` to index more.",
+                    "  Tip: {}/{} {idx_noun} indexed — run `hibernut memory backfill` to index more.",
                     res.indexed_sessions,
                     res.total_sessions
                 )
@@ -1864,11 +1977,12 @@ fn recall_cmd(
         }
         return Ok(());
     }
+    let hit_noun = if res.hits.len() == 1 { "passage" } else { "passages" };
     println!(
         "{}",
         t!(
             "找到 {} 段原话记忆（{} · {} ms）",
-            "Recalled {} verbatim passages ({} · {} ms)",
+            "Recalled {} verbatim {hit_noun} ({} · {} ms)",
             res.hits.len(),
             mode_desc,
             res.elapsed_ms
@@ -1968,12 +2082,14 @@ fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
 }
 
 fn print_backfill_report(rep: &crate::memory::BackfillReport, rebuilt: bool) {
+    let snoun = en_sessions(rep.indexed_sessions);
+    let cnoun = if rep.chunks_written == 1 { "chunk" } else { "chunks" };
     if rebuilt {
         println!(
             "{}",
             t!(
                 "✓ 已重建记忆索引：{} 个会话，{} 个片段（{}），剩余 {} 个待索引",
-                "✓ Rebuilt memory index: {} sessions, {} chunks ({}), {} remaining",
+                "✓ Rebuilt memory index: {} {snoun}, {} {cnoun} ({}), {} remaining",
                 rep.indexed_sessions,
                 rep.chunks_written,
                 rep.mode.label(),
@@ -1985,7 +2101,7 @@ fn print_backfill_report(rep: &crate::memory::BackfillReport, rebuilt: bool) {
             "{}",
             t!(
                 "✓ 记忆索引已更新：新增/更新 {} 个会话，{} 个片段（{}），剩余 {} 个待索引",
-                "✓ Indexed {} sessions ({} chunks, {}), {} remaining",
+                "✓ Indexed {} {snoun} ({} {cnoun}, {}), {} remaining",
                 rep.indexed_sessions,
                 rep.chunks_written,
                 rep.mode.label(),
@@ -2018,11 +2134,12 @@ fn memory_status_cmd(json: bool) -> Result<()> {
     if !st.model_dir.is_empty() && st.model_downloaded {
         println!("{}", t!("  模型目录：{}", "  Model path:      {}", crate::util::tilde(std::path::Path::new(&st.model_dir))));
     }
+    let total_noun = en_sessions_u64(st.total_sessions);
     println!(
         "{}",
         t!(
             "  全文索引：{} / {} 个会话",
-            "  Full-text index: {} / {} sessions",
+            "  Full-text index: {} / {} {total_noun}",
             st.indexed_sessions,
             st.total_sessions
         )
@@ -2032,18 +2149,19 @@ fn memory_status_cmd(json: bool) -> Result<()> {
             "{}",
             t!(
                 "  语义索引：{} / {} 个会话（待处理 {}）",
-                "  Semantic index:  {} / {} sessions ({} pending)",
+                "  Semantic index:  {} / {} {total_noun} ({} pending)",
                 st.embedded_sessions,
                 st.total_sessions,
                 st.pending_sessions
             )
         );
     } else if st.pending_sessions > 0 {
+        let pend_noun = en_sessions_u64(st.pending_sessions);
         println!(
             "{}",
             t!(
                 "  待索引会话：{} 个",
-                "  Pending:         {} sessions",
+                "  Pending:         {} {pend_noun}",
                 st.pending_sessions
             )
         );

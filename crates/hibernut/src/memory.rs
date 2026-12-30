@@ -23,7 +23,7 @@ use crate::engine::{Engine, Progress};
 use crate::index::{Index, SessionRow, State};
 use crate::transcript::{parse_ts, Role, Turn};
 use crate::util::now_ms;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::{bert, xlm_roberta};
@@ -354,27 +354,30 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
     #[cfg(not(feature = "remote"))]
     {
         let _ = progress;
-        bail!(
+        return Err(anyhow::anyhow!(
             "{}",
             crate::t!(
                 "当前构建未启用网络下载功能，请将模型文件放到 {}",
                 "Network downloads are disabled in this build. Place model files in {}",
                 dir.display()
             )
-        );
+        ));
     }
     #[cfg(feature = "remote")]
     {
         use std::io::{Read, Write};
         std::fs::create_dir_all(dir.join("1_Pooling"))?;
-        let endpoint = std::env::var("HF_ENDPOINT")
+        let explicit_endpoint = std::env::var("HF_ENDPOINT")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://huggingface.co".to_string());
+            .filter(|s| !s.is_empty());
+        let endpoints: Vec<String> = match explicit_endpoint {
+            Some(ep) => vec![ep],
+            None => vec!["https://huggingface.co".to_string(), "https://hf-mirror.com".to_string()],
+        };
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(600))
-            .connect_timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(15))
             .user_agent(format!("hibernut/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
 
@@ -396,37 +399,41 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
                 progress("download", downloaded.min(usize::MAX as u64) as usize, total_u.max(1), rel);
                 continue;
             }
-            let url = format!("{endpoint}/{}/resolve/main/{rel}", spec.id);
-            let resp = match client.get(&url).send() {
-                Ok(r) => r,
-                Err(e) if !required => {
-                    let _ = e;
-                    continue;
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        crate::t!(
+            let mut last_err = None;
+            let mut resp_ok = None;
+            for ep in &endpoints {
+                let url = format!("{ep}/{}/resolve/main/{rel}", spec.id);
+                match client.get(&url).send() {
+                    Ok(r) if r.status().is_success() => {
+                        resp_ok = Some(r);
+                        break;
+                    }
+                    Ok(r) => {
+                        last_err = Some(anyhow::anyhow!(
+                            "{}",
+                            crate::t!(
+                                "下载模型文件 {} 返回 HTTP {}",
+                                "Downloading model file {} returned HTTP {}",
+                                rel,
+                                r.status()
+                            )
+                        ));
+                    }
+                    Err(e) => {
+                        last_err = Some(anyhow::Error::new(e).context(crate::t!(
                             "下载语义模型失败（{}）。可设置 HF_ENDPOINT 镜像后重试",
                             "Failed to download embedding model ({}). Set HF_ENDPOINT if needed and retry",
                             url
-                        )
-                    })
+                        )));
+                    }
                 }
-            };
-            if !resp.status().is_success() {
+            }
+            let Some(resp) = resp_ok else {
                 if !required {
                     continue;
                 }
-                bail!(
-                    "{}",
-                    crate::t!(
-                        "下载模型文件 {} 返回 HTTP {}",
-                        "Downloading model file {} returned HTTP {}",
-                        rel,
-                        resp.status()
-                    )
-                );
-            }
+                return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("download failed: {rel}")));
+            };
             let file_len = resp.content_length().unwrap_or(0);
             let total_goal = est_total.max(downloaded + file_len).max(1);
             if let Some(parent) = dest.parent() {

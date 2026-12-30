@@ -71,11 +71,15 @@ pub fn agent_of_label(label: &str) -> Option<AgentKind> {
 }
 
 /// All roots enabled in settings, with env overrides
-/// (`HIBERNUT_CLAUDE_DIR`, `HIBERNUT_CODEX_DIR`, `HIBERNUT_AGY_CLI_DIR`, `HIBERNUT_AGY_IDE_DIR`).
+/// (`HIBERNUT_CLAUDE_DIR`, `HIBERNUT_CODEX_DIR` / `CODEX_HOME`, `HIBERNUT_AGY_CLI_DIR`, `HIBERNUT_AGY_IDE_DIR`).
 pub fn roots(cfg: &Config) -> Vec<Root> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let pick = |env: &str, set: &Option<PathBuf>, default: PathBuf| -> PathBuf {
-        std::env::var_os(env).map(PathBuf::from).or_else(|| set.clone()).unwrap_or(default)
+        std::env::var_os(env)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| set.clone())
+            .unwrap_or(default)
     };
     let mut out = vec![];
     if cfg.agents.claude {
@@ -86,10 +90,14 @@ pub fn roots(cfg: &Config) -> Vec<Root> {
         });
     }
     if cfg.agents.codex {
+        let codex_default = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
         out.push(Root {
             label: "codex".into(),
             agent: AgentKind::Codex,
-            path: pick("HIBERNUT_CODEX_DIR", &cfg.agents.codex_dir, home.join(".codex")),
+            path: pick("HIBERNUT_CODEX_DIR", &cfg.agents.codex_dir, codex_default),
         });
     }
     if cfg.agents.agy {
@@ -275,9 +283,9 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-/// Stat a file into a FileStat relative to `root`.
+/// Stat a file into a FileStat relative to `root` (following symlinks if the target is a regular file).
 pub(crate) fn stat(root: &Path, path: &Path) -> Option<FileStat> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -287,7 +295,7 @@ pub(crate) fn stat(root: &Path, path: &Path) -> Option<FileStat> {
 
 /// All regular files under `dir` (recursively), relative to `root`.
 pub(crate) fn walk_files(root: &Path, dir: &Path, out: &mut Vec<FileStat>) {
-    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+    for entry in walkdir::WalkDir::new(dir).follow_links(true).into_iter().flatten() {
         if entry.file_type().is_file() && !entry.file_name().to_string_lossy().starts_with(ASIDE) {
             if let Some(s) = stat(root, entry.path()) {
                 out.push(s);
