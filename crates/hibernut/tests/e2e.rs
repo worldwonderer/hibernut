@@ -4438,11 +4438,11 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
 }
 
 #[test]
-fn cli_version_reports_0_2_0() {
+fn cli_version_is_the_crates() {
     let bin = env!("CARGO_BIN_EXE_hibernut");
     let out = std::process::Command::new(bin).arg("--version").output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hibernut 0.2.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), concat!("hibernut ", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
