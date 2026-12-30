@@ -11,6 +11,7 @@
 
 use crate::agents::{codex, stat, AgentKind, FileStat, Root};
 use crate::index::Index;
+use crate::transcript::{parse_ts, Role, Turn};
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use memchr::memmem;
@@ -554,6 +555,44 @@ pub fn model_name(agent: AgentKind, raw: &str) -> String {
     m.to_string()
 }
 
+/// A model name fit for a picture people share. Local and proxied models are
+/// often named by a path or an address, which can give away who runs them:
+/// only the last part of a path is kept, and e-mail addresses are dropped.
+pub fn public_label(model: &str) -> String {
+    static EMAIL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // The last part of the domain can't start with a digit: `claude-opus-4@20250514` is a model.
+    let email = EMAIL.get_or_init(|| regex::Regex::new(r#"[^\s@/\\()<>\[\],;:"'|]+@(?:[^\s@./\\()<>\[\],;:"'|]+\.)+[^\s@./\\()<>\[\],;:"'|0-9][^\s@./\\()<>\[\],;:"'|]*"#).expect("valid regex"));
+    let mut m = model.trim();
+    if m.is_empty() {
+        return String::new();
+    }
+    // arn:aws:bedrock:<region>:<account>:<model>
+    if m.starts_with("arn:") {
+        m = m.splitn(6, ':').last().unwrap_or(m);
+    }
+    let mut hidden = false;
+    if let Some((_, rest)) = m.split_once("://") {
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        // The host says as much about its owner as the path does.
+        m = rest.split_once('/').map_or("", |(_, path)| path);
+        hidden = m.is_empty();
+    }
+    let mut parts = m.split(['/', '\\']).map(str::trim).filter(|p| !p.is_empty()).rev();
+    let last = parts.next().unwrap_or("");
+    // Someone's home folder itself: its name is theirs.
+    hidden |= parts.next().is_some_and(|p| p.eq_ignore_ascii_case("users") || p.eq_ignore_ascii_case("home"));
+    let mut label = email.replace_all(last, "").replace("()", "").replace("[]", "").replace("<>", "");
+    if !label.contains('(') {
+        label = label.replace(')', "");
+    }
+    let label = label.trim_matches(|c: char| c.is_whitespace() || "-_:,;|~\"'".contains(c));
+    if hidden || label.is_empty() {
+        crate::i18n::s("自定义模型", "Custom model").into()
+    } else {
+        label.into()
+    }
+}
+
 /// USD per million tokens.
 #[derive(Clone, Copy)]
 struct Rate {
@@ -648,6 +687,11 @@ fn cost(e: &Event, model: &str) -> Option<f64> {
     Some(sum * speed_price(model, e.fast, e.ts)? / 1e6)
 }
 
+/// `cost`, for a request as it was recorded.
+pub(crate) fn list_price(agent: AgentKind, e: &Event) -> Option<f64> {
+    cost(e, &model_name(agent, &e.model))
+}
+
 /// How many times the standard price the faster modes cost.
 fn speed_price(model: &str, fast: u8, ts: i64) -> Option<f64> {
     const PROMOTION_ENDS: i64 = 1_803_888_000_000; // 2027-03-01, Pacific time
@@ -682,6 +726,20 @@ impl Range {
     }
 }
 
+/// Whether a cost can be told. Every place that shows one goes by this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CostState {
+    /// No requests.
+    #[default]
+    None,
+    /// No request has a known price.
+    Unpriced,
+    /// Some do: the cost is a lower bound.
+    Partial,
+    Priced,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Sum {
     /// Prompt tokens that didn't come from the cache, cache writes included.
@@ -696,6 +754,7 @@ pub struct Sum {
     /// USD at list price, for the calls whose model has a known price.
     pub cost: f64,
     pub unpriced_calls: u64,
+    pub cost_state: CostState,
 }
 
 impl Sum {
@@ -710,6 +769,33 @@ impl Sum {
             Some(c) => self.cost += c,
             None => self.unpriced_calls += 1,
         }
+        self.cost_state = match self.unpriced_calls {
+            0 => CostState::Priced,
+            n if n == self.calls => CostState::Unpriced,
+            _ => CostState::Partial,
+        };
+    }
+    /// The cost on its own, for a table: "≈ $1.67", "≥$1.67" when some calls have
+    /// no price, "—" when none does. An unknown cost never reads as zero.
+    pub fn cost_amount(&self, decimals: usize) -> String {
+        let tiny = self.cost > 0.0 && self.cost < 0.1f64.powi(decimals as i32);
+        match self.cost_state {
+            CostState::None | CostState::Unpriced => "—".into(),
+            CostState::Partial if tiny => format!(">{}", usd(0.0, decimals)),
+            CostState::Partial => format!("≥{}", usd(self.cost, decimals)),
+            CostState::Priced if tiny => format!("<{}", usd(0.1f64.powi(decimals as i32), decimals)),
+            CostState::Priced if self.cost == 0.0 => usd(0.0, decimals),
+            CostState::Priced => format!("≈ {}", usd(self.cost, decimals)),
+        }
+    }
+    /// "3 unpriced", if any call is.
+    pub fn unpriced_note(&self) -> Option<String> {
+        let n = self.unpriced_calls;
+        (n > 0).then(|| crate::t!("{n} 次未计价", "{n} unpriced"))
+    }
+    /// The cost with what it leaves out: "≥$1.67 · 3 unpriced".
+    pub fn cost_text(&self) -> String {
+        [Some(self.cost_amount(2)), self.unpriced_note()].into_iter().flatten().collect::<Vec<_>>().join(" · ")
     }
     /// Tokens processed fresh: everything but cache reads.
     pub fn tokens(&self) -> u64 {
@@ -725,6 +811,8 @@ impl Sum {
 pub struct ModelSum {
     /// Empty when the agent didn't record it.
     pub model: String,
+    /// See `public_label`.
+    pub label: String,
     pub agents: Vec<AgentKind>,
     #[serde(flatten)]
     pub sum: Sum,
@@ -746,8 +834,31 @@ pub struct Bucket {
     pub sum: Sum,
 }
 
+/// The local days a report covers, today included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Period {
+    /// First and last day, "YYYY-MM-DD" in local time.
+    pub start_date: String,
+    pub end_date: String,
+    /// The first moment of `start_date`, and the one right after `end_date` (ms).
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// Which requests to count, whenever they were made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Scope<'a> {
+    pub agent: Option<AgentKind>,
+    /// `root:id`
+    pub session: Option<&'a str>,
+    /// The project folder of the session, exactly as the session list has it.
+    pub project: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
+    #[serde(flatten)]
+    pub period: Period,
     /// "hour", "day" or "month".
     pub unit: &'static str,
     pub total: Sum,
@@ -773,18 +884,41 @@ const HOUR: i64 = 3_600_000;
 /// Older than any of these tools: a broken clock, not a real request.
 const EPOCH: i64 = 1_704_067_200_000; // 2024-01-01
 
-/// Bucket starts for `range`, oldest first; `first` is the oldest event.
-fn bucket_starts(range: Range, now: i64, first: i64) -> (&'static str, Vec<i64>) {
+/// First and last local day of `range`; `first` is the oldest event.
+fn dates(range: Range, now: i64, first: i64) -> (NaiveDate, NaiveDate) {
     let today = local_date(now);
+    let from = match range {
+        Range::Today => today,
+        Range::Days(n) => today - chrono::Days::new(n.saturating_sub(1) as u64),
+        Range::All => local_date(first.clamp(EPOCH, now.max(EPOCH))),
+    };
+    (from, today)
+}
+
+fn period((from, today): (NaiveDate, NaiveDate)) -> Period {
+    Period { start_date: from.to_string(), end_date: today.to_string(), start_ms: day_start(from), end_ms: day_start(today.succ_opt().unwrap_or(today)) }
+}
+
+/// The requests `range` covers, by time (ms, end excluded). "All" leaves none out,
+/// not even those dated wrong by a broken clock.
+fn span(range: Range, now: i64) -> (i64, i64) {
+    if range == Range::All {
+        return (i64::MIN, i64::MAX);
+    }
+    let p = period(dates(range, now, now));
+    (p.start_ms, p.end_ms)
+}
+
+/// Bucket starts for `range`, oldest first.
+fn bucket_starts(range: Range, (from, today): (NaiveDate, NaiveDate)) -> (&'static str, Vec<i64>) {
     let days = |from: NaiveDate| from.iter_days().take_while(|d| *d <= today).map(day_start).collect::<Vec<_>>();
     match range {
         Range::Today => {
             let (a, b) = (day_start(today), day_start(today.succ_opt().unwrap_or(today)));
             ("hour", (0..).map(|h| a + h * HOUR).take_while(|t| *t < b).collect())
         }
-        Range::Days(n) => ("day", days(today - chrono::Days::new(n.saturating_sub(1) as u64))),
+        Range::Days(_) => ("day", days(from)),
         Range::All => {
-            let from = local_date(first.clamp(EPOCH, now.max(EPOCH)));
             if (today - from).num_days() < 92 {
                 return ("day", days(from));
             }
@@ -796,20 +930,27 @@ fn bucket_starts(range: Range, now: i64, first: i64) -> (&'static str, Vec<i64>)
 
 /// Add up the requests of `range`, or of one session (`root:id`) over all time.
 pub fn report(ix: &Index, range: Range, agent: Option<AgentKind>, session: Option<&str>, now: i64) -> Result<Report> {
-    let (unit, starts) = bucket_starts(range, now, ix.first_usage()?.unwrap_or(now));
+    report_on(ix, range, Scope { agent, session, project: None }, now)
+}
+
+/// Add up the requests of `range` that `scope` lets through. Totals, models,
+/// tools and the period of "all" cover the same requests.
+pub fn report_on(ix: &Index, range: Range, scope: Scope, now: i64) -> Result<Report> {
+    let first = if range == Range::All { ix.first_usage(EPOCH, scope)? } else { None };
+    let dates = dates(range, now, first.unwrap_or(now));
+    let (unit, starts) = bucket_starts(range, dates);
     let mut buckets: Vec<Bucket> = starts.iter().map(|&start| Bucket { start, sum: Sum::default() }).collect();
-    let from = if range == Range::All { i64::MIN } else { starts.first().copied().unwrap_or(now) };
     let mut total = Sum::default();
     let mut agents: HashMap<AgentKind, Sum> = HashMap::new();
     let mut names: HashMap<(AgentKind, String), String> = HashMap::new();
     let mut models: HashMap<String, ModelSum> = HashMap::new();
-    ix.each_usage(from, agent, session, |agent, e| {
+    ix.each_usage(span(range, now), scope, |agent, e| {
         let name = names.entry((agent, e.model.clone())).or_insert_with(|| model_name(agent, &e.model)).as_str();
         let c = cost(e, name);
         total.add(e, c);
         agents.entry(agent).or_default().add(e, c);
         if !models.contains_key(name) {
-            models.insert(name.to_string(), ModelSum { model: name.to_string(), agents: vec![], sum: Sum::default() });
+            models.insert(name.to_string(), ModelSum { model: name.to_string(), label: public_label(name), agents: vec![], sum: Sum::default() });
         }
         if let Some(m) = models.get_mut(name) {
             m.sum.add(e, c);
@@ -829,7 +970,22 @@ pub fn report(ix: &Index, range: Range, agent: Option<AgentKind>, session: Optio
     models.sort_unstable_by(|a, b| b.sum.tokens().cmp(&a.sum.tokens()).then_with(|| a.model.cmp(&b.model)));
     let mut agents: Vec<AgentSum> = agents.into_iter().map(|(agent, sum)| AgentSum { agent, name: agent.name(), sum }).collect();
     agents.sort_unstable_by(|a, b| b.sum.tokens().cmp(&a.sum.tokens()).then_with(|| a.agent.cmp(&b.agent)));
-    Ok(Report { unit, total, buckets, models, agents })
+    Ok(Report { period: period(dates), unit, total, buckets, models, agents })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectSum {
+    pub project: String,
+    /// As `Sum::tokens`.
+    pub tokens: u64,
+    pub calls: u64,
+}
+
+/// Projects with requests in `range`, most tokens first. Requests of sessions
+/// no longer listed have no known project.
+pub fn projects(ix: &Index, range: Range, scope: Scope, now: i64) -> Result<Vec<ProjectSum>> {
+    let list = ix.usage_projects(span(range, now), scope)?;
+    Ok(list.into_iter().map(|(project, tokens, calls)| ProjectSum { project, tokens, calls }).collect())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -838,6 +994,8 @@ pub enum Sort {
     Newest,
     Tokens,
     Slowest,
+    /// Most expensive.
+    Cost,
 }
 
 /// Which requests to list.
@@ -847,11 +1005,23 @@ pub struct RequestFilter {
     pub agent: Option<AgentKind>,
     /// `root:id`
     pub session: Option<String>,
+    /// See `Scope`.
+    pub project: Option<String>,
     /// As `model_name` gives it.
     pub model: Option<String>,
+    /// Only those without a known price.
+    pub unpriced: bool,
     pub sort: Sort,
+    /// The other way around: oldest, fewest tokens, fastest or cheapest first.
+    pub asc: bool,
     pub limit: usize,
     pub offset: usize,
+}
+
+impl RequestFilter {
+    pub fn scope(&self) -> Scope<'_> {
+        Scope { agent: self.agent, session: self.session.as_deref(), project: self.project.as_deref() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -861,6 +1031,8 @@ pub struct Request {
     /// The session's key, and its title while it's still listed.
     pub session: String,
     pub title: Option<String>,
+    /// Its session's project folder, while it's still listed.
+    pub project: Option<String>,
     pub ts: i64,
     pub model: String,
     /// The name exactly as the session file has it.
@@ -879,17 +1051,13 @@ pub struct Request {
 
 /// Single requests, and how many match in all.
 pub fn requests(ix: &Index, f: &RequestFilter, now: i64) -> Result<(Vec<Request>, u64)> {
-    let from = match f.range {
-        None | Some(Range::All) => i64::MIN,
-        Some(r) => bucket_starts(r, now, now).1.first().copied().unwrap_or(now),
-    };
     // One model goes by several names (dates, efforts): list those in use.
     let names = match &f.model {
         Some(m) => Some(ix.usage_models()?.into_iter().filter(|(a, raw)| model_name(*a, raw) == *m).collect::<Vec<_>>()),
         None => None,
     };
-    let (rows, total) = ix.usage_requests(from, f, names.as_deref())?;
-    let list = rows.into_iter().map(|(agent, session, title, e)| {
+    let (rows, total) = ix.usage_requests(span(f.range.unwrap_or(Range::All), now), f, names.as_deref())?;
+    let list = rows.into_iter().map(|(agent, session, title, project, e)| {
         let model = model_name(agent, &e.model);
         let mut sum = Sum::default();
         sum.add(&e, cost(&e, &model));
@@ -898,6 +1066,7 @@ pub fn requests(ix: &Index, f: &RequestFilter, now: i64) -> Result<(Vec<Request>
             agent,
             session,
             title: title.filter(|t| !t.is_empty()),
+            project: project.filter(|p| !p.is_empty()),
             ts: e.ts,
             model,
             raw_model: e.model,
@@ -911,6 +1080,68 @@ pub fn requests(ix: &Index, f: &RequestFilter, now: i64) -> Result<(Vec<Request>
         }
     });
     Ok((list.collect(), total))
+}
+
+/// The message a request (made at `ts`) wrote: its place in `turns` (a whole
+/// transcript, tool messages included), and whether that is certain. `times`:
+/// see `Index::usage_times`.
+///
+/// Agents date a request differently. Claude Code: when its first line came in,
+/// which may be thinking the transcript leaves out, so the message follows until
+/// the next request. Codex: once it's all written, so the message came after the
+/// request before. Antigravity: on the message itself, in whole seconds.
+///
+/// When it can't be told apart (a sub-agent's request, two in the same moment,
+/// nothing written), the closest answer before it to the same prompt.
+pub fn locate(agent: AgentKind, turns: &[Turn], times: &[(i64, String)], ts: i64) -> Option<(usize, bool)> {
+    if ts <= 0 {
+        return None;
+    }
+    let at: Vec<i64> = turns.iter().map(|t| parse_ts(&t.ts)).collect();
+    // Sub-agents and background runs write elsewhere.
+    let own = |kind: &str| kind.is_empty() || kind == "compact";
+    let mut same = times.iter().filter(|(t, _)| *t == ts);
+    if let (Some((_, kind)), None) = (same.next(), same.next()) {
+        let next = times.iter().filter(|(t, k)| *t > ts && own(k)).map(|(t, _)| *t).min().unwrap_or(i64::MAX);
+        let before = times.iter().filter(|(t, k)| *t < ts && own(k)).map(|(t, _)| *t).max().unwrap_or(0);
+        let (from, to) = match agent {
+            AgentKind::Claude => (ts, next),
+            AgentKind::Codex => (before + 1, ts + 1),
+            AgentKind::Agy => (ts, ts + 1),
+        };
+        let mut found = vec![];
+        for (i, t) in turns.iter().enumerate().filter(|(i, _)| kind.is_empty() && (from..to).contains(&at[*i])) {
+            match t.role {
+                Role::Assistant => found.push(i),
+                // A call is the model's, what came back ("→ …") isn't.
+                Role::Tool if agent != AgentKind::Agy && !t.text.starts_with('→') => found.push(i),
+                // Claude had nothing to show before the conversation went on.
+                _ if agent == AgentKind::Claude && found.is_empty() && at[i] > ts => break,
+                _ => {}
+            }
+        }
+        match (found.first(), agent) {
+            (Some(&i), AgentKind::Agy) => return Some((i, found.len() == 1)),
+            (Some(&i), _) => return Some((i, true)),
+            _ => {}
+        }
+    }
+    let last = at.iter().rposition(|t| *t > 0 && *t <= ts)?;
+    turns[..=last].iter().enumerate().rev().take_while(|(_, t)| t.role != Role::User).find(|(_, t)| t.role == Role::Assistant).map(|(i, _)| (i, false))
+}
+
+/// "$1,234.56"
+fn usd(v: f64, decimals: usize) -> String {
+    let s = format!("{v:.decimals$}");
+    let (whole, cents) = s.split_once('.').unwrap_or((&s, "0"));
+    let mut out = String::from("$");
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out + "." + cents
 }
 
 /// "1.2M" style count.
@@ -1149,6 +1380,171 @@ mod tests {
         assert_eq!(list(RequestFilter { sort: Sort::Tokens, range: Some(Range::Days(7)), ..Default::default() }), (vec![60, 10, 1], 3));
         assert_eq!(list(RequestFilter { session: Some("claude:s1".into()), offset: 1, ..Default::default() }), (vec![100, 5], 3));
         assert_eq!(list(RequestFilter { model: Some("nothing".into()), ..Default::default() }), (vec![], 0));
+    }
+
+    #[test]
+    fn unknown_costs_never_read_as_zero() {
+        let sum = |costs: &[Option<f64>]| {
+            let mut s = Sum::default();
+            costs.iter().for_each(|c| s.add(&Event { output: 1, ..Default::default() }, *c));
+            s
+        };
+        let shown = |costs: &[Option<f64>]| {
+            let s = sum(costs);
+            (s.cost_state, s.cost_text())
+        };
+        use CostState::*;
+        let is = |state, text: &str| (state, text.to_string());
+        assert_eq!(shown(&[]), is(None, "—"));
+        assert_eq!(shown(&[Option::None, Option::None]), is(Unpriced, "— · 2 次未计价"));
+        assert_eq!(shown(&[Some(1234.5), Some(0.004)]), is(Priced, "≈ $1,234.50"));
+        assert_eq!(shown(&[Some(1.67), Option::None]), is(Partial, "≥$1.67 · 1 次未计价"));
+        assert_eq!(shown(&[Some(0.004)]), is(Priced, "<$0.01"));
+        assert_eq!(shown(&[Some(0.004), Option::None]), is(Partial, ">$0.00 · 1 次未计价"));
+        assert_eq!(shown(&[Some(0.0)]), is(Priced, "$0.00"));
+        assert_eq!((sum(&[Some(0.0123)]).cost_amount(4), sum(&[Some(0.00001)]).cost_amount(4)), ("≈ $0.0123".into(), "<$0.0001".into()));
+        assert_eq!([usd(0.01, 2), usd(999.999, 2), usd(1_234_567.0, 2)], ["$0.01", "$1,000.00", "$1,234,567.00"]);
+        // As the web page and `--json` read it.
+        let v = serde_json::to_value(sum(&[Option::None])).unwrap();
+        assert_eq!((&v["cost_state"], &v["unpriced_calls"]), (&json!("unpriced"), &json!(1)));
+    }
+
+    #[test]
+    fn labels_give_nobody_away() {
+        for (model, label) in [
+            ("claude-opus-5-6", "claude-opus-5-6"),
+            ("claude-opus-4@20250514", "claude-opus-4@20250514"),
+            ("qwen3:8b", "qwen3:8b"),
+            ("", ""),
+            ("/Users/me/models/foo.gguf", "foo.gguf"),
+            ("/Users/Jane Doe/My Models/foo.gguf (local)", "foo.gguf (local)"),
+            ("~/models/llama-4/", "llama-4"),
+            (r"C:\Users\me\foo.gguf", "foo.gguf"),
+            (r"\\nas\jane\foo.gguf", "foo.gguf"),
+            ("accounts/jane/models/llama-4", "llama-4"),
+            ("file:///home/me/foo.gguf", "foo.gguf"),
+            ("https://jane.example.com/v1/llama-4?key=abc", "llama-4"),
+            ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.claude", "us.claude"),
+            ("a@b.com/x", "x"),
+            ("jane.doe@corp.example.com:llama-4", "llama-4"),
+            ("llama-4 (jane@corp.com)", "llama-4"),
+            ("张三@公司.com-llama", "自定义模型"),
+            // Nothing left that could be shown.
+            ("a@b.com", "自定义模型"),
+            ("models/a@b.com", "自定义模型"),
+            ("https://jane.example.com", "自定义模型"),
+            ("/Users/jane", "自定义模型"),
+            (r"C:\Users\jane\", "自定义模型"),
+        ] {
+            assert_eq!(public_label(model), label, "{model}");
+        }
+    }
+
+    #[test]
+    fn periods_are_whole_local_days() {
+        let ix = Index::open_memory().unwrap();
+        let at = |d: u32, h, m, s| Local.with_ymd_and_hms(2026, 12, d, h, m, s).unwrap().timestamp_millis();
+        let now = at(27, 12, 0, 0);
+        let ev = |n: u8, ts| Event { id: [n; 16], ts, model: "gpt-5.5".into(), output: 1, ..Default::default() };
+        let days = |r: &Report| (r.period.start_date.clone(), r.period.end_date.clone(), r.period.start_ms, r.period.end_ms);
+        let empty = report(&ix, Range::All, None, None, now).unwrap();
+        assert_eq!(days(&empty), ("2026-12-27".into(), "2026-12-27".into(), at(27, 0, 0, 0), at(28, 0, 0, 0)));
+        assert_eq!((empty.total.cost_state, empty.buckets[0].sum.cost_state), (CostState::None, CostState::None));
+
+        // Just before and at the edges, both ways; and dated 1970 by a broken clock.
+        let events = [ev(1, at(21, 0, 0, 0) - 1), ev(2, at(21, 0, 0, 0)), ev(3, at(28, 0, 0, 0) - 1), ev(4, at(28, 0, 0, 0)), ev(5, 1000)];
+        ix.add_usage(AgentKind::Codex, "codex:a", &events).unwrap();
+        ix.add_usage(AgentKind::Claude, "claude:b", &[ev(6, at(25, 9, 0, 0))]).unwrap();
+        let r = report(&ix, Range::Days(7), None, None, now).unwrap();
+        assert_eq!(days(&r), ("2026-12-21".into(), "2026-12-27".into(), at(21, 0, 0, 0), at(28, 0, 0, 0)));
+        assert_eq!((r.total.calls, r.buckets.iter().map(|b| b.sum.calls).sum::<u64>()), (3, 3));
+        assert_eq!(report(&ix, Range::Today, None, None, now).unwrap().total.calls, 1);
+        // "All" begins with the first request it counts, and leaves nothing out.
+        let all = report(&ix, Range::All, None, None, now).unwrap();
+        assert_eq!((all.period.start_date.as_str(), all.total.calls), ("2026-12-20", 6));
+        let one = report(&ix, Range::All, Some(AgentKind::Claude), None, now).unwrap();
+        assert_eq!((one.period.start_date.as_str(), one.period.end_date.as_str(), one.total.calls), ("2026-12-25", "2026-12-27", 1));
+        // The list of requests covers the same ones.
+        for range in [Range::Today, Range::Days(7), Range::All] {
+            let f = RequestFilter { range: Some(range), limit: 100, ..Default::default() };
+            assert_eq!(requests(&ix, &f, now).unwrap().1, report(&ix, range, None, None, now).unwrap().total.calls);
+        }
+    }
+
+    #[test]
+    fn requests_by_cost_and_time_taken() {
+        let ix = Index::open_memory().unwrap();
+        let ev = |n: u8, model: &str, output, ms| Event { id: [n; 16], ts: 1_800_000_000_000 + n as i64, model: model.into(), output, ms, ..Default::default() };
+        // Dearer, though it's fewer tokens; and one model with no price for its fastest mode.
+        ix.add_usage(
+            AgentKind::Claude,
+            "claude:s",
+            &[ev(1, "claude-haiku-4-5", 100, 5), ev(2, "claude-opus-4-1", 50, 0), ev(3, "home-made", 9000, 9), ev(4, "claude-opus-4-1", 10, 7), Event { fast: 2, ..ev(5, "gpt-5.4", 70, 1) }],
+        )
+        .unwrap();
+        let list = |f: RequestFilter| {
+            let (rows, total) = requests(&ix, &RequestFilter { limit: 10, ..f }, 1_800_000_000_100).unwrap();
+            (rows.iter().map(|r| r.ts - 1_800_000_000_000).collect::<Vec<_>>(), total)
+        };
+        let by = |sort, asc| list(RequestFilter { sort, asc, ..Default::default() }).0;
+        assert_eq!(by(Sort::Cost, false), [2, 4, 1, 5, 3], "no price: last, newest first");
+        assert_eq!(by(Sort::Cost, true), [1, 4, 2, 5, 3]);
+        assert_eq!(by(Sort::Slowest, false), [3, 4, 1, 5, 2]);
+        assert_eq!(by(Sort::Slowest, true), [5, 1, 4, 3, 2], "time not known: last");
+        assert_eq!(by(Sort::Tokens, true), [4, 2, 5, 1, 3]);
+        assert_eq!(by(Sort::Newest, true), [1, 2, 3, 4, 5]);
+        assert_eq!(list(RequestFilter { unpriced: true, ..Default::default() }), (vec![5, 3], 2));
+        assert_eq!(list(RequestFilter { unpriced: true, model: Some("home-made".into()), sort: Sort::Cost, ..Default::default() }), (vec![3], 1));
+        assert_eq!(list(RequestFilter { sort: Sort::Cost, offset: 1, limit: 0, ..Default::default() }).0.len(), 4);
+        // What it lists as unpriced is what the report says is unpriced.
+        assert_eq!(report(&ix, Range::All, None, None, 1_800_000_000_100).unwrap().total.unpriced_calls, 2);
+    }
+
+    #[test]
+    fn requests_are_found_in_the_conversation() {
+        use Role::*;
+        let day = parse_ts("2026-12-01T10:00:00Z");
+        let turns = |v: &[(Role, &str, i64)]| -> Vec<Turn> {
+            let ts = |s: i64| if s < 0 { String::new() } else { chrono::DateTime::from_timestamp_millis(day + s * 1000).unwrap().to_rfc3339() };
+            v.iter().map(|(role, text, s)| Turn { role: *role, text: text.to_string(), ts: ts(*s) }).collect()
+        };
+        let times = |v: &[(i64, &str)]| -> Vec<(i64, String)> { v.iter().map(|(s, k)| (day + s * 1000, k.to_string())).collect() };
+
+        // Claude Code: dated by the first line, here often thinking that isn't shown.
+        let t = turns(&[
+            (User, "q", 0),
+            (Assistant, "at once", 1), // 1: request at 1
+            (Tool, "call Bash", 2),    // 2: the same one
+            (Tool, "→ ok", 5),
+            (Tool, "call Task", 8), // 4: request at 6, after thinking
+            (Tool, "→ done", 20),   // 5: a sub-agent's, at 10, happened meanwhile
+            (Assistant, "end", 23), // 6: request at 21
+            (User, "again", 30),    // 7: request at 31 was cut short
+            (User, "and again", 40),
+            (Assistant, "yes", 41),
+        ]);
+        let k = times(&[(1, ""), (6, ""), (10, "subagent"), (21, ""), (31, ""), (41, "")]);
+        let find = |s: i64| locate(AgentKind::Claude, &t, &k, day + s * 1000);
+        assert_eq!([find(1), find(6), find(21), find(41)], [Some((1, true)), Some((4, true)), Some((6, true)), Some((9, true))]);
+        assert_eq!(find(10), Some((1, false)), "a sub-agent's: the closest answer before");
+        assert_eq!((find(31), find(-5), locate(AgentKind::Claude, &t, &k, 0)), (None, None, None));
+        assert_eq!(find(22), Some((1, false)), "not a request this session has");
+
+        // Codex: dated once it's all written.
+        let t = turns(&[(User, "q", 0), (Assistant, "look", 3), (Tool, "call ls", 4), (Tool, "→ a", 6), (Assistant, "done", 9)]);
+        let k = times(&[(5, ""), (10, ""), (12, "compact")]);
+        let find = |s: i64| locate(AgentKind::Codex, &t, &k, day + s * 1000);
+        assert_eq!([find(5), find(10), find(12)], [Some((1, true)), Some((4, true)), Some((4, false))]);
+
+        // Antigravity: on the message, in whole seconds.
+        let t = turns(&[(User, "q", 0), (Assistant, "a", 2), (Assistant, "b", 5), (Tool, "out", 5), (Assistant, "c", 5), (Assistant, "no time", -1)]);
+        let k = times(&[(2, ""), (4, ""), (5, "")]);
+        let find = |s: i64| locate(AgentKind::Agy, &t, &k, day + s * 1000);
+        assert_eq!([find(2), find(4), find(5)], [Some((1, true)), Some((1, false)), Some((2, false))]);
+        // Two requests in the same moment, or no times at all.
+        assert_eq!(locate(AgentKind::Agy, &t, &times(&[(2, ""), (2, "")]), day + 2000), Some((1, false)));
+        let t = turns(&[(User, "q", -1), (Assistant, "a", -1)]);
+        assert_eq!(locate(AgentKind::Claude, &t, &times(&[(3, "")]), day + 3000), None);
     }
 
     #[test]

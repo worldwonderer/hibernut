@@ -1453,7 +1453,7 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
         }
         let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
         let line = |at: &str, model: &str, cells: [&str; 5], title: &str| {
-            let cells: String = cells.iter().map(|c| right(c, 10)).collect();
+            let cells: String = cells.iter().zip([10, 10, 10, 10, 13]).map(|(c, w)| right(c, w)).collect();
             println!("  {} {} {cells}  {}", crate::util::fit(at, 14), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
         };
         line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("牌价", "Cost")], s("会话", "Session"));
@@ -1461,9 +1461,8 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
             let at = chrono::DateTime::from_timestamp_millis(r.ts).map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
             let model = [r.model.as_str(), r.effort.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
             let took = r.ms.map_or("—".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
-            let cost = if r.sum.unpriced_calls > 0 { "—".to_string() } else { format!("${:.4}", r.sum.cost) };
             let title = r.title.as_deref().unwrap_or(&r.session);
-            line(&at.unwrap_or_default(), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &cost], title);
+            line(&at.unwrap_or_default(), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &r.sum.cost_amount(4)], title);
         }
         println!();
         println!("{}", t!("  共 {total} 个请求，列出 {} 个。", "  Showing {} of {total}.", list.len()));
@@ -1478,20 +1477,15 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
         println!("{}", s("这段时间没有 token 记录。", "No tokens recorded in this period."));
         return Ok(());
     }
-    // "≥" when some of the calls have no known price.
-    let money = |x: &Sum| match (x.unpriced_calls, x.calls) {
-        (n, all) if n == all => "—".to_string(),
-        (0, _) => format!("${:.2}", x.cost),
-        _ => format!("≥${:.2}", x.cost),
-    };
     let pct = |x: &Sum| format!("{:.0}%", x.hit_rate() * 100.0);
     let row = |name: &str, x: &Sum| {
-        let cells = [count(x.input), count(x.output), count(x.cache_read), pct(x), x.calls.to_string(), money(x)];
-        println!("  {} {}", crate::util::fit(name, 24), cells.iter().map(|c| format!("{c:>10}")).collect::<String>());
+        let cells = [count(x.input), count(x.output), count(x.cache_read), pct(x), x.calls.to_string()];
+        let note = x.unpriced_note().map(|n| format!(" · {n}")).unwrap_or_default();
+        println!("  {} {}{:>13}{note}", crate::util::fit(name, 24), cells.iter().map(|c| format!("{c:>10}")).collect::<String>(), x.cost_amount(2));
     };
-    let right = |c: &str| format!("{}{c}", " ".repeat(10usize.saturating_sub(crate::util::width(c))));
-    let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests"), s("牌价", "Cost")];
-    println!("  {} {}", " ".repeat(24), head.iter().map(|c| right(c)).collect::<String>());
+    let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
+    let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests")];
+    println!("  {} {}{}", " ".repeat(24), head.iter().map(|c| right(c, 10)).collect::<String>(), right(s("牌价", "Cost"), 13));
     match by {
         "tool" => r.agents.iter().for_each(|a| row(a.name, &a.sum)),
         "day" => {
@@ -1520,6 +1514,8 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
 fn status(json: bool) -> Result<()> {
     let mut e = Engine::open()?;
     e.scan(&progress)?;
+    // The usage below must say what `hibernut usage` and the web page say.
+    e.scan_usage(&progress)?;
     let o = e.overview()?;
     if json {
         println!("{}", serde_json::to_string_pretty(&o)?);
@@ -1571,14 +1567,15 @@ fn status(json: bool) -> Result<()> {
             )
         );
     }
+    let req_noun = if o.month_usage.sum.calls == 1 { "request" } else { "requests" };
     println!(
         "{}",
         t!(
-            "  近 30 天用量：{} tokens · ≈ ${:.2}（{} 次请求）",
-            "  30-day usage: {} tokens · ≈ ${:.2} ({} requests)",
+            "  近 30 天用量：{} tokens · {} 次请求 · {}",
+            "  Last 30 days usage: {} tokens · {} {req_noun} · {}",
             crate::usage::human_count(o.month_usage.tokens),
-            o.month_usage.cost,
-            o.month_usage.calls
+            o.month_usage.sum.calls,
+            o.month_usage.sum.cost_text()
         )
     );
     let policy = if o.auto_put_away_enabled {

@@ -4,12 +4,41 @@
 //! token counts of sessions whose files are gone (`usage_events`).
 
 use crate::agents::{AgentKind, Meta};
-use crate::usage::{Event, RequestFilter, Sort};
+use crate::usage::{Event, RequestFilter, Scope, Sort};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// The condition (on `usage_events u`) for requests in `span` (ms, end excluded)
+/// that `scope` lets through, and its arguments.
+fn usage_where((from, to): (i64, i64), scope: Scope) -> (String, Vec<rusqlite::types::Value>) {
+    let mut cond = String::from("1");
+    let mut args: Vec<rusqlite::types::Value> = vec![];
+    let mut add = |sql: &str, arg: rusqlite::types::Value| {
+        cond.push_str(sql);
+        args.push(arg);
+    };
+    // Without a start, reading the table in its own order is many times
+    // faster than going through the index on `ts`.
+    if from > i64::MIN {
+        add(" AND u.ts>=?", from.into());
+    }
+    if to < i64::MAX {
+        add(" AND u.ts<?", to.into());
+    }
+    if let Some(a) = scope.agent {
+        add(" AND u.agent=?", a.slug().to_string().into());
+    }
+    if let Some(s) = scope.session {
+        add(" AND u.session=?", s.to_string().into());
+    }
+    if let Some(p) = scope.project {
+        add(" AND u.session IN (SELECT key FROM sessions WHERE project=?)", p.to_string().into());
+    }
+    (cond, args)
+}
 
 pub struct Index {
     pub conn: Connection,
@@ -807,29 +836,14 @@ impl Index {
         Ok(())
     }
 
-    /// Hand every request since `from` (ms) to `f`, optionally of one agent or session.
-    pub fn each_usage(&self, from: i64, agent: Option<AgentKind>, session: Option<&str>, mut f: impl FnMut(AgentKind, &Event)) -> Result<()> {
-        let mut sql = String::from(
-            "SELECT agent, ts, model, input, cache_read, cache_write, cache_write_1h, output, reasoning, fast FROM usage_events WHERE 1",
+    /// Hand every request in `span` (ms, end excluded) that `scope` lets through to `f`.
+    pub fn each_usage(&self, span: (i64, i64), scope: Scope, mut f: impl FnMut(AgentKind, &Event)) -> Result<()> {
+        let (cond, args) = usage_where(span, scope);
+        let sql = format!(
+            "SELECT u.agent, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning, u.fast FROM usage_events u WHERE {cond}"
         );
-        let slug = agent.map(|a| a.slug());
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![];
-        // Without a start, reading the table in its own order is many times
-        // faster than going through the index on `ts`.
-        if from > i64::MIN {
-            sql.push_str(" AND ts>=?");
-            args.push(&from);
-        }
-        if let Some(a) = &slug {
-            sql.push_str(" AND agent=?");
-            args.push(a);
-        }
-        if let Some(s) = &session {
-            sql.push_str(" AND session=?");
-            args.push(s);
-        }
         let mut st = self.conn.prepare_cached(&sql)?;
-        let mut rows = st.query(args.as_slice())?;
+        let mut rows = st.query(rusqlite::params_from_iter(&args))?;
         while let Some(r) = rows.next()? {
             let n = |i| r.get::<_, i64>(i).map(|v| v as u64);
             let e = Event {
@@ -857,30 +871,16 @@ impl Index {
         Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|(a, m)| Some((AgentKind::parse(&a)?, m))).collect())
     }
 
-    /// Single requests since `from` (agent, session, its title, the request) and
-    /// how many match in all. `models`: only these names (see `usage_models`).
+    /// Single requests in `span` (agent, session, its title and project, the request)
+    /// and how many match in all. `models`: only these names (see `usage_models`).
     #[allow(clippy::type_complexity)]
     pub fn usage_requests(
         &self,
-        from: i64,
+        span: (i64, i64),
         f: &RequestFilter,
         models: Option<&[(AgentKind, String)]>,
-    ) -> Result<(Vec<(AgentKind, String, Option<String>, Event)>, u64)> {
-        use rusqlite::types::Value;
-        let mut cond = String::from("1");
-        let mut args: Vec<Value> = vec![];
-        if from > i64::MIN {
-            cond.push_str(" AND u.ts>=?");
-            args.push(from.into());
-        }
-        if let Some(a) = f.agent {
-            cond.push_str(" AND u.agent=?");
-            args.push(a.slug().to_string().into());
-        }
-        if let Some(s) = &f.session {
-            cond.push_str(" AND u.session=?");
-            args.push(s.clone().into());
-        }
+    ) -> Result<(Vec<(AgentKind, String, Option<String>, Option<String>, Event)>, u64)> {
+        let (mut cond, mut args) = usage_where(span, f.scope());
         if let Some(models) = models {
             let each = vec!["(u.agent=? AND u.model=?)"; models.len()].join(" OR ");
             cond.push_str(&format!(" AND ({})", if each.is_empty() { "0" } else { &each }));
@@ -889,19 +889,32 @@ impl Index {
                 args.push(m.clone().into());
             }
         }
+        // Prices live in the program, not in the database: only it can sort by them.
+        let price = if f.unpriced || f.sort == Sort::Cost {
+            self.add_usage_cost()?;
+            "usage_cost(u.agent, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.fast, u.ts)"
+        } else {
+            "NULL"
+        };
+        if f.unpriced {
+            cond.push_str(&format!(" AND {price} IS NULL"));
+        }
         let total: i64 =
             self.conn.query_row(&format!("SELECT COUNT(*) FROM usage_events u WHERE {cond}"), rusqlite::params_from_iter(&args), |r| r.get(0))?;
+        let dir = if f.asc { "ASC" } else { "DESC" };
         let order = match f.sort {
-            // `+`: walking the index on `ts` looking for a rare model is slow.
-            Sort::Newest if from == i64::MIN && (f.agent.is_some() || models.is_some()) => "+u.ts DESC",
-            Sort::Newest => "u.ts DESC",
-            Sort::Tokens => "u.input+u.cache_write+u.output DESC, u.ts DESC",
-            Sort::Slowest => "u.ms DESC, u.ts DESC",
+            // `+`: walking the index on `ts` looking for a rare match is slow.
+            Sort::Newest if span.0 == i64::MIN && (f.agent.is_some() || f.project.is_some() || f.unpriced || models.is_some()) => format!("+u.ts {dir}"),
+            Sort::Newest => format!("u.ts {dir}"),
+            Sort::Tokens => format!("u.input+u.cache_write+u.output {dir}, u.ts DESC"),
+            // Those without a time or a price go last either way.
+            Sort::Slowest => format!("u.ms=0, u.ms {dir}, u.ts DESC"),
+            Sort::Cost => format!("cost IS NULL, cost {dir}, u.ts DESC"),
         };
         let mut st = self.conn.prepare(&format!(
-            "SELECT u.agent, u.session, s.title, u.id, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning,
+            "SELECT u.agent, u.session, s.title, s.project, u.id, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning,
                u.fast, u.effort, u.kind, u.request, u.ms
-             FROM (SELECT * FROM usage_events u WHERE {cond} ORDER BY {order}, u.id LIMIT {} OFFSET {}) u
+             FROM (SELECT u.*, {price} AS cost FROM usage_events u WHERE {cond} ORDER BY {order}, u.id LIMIT {} OFFSET {}) u
              LEFT JOIN sessions s ON s.key=u.session ORDER BY {order}, u.id",
             f.limit.min(i64::MAX as usize),
             f.offset.min(i64::MAX as usize)
@@ -909,29 +922,69 @@ impl Index {
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
             let n = |i| r.get::<_, i64>(i).map(|v| v as u64);
             let e = Event {
-                id: r.get(3)?,
-                ts: r.get(4)?,
-                model: r.get(5)?,
-                input: n(6)?,
-                cache_read: n(7)?,
-                cache_write: n(8)?,
-                cache_write_1h: n(9)?,
-                output: n(10)?,
-                reasoning: n(11)?,
-                fast: r.get(12)?,
-                effort: r.get(13)?,
-                kind: r.get(14)?,
-                request: r.get(15)?,
-                ms: r.get(16)?,
+                id: r.get(4)?,
+                ts: r.get(5)?,
+                model: r.get(6)?,
+                input: n(7)?,
+                cache_read: n(8)?,
+                cache_write: n(9)?,
+                cache_write_1h: n(10)?,
+                output: n(11)?,
+                reasoning: n(12)?,
+                fast: r.get(13)?,
+                effort: r.get(14)?,
+                kind: r.get(15)?,
+                request: r.get(16)?,
+                ms: r.get(17)?,
             };
-            Ok((AgentKind::parse(r.get_ref(0)?.as_str()?).unwrap_or(AgentKind::Claude), r.get(1)?, r.get(2)?, e))
+            Ok((AgentKind::parse(r.get_ref(0)?.as_str()?).unwrap_or(AgentKind::Claude), r.get(1)?, r.get(2)?, r.get(3)?, e))
         })?;
         Ok((rows.collect::<Result<Vec<_>, _>>()?, total as u64))
     }
 
-    /// When the oldest known request was made (ms).
-    pub fn first_usage(&self) -> Result<Option<i64>> {
-        Ok(self.conn.query_row("SELECT MIN(ts) FROM usage_events", [], |r| r.get(0))?)
+    /// Make `usage_cost(…)` available in queries: the list price in USD, or NULL.
+    fn add_usage_cost(&self) -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+        self.conn.create_scalar_function("usage_cost", 9, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+            let n = |i| c.get::<i64>(i).map(|v| v as u64);
+            let e = Event {
+                model: c.get(1)?,
+                input: n(2)?,
+                cache_read: n(3)?,
+                cache_write: n(4)?,
+                cache_write_1h: n(5)?,
+                output: n(6)?,
+                fast: c.get(7)?,
+                ts: c.get(8)?,
+                ..Default::default()
+            };
+            Ok(crate::usage::list_price(AgentKind::parse(c.get_raw(0).as_str()?).unwrap_or(AgentKind::Claude), &e))
+        })?;
+        Ok(())
+    }
+
+    /// When the oldest request `scope` lets through was made, not before `since` (ms).
+    pub fn first_usage(&self, since: i64, scope: Scope) -> Result<Option<i64>> {
+        let (cond, args) = usage_where((since, i64::MAX), scope);
+        Ok(self.conn.query_row(&format!("SELECT MIN(u.ts) FROM usage_events u WHERE {cond}"), rusqlite::params_from_iter(&args), |r| r.get(0))?)
+    }
+
+    /// Projects with requests in `span`: (project, tokens, requests), most tokens first.
+    pub fn usage_projects(&self, span: (i64, i64), scope: Scope) -> Result<Vec<(String, u64, u64)>> {
+        let (cond, args) = usage_where(span, scope);
+        let mut st = self.conn.prepare(&format!(
+            "SELECT s.project, SUM(u.input+u.cache_write+u.output) t, COUNT(*) FROM usage_events u JOIN sessions s ON s.key=u.session
+             WHERE {cond} AND s.project<>'' GROUP BY s.project ORDER BY t DESC, s.project"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(&args), |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When each request of a session was made and its `kind`, oldest first.
+    pub fn usage_times(&self, session: &str) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare_cached("SELECT ts, kind FROM usage_events WHERE session=? ORDER BY ts")?;
+        let rows = st.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Files already read for token counts: (root, path) → (size, mtime).

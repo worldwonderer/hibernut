@@ -148,17 +148,14 @@ pub struct WakeReport {
     pub already_local: bool,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// The total of the usage page's "30d": the last 30 local days, today included.
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct MonthUsage {
+    #[serde(flatten)]
+    pub period: usage::Period,
     pub tokens: u64,
-    pub cost: f64,
-    pub calls: u64,
-    pub input: u64,
-    pub output: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub reasoning: u64,
-    pub unpriced_calls: u64,
+    #[serde(flatten)]
+    pub sum: usage::Sum,
     pub hit_rate: f64,
     pub ready: bool,
 }
@@ -3729,20 +3726,7 @@ impl Engine {
             };
         }
         if let Ok(rep) = usage::report(&self.index, usage::Range::Days(30), None, None, now_ms()) {
-            let tot = &rep.total;
-            o.month_usage = MonthUsage {
-                tokens: tot.tokens(),
-                cost: tot.cost,
-                calls: tot.calls,
-                input: tot.input,
-                output: tot.output,
-                cache_read: tot.cache_read,
-                cache_write: tot.cache_write,
-                reasoning: tot.reasoning,
-                unpriced_calls: tot.unpriced_calls,
-                hit_rate: tot.hit_rate(),
-                ready: self.usage_ready(),
-            };
+            o.month_usage = MonthUsage { period: rep.period, tokens: rep.total.tokens(), hit_rate: rep.total.hit_rate(), sum: rep.total, ready: self.usage_ready() };
         }
         Ok(o)
     }
