@@ -1385,49 +1385,51 @@ mod tests {
         /// (0 ns delta), `Stamp`'s `blake3` digest detects the write and never loses `"added"`.
         #[test]
         fn same_size_same_mtime_checkpoint_write_is_never_lost() {
-            let dir = tempfile::tempdir().unwrap();
-            let away = tempfile::tempdir().unwrap();
-            let (db, _) = databases(dir.path());
-            let (_, older) = databases(away.path());
+            for (n, expect_done) in [(4usize, false), (5usize, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let away = tempfile::tempdir().unwrap();
+                let (db, _) = databases(dir.path());
+                let (_, older) = databases(away.path());
 
-            let tool = open(&db);
-            add(&tool, "in the log");
-            let list: Vec<(PathBuf, PathBuf, bool, Option<Stamp>)> = ["", "-shm", "-wal"]
-                .into_iter()
-                .map(|end| {
-                    let path = with_end(&db, end);
-                    let from = with_end(&older, end);
-                    let was = size_and_time(&path);
-                    (path, from, end.is_empty(), was)
-                })
-                .collect();
+                let tool = open(&db);
+                add(&tool, "in the log");
+                let list: Vec<(PathBuf, PathBuf, bool, Option<Stamp>)> = ["", "-shm", "-wal"]
+                    .into_iter()
+                    .map(|end| {
+                        let path = with_end(&db, end);
+                        let from = with_end(&older, end);
+                        let was = size_and_time(&path);
+                        (path, from, end.is_empty(), was)
+                    })
+                    .collect();
 
-            let mut swap = Swap::new(list.iter().map(|(p, _, comes, was)| (p.clone(), *comes, *was)));
-            std::fs::copy(&older, swap.steps[0].new.as_ref().unwrap()).unwrap();
-            let frozen_mtime = std::fs::metadata(swap.steps[0].new.as_ref().unwrap()).unwrap().modified().unwrap();
-            swap.ready();
-            let put_size = swap.steps[0].put.unwrap().0;
+                let mut swap = Swap::new(list.iter().map(|(p, _, comes, was)| (p.clone(), *comes, *was)));
+                std::fs::copy(&older, swap.steps[0].new.as_ref().unwrap()).unwrap();
+                let frozen_mtime = std::fs::metadata(swap.steps[0].new.as_ref().unwrap()).unwrap().modified().unwrap();
+                swap.ready();
+                let put_size = swap.steps[0].put.unwrap().0;
 
-            assert!(!stop_after(5, || swap.run()));
-            add(&tool, "goes on");
-            {
-                let c = open(&db);
-                add(&c, "added");
-                // Dropping `c` checkpoints `db-wal` into `db` (still 8192 bytes) and unlinks `db-wal`.
+                assert_eq!(stop_after(n, || swap.run()), expect_done, "n={n}");
+                add(&tool, "goes on");
+                {
+                    let c = open(&db);
+                    add(&c, "added");
+                    // Dropping `c` checkpoints `db-wal` into `db` (still 8192 bytes) and unlinks `db-wal`.
+                }
+                // Force `db`'s mtime back to `frozen_mtime` to simulate a 0-nanosecond coarse clock tick.
+                std::fs::File::options().write(true).open(&db).unwrap().set_modified(frozen_mtime).unwrap();
+                assert_eq!(std::fs::metadata(&db).unwrap().len(), put_size, "page count unchanged");
+
+                let mut swap: Swap = serde_json::from_str(&serde_json::to_string(&swap).unwrap()).unwrap();
+                let _ = stop_after(1, || swap.recover());
+                swap.recover().unwrap();
+
+                let all = all_steps(dir.path());
+                assert!(all.iter().flatten().any(|r| r == "added"), "n={n}: lost checkpointed 'added' row: {all:?}");
+                assert!(all.iter().flatten().any(|r| r == "goes on"), "n={n}: lost 'goes on' row: {all:?}");
+                assert_eq!(files_left(dir.path()), 0, "n={n}");
+                drop(tool);
             }
-            // Force `db`'s mtime back to `frozen_mtime` to simulate a 0-nanosecond coarse clock tick.
-            std::fs::File::options().write(true).open(&db).unwrap().set_modified(frozen_mtime).unwrap();
-            assert_eq!(std::fs::metadata(&db).unwrap().len(), put_size, "page count unchanged");
-
-            let mut swap: Swap = serde_json::from_str(&serde_json::to_string(&swap).unwrap()).unwrap();
-            let _ = stop_after(1, || swap.recover());
-            swap.recover().unwrap();
-
-            let all = all_steps(dir.path());
-            assert!(all.iter().flatten().any(|r| r == "added"), "lost checkpointed 'added' row: {all:?}");
-            assert!(all.iter().flatten().any(|r| r == "goes on"), "lost 'goes on' row: {all:?}");
-            assert_eq!(files_left(dir.path()), 0);
-            drop(tool);
         }
     }
 }
