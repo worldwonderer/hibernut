@@ -81,7 +81,7 @@ hibernut usage --by request                             # audit individual reque
 # 3. Unified recall across Active + Archived sessions & 1-step Restore
 hibernut recall "How did we fix the blank screen after production build?"
 hibernut recall "CORS SameSite cookie" --agent agy      # filter by --agent, --project, --since 30d
-hibernut restore 4b9e                                   # 1-step restore (alias: hibernut wake) -> prints resume command
+hibernut restore 4b9e                                   # 1-step restore -> puts transcript back & prints resume command
 ```
 
 Custom archive schedule? Adjust the inactivity window (`7`, `14`, `30`, or `90` days) or toggle auto‑archive anytime in **Settings → Auto‑Archive** (`hibernut settings auto-archive off`). Run `hibernut --help` for `search`, `show`, `sync`, `export`, `versions`, `verify`, `tui`, and `update`.

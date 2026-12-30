@@ -80,7 +80,7 @@ hibernut usage --by request                             # 逐笔查看单次请�
 # 3. 跨「活跃 + 已归档」统一搜索历史对话 & 一键恢复
 hibernut recall "打包后页面白屏怎么修的"
 hibernut recall "CORS 跨域带不上 Cookie" --agent agy     # 支持 --agent、--project、--since 30d 筛选
-hibernut restore 4b9e                                   # 一键恢复（兼容 hibernut wake）并输出继续对话命令
+hibernut restore 4b9e                                   # 一键恢复会话并输出继续对话命令
 ```
 
 需要调整自动归档周期？随时可在「设置 → 自动归档」中切换 `7 / 14 / 30 / 90 天` 未打开策略或关闭自动归档（命令行支持 `hibernut settings auto-archive off` 及编辑 `config.toml`）。更多子命令（`search`、`show`、`sync`、`export`、`versions`、`verify`、`tui`、`update`）详见 `hibernut --help`。

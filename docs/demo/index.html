@@ -1112,7 +1112,7 @@ main {
 }
 
 /* 1-Step Restore / Resume Terminal Banner */
-.wake-ready {
+.restore-ready {
   margin: 0 16px 12px;
   padding: 12px 14px;
   border-radius: 8px;
@@ -1125,14 +1125,14 @@ main {
   flex-wrap: wrap;
 }
 
-.wake-ready-left {
+.restore-ready-left {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
 }
 
-.wake-ready-left strong {
+.restore-ready-left strong {
   font-size: 12.5px;
   line-height: 18px;
   font-weight: 600;
@@ -1142,7 +1142,7 @@ main {
   gap: 6px;
 }
 
-.wake-ready-left code {
+.restore-ready-left code {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--fg-1);
@@ -1842,12 +1842,12 @@ const S = {
   browseAll: false,
   imeComposing: false,
   agentFilter: "",
-  stateFilter: "", // "" | "on_hand" (Active) | "put_away" (Archived)
+  stateFilter: "", // "" | "active" | "archived"
   mode: "hybrid", // hybrid (Semantic + Full-text) | fulltext (Full-text only)
   openNeighbors: { q1: true },
   openCli: {},
-  wokenIds: {},
-  expandedWakeBar: {},
+  restoredIds: {},
+  expandedRestoreBar: {},
   drawerHit: null,
   deleteStep: 0,
   deletedIds: {},
@@ -2351,7 +2351,7 @@ const IC = {
 const $ = (id) => document.getElementById(id);
 
 function isHitArchived(q) {
-  if (S.wokenIds[q.id]) return false;
+  if (S.restoredIds[q.id]) return false;
   return !!q.initiallyArchived;
 }
 
@@ -2360,7 +2360,7 @@ function sessEn(count) {
 }
 
 function archiveMetrics() {
-  const restoredCount = Object.keys(S.wokenIds).length;
+  const restoredCount = Object.keys(S.restoredIds).length;
   const baseArchived = S.archiveSim === "done" ? 488 : 402;
   const baseActive = S.archiveSim === "done" ? 260 : 346;
   const freedBytes = S.archiveSim === "done" ? 23.0 : 18.2;
@@ -2415,8 +2415,8 @@ function runArchiveSimulation() {
 }
 
 function restoreHitNow(hit) {
-  S.wokenIds[hit.id] = true;
-  S.expandedWakeBar[hit.id] = true;
+  S.restoredIds[hit.id] = true;
+  S.expandedRestoreBar[hit.id] = true;
   if (navigator.clipboard) {
     navigator.clipboard.writeText(AG[hit.agent].resume(hit.sessionId)).catch(() => {});
   }
@@ -2436,10 +2436,10 @@ function renderOverviewPage() {
     : L(`当前 ${m.active} 个活跃会话（占 ${m.activeGB}），全文与语义检索已就绪。`,
         `${sessEn(m.active)} active (${m.activeGB}), indexed and ready to search.`);
 
-  const banner = h("section", { class: "card archive-banner", id: "butler-report" },
+  const banner = h("section", { class: "card archive-banner", id: "archive-report" },
     h("div", { class: "archive-top" },
       h("div", { class: "archive-headline" },
-        h("strong", { id: "butler-report-headline" }, headlineText),
+        h("strong", { id: "archive-report-headline" }, headlineText),
         h("span", {}, L(
           `当前活跃 ${m.active} 个会话 · 加密归档于 NAS-Backup（age X25519 + zstd），归档后会话记忆与 Token 用量照常可用`,
           `${sessEn(m.active)} active · Encrypted archive on NAS-Backup (age X25519 + zstd) with offline recall and token usage`
@@ -2455,7 +2455,7 @@ function renderOverviewPage() {
       h("button", {
         type: "button",
         class: "btn",
-        id: "put-away-now",
+        id: "archive-now",
         onclick: runArchiveSimulation
       }, m.readyBytes > 0
         ? L(`立即归档 ${m.readyCount} 个旧会话（预计释放 ${m.readyGB}）`, `Archive ${m.readyCount} inactive ${m.readyCount === 1 ? "session" : "sessions"} (free ~${m.readyGB})`)
@@ -2632,8 +2632,8 @@ function activeQueryText() {
 function matchQueries() {
   let list = QUERIES.filter((q) => !S.deletedIds[q.id]);
   if (S.agentFilter) list = list.filter((q) => q.agent === S.agentFilter);
-  if (S.stateFilter === "on_hand") list = list.filter((q) => !isHitArchived(q));
-  if (S.stateFilter === "put_away") list = list.filter((q) => isHitArchived(q));
+  if (S.stateFilter === "active") list = list.filter((q) => !isHitArchived(q));
+  if (S.stateFilter === "archived") list = list.filter((q) => isHitArchived(q));
 
   if (S.browseAll) return list;
 
@@ -2723,8 +2723,8 @@ function renderFindPage() {
   const stateSeg = h("div", { class: "seg", role: "group", "aria-label": L("按状态筛选", "Filter by state") },
     [
       ["", L("全部", "All")],
-      ["on_hand", L("活跃", "Active")],
-      ["put_away", L("已归档", "Archived")]
+      ["active", L("活跃", "Active")],
+      ["archived", L("已归档", "Archived")]
     ].map(([val, lbl]) => h("button", {
       type: "button",
       class: S.stateFilter === val ? "on" : "",
@@ -2835,7 +2835,7 @@ function fillResults(host) {
     const showNb = !!S.openNeighbors[hit.id];
     const showCli = !!S.openCli[hit.id];
     const archived = isHitArchived(hit);
-    const wakeShown = !!S.expandedWakeBar[hit.id];
+    const restoreShown = !!S.expandedRestoreBar[hit.id];
     const ag = AG[hit.agent];
     const resumeCmd = ag.resume(hit.sessionId);
 
@@ -2897,15 +2897,15 @@ Restored -> ${resumeCmd}`;
           h("span", {}, hit.nextNeighbor.text)
         ) : null
       ) : null,
-      wakeShown ? h("div", { class: "wake-ready", id: "wake-banner" },
-        h("div", { class: "wake-ready-left" },
+      restoreShown ? h("div", { class: "restore-ready", id: "restore-banner" },
+        h("div", { class: "restore-ready-left" },
           h("strong", {},
             IC.check(),
-            h("span", {}, S.wokenIds[hit.id]
+            h("span", {}, S.restoredIds[hit.id]
               ? L(`会话已恢复「${hit.title}」`, `Session restored: “${hit.title}”`)
               : L(`会话已就绪「${hit.title}」`, `Session ready: “${hit.title}”`))
           ),
-          h("code", { id: "wake-cmd-text" }, resumeCmd)
+          h("code", { id: "restore-cmd-text" }, resumeCmd)
         ),
         copyCmdBtn
       ) : null,
@@ -2931,13 +2931,13 @@ Restored -> ${resumeCmd}`;
         archived ? h("button", {
           type: "button",
           class: "btn",
-          "data-wake-btn": hit.sessionId,
+          "data-restore-btn": hit.sessionId,
           onclick: () => restoreHitNow(hit)
         }, L("恢复并继续", "Restore & resume")) : h("button", {
           type: "button",
           class: "btn ghost",
-          onclick: () => { S.expandedWakeBar[hit.id] = !S.expandedWakeBar[hit.id]; paintResultsOnly(); }
-        }, wakeShown ? L("收起命令", "Hide command") : L("继续对话", "Resume"))
+          onclick: () => { S.expandedRestoreBar[hit.id] = !S.expandedRestoreBar[hit.id]; paintResultsOnly(); }
+        }, restoreShown ? L("收起命令", "Hide command") : L("继续对话", "Resume"))
       )
     ));
   });
@@ -3084,15 +3084,15 @@ function paintDrawer() {
     type: "button",
     class: "btn",
     onclick: () => {
-      S.wokenIds[hit.id] = true;
-      S.expandedWakeBar[hit.id] = true;
+      S.restoredIds[hit.id] = true;
+      S.expandedRestoreBar[hit.id] = true;
       if (navigator.clipboard) navigator.clipboard.writeText(resumeCmd).catch(() => {});
       paintDrawer();
       paint();
     }
   }, archived ? L("恢复并复制命令", "Restore & copy command") : L("复制继续对话命令", "Copy resume command"));
 
-  const storageDetail = S.wokenIds[hit.id]
+  const storageDetail = S.restoredIds[hit.id]
     ? L("状态：活跃（已从归档恢复至工具原目录）", "State: Active (restored to original tool directory)")
     : (S.lang === "zh" ? hit.storageNoteZh : hit.storageNoteEn);
 
@@ -3613,7 +3613,7 @@ function paint() {
     );
   } else if (S.page === "find") {
     tbRight.replaceChildren(
-      h("span", { class: "mono", style: "color:var(--fg-3);" }, "hibernut recall · hibernut restore")
+      h("span", { class: "mono", style: "color:var(--fg-3);" }, "hibernut archive · hibernut recall · hibernut restore")
     );
   } else {
     tbRight.replaceChildren(
