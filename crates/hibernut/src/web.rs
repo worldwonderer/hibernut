@@ -389,7 +389,6 @@ impl From<anyhow::Error> for ApiError {
 }
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
 
-/// Run a read against the shared engine on a blocking thread.
 /// Something that panics fails like anything else: whoever waits for it is told.
 fn no_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("{}", s("hibernut 内部出错，这一步没有完成", "Something went wrong inside hibernut, and this didn't finish"))))
@@ -404,6 +403,7 @@ where
     Ok(Json(r?))
 }
 
+/// Run a read against the shared engine on a blocking thread.
 async fn read<F>(app: &Shared, f: F) -> ApiResult
 where
     F: FnOnce(&mut Engine) -> Result<Value> + Send + 'static,
@@ -485,6 +485,7 @@ fn job_label(k: &str) -> &'static str {
         "memory-enable" => s("启用语义检索", "enabling semantic search"),
         "memory-backfill" => s("建立语义索引", "indexing sessions"),
         "memory-rebuild" => s("重建搜索索引", "rebuilding the search index"),
+        "request" => s("处理 AI 的请求", "carrying out an AI request"),
         _ => s("工作", "working"),
     }
 }
@@ -1132,6 +1133,10 @@ async fn list_requests(AxState(app): AxState<Shared>) -> ApiResult {
 
 async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxPath<(String, String)>) -> ApiResult {
     if action == "deny" {
+        // One that is being carried out can't be taken back any more.
+        if app.job.lock().is_ok_and(|j| j.running && j.kind == "request") {
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label("request")), None));
+        }
         return read(&app, move |e| {
             crate::mcp::deny_request(e, &id)?;
             Ok(json!({"ok": true}))
@@ -2116,6 +2121,21 @@ mod tests {
         assert!(start_job(&app, "backup", |_, _| Ok(json!(1))).is_ok());
         let j = wait_job(&app).await;
         assert!(j.error.is_empty() && j.result == json!(1), "{}", j.error);
+    }
+
+    /// "Denied" would be a lie while it is being carried out.
+    #[tokio::test]
+    async fn a_request_being_carried_out_cant_be_denied() {
+        let (_tmp, app) = test_app(0);
+        app.reader.lock().unwrap().index.add_request("r-12345678", "archive", "{}", "x").unwrap();
+        let deny = || decide_request(AxState(app.clone()), AxPath(("r-12345678".into(), "deny".into())));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(start_job(&app, "request", move |_, _| Ok(json!(wait.recv().is_ok()))).is_ok());
+        assert_eq!(deny().await.err().map(|e| e.0), Some(StatusCode::CONFLICT));
+        go.send(()).unwrap();
+        wait_job(&app).await;
+        assert!(deny().await.is_ok());
+        assert_eq!(app.reader.lock().unwrap().index.request("r-12345678").unwrap().unwrap().status, "denied");
     }
 
     /// The rest of the page works on while a backup location doesn't answer, or

@@ -114,8 +114,10 @@ impl World {
     fn web(&self) -> Web {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         self.engine(|c| c.web.port = port);
+        // Before it starts: both making one would leave two different ones.
+        let token = hibernut::web::load_token(&self.paths()).unwrap();
         let child = self.cmd(&["web", "--no-open"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let web = Web { child, port, token: hibernut::web::load_token(&self.paths()).unwrap() };
+        let web = Web { child, port, token };
         for _ in 0..400 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 return web;

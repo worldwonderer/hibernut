@@ -90,13 +90,6 @@ impl State {
     pub fn is_put_away(&self) -> bool {
         !matches!(self, State::Local)
     }
-    pub fn butler_label(&self) -> &'static str {
-        if self.is_put_away() {
-            crate::i18n::s("收起来了", "Put away")
-        } else {
-            crate::i18n::s("在手边", "On hand")
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
