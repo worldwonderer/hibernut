@@ -284,9 +284,10 @@ impl Config {
     }
 
     /// Nobody has said yet what should happen to old sessions, so nothing may
-    /// be archived automatically. Adding a backup location counts as an answer.
+    /// be archived automatically. A backup location is no answer to that:
+    /// backing up leaves the originals where they are.
     pub fn onboarding_pending(&self) -> bool {
-        !self.onboarding_done && self.destinations.is_empty()
+        !self.onboarding_done
     }
 
     /// Set a setting from a JSON value (supports bool, number, null, and string).
@@ -319,7 +320,7 @@ impl Config {
                     Ok(())
                 }
                 serde_json::Value::String(s) => self.set_key(key, s),
-                _ => anyhow::bail!("{}", crate::t!("无效的自动收起设置", "Invalid auto put-away value")),
+                _ => anyhow::bail!("{}", crate::t!("无效的自动归档设置", "Invalid auto-archive value")),
             },
             _ => match value {
                 serde_json::Value::String(s) => self.set_key(key, s),

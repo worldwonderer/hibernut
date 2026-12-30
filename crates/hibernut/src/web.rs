@@ -276,6 +276,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/update/check", post(update_check))
         .route("/api/update/install", post(update_install))
         .route("/api/pick-folder", post(pick_folder))
+        .route("/api/key/file", get(key_file))
         .route("/api/key/saved", post(key_saved))
         .route("/api/key/passphrase", get(get_passphrase).post(set_passphrase))
         .route("/api/requests", get(list_requests))
@@ -1060,6 +1061,14 @@ async fn get_key(AxState(app): AxState<Shared>) -> ApiResult {
         .await
 }
 
+/// The recovery key as a file, the same as `key export` writes. Having got it
+/// is no proof that it was kept, so it doesn't count as saved.
+async fn key_file(AxState(app): AxState<Shared>) -> impl IntoResponse {
+    let key = read(&app, |e| Ok(json!(format!("{}\n", e.store.keys().recovery_key())))).await?;
+    let headers = [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CONTENT_DISPOSITION, "attachment; filename=\"hibernut-recovery-key.txt\"")];
+    std::result::Result::<_, ApiError>::Ok((headers, key.0.as_str().unwrap_or_default().to_string()))
+}
+
 async fn key_saved(AxState(app): AxState<Shared>) -> ApiResult {
     read(&app, |e| {
         e.confirm_recovery_key()?;
@@ -1623,10 +1632,18 @@ async fn volumes() -> ApiResult {
     Ok(Json(json!(v.into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect::<Vec<_>>())))
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PickReq {
+    /// For a session whose project folder has moved, not for a backup location.
+    project: bool,
+}
+
 /// The system folder picker. Runs without holding the engine, since the
 /// dialog stays open as long as you like.
-async fn pick_folder() -> ApiResult {
-    let prompt = s("选择备份位置", "Choose a backup location").to_string();
+async fn pick_folder(body: std::result::Result<Json<PickReq>, axum::extract::rejection::JsonRejection>) -> ApiResult {
+    let project = body.is_ok_and(|Json(b)| b.project);
+    let prompt = if project { s("选择项目文件夹", "Choose the project folder") } else { s("选择备份位置", "Choose a backup location") }.to_string();
     let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(json!({"path": p})))
 }
