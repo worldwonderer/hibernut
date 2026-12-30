@@ -196,10 +196,10 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
         "restore_session" => {
             let row = engine.resolve(a["id"].as_str().context(s("缺少 id", "Missing id"))?)?;
             if row.state == State::Local && !a["as_new"].as_bool().unwrap_or(false) {
-                return Ok(crate::t!("会话 {} 已经在这台电脑上，不需要放回。", "Session {} is already on this computer — no need to wake it.", row.session_id));
+                return Ok(crate::t!("会话 {} 已经在这台电脑上，不需要恢复。", "Session {} is already on this computer, so there is nothing to restore.", row.session_id));
             }
             let payload = json!({"key": row.key, "as_new": a["as_new"], "project_dir": a["project_dir"]});
-            let summary = crate::t!("放回会话「{}」（{}）", "Wake session \"{}\" ({})", row.meta.title, row.agent.name());
+            let summary = crate::t!("恢复会话「{}」（{}）", "Restore session \"{}\" ({})", crate::redact::mask(&row.meta.title), row.agent.name());
             new_request(engine, "restore", &payload, &summary)
         }
         "archive_sessions" => {
@@ -214,10 +214,16 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
                 }
             };
             if keys.is_empty() {
-                return Ok(s("没有可以收起的会话。", "No sessions to hibernate.").into());
+                return Ok(s("没有可以归档的会话。", "No sessions to archive.").into());
             }
-            let bytes: u64 = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).map(|r| r.size).sum();
-            let summary = crate::t!("收起 {} 个会话，本机约省 {}", "Hibernate {} sessions, saving about {} locally", keys.len(), human_bytes(bytes));
+            let rows: Vec<_> = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).collect();
+            let bytes: u64 = rows.iter().map(|r| r.size).sum();
+            // Whoever approves it has to see which ones it is about.
+            let mut names: Vec<_> = rows.iter().take(3).map(|r| format!("{}{}{}", s("「", "\""), crate::redact::mask(&r.meta.title), s("」", "\""))).collect();
+            if rows.len() > names.len() {
+                names.push(crate::t!("另外 {} 个", "and {} more", rows.len() - names.len()));
+            }
+            let summary = crate::t!("归档 {} 个会话，共 {}：{}", "Archive {} session(s), {} in total: {}", keys.len(), human_bytes(bytes), names.join(s("、", ", ")));
             new_request(engine, "archive", &json!({"keys": keys, "named": ids.is_some()}), &summary)
         }
         "check_request" => {
@@ -262,7 +268,7 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
             let project_dir = p["project_dir"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
             let opts = RestoreOpts { as_new: p["as_new"].as_bool().unwrap_or(false), project_dir, ..Default::default() };
             engine.restore(key, &opts).map(|rep| {
-                let mut s = crate::t!("已放回 {} 个文件。", "Woke session ({} files).", rep.files);
+                let mut s = crate::t!("已恢复 {} 个文件。", "Restored {} file(s).", rep.files);
                 if let Some(cmd) = rep.resume {
                     s.push_str(&crate::t!(" 继续对话：{cmd}", " Resume with: {cmd}"));
                 }
@@ -274,16 +280,20 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
             // Approved maybe days later: unless they were asked for by name, one
             // that was just restored stays.
             let sel = ArchiveSelect { batch: p["named"].as_bool() != Some(true), ids: Some(keys), ..Default::default() };
-            engine.archive_selected(&sel, crate::engine::ArchiveMode::Keep, false, &no_progress).map(|rep| {
-                let mut s = crate::t!("已收起 {} 个会话，本机省出 {}。", "Hibernated {} sessions, freeing {} locally.", rep.archived.len(), human_bytes(rep.freed));
+            engine.archive_selected(&sel, crate::engine::ArchiveMode::Keep, false, &no_progress).and_then(|rep| {
+                // Not one worked: that is a failure, not "archived 0".
+                if let (true, Some(f)) = (rep.archived.is_empty(), rep.failed.first()) {
+                    anyhow::bail!("{}", crate::t!("没有归档任何会话：{}", "Nothing was archived: {}", f.reason));
+                }
+                let mut s = crate::t!("已归档 {} 个会话，本机省出 {}。", "Archived {} session(s), freeing {} locally.", rep.archived.len(), human_bytes(rep.freed));
                 if !rep.skipped_in_use.is_empty() {
                     s.push_str(&crate::t!(" {} 个正在使用，已跳过。", " Skipped {} in use.", rep.skipped_in_use.len()));
                 }
                 let rest: Vec<_> = rep.failed.iter().chain(&rep.skipped_grace).chain(&rep.skipped).collect();
                 if let Some(i) = rest.first() {
-                    s.push_str(&crate::t!(" {} 个没收起：{}", " {} not hibernated: {}", rest.len(), i.reason));
+                    s.push_str(&crate::t!(" {} 个没有归档：{}", " {} not archived: {}", rest.len(), i.reason));
                 }
-                s
+                Ok(s)
             })
         }
         k => Err(anyhow::anyhow!("{}", crate::t!("未知请求类型 {k}", "Unknown request type {k}"))),

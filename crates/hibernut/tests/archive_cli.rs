@@ -454,6 +454,27 @@ fn a_full_disk_is_in_the_report_and_removes_nothing() {
     assert!(ok && keys(&left["items"]) == old[1..], "the originals are still here");
 }
 
+/// An AI's request that didn't archive anything is a failed one, and says why.
+#[test]
+fn an_approved_request_that_fails_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let (_, old) = four(&pc);
+    let mut e = pc.engine();
+    e.scan(&no_progress).unwrap();
+    hibernut::mcp::call(&mut e, "archive_sessions", &json!({"ids": old})).unwrap();
+    let asked = e.index.requests(true).unwrap().remove(0);
+    for key in &old {
+        let title = e.index.session(key).unwrap().unwrap().meta.title;
+        assert!(asked.summary.contains(&title), "it names what it is about: {}", asked.summary);
+    }
+    let id = asked.id;
+    e.store.local = Box::new(Full(LocalBackend::new(pc.paths().store_dir(), "here")));
+    let err = format!("{:#}", hibernut::mcp::execute_request(&mut e, &id).unwrap_err());
+    assert!(err.starts_with("Nothing was archived: ") || err.starts_with("没有归档任何会话："), "{err}");
+    assert_eq!(e.index.request(&id).unwrap().unwrap().status, "failed");
+}
+
 /// Issue #6: `--map` takes whole folders and the new one must exist.
 #[test]
 fn restore_checks_where_the_project_goes() {
@@ -570,6 +591,10 @@ fn a_failed_step_does_not_stop_the_round() {
     let (_, old) = four(&pc);
     let nas = tmp.path().join("nas");
     pc.ok(&["dest", "add", "folder", nas.to_str().unwrap(), "--name", "nas"]);
+    // Backing up starts, but where backups go says nothing about archiving.
+    let r = pc.engine().run_scheduled(false, &no_progress).unwrap();
+    assert!(r["archive_skipped"] == "onboarding" && r["backup"]["snapshots"] == 4 && r["sync"][0]["error"].is_null(), "{r}");
+    pc.ok(&["settings", "auto-archive", "on"]);
     std::fs::rename(&nas, tmp.path().join("drawer")).unwrap();
     let mut e = pc.engine();
     let r = e.run_scheduled(false, &no_progress).unwrap();

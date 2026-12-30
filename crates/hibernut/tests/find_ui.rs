@@ -213,3 +213,17 @@ fn the_page_has_no_patterns_old_webkit_cannot_read() {
     let js = include_str!("../ui/app.js");
     assert!(!js.contains("(?<!") && !js.contains("(?<="));
 }
+
+/// In a plain script the second function of a name silently replaces the first.
+#[test]
+fn the_page_defines_every_function_once() {
+    let js = include_str!("../ui/app.js");
+    let mut seen = std::collections::HashSet::new();
+    for l in js.lines() {
+        if let Some(f) = l.strip_prefix("async ").unwrap_or(l).strip_prefix("function ") {
+            let name = f.split('(').next().unwrap();
+            assert!(seen.insert(name), "{name} is defined twice");
+        }
+    }
+    assert!(seen.len() > 100);
+}

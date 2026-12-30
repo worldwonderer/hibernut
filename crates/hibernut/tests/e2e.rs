@@ -283,7 +283,7 @@ fn full_lifecycle() {
     hibernut::mcp::execute_request(&mut a, &req[0].id).unwrap();
     assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Archived);
     let out = hibernut::mcp::call(&mut a, "check_request", &json!({"request_id": req[0].id})).unwrap();
-    assert!(out.contains("已收起"));
+    assert!(out.contains("已归档"));
 
     // ---- sync to a folder, then a second computer reads it
     let shared = w.base.join("nas");

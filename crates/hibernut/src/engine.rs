@@ -521,8 +521,8 @@ impl Engine {
             !has_packs && self.cfg.destinations.is_empty() && self.index.all_snapshots()?.is_empty(),
             "{}",
             crate::t!(
-                "{} 里已有另一套备份，不能和本机现有的备份或已收起会话合并。请换一个空文件夹。",
-                "{} already holds a different backup set and can't be merged with local backups or hibernated sessions. Pick another folder.",
+                "{} 里已有另一套备份，不能和本机现有的备份或已归档会话合并。请换一个空文件夹。",
+                "{} already holds a different backup set and can't be merged with the backups or archived sessions on this computer. Pick an empty folder.",
                 remote.label()
             )
         );
@@ -1749,7 +1749,7 @@ impl Engine {
             return Err(why(archive::IN_USE, crate::t!("数据库正在使用（存在 -wal 文件），请关闭工具后再试", "Database is still open (-wal file) — close the tool first")));
         }
         let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.device == self.cfg.device_id);
-        let snap = snap.with_context(|| crate::t!("还没有备份，请先备份再收起", "Not backed up yet — back up before hibernating"))?;
+        let snap = snap.with_context(|| crate::t!("还没有备份，请先备份再归档", "Not backed up yet. Back it up before archiving"))?;
         let m = self.manifest(&snap.id)?;
         self.check_complete(&m).map_err(unverified)?;
         let packs = self.packs_of(&m)?;
@@ -1797,13 +1797,13 @@ impl Engine {
             bail!(
                 "{}",
                 crate::t!(
-                    "上次放回或收起没有完成，而 {} 现在不在。如果它在移动硬盘上，请先连接；否则请先打开一次该工具，再试一次",
-                    "Waking or hibernating it was interrupted, and {} isn't there now. If it's on an external drive, connect that. Otherwise open the tool once, then try again.",
+                    "上次恢复或归档没有完成，而 {} 现在不在。如果它在移动硬盘上，请先连接；否则请先打开一次该工具，再试一次",
+                    "Restoring or archiving it was interrupted, and {} isn't there now. If it's on an external drive, connect that. Otherwise open the tool once, then try again.",
                     r.path.display()
                 )
             );
         }
-        bail!("{}", crate::t!("上次放回或收起没有完成，请关闭正在使用它的工具后再试", "Waking or hibernating it was interrupted. Close the tool that uses it and try again."))
+        bail!("{}", crate::t!("上次恢复或归档没有完成，请关闭正在使用它的工具后再试", "Restoring or archiving it was interrupted. Close the tool that uses it and try again."))
     }
 
     fn note_unfinished(&self, key: &str, swap: &Swap) -> Result<()> {
@@ -1994,8 +1994,8 @@ impl Engine {
             moved == 0 || others > 0,
             "{}",
             crate::t!(
-                "还有 {moved} 个已移走的会话只存在这里。先把它们放回或删除，再移除。",
-                "{moved} moved-out sessions exist only here. Wake or delete them first."
+                "还有 {moved} 个已归档的会话只存在这里。先把它们恢复到本机或删除，再移除。",
+                "{moved} archived session(s) exist only here. Restore or delete them first."
             )
         );
         self.fetch_for_hibernated()?;
@@ -2451,8 +2451,8 @@ impl Engine {
                 bail!(
                     "{}",
                     crate::t!(
-                        "这个会话还在本机的原位置（{}）。请先休眠它再放回，或加 --as-new 另存为新会话。",
-                        "This session is still here in its old place ({}). Hibernate it first, or add --as-new to save it as a new session.",
+                        "这个会话还在本机的原位置（{}）。请先归档它再恢复，或加 --as-new 另存为新会话。",
+                        "This session is still here in its old place ({}). Archive it first, or add --as-new to save it as a new session.",
                         f.rel
                     )
                 );

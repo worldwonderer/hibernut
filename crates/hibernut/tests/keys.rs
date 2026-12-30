@@ -371,6 +371,8 @@ fn originals_stay_until_the_recovery_key_is_saved() {
 
     // The rest of the scheduled work goes on.
     a.add_destination(w.folder("nas"), Some(PASS)).unwrap();
+    a.cfg.set_key("auto-archive", "on").unwrap();
+    a.save_config().unwrap();
     let mut a = w.engine("a");
     let out = a.run_scheduled(true, &no_progress).unwrap();
     assert_eq!(out["archive_skipped"], "recovery_key_unconfirmed", "{out}");
@@ -872,6 +874,11 @@ fn over_the_web() {
     is(a.post(&format!("/api/requests/{request}/approve"), json!({})), "recovery_key_unconfirmed");
     let (_, key) = a.call("GET", "/api/key", None);
     assert!(key["key"].as_str().unwrap().starts_with("AGE-SECRET-KEY-") && key["saved"] == false, "{key}");
+    // As a file it's what `key recover` takes, and downloading it confirms nothing.
+    let (status, text) = a.call("GET", "/api/key/file", None);
+    let want = key["key"].as_str().unwrap().replace(' ', "") + "\n";
+    assert_eq!((status, text.as_str()), (200, Some(want.as_str())));
+    assert_eq!(a.call("GET", "/api/key", None).1["saved"], false);
     assert_eq!(a.post("/api/key/saved", json!({})).0, 200);
     assert_eq!(a.post(&format!("/api/requests/{request}/approve"), json!({})).0, 200);
     let j = a.job();
