@@ -58,6 +58,16 @@ impl State {
             State::Remote => crate::i18n::s("在另一台", "Elsewhere"),
         }
     }
+    pub fn is_put_away(&self) -> bool {
+        !matches!(self, State::Local)
+    }
+    pub fn butler_label(&self) -> &'static str {
+        if self.is_put_away() {
+            crate::i18n::s("收起来了", "Put away")
+        } else {
+            crate::i18n::s("在手边", "On hand")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,7 +325,8 @@ impl Index {
     pub fn chunk(&self, hash: &str) -> Result<Option<(String, u64, u64)>> {
         Ok(self
             .conn
-            .query_row("SELECT pack, off, len FROM chunks WHERE hash=?", [hash], |r| {
+            .prepare_cached("SELECT pack, off, len FROM chunks WHERE hash=?")?
+            .query_row([hash], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64))
             })
             .optional()?)

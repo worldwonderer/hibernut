@@ -54,6 +54,45 @@ impl Paths {
     }
 }
 
+/// Policy for automatic & 1-click session put-away.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PutAwayMode {
+    /// Compress locally when no backup destination is set; offload to backup destination when set.
+    #[default]
+    Auto,
+    /// Keep a compressed copy on this computer.
+    Local,
+    /// Offload to backup destinations when configured (falls back safely to local compression if none).
+    Backup,
+}
+
+impl PutAwayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PutAwayMode::Auto => "auto",
+            PutAwayMode::Local => "local",
+            PutAwayMode::Backup => "backup",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(PutAwayMode::Auto),
+            "local" | "keep" => Some(PutAwayMode::Local),
+            "backup" | "move" | "offload" => Some(PutAwayMode::Backup),
+            _ => None,
+        }
+    }
+}
+
+fn deserialize_auto_archive_days<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<u32>::deserialize(deserializer)?;
+    Ok(v.filter(|&d| d > 0))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -65,10 +104,18 @@ pub struct Config {
     pub auto_backup: bool,
     /// Minutes between automatic backups.
     pub backup_interval_min: u64,
-    /// Sessions not opened for this many days count as old (shown for 收起 / 移走 / 删除).
+    /// Sessions not opened for this many days count as old.
     pub old_after_days: u32,
-    /// Automatically 收起 sessions not opened for this many days. None = manual only.
+    /// Automatically put away sessions not opened for this many days (`None` = off).
+    /// TOML omits `None` on save, so field-level `#[serde(default)]` preserves `None` on reload.
+    #[serde(default, deserialize_with = "deserialize_auto_archive_days")]
     pub auto_archive_days: Option<u32>,
+    /// Where put-away sessions live: "auto" (default), "local", or "backup".
+    #[serde(default)]
+    pub put_away_mode: PutAwayMode,
+    /// Whether the first-run optional backup question has been completed or skipped.
+    #[serde(default)]
+    pub onboarding_done: bool,
     /// Sessions modified within this many minutes count as "in use" and are never archived.
     pub in_use_minutes: u64,
     /// zstd level for packs (1-19). 9 = balanced.
@@ -179,8 +226,10 @@ impl Default for Config {
             device_name: String::new(),
             auto_backup: true,
             backup_interval_min: 10,
-            old_after_days: 7,
-            auto_archive_days: None,
+            old_after_days: 30,
+            auto_archive_days: Some(30),
+            put_away_mode: PutAwayMode::Auto,
+            onboarding_done: false,
             in_use_minutes: 30,
             compression_level: 9,
             retention: Retention::default(),
@@ -229,36 +278,102 @@ impl Config {
         Ok(())
     }
 
+    /// Set a setting from a JSON value (supports bool, number, null, and string).
+    pub fn set_value(&mut self, key: &str, value: &serde_json::Value) -> Result<()> {
+        match key {
+            "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => match value {
+                serde_json::Value::Null | serde_json::Value::Bool(false) => {
+                    self.auto_archive_days = None;
+                    Ok(())
+                }
+                serde_json::Value::Bool(true) => {
+                    self.auto_archive_days = Some(self.old_after_days.max(1));
+                    Ok(())
+                }
+                serde_json::Value::Number(n) => {
+                    let d = n
+                        .as_i64()
+                        .ok_or_else(|| anyhow::anyhow!("{}", crate::t!("用天数，例如 30", "Use a number of days, e.g. 30")))?;
+                    if d <= 0 {
+                        self.auto_archive_days = None;
+                    } else {
+                        let d = u32::try_from(d)
+                            .map_err(|_| anyhow::anyhow!("{}", crate::t!("天数超出范围", "Number of days out of range")))?;
+                        self.auto_archive_days = Some(d);
+                        self.old_after_days = d;
+                    }
+                    Ok(())
+                }
+                serde_json::Value::String(s) => self.set_key(key, s),
+                _ => anyhow::bail!("{}", crate::t!("无效的自动收起设置", "Invalid auto put-away value")),
+            },
+            _ => match value {
+                serde_json::Value::String(s) => self.set_key(key, s),
+                serde_json::Value::Bool(b) => self.set_key(key, if *b { "true" } else { "false" }),
+                serde_json::Value::Number(n) => self.set_key(key, &n.to_string()),
+                serde_json::Value::Null => self.set_key(key, "off"),
+                _ => anyhow::bail!("{}", crate::t!("无效的设置值", "Invalid setting value")),
+            },
+        }
+    }
+
     /// Set a setting by dotted key (used by `hibernut settings set` and the web UI).
     pub fn set_key(&mut self, key: &str, value: &str) -> Result<()> {
         let b = || -> Result<bool> {
-            match value {
-                "on" | "true" | "yes" | "1" | "开" => Ok(true),
-                "off" | "false" | "no" | "0" | "关" => Ok(false),
+            match value.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" | "1" => Ok(true),
+                "off" | "false" | "no" | "0" => Ok(false),
+                _ if value.trim() == "开" => Ok(true),
+                _ if value.trim() == "关" => Ok(false),
                 _ => anyhow::bail!("{}", crate::t!("请用 on 或 off", "Use on or off")),
             }
         };
         match key {
-            "device-name" => self.device_name = value.to_string(),
-            "auto-backup" => self.auto_backup = b()?,
-            "backup-interval" => {
-                self.backup_interval_min = (crate::util::parse_duration_ms(value)? / 60_000).max(1) as u64
+            "device-name" | "device_name" => self.device_name = value.to_string(),
+            "auto-backup" | "auto_backup" => self.auto_backup = b()?,
+            "backup-interval" | "backup_interval" | "backup_interval_min" => {
+                self.backup_interval_min = value
+                    .trim()
+                    .parse::<u64>()
+                    .map(|m| m.max(1))
+                    .or_else(|_| crate::util::parse_duration_ms(value).map(|ms| (ms / 60_000).max(1) as u64))?;
             }
-            "old-after" => {
-                let d = value.trim_end_matches('d').parse::<u32>().map_err(|_| anyhow::anyhow!("{}", crate::t!("用天数，例如 7", "Use a number of days, e.g. 7")))?.max(1);
+            "old-after" | "old_after" | "old_after_days" => {
+                let d = value.trim().trim_end_matches('d').parse::<u32>().map_err(|_| anyhow::anyhow!("{}", crate::t!("用天数，例如 30", "Use a number of days, e.g. 30")))?.max(1);
                 self.old_after_days = d;
                 if self.auto_archive_days.is_some() {
                     self.auto_archive_days = Some(d);
                 }
             }
-            "auto-archive" => {
-                self.auto_archive_days = match value {
-                    "off" | "manual" | "false" | "关" => None,
-                    "on" | "true" | "开" => Some(self.old_after_days),
-                    v => Some((crate::util::parse_duration_ms(v)? / 86_400_000).max(1) as u32),
+            "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => {
+                let trimmed = value.trim();
+                self.auto_archive_days = match trimmed.to_ascii_lowercase().as_str() {
+                    "" | "0" | "0d" | "null" | "none" | "off" | "manual" | "false" => None,
+                    "on" | "true" | "yes" => Some(self.old_after_days.max(1)),
+                    _ if trimmed == "关" => None,
+                    _ if trimmed == "开" => Some(self.old_after_days.max(1)),
+                    _ => {
+                        if let Ok(d) = trimmed.parse::<u32>() {
+                            if d == 0 {
+                                None
+                            } else {
+                                self.old_after_days = d;
+                                Some(d)
+                            }
+                        } else {
+                            let d = (crate::util::parse_duration_ms(trimmed)? / 86_400_000).max(1) as u32;
+                            self.old_after_days = d;
+                            Some(d)
+                        }
+                    }
                 }
             }
-            "compression" => {
+            "put-away-mode" | "put_away_mode" => {
+                self.put_away_mode = PutAwayMode::parse(value)
+                    .ok_or_else(|| anyhow::anyhow!("{}", crate::t!("可选 auto、local 或 backup", "Choose auto, local, or backup")))?;
+            }
+            "onboarding-done" | "onboarding_done" => self.onboarding_done = b()?,
+            "compression" | "compression_level" => {
                 self.compression_level = match value {
                     "fast" => 3,
                     "balanced" => 9,
@@ -272,20 +387,20 @@ impl Config {
                 anyhow::ensure!(parts.len() == 3, "{}", crate::t!("格式：日,周,月，例如 7,4,12", "Format: daily,weekly,monthly, e.g. 7,4,12"));
                 self.retention = Retention { daily: parts[0], weekly: parts[1], monthly: parts[2] };
             }
-            "ai" => self.ai.enabled = b()?,
-            "ai-mask" => self.ai.mask_secrets = b()?,
+            "ai" | "ai.enabled" => self.ai.enabled = b()?,
+            "ai-mask" | "ai.mask_secrets" => self.ai.mask_secrets = b()?,
             "agent.claude" => self.agents.claude = b()?,
             "agent.codex" => self.agents.codex = b()?,
             "agent.agy" => self.agents.agy = b()?,
-            "web-port" => self.web.port = value.parse()?,
+            "web-port" | "web.port" => self.web.port = value.parse()?,
             "paused" => self.paused = b()?,
             "language" => self.language = value.to_string(),
-            "check-updates" => self.check_updates = b()?,
+            "check-updates" | "check_updates" => self.check_updates = b()?,
             _ => anyhow::bail!(
                 "{}",
                 crate::t!(
-                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates",
-                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates"
+                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive put-away-mode onboarding-done compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates",
+                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive put-away-mode onboarding-done compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates"
                 )
             ),
         }
@@ -312,26 +427,67 @@ pub fn restrict_permissions(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
     #[test]
-    fn set_keys() {
+    fn defaults_and_set_keys() {
         let mut c = Config::default();
+        assert_eq!(c.old_after_days, 30);
+        assert_eq!(c.auto_archive_days, Some(30));
+        assert_eq!(c.put_away_mode, PutAwayMode::Auto);
+        assert!(!c.onboarding_done);
+
         c.set_key("auto-archive", "7d").unwrap();
         assert_eq!(c.auto_archive_days, Some(7));
+        assert_eq!(c.old_after_days, 7);
         c.set_key("auto-archive", "off").unwrap();
         assert_eq!(c.auto_archive_days, None);
+        c.set_value("auto_archive_days", &json!(true)).unwrap();
+        assert_eq!(c.auto_archive_days, Some(7));
+        c.set_value("auto_archive_days", &json!(0)).unwrap();
+        assert_eq!(c.auto_archive_days, None);
+        c.set_value("auto_archive_days", &json!(14)).unwrap();
+        assert_eq!(c.auto_archive_days, Some(14));
+        assert_eq!(c.old_after_days, 14);
+        c.set_value("auto_archive_days", &json!(null)).unwrap();
+        assert_eq!(c.auto_archive_days, None);
+
+        c.set_value("put_away_mode", &json!("backup")).unwrap();
+        assert_eq!(c.put_away_mode, PutAwayMode::Backup);
+        c.set_key("put-away-mode", "local").unwrap();
+        assert_eq!(c.put_away_mode, PutAwayMode::Local);
+        c.set_value("onboarding_done", &json!(true)).unwrap();
+        assert!(c.onboarding_done);
+
         c.set_key("retention", "3,2,1").unwrap();
         assert_eq!(c.retention.monthly, 1);
         assert!(c.set_key("nope", "1").is_err());
     }
+
     #[test]
-    fn roundtrip() {
-        let mut c = Config::default();
+    fn roundtrip_and_auto_archive_off_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
+        let mut c = Config::load_or_init(&paths).unwrap();
+        assert_eq!(c.old_after_days, 30);
+        assert_eq!(c.auto_archive_days, Some(30));
+
+        // Turning auto_archive_days OFF (None) must persist as None across save & reload.
+        c.auto_archive_days = None;
         c.destinations.push(Destination {
             name: "nas".into(),
             kind: DestinationKind::Folder { path: "/mnt/nas".into() },
         });
-        let t = toml::to_string_pretty(&c).unwrap();
-        let back: Config = toml::from_str(&t).unwrap();
+        c.save(&paths).unwrap();
+        let back = Config::load_or_init(&paths).unwrap();
+        assert_eq!(back.auto_archive_days, None);
         assert_eq!(back.destinations.len(), 1);
+
+        // Turning auto_archive_days back ON persists the new day count cleanly.
+        let mut reenabled = back;
+        reenabled.auto_archive_days = Some(14);
+        reenabled.save(&paths).unwrap();
+        let back2 = Config::load_or_init(&paths).unwrap();
+        assert_eq!(back2.auto_archive_days, Some(14));
     }
 }

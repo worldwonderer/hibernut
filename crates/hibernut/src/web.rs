@@ -256,6 +256,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/archive", post(start_archive))
         .route("/api/archive/preview", post(archive_preview))
         .route("/api/restore", post(start_restore))
+        .route("/api/wake", post(start_wake))
         .route("/api/delete", post(start_delete))
         .route("/api/sync", post(start_sync))
         .route("/api/prune", post(start_prune))
@@ -347,7 +348,7 @@ async fn index() -> impl IntoResponse {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:"),
         ],
         INDEX_HTML,
     )
@@ -433,9 +434,10 @@ where
 fn job_label(k: &str) -> &'static str {
     match k {
         "backup" => s("备份", "backing up"),
-        "archive" => s("收起", "hibernating"),
+        "archive" => s("收起", "putting away"),
         "delete" => s("删除", "deleting"),
         "restore" => s("放回", "waking"),
+        "wake" => s("唤醒", "waking"),
         "sync" => s("同步", "syncing"),
         "prune" => s("清理", "cleaning up"),
         "verify" => s("校验", "verifying"),
@@ -549,11 +551,11 @@ struct SessQ {
 async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiResult {
     read(&app, move |e| {
         let states = match p.state.as_deref() {
+            Some("local" | "on_hand") => vec![State::Local],
+            Some("put_away") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
             Some("archived") => vec![State::Archived],
-            Some("local") => vec![State::Local],
             Some("moved") => vec![State::Moved],
             Some("remote") => vec![State::Remote],
-            Some("backup") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
             _ => vec![],
         };
         let f = Filter {
@@ -575,6 +577,8 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
                 v["account_label"] = json!(e.account_label(r.agent, &r.meta));
                 v["device_label"] = json!(e.device_label(&r.device));
                 v["here"] = json!(r.device == e.cfg.device_id);
+                v["is_put_away"] = json!(r.state.is_put_away());
+                v["resume"] = json!(agents::resume_command(r.agent, &r.session_id, &r.meta.project));
                 if let Some(q) = &p.q {
                     if !q.trim().is_empty() {
                         v["snippet"] = json!(e.index.snippet(&r.key, q.trim()).unwrap_or_default());
@@ -662,20 +666,20 @@ async fn start_backup(AxState(app): AxState<Shared>) -> ApiResult {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ArchiveReq {
     keys: Option<Vec<String>>,
     older_than_days: Option<i64>,
     agent: Option<String>,
     #[serde(default)]
-    mode: ArchiveMode,
+    mode: Option<ArchiveMode>,
     /// Every hibernating session (to move them all out).
     #[serde(default)]
     hibernated: bool,
 }
 
 fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
-    if let Some(k) = r.keys.as_ref().filter(|k| !k.is_empty()) {
+    if let Some(k) = &r.keys {
         return Ok(k.clone());
     }
     if r.hibernated {
@@ -689,12 +693,18 @@ fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
 async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
     read(&app, move |e| {
         let keys = archive_keys(e, &r)?;
-        // Both choices at once, so the page can show what each would save.
-        let keep = e.archive(&keys, ArchiveMode::Keep, true, &crate::engine::no_progress)?;
-        let moved = (!e.cfg.destinations.is_empty()).then(|| e.archive(&keys, ArchiveMode::Move, true, &crate::engine::no_progress)).transpose()?;
-        let raw: u64 = keep.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
-        Ok(json!({"sessions": keep.archived.len(), "keys": keep.archived, "raw": raw, "keep_freed": keep.freed,
-                  "move_freed": moved.map(|m| m.freed), "skipped_in_use": keep.skipped_in_use, "keep_fetch": keep.fetched, "ratio_estimate": e.ratio_or_estimate()}))
+        let eff_mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
+        let plan = e.archive(&keys, eff_mode, true, &crate::engine::no_progress)?;
+        let raw: u64 = plan.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
+        Ok(json!({
+            "sessions": plan.archived.len(),
+            "keys": plan.archived,
+            "raw": raw,
+            "freed": plan.freed,
+            "effective_mode": eff_mode,
+            "skipped_in_use": plan.skipped_in_use,
+            "ratio_estimate": e.ratio_or_estimate()
+        }))
     })
     .await
 }
@@ -702,7 +712,8 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
 async fn start_archive(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
     start_job(&app, "archive", move |e, p| {
         let keys = archive_keys(e, &r)?;
-        let rep = e.archive(&keys, r.mode, false, p)?;
+        let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
+        let rep = e.archive(&keys, mode, false, p)?;
         if !e.cfg.destinations.is_empty() {
             let _ = e.sync(p);
         }
@@ -743,6 +754,20 @@ async fn start_restore(AxState(app): AxState<Shared>, Json(r): Json<RestoreReq>)
     })
 }
 
+#[derive(Deserialize)]
+struct WakeReq {
+    key: String,
+    project_dir: Option<String>,
+    force: Option<bool>,
+}
+
+async fn start_wake(AxState(app): AxState<Shared>, Json(r): Json<WakeReq>) -> ApiResult {
+    start_job(&app, "wake", move |e, _| {
+        let rep = e.wake(&r.key, r.project_dir.as_deref(), r.force.unwrap_or(false))?;
+        Ok(serde_json::to_value(rep)?)
+    })
+}
+
 async fn start_sync(AxState(app): AxState<Shared>) -> ApiResult {
     start_job(&app, "sync", |e, p| Ok(serde_json::to_value(e.sync_fully(p)?)?))
 }
@@ -776,6 +801,8 @@ async fn get_settings(AxState(app): AxState<Shared>) -> ApiResult {
         }
         v["paths"] = json!({"config": e.paths.config_file, "data": e.paths.data_dir});
         v["roots"] = json!(e.roots().iter().map(|r| json!({"label": r.label, "agent": r.agent, "path": r.path, "exists": r.path.exists()})).collect::<Vec<_>>());
+        v["effective_put_away_mode"] = json!(e.effective_put_away_mode());
+        v["onboarding_needed"] = json!(e.cfg.destinations.is_empty() && !e.cfg.onboarding_done);
         Ok(v)
     })
     .await
@@ -784,12 +811,12 @@ async fn get_settings(AxState(app): AxState<Shared>) -> ApiResult {
 #[derive(Deserialize)]
 struct SetReq {
     key: String,
-    value: String,
+    value: Value,
 }
 
 async fn set_setting(AxState(app): AxState<Shared>, Json(r): Json<SetReq>) -> ApiResult {
     read(&app, move |e| {
-        e.cfg.set_key(&r.key, &r.value)?;
+        e.cfg.set_value(&r.key, &r.value)?;
         e.save_config()?;
         Ok(json!({"ok": true}))
     })
@@ -939,6 +966,7 @@ fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     };
     let backfill_running = app.backfill_running.load(Ordering::Relaxed) || job_running;
     let mut v = serde_json::to_value(&st)?;
+    v["indexed_chunks"] = json!(st.total_chunks);
     v["backfill_running"] = json!(backfill_running);
     v["paused"] = json!(st.paused || e.cfg.paused || mem_paused);
     Ok(v)
@@ -955,6 +983,7 @@ struct MemoryRecallReq {
     query: String,
     agent: Option<String>,
     project: Option<String>,
+    state: Option<String>,
     since: Option<String>,
     since_days: Option<i64>,
     limit: Option<usize>,
@@ -980,6 +1009,9 @@ async fn memory_recall_post(
             }
             if b.project.is_none() {
                 b.project = qreq.project;
+            }
+            if b.state.is_none() {
+                b.state = qreq.state;
             }
             if b.since.is_none() {
                 b.since = qreq.since;
@@ -1032,19 +1064,41 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
                 }
             }
         }
+        let requested_limit = req.limit.unwrap_or(8).clamp(1, 50);
+        let state_filter = req
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let fetch_limit = if state_filter.is_some() { (requested_limit * 3).clamp(1, 50) } else { requested_limit };
         let rq = crate::memory::RecallQuery {
             query: q.to_string(),
             agent,
             project: req.project.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             since_ms,
-            limit: req.limit.unwrap_or(8).clamp(1, 50),
+            limit: fetch_limit,
             neighbors: req.neighbors.unwrap_or(1).min(3),
         };
         let mut res = e.recall(&rq)?;
+        if let Some(sf) = state_filter {
+            res.hits.retain(|h| match sf {
+                "local" | "on_hand" => h.state == State::Local,
+                "put_away" => h.state.is_put_away(),
+                "archived" => h.state == State::Archived,
+                "moved" => h.state == State::Moved,
+                "gone" => h.state == State::Gone,
+                "remote" => h.state == State::Remote,
+                _ => true,
+            });
+            res.hits.truncate(requested_limit);
+        }
         let clean = |text: &str| crate::redact::mask(&crate::redact::strip_blobs(text));
         for h in &mut res.hits {
             h.title = clean(&h.title);
+            h.project = clean(&h.project);
             h.text = clean(&h.text);
+            h.is_put_away = h.state.is_put_away();
+            h.resume = agents::resume_command(h.agent, &h.session_id, &h.project);
             for nb in &mut h.before {
                 nb.text = clean(&nb.text);
             }
@@ -1057,6 +1111,10 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         v["total"] = json!(res.hits.len());
         if let Some(arr) = v.get_mut("hits").and_then(Value::as_array_mut) {
             for (item, hit) in arr.iter_mut().zip(res.hits.iter()) {
+                item["key"] = json!(hit.key);
+                item["state"] = json!(hit.state);
+                item["is_put_away"] = json!(hit.is_put_away);
+                item["resume"] = json!(hit.resume);
                 item["short_id"] = json!(agents::short_id(&hit.session_id));
                 item["agent_name"] = json!(hit.agent.name());
             }
@@ -1144,8 +1202,9 @@ fn scheduler_loop(app: Shared) {
         if !cfg.paused {
             kick_memory_backfill(&app, 12);
         }
-        // Backing up onto the same disk only costs space; wait for a destination.
-        if cfg.paused || !cfg.auto_backup || cfg.destinations.is_empty() {
+        let has_backup_work = cfg.auto_backup && !cfg.destinations.is_empty();
+        let has_archive_work = cfg.auto_archive_days.is_some();
+        if cfg.paused || (!has_backup_work && !has_archive_work) {
             continue;
         }
         if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
@@ -1159,25 +1218,11 @@ fn scheduler_loop(app: Shared) {
         if do_prune {
             last_prune = now_ms();
         }
-        let r = start_job(&app, "backup", move |e, p| {
+        let job_kind = if has_backup_work { "backup" } else { "archive" };
+        let r = start_job(&app, job_kind, move |e, p| {
             // Scheduled work shouldn't make the machine feel slow.
             crate::util::background_thread();
-            let mut out = json!({"backup": e.backup(None, "auto", p)?});
-            // Before anything is hibernated here or cleaned up by its tool.
-            let _ = e.scan_usage(p);
-            if let Some(days) = e.cfg.auto_archive_days {
-                let keys: Vec<String> = e.archive_candidates(days as i64 * 86_400_000)?.into_iter().map(|r| r.key).collect();
-                if !keys.is_empty() {
-                    out["archive"] = serde_json::to_value(e.archive(&keys, ArchiveMode::Keep, false, p)?)?;
-                }
-            }
-            if do_prune {
-                out["prune"] = serde_json::to_value(e.prune(false, p)?)?;
-            }
-            if !e.cfg.destinations.is_empty() {
-                out["sync"] = serde_json::to_value(e.sync_fully(p)?)?;
-            }
-            Ok(out)
+            e.run_scheduled(do_prune, p)
         });
         if r.is_err() {
             continue;
@@ -1188,8 +1233,15 @@ fn scheduler_loop(app: Shared) {
             let j = app.job.lock().unwrap().clone();
             if !j.running {
                 let summary = if j.error.is_empty() {
-                    let b = &j.result["backup"];
-                    format!("backup ok: {} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0)))
+                    if j.result.get("backup").is_some() {
+                        let b = &j.result["backup"];
+                        format!("scheduled ok: {} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0)))
+                    } else if let Some(a) = j.result.get("archive") {
+                        let n = a["archived"].as_array().map(Vec::len).unwrap_or(0);
+                        format!("scheduled put-away ok: {n} sessions, {} freed", crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0)))
+                    } else {
+                        "scheduled check ok".to_string()
+                    }
                 } else {
                     format!("error: {}", j.error)
                 };
@@ -1435,22 +1487,264 @@ async fn update_install(AxState(app): AxState<Shared>) -> ApiResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Building the routes panics when two of them overlap.
-    #[test]
-    fn routes_fit_together() {
+    use crate::config::PutAwayMode;
+    use std::io::{Read, Write};
+
+    fn test_app(port: u16) -> (tempfile::TempDir, Shared) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
+        let mut cfg = Config::load_or_init(&paths).unwrap();
+        let base = tmp.path();
+        cfg.agents.claude_dir = Some(base.join("claude/projects"));
+        cfg.agents.codex_dir = Some(base.join("codex"));
+        cfg.agents.agy_cli_dir = Some(base.join("agy-cli"));
+        cfg.agents.agy_ide_dir = Some(base.join("agy-ide"));
+        cfg.compression_level = 3;
+        cfg.save(&paths).unwrap();
         let engine = Engine::open_at(paths).unwrap();
-        let app = App {
+        let app = Arc::new(App {
             reader: Mutex::new(engine),
             job: Default::default(),
             scan: Default::default(),
             backfill_running: AtomicBool::new(false),
-            token: "t".into(),
-            port: 0,
-        };
-        let _ = router(Arc::new(app));
+            token: "test-token-123456789012345678901234".into(),
+            port,
+        });
+        // Prevent background kick_scan from racing with unit-test mutations.
+        app.scan.lock().unwrap().last = now_ms();
+        (tmp, app)
     }
+
+    fn http_call(port: u16, token: &str, method: &str, uri: &str, body: Option<Value>) -> (u16, String, Value) {
+        let payload = body.map(|v| serde_json::to_string(&v).unwrap()).unwrap_or_default();
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let ct = if payload.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+        write!(
+            s,
+            "{method} {uri} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nx-hibernut-token: {token}\r\n{ct}Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let (head, body_str) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let val = serde_json::from_str(body_str).unwrap_or_else(|_| Value::String(body_str.to_string()));
+        (code, head.to_string(), val)
+    }
+
+    async fn call_api(port: u16, app: &Shared, method: &str, uri: &str, body: Option<Value>) -> (u16, String, Value) {
+        let token = app.token.clone();
+        let method = method.to_string();
+        let uri = uri.to_string();
+        tokio::task::spawn_blocking(move || http_call(port, &token, &method, &uri, body)).await.unwrap()
+    }
+
+    async fn wait_job(app: &Shared) -> Job {
+        for _ in 0..200 {
+            let j = app.job.lock().unwrap().clone();
+            if !j.running {
+                return j;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("job timed out");
+    }
+
+    /// Building the routes panics when two of them overlap.
+    #[test]
+    fn routes_fit_together() {
+        let (_tmp, app) = test_app(0);
+        let _ = router(app);
+    }
+
+    #[tokio::test]
+    async fn butler_overview_settings_policy_wake_and_recall() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tmp, app) = test_app(port);
+        let app_srv = app.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app_srv)).await;
+        });
+
+        let proj = tmp.path().join("work/butler-demo");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // 1. CSP includes blob: for Share Card canvas PNG preview/copy/download.
+        let (st, headers, _) = call_api(port, &app, "GET", "/", None).await;
+        assert_eq!(st, 200);
+        assert!(
+            headers.to_ascii_lowercase().contains("content-security-policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:"),
+            "unexpected headers:\n{headers}"
+        );
+
+        // 2. Seed one old Claude session (45d) and one fresh Codex session (1d).
+        let claude_id = "2c81d0e4-1111-4222-8333-944455556666";
+        let codex_id = "019a0000-aaaa-7bbb-8ccc-dddddddddddd";
+        let cwd = proj.to_string_lossy().to_string();
+        let claude_dir = tmp.path().join("claude/projects").join(crate::agents::claude::project_dir_name(&cwd));
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let claude_file = claude_dir.join(format!("{claude_id}.jsonl"));
+        let mut lines = vec![
+            json!({"type":"user","cwd":cwd,"sessionId":claude_id,"timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"Why did we choose zstd butler_unique_marker_99?"}}),
+            json!({"type":"assistant","cwd":cwd,"sessionId":claude_id,"timestamp":"2026-11-01T10:00:05Z","requestId":"req_butler_1","message":{"id":"msg_butler_1","model":"claude-sonnet-4-5","usage":{"input_tokens":1200,"output_tokens":400,"cache_read_input_tokens":300,"cache_creation_input_tokens":0},"content":[{"type":"text","text":format!("We chose zstd butler_unique_marker_99 for fast local compression. {}", "padding ".repeat(600))}]}}),
+        ];
+        for i in 0..30 {
+            lines.push(json!({"type":"assistant","cwd":cwd,"sessionId":claude_id,"message":{"model":"claude-sonnet-4-5","content":[{"type":"text","text":format!("turn {i} {}", "compressible ".repeat(80))}]}}));
+        }
+        std::fs::write(&claude_file, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(45 * 86_400);
+        std::fs::File::options().write(true).open(&claude_file).unwrap().set_modified(old_time).unwrap();
+
+        let codex_file = tmp.path().join(format!("codex/sessions/2026/12/29/rollout-2026-12-29T09-00-00-{codex_id}.jsonl"));
+        std::fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        let rollout = [
+            json!({"timestamp":"2026-12-29T09:00:00Z","type":"session_meta","payload":{"id":codex_id,"cwd":cwd,"model_provider":"openai"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-5.5-codex","cwd":cwd}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check butler_unique_marker_99 in active session"}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Verified butler_unique_marker_99 is active on hand."}]}}),
+        ]
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect::<String>();
+        std::fs::write(&codex_file, rollout).unwrap();
+
+        {
+            let mut e = app.reader.lock().unwrap();
+            e.scan(&crate::engine::no_progress).unwrap();
+            e.scan_usage(&crate::engine::no_progress).unwrap();
+            e.memory_backfill(Some(10), &crate::engine::no_progress).unwrap();
+            assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
+        }
+
+        // 3. Fresh overview checks: 30-day default policy, onboarding_needed == true, month_usage present.
+        let (st, _, ov) = call_api(port, &app, "GET", "/api/overview?scan=0", None).await;
+        assert_eq!(st, 200);
+        assert_eq!(ov["onboarding_done"], false);
+        assert_eq!(ov["onboarding_needed"], true);
+        assert_eq!(ov["auto_put_away_enabled"], true);
+        assert_eq!(ov["auto_put_away_days"], 30);
+        assert_eq!(ov["put_away_mode"], "auto");
+        assert_eq!(ov["effective_put_away_mode"], "keep");
+        assert_eq!(ov["put_away_ready_sessions"], 1);
+        assert_eq!(ov["put_away_sessions"], 0);
+        assert!(ov["month_usage"]["ready"].as_bool().unwrap());
+        assert!(ov["memory"]["indexed_chunks"].as_u64().unwrap() > 0);
+
+        // 4. Settings: JSON bool/number/null/string values work cleanly; missing `value` is rejected.
+        let (st_bad, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "onboarding_done"}))).await;
+        assert_ne!(st_bad, 200);
+
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "onboarding_done", "value": true}))).await;
+        assert_eq!(st, 200);
+        let (_, _, ov2) = call_api(port, &app, "GET", "/api/overview?scan=0", None).await;
+        assert_eq!(ov2["onboarding_done"], true);
+        assert_eq!(ov2["onboarding_needed"], false);
+
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "auto_archive_days", "value": 0}))).await;
+        assert_eq!(st, 200);
+        let (_, _, settings_off) = call_api(port, &app, "GET", "/api/settings", None).await;
+        assert!(settings_off["auto_archive_days"].is_null());
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "auto_archive_days", "value": null}))).await;
+        assert_eq!(st, 200);
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "auto_archive_days", "value": 30}))).await;
+        assert_eq!(st, 200);
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "backup"}))).await;
+        assert_eq!(st, 200);
+        {
+            let mut e = app.reader.lock().unwrap();
+            e.reload().unwrap();
+            assert_eq!(e.cfg.put_away_mode, PutAwayMode::Backup);
+            // Safe fallback to Keep when no destination is configured!
+            assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
+        }
+        let _ = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "auto"}))).await;
+
+        // Explicit empty `keys: []` is a safe no-op (never falls through to archiving all old sessions).
+        let (st, _, prev_empty) = call_api(port, &app, "POST", "/api/archive/preview", Some(json!({"keys": []}))).await;
+        assert_eq!(st, 200);
+        assert_eq!(prev_empty["sessions"], 0);
+
+        // 5. Policy-driven put-away (`POST /api/archive` `{}` with omitted mode -> local Keep).
+        let (st, _, _) = call_api(port, &app, "POST", "/api/archive", Some(json!({}))).await;
+        assert_eq!(st, 200);
+        let j = wait_job(&app).await;
+        assert!(j.error.is_empty(), "archive error: {}", j.error);
+        assert!(!claude_file.exists(), "put-away session file removed");
+
+        let (_, _, ov3) = call_api(port, &app, "GET", "/api/overview?scan=0", None).await;
+        assert_eq!(ov3["put_away_sessions"], 1);
+        assert!(ov3["freed_bytes"].as_u64().unwrap() > 0, "freed_bytes should be > 0: {ov3}");
+
+        // 6. Unified recall returns mixed Local + Archived hits with key, state, is_put_away, resume.
+        let (st, _, rec) = call_api(port, &app, "GET", "/api/memory/recall?query=butler_unique_marker_99", None).await;
+        assert_eq!(st, 200);
+        let hits = rec["hits"].as_array().unwrap();
+        assert!(hits.len() >= 2, "expected hits across both sessions, got {}", hits.len());
+        let claude_hit = hits.iter().find(|h| h["key"] == format!("claude:{claude_id}")).expect("claude hit");
+        let codex_hit = hits.iter().find(|h| h["key"] == format!("codex:{codex_id}")).expect("codex hit");
+        assert_eq!(claude_hit["state"], "archived");
+        assert_eq!(claude_hit["is_put_away"], true);
+        assert!(claude_hit["resume"].as_str().unwrap().contains(&format!("claude --resume {claude_id}")));
+        assert_eq!(codex_hit["state"], "local");
+        assert_eq!(codex_hit["is_put_away"], false);
+        assert_eq!(codex_hit["resume"], format!("codex resume {codex_id}"));
+
+        // 7. 1-step Wake: idempotent on already-local session; PathGone propagation & recovery on put-away Claude session.
+        let (st, _, _) = call_api(port, &app, "POST", "/api/wake", Some(json!({"key": format!("codex:{codex_id}")}))).await;
+        assert_eq!(st, 200);
+        let j_local = wait_job(&app).await;
+        assert!(j_local.error.is_empty());
+        assert_eq!(j_local.result["woken"], false);
+        assert_eq!(j_local.result["already_local"], true);
+        assert_eq!(j_local.result["resume"], format!("codex resume {codex_id}"));
+
+        // Rename project dir to verify PathGone propagates cleanly, then wake with new project_dir!
+        let moved_proj = tmp.path().join("work/butler-demo-moved");
+        std::fs::rename(&proj, &moved_proj).unwrap();
+        let (st, _, _) = call_api(port, &app, "POST", "/api/wake", Some(json!({"key": format!("claude:{claude_id}")}))).await;
+        assert_eq!(st, 200);
+        let j_gone = wait_job(&app).await;
+        assert!(j_gone.error.contains("path_gone"), "expected path_gone error, got: {}", j_gone.error);
+
+        let (st, _, _) = call_api(
+            port,
+            &app,
+            "POST",
+            "/api/wake",
+            Some(json!({"key": format!("claude:{claude_id}"), "project_dir": moved_proj.to_string_lossy()})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j_woken = wait_job(&app).await;
+        assert!(j_woken.error.is_empty(), "wake error: {}", j_woken.error);
+        assert_eq!(j_woken.result["woken"], true);
+        assert_eq!(j_woken.result["already_local"], false);
+        assert!(j_woken.result["resume"].as_str().unwrap().contains(&format!("claude --resume {claude_id}")));
+        let restored_file = tmp
+            .path()
+            .join("claude/projects")
+            .join(crate::agents::claude::project_dir_name(&moved_proj.to_string_lossy()))
+            .join(format!("{claude_id}.jsonl"));
+        assert!(restored_file.exists());
+
+        // 8. `run_scheduled` respects wake grace period (does NOT immediately re-archive the just-woken old session).
+        {
+            let mut e = app.reader.lock().unwrap();
+            let sched = e.run_scheduled(false, &crate::engine::no_progress).unwrap();
+            assert!(sched.get("archive").is_none(), "recently woken session must not be re-archived during grace window");
+            assert!(restored_file.exists());
+        }
+
+        srv.abort();
+    }
+
     #[cfg(feature = "remote")]
     #[test]
     fn pkce_helpers() {

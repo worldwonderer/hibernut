@@ -3,7 +3,7 @@
 
 use crate::agents::{self, AgentKind, FileStat, Found, Meta, Root};
 use crate::backend::{self, Backend, LocalBackend};
-use crate::config::{Config, Paths};
+use crate::config::{Config, Paths, PutAwayMode};
 use crate::crypto::Keys;
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
 pub use crate::lock::FileLock;
@@ -137,6 +137,32 @@ pub struct RestoreReport {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WakeReport {
+    pub key: String,
+    pub session_id: String,
+    pub agent: AgentKind,
+    pub project: String,
+    pub resume: Option<String>,
+    pub woken: bool,
+    pub already_local: bool,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct MonthUsage {
+    pub tokens: u64,
+    pub cost: f64,
+    pub calls: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub unpriced_calls: u64,
+    pub hit_rate: f64,
+    pub ready: bool,
+}
+
 /// Restore refused because the project folder is gone; the UI asks for a new one.
 #[derive(Debug)]
 pub struct PathGone {
@@ -145,8 +171,8 @@ pub struct PathGone {
 impl std::fmt::Display for PathGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = crate::t!(
-            "原来的项目目录不见了：{}。请用 --map 旧路径=新路径 指定新目录。",
-            "Original project folder not found: {}. Use --map OLD=NEW to point it to a new folder.",
+            "原来的项目目录不见了：{}。请用 --project-dir <新路径>（或 --map 旧路径=新路径）指定新目录。",
+            "Original project folder not found: {}. Pass --project-dir <NEW_PATH> (or --map OLD=NEW) to point it to a new folder.",
             self.project
         );
         f.write_str(&msg)
@@ -216,12 +242,26 @@ pub struct Overview {
     pub ratio: f64,
     pub archivable: u64,
     pub archivable_bytes: u64,
-    /// 收起: count, original size.
+    /// Compressed locally: count, original size.
     pub archived: u64,
     pub archived_bytes: u64,
-    /// 移走: count, original size.
+    /// Offloaded to backup destination: count, original size.
     pub moved: u64,
     pub moved_bytes: u64,
+    /// Butler headline numbers: put-away count & actual disk bytes freed on this machine.
+    pub put_away_sessions: u64,
+    pub freed_bytes: u64,
+    pub put_away_ready_sessions: u64,
+    pub put_away_ready_freed: u64,
+    /// Onboarding & automatic Butler policy summary.
+    pub onboarding_done: bool,
+    pub onboarding_needed: bool,
+    pub auto_put_away_enabled: bool,
+    pub auto_put_away_days: u32,
+    pub put_away_mode: PutAwayMode,
+    pub effective_put_away_mode: ArchiveMode,
+    /// Lightweight 30-day usage summary for the Overview ledger hero card.
+    pub month_usage: MonthUsage,
     /// What hibernut's own store takes on this computer.
     pub store_local_bytes: u64,
     /// Sample-based zstd ratio of sessions still on disk (0 = not known yet).
@@ -355,6 +395,70 @@ impl Engine {
 
     pub fn save_config(&self) -> Result<()> {
         self.cfg.save(&self.paths)
+    }
+
+    /// Resolve configured `PutAwayMode` against whether backup destinations exist.
+    pub fn effective_put_away_mode(&self) -> ArchiveMode {
+        match self.cfg.put_away_mode {
+            PutAwayMode::Local => ArchiveMode::Keep,
+            PutAwayMode::Backup | PutAwayMode::Auto => {
+                if !self.cfg.destinations.is_empty() {
+                    ArchiveMode::Move
+                } else {
+                    ArchiveMode::Keep
+                }
+            }
+        }
+    }
+
+    fn is_recently_woken(&self, key: &str, now: i64) -> bool {
+        let grace_ms = self.cfg.in_use_minutes.max(30) as i64 * 60_000;
+        self.index
+            .kv_get(&format!("woken:{key}"))
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|t| now.saturating_sub(t) < grace_ms)
+    }
+
+    /// Run one background scheduled Butler cycle (backup, token scan, automatic put-away, optional prune, sync).
+    pub fn run_scheduled(&mut self, do_prune: bool, progress: Progress) -> Result<serde_json::Value> {
+        let _ = self.reload();
+        if self.cfg.paused {
+            return Ok(serde_json::json!({"paused": true}));
+        }
+        let mut out = serde_json::json!({});
+        let do_auto_backup = self.cfg.auto_backup && !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty();
+        if do_auto_backup {
+            out["backup"] = serde_json::to_value(self.backup(None, "auto", progress)?)?;
+        } else {
+            self.scan(progress)?;
+        }
+        let _ = self.scan_usage(progress);
+        if let Some(days) = self.cfg.auto_archive_days {
+            let now = now_ms();
+            let keys: Vec<String> = self
+                .archive_candidates(days.max(1) as i64 * 86_400_000)?
+                .into_iter()
+                .filter(|r| !self.is_recently_woken(&r.key, now))
+                .map(|r| r.key)
+                .collect();
+            if !keys.is_empty() {
+                let mut mode = self.effective_put_away_mode();
+                if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
+                    mode = ArchiveMode::Keep;
+                }
+                out["archive"] = serde_json::to_value(self.archive(&keys, mode, false, progress)?)?;
+            }
+        }
+        if do_prune {
+            out["prune"] = serde_json::to_value(self.prune(false, progress)?)?;
+        }
+        if !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty() {
+            let sync_rep = if do_auto_backup { self.sync_fully(progress)? } else { self.sync(progress)? };
+            out["sync"] = serde_json::to_value(sync_rep)?;
+        }
+        Ok(out)
     }
 
     pub fn roots(&self) -> Vec<Root> {
@@ -1232,6 +1336,9 @@ impl Engine {
             }
         }
         progress("archive", total, total, "");
+        if mode == ArchiveMode::Move && !rep.archived.is_empty() {
+            let _ = self.offload_local();
+        }
         let after = self.store.local.usage().unwrap_or(0);
         rep.freed += originals.saturating_sub(after.saturating_sub(before));
         Ok(rep)
@@ -1814,6 +1921,66 @@ impl Engine {
 
     // --------------------------------------------------------------- restore
 
+    /// 1-step wake: if already on hand with local files intact, return the resume
+    /// command immediately; otherwise restore from local compressed store or backup.
+    pub fn wake(&mut self, key_or_id: &str, project_dir: Option<&str>, force: bool) -> Result<WakeReport> {
+        let row = match self.index.session(key_or_id)? {
+            Some(r) => r,
+            None => self.resolve(key_or_id)?,
+        };
+        let clean_dir = project_dir.map(str::trim).filter(|d| !d.is_empty());
+        let local_files_intact = row.state == State::Local
+            && row.device == self.cfg.device_id
+            && self
+                .root(&row.root)
+                .and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)))
+                .is_some_and(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists()));
+        if local_files_intact {
+            if let Some(dir) = clean_dir {
+                anyhow::ensure!(
+                    Path::new(dir).exists(),
+                    "{}",
+                    crate::t!("指定的项目目录不存在：{dir}", "Project folder does not exist: {dir}")
+                );
+            }
+            let project = clean_dir.map(str::to_string).unwrap_or_else(|| row.meta.project.clone());
+            let resume_proj = if row.agent == AgentKind::Claude && !project.is_empty() && !Path::new(&project).exists() {
+                ""
+            } else {
+                project.as_str()
+            };
+            let resume = agents::resume_command(row.agent, &row.session_id, resume_proj);
+            self.index.kv_set(&format!("woken:{}", row.key), &now_ms().to_string())?;
+            return Ok(WakeReport {
+                key: row.key,
+                session_id: row.session_id,
+                agent: row.agent,
+                project,
+                resume,
+                woken: false,
+                already_local: true,
+            });
+        }
+        let map = clean_dir.map(|d| (row.meta.project.clone(), d.to_string()));
+        let opts = RestoreOpts {
+            snapshot: None,
+            map,
+            as_new: false,
+            force,
+            dry_run: false,
+        };
+        let rep = self.restore(&row.key, &opts)?;
+        Ok(WakeReport {
+            key: rep.key,
+            session_id: rep.session_id,
+            agent: row.agent,
+            project: rep.project,
+            resume: rep.resume,
+            woken: true,
+            already_local: false,
+        })
+    }
+
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
         let _lock = self.lock()?;
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
@@ -2069,6 +2236,7 @@ impl Engine {
         if cleaned {
             self.note_finished(&k)?;
         }
+        self.index.kv_set(&format!("woken:{k}"), &now_ms().to_string())?;
         Ok(rep)
     }
 
@@ -3404,12 +3572,59 @@ impl Engine {
 
     // -------------------------------------------------------------- overview
 
+    /// Local pack bytes on this computer attributable to `State::Archived` sessions.
+    fn archived_local_pack_bytes(&self) -> Result<u64> {
+        let f = Filter { states: vec![State::Archived], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        let rows = self.index.list_sessions(&f)?.0;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut archived_chunks: HashSet<String> = HashSet::new();
+        for r in &rows {
+            if let Some(s) = self.put_away_snapshot(r)? {
+                if let Ok(m) = self.manifest(&s.id) {
+                    for fe in m.files {
+                        archived_chunks.extend(fe.chunks);
+                    }
+                }
+            }
+        }
+        if archived_chunks.is_empty() {
+            return Ok(0);
+        }
+        let mut used_raw_by_pack: HashMap<String, u64> = HashMap::new();
+        for h in archived_chunks {
+            if let Some((pack_id, _, len)) = self.index.chunk(&h)? {
+                *used_raw_by_pack.entry(pack_id).or_insert(0) += len;
+            }
+        }
+        let pack_meta: HashMap<String, (u64, u64)> = self.index.packs()?.into_iter().map(|(id, b, raw, _)| (id, (b, raw))).collect();
+        let mut total = 0u64;
+        for (pack_id, used_raw) in used_raw_by_pack {
+            if !self.store.pack_is_local(&pack_id) {
+                continue;
+            }
+            let (mut stored, pack_raw) = pack_meta.get(&pack_id).copied().unwrap_or((0, 0));
+            if stored == 0 {
+                stored = std::fs::metadata(self.paths.store_dir().join(pack_key(&pack_id))).map(|m| m.len()).unwrap_or(0);
+            }
+            let share = if pack_raw > 0 && used_raw < pack_raw {
+                ((stored as u128 * used_raw as u128) / (pack_raw as u128)) as u64
+            } else {
+                stored
+            };
+            total = total.saturating_add(share);
+        }
+        Ok(total)
+    }
+
     pub fn overview(&self) -> Result<Overview> {
         let rows = self.index.session_stats()?;
         let (stored, stored_raw) = self.index.store_totals()?;
         let days = self.cfg.old_after_days.max(1);
         let cutoff = now_ms() - days as i64 * 86_400_000;
         let in_use = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        let eff_mode = self.effective_put_away_mode();
         let mut o = Overview {
             sessions: rows.len() as u64,
             devices: self.index.devices()?.len() as u64,
@@ -3425,6 +3640,12 @@ impl Engine {
             store_local_bytes: dir_size(&self.paths.store_dir().join("packs")),
             ratio_estimate: self.ratio_estimate(),
             free_bytes: crate::util::free_space(&self.paths.data_dir).unwrap_or(0),
+            onboarding_done: self.cfg.onboarding_done,
+            onboarding_needed: self.cfg.destinations.is_empty() && !self.cfg.onboarding_done,
+            auto_put_away_enabled: self.cfg.auto_archive_days.is_some(),
+            auto_put_away_days: self.cfg.auto_archive_days.unwrap_or(days),
+            put_away_mode: self.cfg.put_away_mode,
+            effective_put_away_mode: eff_mode,
             ..Default::default()
         };
         let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
@@ -3471,6 +3692,46 @@ impl Engine {
                 last_sync: self.index.kv_get(&format!("sync:{}", d.name))?.and_then(|v| v.parse().ok()).unwrap_or(0),
                 error: self.index.kv_get(&format!("sync-error:{}", d.name))?.unwrap_or_default(),
             });
+        }
+        o.put_away_sessions = o.archived + o.moved;
+        o.put_away_ready_sessions = o.archivable;
+        let archived_local = if o.archived > 0 { self.archived_local_pack_bytes().unwrap_or(0) } else { 0 };
+        o.freed_bytes = o.moved_bytes.saturating_add(o.archived_bytes.saturating_sub(archived_local));
+        if o.archivable_bytes > 0 {
+            let r = {
+                let est = self.ratio_or_estimate();
+                if est > 1.0 {
+                    est
+                } else if o.ratio > 1.0 {
+                    o.ratio
+                } else {
+                    1.0
+                }
+            };
+            if o.ratio_estimate == 0.0 && r > 1.0 {
+                o.ratio_estimate = r;
+            }
+            let keep_freed = if r > 1.0 { ((o.archivable_bytes as f64) * (1.0 - 1.0 / r)) as u64 } else { 0 };
+            o.put_away_ready_freed = match eff_mode {
+                ArchiveMode::Move => o.archivable_bytes,
+                ArchiveMode::Keep => keep_freed,
+            };
+        }
+        if let Ok(rep) = usage::report(&self.index, usage::Range::Days(30), None, None, now_ms()) {
+            let tot = &rep.total;
+            o.month_usage = MonthUsage {
+                tokens: tot.tokens(),
+                cost: tot.cost,
+                calls: tot.calls,
+                input: tot.input,
+                output: tot.output,
+                cache_read: tot.cache_read,
+                cache_write: tot.cache_write,
+                reasoning: tot.reasoning,
+                unpriced_calls: tot.unpriced_calls,
+                hit_rate: tot.hit_rate(),
+                ready: self.usage_ready(),
+            };
         }
         Ok(o)
     }

@@ -131,6 +131,10 @@ pub struct RecallHit {
     pub title: String,
     pub project: String,
     pub state: State,
+    #[serde(default)]
+    pub is_put_away: bool,
+    #[serde(default)]
+    pub resume: Option<String>,
     pub device: String,
     pub ts: i64,
     pub chunk_idx: u32,
@@ -2004,13 +2008,17 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
         };
 
         // Second pass of double secret redaction on all output strings!
+        let masked_project = crate::redact::mask(project);
+        let resume = crate::agents::resume_command(cand.agent, &cand.session_id, &masked_project);
         hits.push(RecallHit {
             key: cand.key,
             agent: cand.agent,
             session_id: cand.session_id,
             title: crate::redact::mask(title),
-            project: crate::redact::mask(project),
+            project: masked_project,
             state,
+            is_put_away: state.is_put_away(),
+            resume,
             device: cand.device,
             ts: cand.ts,
             chunk_idx: cand.chunk_idx,

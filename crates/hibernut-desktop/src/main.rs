@@ -517,9 +517,9 @@ fn main() -> anyhow::Result<()> {
 
 fn pause_text(paused: bool) -> &'static str {
     if paused {
-        s("继续自动备份", "Resume Automatic Backups")
+        s("继续自动管家", "Resume Automatic Butler")
     } else {
-        s("暂停自动备份", "Pause Automatic Backups")
+        s("暂停自动管家", "Pause Automatic Butler")
     }
 }
 
@@ -542,15 +542,26 @@ fn status_text(port: u16, token: &str) -> String {
                 if o["paused"].as_bool() == Some(true) {
                     return s("已暂停", "Paused").into();
                 }
-                let last = o["last_backup"].as_i64().unwrap_or(0);
-                let free = o["archivable_bytes"].as_u64().unwrap_or(0);
-                let mut text = if last > 0 {
-                    hibernut::t!("已备份 · {}", "Backed up · {}", hibernut::util::ago(last))
-                } else {
-                    s("还没有备份", "No backups yet").into()
-                };
-                if free > 0 {
-                    text.push_str(&hibernut::t!(" · 可释放 {}", " · {} can be freed", hibernut::util::human_bytes(free)));
+                let here = o["here"].as_u64().unwrap_or(0);
+                let put_away = o["put_away_sessions"].as_u64().unwrap_or(0);
+                let freed = o["freed_bytes"].as_u64().unwrap_or(0);
+                let recalled = o["memory"]["indexed_sessions"].as_u64().unwrap_or(0);
+                let tokens = o["month_usage"]["tokens"].as_u64().unwrap_or(0);
+                let cost = o["month_usage"]["cost"].as_f64().unwrap_or(0.0);
+
+                let mut text = hibernut::t!("在手边 {here} · 收起来了 {put_away}", "{here} on hand · {put_away} put away");
+                if freed > 0 {
+                    text.push_str(&hibernut::t!(" · 腾出 {}", " · {} freed", hibernut::util::human_bytes(freed)));
+                }
+                if recalled > 0 {
+                    text.push_str(&hibernut::t!(" · 可回忆 {recalled}", " · {recalled} recallable"));
+                }
+                if tokens > 0 {
+                    text.push_str(&hibernut::t!(
+                        " · 近30天 {} (${cost:.0})",
+                        " · 30d {} (${cost:.0})",
+                        hibernut::usage::human_count(tokens)
+                    ));
                 }
                 text
             }
