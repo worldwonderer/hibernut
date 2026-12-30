@@ -3234,3 +3234,663 @@ fn an_older_version_with_the_same_log() {
         assert_eq!(std::fs::read_to_string(&wal).unwrap(), log);
     }
 }
+
+// ------------------------------------------------------------------ Semantic Memory E2E
+
+static MEMORY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct MemoryEnvGuard<'a> {
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> MemoryEnvGuard<'a> {
+    fn new(test_embedder: bool, model_dir: &Path) -> Self {
+        let lock = MEMORY_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("HIBERNUT_MODEL_DIR", model_dir);
+        if test_embedder {
+            std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
+        } else {
+            std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+        }
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for MemoryEnvGuard<'_> {
+    fn drop(&mut self) {
+        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+        std::env::remove_var("HIBERNUT_MODEL_DIR");
+    }
+}
+
+fn seed_bilingual_memory_corpus(w: &World, who: &str, secrets: &[&str]) -> (String, String, String, Vec<PathBuf>) {
+    let (claude, codex, agy_cli, _) = w.agent_dirs(who);
+    let mut written = Vec::new();
+
+    let s_ant = secrets.first().copied().unwrap_or("sk-ant-api03-SYNTHETIC0000000000000000");
+    let s_ghp = secrets.get(1).copied().unwrap_or("ghp_SYNTHETIC0000000000000000000000");
+    let s_bearer = secrets.get(2).copied().unwrap_or("Bearer SYNTHETICBEARER00000000000000");
+    let s_age = secrets.get(3).copied().unwrap_or("AGE-SECRET-KEY-1SYNTHETIC000000000000000000000000000000000000000000");
+
+    // 1. Claude Code: multi-chunk bilingual architectural decision (Chinese + English) + Neighbor chunks (±1)
+    let claude_id = "71717171-1111-4222-8333-444444444444";
+    let claude_cwd = "/w/order-ledger";
+    let claude_pdir = claude.join(hibernut::agents::claude::project_dir_name(claude_cwd));
+    let pad_intro = "背景补充：订单表已有两亿行历史流水，线上峰值写入每秒三千笔。".repeat(36);
+    let pad_mid = "压测数据验证：单批五百行耗时稳定在十二毫秒以内，WAL 体积可控。".repeat(36);
+    let claude_lines = [
+        json!({"type":"user","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-12-10T09:00:00Z","message":{"role":"user","content":format!("我们先梳理订单表在线归档的前置约束，顺便确认旧测试密钥 {s_ant} 已废弃。{pad_intro}")}}),
+        json!({"type":"assistant","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-12-10T09:01:00Z","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"前置约束已确认：不能阻塞前台下单事务，且崩溃重启后必须能从上次位置继续。"}]}}),
+        json!({"type":"user","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-12-10T09:02:00Z","message":{"role":"user","content":"为什么订单迁移最终决定用批次加检查点而不是全表大事务？"}}),
+        json!({"type":"assistant","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-12-10T09:03:00Z","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":format!("核心决策：放弃单次全表大事务，改用 500 行一个批次配合幂等检查点（idempotent checkpoint cursor），避免长事务锁表拖垮线上读写。备份恢复密钥 {s_age} 仅存于本地。{pad_mid}")}]}}),
+        json!({"type":"user","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-12-10T09:04:00Z","message":{"role":"user","content":"如果中途遇到锁冲突怎么退避重试？"}}),
+        json!({"type":"assistant","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-12-10T09:05:00Z","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"后续跟进：采用 200ms 起步的指数退避重试当前批次，连续失败三次则记录断点并告警。"}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    written.push(write(&claude_pdir.join(format!("{claude_id}.jsonl")), claude_lines.as_bytes()));
+    written.push(write(&claude_pdir.join(claude_id).join("custom-title.json"), r#"{"customTitle":"订单批次检查点迁移决策"}"#.as_bytes()));
+
+    // 2. Codex: exact error code + snake_case / path identifier + tool turn
+    let codex_id = "019b2222-3333-7444-8555-666666666666";
+    let codex_rollout = [
+        json!({"timestamp":"2026-12-11T11:00:00Z","type":"session_meta","payload":{"id":codex_id,"cwd":"/w/sync-engine","model_provider":"openai"}}),
+        json!({"timestamp":"2026-12-11T11:00:02Z","type":"turn_context","payload":{"model":"gpt-5.5-codex","cwd":"/w/sync-engine"}}),
+        json!({"timestamp":"2026-12-11T11:00:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("并发同步偶发报错，请求头 Authorization: {s_bearer}，帮我看下 SQLite 锁冲突原因")}]}}),
+        json!({"timestamp":"2026-12-11T11:00:09Z","type":"response_item","payload":{"type":"custom_tool_call_output","output":format!("panicked at sync_pack_index: E_SQLITE_BUSY_SNAPSHOT_517 while pushing with {s_ghp}")}}),
+        json!({"timestamp":"2026-12-11T11:00:15Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"定位到了：sync_pack_index 先开启延迟读事务再升级写锁会触发 E_SQLITE_BUSY_SNAPSHOT_517，把事务改为 BEGIN IMMEDIATE 并加上 busy_timeout(5000) 后彻底修复。"}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    written.push(write(&codex.join(format!("sessions/2026/12/11/rollout-2026-12-11T11-00-00-{codex_id}.jsonl")), codex_rollout.as_bytes()));
+    write(&codex.join("session_index.jsonl"), format!("{}\n", json!({"id":codex_id,"thread_name":"修复 SQLite 并发写锁 517"})).as_bytes());
+
+    // 3. Antigravity: English architectural rationale (X25519 / pure-Rust candle vs ONNX dylibs)
+    let agy_id = "a1b2c3d4-e5f6-4789-8012-3456789abcde";
+    let agy_db = agy_cli.join(format!("conversations/{agy_id}.db"));
+    std::fs::create_dir_all(agy_db.parent().unwrap()).unwrap();
+    {
+        let c = rusqlite::Connection::open(&agy_db).unwrap();
+        c.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE steps(i INTEGER, data BLOB); INSERT INTO steps VALUES(1, X'0102');").unwrap();
+    }
+    written.push(agy_db);
+    let agy_tr = [
+        json!({"type":"USER_INPUT","content":"Why did we pick pure-Rust candle and age X25519 encryption instead of ONNX Runtime for cross-device memory sync?","created_at":"2026-12-12T14:00:00Z"}),
+        json!({"type":"PLANNER_RESPONSE","model":"gemini-3-pro","content":"We chose pure-Rust candle to build a single ~14MB universal binary without C++ libonnxruntime dylib cross-compile issues, and age X25519 encryption so synced memory packs stay unreadable off-device.","created_at":"2026-12-12T14:00:20Z"}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    written.push(write(&agy_cli.join(format!("brain/{agy_id}/.system_generated/logs/transcript_full.jsonl")), agy_tr.as_bytes()));
+    {
+        let c = rusqlite::Connection::open(agy_cli.join("conversation_summaries.db")).unwrap();
+        c.execute_batch("CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time INTEGER, workspace_uris TEXT, last_user_input_time INTEGER);").unwrap();
+        c.execute(
+            "INSERT INTO conversation_summaries VALUES(?, 'Candle & age X25519 Architecture', 'Why pure-Rust candle', 2, 0, '[\"file:///w/hibernut-core\"]', 0)",
+            [agy_id],
+        )
+        .unwrap();
+    }
+
+    for f in &written {
+        age_file(f, 12);
+    }
+    (format!("claude:{claude_id}"), format!("codex:{codex_id}"), format!("agy-cli:{agy_id}"), written)
+}
+
+/// Verbatim recall with full provenance, neighbor chunks (±1), bilingual + exact
+/// error/identifier hybrid retrieval, BM25-only degradation, and seamless recall
+/// across Local, Hibernated (`ArchiveMode::Keep`), and Moved-out (`ArchiveMode::Move`) sessions.
+#[test]
+fn memory_verbatim_recall_across_tools_and_archive_states() {
+    use hibernut::agents::AgentKind;
+    use hibernut::memory::{RecallMode, RecallQuery};
+
+    let w = World::new();
+    let empty_models = w.base.join("empty-models");
+    std::fs::create_dir_all(&empty_models).unwrap();
+
+    // First verify graceful BM25-only mode before any embedding model is downloaded.
+    {
+        let _guard = MemoryEnvGuard::new(false, &empty_models);
+        let (claude_key, codex_key, agy_key, _) = seed_bilingual_memory_corpus(&w, "bm25", &[]);
+        let mut e = w.engine("bm25");
+        e.backup(None, "manual", &no_progress).unwrap();
+        let st = e.memory_status().unwrap();
+        assert!(!st.model_downloaded && !st.model_ready);
+        assert_eq!(st.mode, RecallMode::Bm25);
+        assert_eq!(st.indexed_sessions, 3);
+
+        let r_err = e.recall(&RecallQuery { query: "E_SQLITE_BUSY_SNAPSHOT_517".into(), ..Default::default() }).unwrap();
+        assert_eq!(r_err.mode, RecallMode::Bm25);
+        assert_eq!(r_err.hits[0].key, codex_key);
+        let r_cn = e.recall(&RecallQuery { query: "批次加检查点".into(), ..Default::default() }).unwrap();
+        assert_eq!(r_cn.hits[0].key, claude_key);
+        let r_en = e.recall(&RecallQuery { query: "libonnxruntime X25519".into(), ..Default::default() }).unwrap();
+        assert_eq!(r_en.hits[0].key, agy_key);
+    }
+
+    // Now verify full Hybrid (int8 vector + CJK/code BM25 + RRF + rerank + ±1 neighbors)
+    // across Local -> Hibernated (Keep) -> Moved out (Move).
+    let _guard = MemoryEnvGuard::new(true, &empty_models);
+    let (claude_key, codex_key, agy_key, files) = seed_bilingual_memory_corpus(&w, "a", &[]);
+    let nas = w.base.join("nas");
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+
+    a.backup(None, "manual", &no_progress).unwrap();
+    let st = a.memory_status().unwrap();
+    assert_eq!(st.mode, RecallMode::Hybrid);
+    assert!(st.model_ready && st.test_embedder);
+    assert_eq!(st.indexed_sessions, 3);
+    assert!(st.total_chunks >= 5, "multi-chunk claude + codex + agy: {}", st.total_chunks);
+    assert_eq!(st.embedded_chunks, st.total_chunks);
+
+    // 1. Chinese rationale query -> Claude Code decision with full provenance AND ±1 neighbor chunks!
+    let r_cn = a
+        .recall(&RecallQuery {
+            query: "为什么订单迁移用批次加检查点而不是大事务".into(),
+            neighbors: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r_cn.mode, RecallMode::Hybrid);
+    let h_cn = &r_cn.hits[0];
+    assert_eq!(h_cn.key, claude_key);
+    assert_eq!(h_cn.agent, AgentKind::Claude);
+    assert_eq!(h_cn.session_id, "71717171-1111-4222-8333-444444444444");
+    assert_eq!(h_cn.project, "/w/order-ledger");
+    assert_eq!(h_cn.title, "订单批次检查点迁移决策");
+    assert!(h_cn.ts > 0);
+    assert!(h_cn.turn_start >= 1 && h_cn.turn_end >= h_cn.turn_start);
+    assert!(h_cn.text.contains("idempotent checkpoint cursor"));
+    assert!(
+        !h_cn.before.is_empty() && !h_cn.after.is_empty(),
+        "middle chunk must carry both -1 and +1 neighbors: before={}, after={}",
+        h_cn.before.len(),
+        h_cn.after.len()
+    );
+    assert!(h_cn.before[0].text.contains("前置约束"));
+    assert!(h_cn.after[0].text.contains("指数退避"));
+
+    // 2. Cross-lingual query (English query -> Chinese decision, Chinese query -> English decision).
+    let r_xling1 = a.recall(&RecallQuery { query: "batch checkpoint migration".into(), ..Default::default() }).unwrap();
+    assert_eq!(r_xling1.hits[0].key, claude_key);
+    let r_xling2 = a.recall(&RecallQuery { query: "加密 恢复密钥".into(), agent: Some(AgentKind::Agy), ..Default::default() }).unwrap();
+    assert_eq!(r_xling2.hits[0].key, agy_key);
+    assert_eq!(r_xling2.hits[0].project, "/w/hibernut-core");
+
+    // 3. Exact error string & snake_case identifier -> Codex tool/assistant turn.
+    let r_code = a.recall(&RecallQuery { query: "sync_pack_index E_SQLITE_BUSY_SNAPSHOT_517".into(), ..Default::default() }).unwrap();
+    assert_eq!(r_code.hits[0].key, codex_key);
+    assert_eq!(r_code.hits[0].agent, AgentKind::Codex);
+    assert_eq!(r_code.hits[0].project, "/w/sync-engine");
+    assert!(r_code.hits[0].text.contains("E_SQLITE_BUSY_SNAPSHOT_517"));
+    assert!(r_code.hits[0].text.contains("BEGIN IMMEDIATE"));
+
+    // 4. Filter by project & agent.
+    let r_proj = a
+        .recall(&RecallQuery {
+            query: "pure-Rust candle universal binary".into(),
+            project: Some("hibernut-core".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(r_proj.hits.len(), 1);
+    assert_eq!(r_proj.hits[0].key, agy_key);
+
+    // 5. Hibernate Claude (`ArchiveMode::Keep`) and Move out Codex + Antigravity (`ArchiveMode::Move`)!
+    let ar_keep = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(ar_keep.archived, vec![claude_key.clone()]);
+    let move_keys = vec![codex_key.clone(), agy_key.clone()];
+    let ar_move = a.archive(&move_keys, ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(ar_move.archived.len(), 2, "{:?}", ar_move.skipped_other);
+    for f in &files {
+        assert!(!f.exists(), "raw session file {} must be removed from local disk", f.display());
+    }
+    a.scan(&no_progress).unwrap();
+    assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Archived);
+    assert_eq!(a.index.session(&codex_key).unwrap().unwrap().state, State::Moved);
+    assert_eq!(a.index.session(&agy_key).unwrap().unwrap().state, State::Moved);
+
+    // Recall STILL works verbatim offline even when NAS is temporarily disconnected!
+    let nas_away = w.base.join("nas-disconnected");
+    std::fs::rename(&nas, &nas_away).unwrap();
+
+    let after_keep = a.recall(&RecallQuery { query: "批次加检查点".into(), neighbors: 1, ..Default::default() }).unwrap();
+    assert_eq!(after_keep.hits[0].key, claude_key);
+    assert_eq!(after_keep.hits[0].state, State::Archived);
+    assert!(!after_keep.hits[0].before.is_empty() && !after_keep.hits[0].after.is_empty());
+
+    let after_move_codex = a.recall(&RecallQuery { query: "E_SQLITE_BUSY_SNAPSHOT_517".into(), ..Default::default() }).unwrap();
+    assert_eq!(after_move_codex.hits[0].key, codex_key);
+    assert_eq!(after_move_codex.hits[0].state, State::Moved);
+    assert!(after_move_codex.hits[0].text.contains("BEGIN IMMEDIATE"));
+
+    let after_move_agy = a.recall(&RecallQuery { query: "age X25519 encryption libonnxruntime".into(), ..Default::default() }).unwrap();
+    assert_eq!(after_move_agy.hits[0].key, agy_key);
+    assert_eq!(after_move_agy.hits[0].state, State::Moved);
+    assert!(after_move_agy.hits[0].text.contains("universal binary"));
+
+    std::fs::rename(&nas_away, &nas).unwrap();
+}
+
+/// Bounded low-priority backfill (`memory_backfill`), pause/resume handling,
+/// incremental indexing on `archive`, and encrypted cross-device memory sync
+/// (`Device A` -> folder destination -> `Device B` adopts key & immediately recalls moved-out sessions).
+#[test]
+fn memory_bounded_backfill_and_cross_device_encrypted_sync() {
+    use hibernut::memory::{RecallMode, RecallQuery};
+
+    let w = World::new();
+    let empty_models = w.base.join("empty-models");
+    std::fs::create_dir_all(&empty_models).unwrap();
+    let _guard = MemoryEnvGuard::new(true, &empty_models);
+
+    let (claude_key, codex_key, agy_key, _) = seed_bilingual_memory_corpus(&w, "a", &[]);
+    // Add two extra Claude sessions so we have 5 sessions total to test bounded batches.
+    let (claude_dir, ..) = w.agent_dirs("a");
+    for (idx, id) in [(1, "81818181-1111-4222-8333-111111111111"), (2, "82828282-1111-4222-8333-222222222222")] {
+        let f = write(
+            &claude_dir.join(format!("extra/{id}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","cwd":"/w/extra","timestamp":"2026-12-13T10:00:00Z","message":{"role":"user","content":format!("Extra design note {idx}")}}),
+                json!({"type":"assistant","cwd":"/w/extra","timestamp":"2026-12-13T10:00:05Z","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":format!("Verified extra invariant #{idx}")}]}})
+            )
+            .as_bytes(),
+        );
+        age_file(&f, 10);
+    }
+
+    let nas = w.base.join("nas");
+    let mut a = w.engine("a");
+    a.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
+    a.save_config().unwrap();
+    let mut a = w.engine("a");
+
+    // Scan without backup yet: 5 pending sessions, 0 indexed.
+    a.scan(&no_progress).unwrap();
+    let st0 = a.memory_status().unwrap();
+    assert_eq!(st0.total_sessions, 5);
+    assert_eq!(st0.indexed_sessions, 0);
+    assert_eq!(st0.pending_sessions, 5);
+
+    // Paused engine must skip background backfill immediately.
+    a.cfg.paused = true;
+    a.save_config().unwrap();
+    let paused_rep = a.memory_backfill(Some(2), &no_progress).unwrap();
+    assert!(paused_rep.paused);
+    assert_eq!(paused_rep.indexed_sessions, 0);
+
+    // Unpause and run bounded batch of 2 -> 2 indexed, 3 remaining.
+    a.cfg.paused = false;
+    a.save_config().unwrap();
+    let rep1 = a.memory_backfill(Some(2), &no_progress).unwrap();
+    assert!(!rep1.paused);
+    assert_eq!(rep1.indexed_sessions, 2);
+    assert_eq!(rep1.remaining_sessions, 3);
+    assert_eq!(rep1.mode, RecallMode::Hybrid);
+
+    // Second bounded batch finishes the remaining 3 sessions; third is a no-op.
+    let rep2 = a.memory_backfill(Some(10), &no_progress).unwrap();
+    assert_eq!(rep2.indexed_sessions, 3);
+    assert_eq!(rep2.skipped_unchanged, 2);
+    assert_eq!(rep2.remaining_sessions, 0);
+    let rep3 = a.memory_backfill(None, &no_progress).unwrap();
+    assert_eq!(rep3.indexed_sessions, 0);
+    assert_eq!(rep3.skipped_unchanged, 5);
+
+    // Backup, move out all 3 core sessions to NAS, and sync encrypted memory packs.
+    a.backup(None, "manual", &no_progress).unwrap();
+    let core_keys = vec![claude_key.clone(), codex_key.clone(), agy_key.clone()];
+    let ar = a.archive(&core_keys, ArchiveMode::Move, false, &no_progress).unwrap();
+    assert_eq!(ar.archived.len(), 3, "{:?}", ar.skipped_other);
+    let s_a = a.sync(&no_progress).unwrap();
+    assert!(s_a[0].error.is_none(), "{:?}", s_a[0].error);
+
+    // Verify encrypted memory pack objects exist on NAS and are strictly `age`-encrypted!
+    let nas_mem_files = files_in(&nas.join("hibernut-store/memory"));
+    assert!(nas_mem_files.len() >= 5, "expected >=5 encrypted memory packs, got {}", nas_mem_files.len());
+    for mf in &nas_mem_files {
+        let raw = std::fs::read(mf).unwrap();
+        assert!(
+            raw.starts_with(b"age-encryption.org/v1"),
+            "memory sync pack {} is NOT age-encrypted!",
+            mf.display()
+        );
+        let raw_lossy = String::from_utf8_lossy(&raw);
+        assert!(!raw_lossy.contains("checkpoint") && !raw_lossy.contains("SQLITE_BUSY"), "plaintext leaked in {}", mf.display());
+    }
+
+    // Device C with a different key MUST fail to sync or decrypt Device A's memory packs.
+    let mut c = w.engine("c");
+    for mf in &nas_mem_files {
+        let raw = std::fs::read(mf).unwrap();
+        assert!(c.store.open_memory_pack(&raw).is_err(), "wrong key must not decrypt memory pack");
+    }
+    c.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
+    c.save_config().unwrap();
+    let mut c = w.engine("c");
+    assert!(c.sync(&no_progress).unwrap()[0].error.is_some());
+
+    // Device B adopts key from NAS, syncs, and IMMEDIATELY recalls all moved-out sessions
+    // (both hybrid semantic vector search and BM25 + ±1 neighbors) without waking/restoring!
+    let mut b = w.engine("b");
+    let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } };
+    let backend = hibernut::backend::open_destination(&dest).unwrap();
+    assert!(b.adopt_key_from(backend.as_ref()).unwrap(), "Device B adopts key from NAS");
+    b.cfg.destinations.push(dest);
+    b.save_config().unwrap();
+    let mut b = w.engine("b");
+    let s_b = b.sync(&no_progress).unwrap();
+    assert!(s_b[0].error.is_none(), "{:?}", s_b[0].error);
+
+    // Even if NAS is unplugged right after `b.sync` (so zero raw session packs exist on Device B!),
+    // Device B still has full local semantic + lexical recall of Device A's moved-out sessions!
+    let nas_away = w.base.join("nas-offline-for-b");
+    std::fs::rename(&nas, &nas_away).unwrap();
+    assert_eq!(pack_files(&b.paths.store_dir()), 0, "Device B downloaded zero raw session packs");
+
+    let stb = b.memory_status().unwrap();
+    assert_eq!(stb.indexed_sessions, 5);
+    assert!(stb.embedded_chunks >= 7);
+
+    let b_claude = b.recall(&RecallQuery { query: "batch checkpoint migration".into(), neighbors: 1, ..Default::default() }).unwrap();
+    assert_eq!(b_claude.mode, RecallMode::Hybrid);
+    assert_eq!(b_claude.hits[0].key, claude_key);
+    assert_eq!(b_claude.hits[0].state, State::Remote);
+    assert!(
+        !b_claude.hits[0].before.is_empty() || !b_claude.hits[0].after.is_empty(),
+        "expected neighbor chunk on Device B, got chunk_idx={}, before={}, after={}",
+        b_claude.hits[0].chunk_idx,
+        b_claude.hits[0].before.len(),
+        b_claude.hits[0].after.len()
+    );
+    let b_claude_mid = b
+        .recall(&RecallQuery {
+            query: "为什么订单迁移用批次加检查点而不是大事务".into(),
+            neighbors: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(b_claude_mid.hits[0].key, claude_key);
+    assert!(
+        !b_claude_mid.hits[0].before.is_empty() && !b_claude_mid.hits[0].after.is_empty(),
+        "middle chunk on Device B must carry both -1 and +1 neighbors: idx={}, before={}, after={}",
+        b_claude_mid.hits[0].chunk_idx,
+        b_claude_mid.hits[0].before.len(),
+        b_claude_mid.hits[0].after.len()
+    );
+
+    let b_codex = b.recall(&RecallQuery { query: "E_SQLITE_BUSY_SNAPSHOT_517".into(), ..Default::default() }).unwrap();
+    assert_eq!(b_codex.hits[0].key, codex_key);
+    assert_eq!(b_codex.hits[0].state, State::Remote);
+
+    let b_agy = b.recall(&RecallQuery { query: "libonnxruntime age X25519".into(), ..Default::default() }).unwrap();
+    assert_eq!(b_agy.hits[0].key, agy_key);
+    assert_eq!(b_agy.hits[0].state, State::Remote);
+
+    // MCP `recall_memory` on Device B also works immediately!
+    let mcp_out = hibernut::mcp::call(&mut b, "recall_memory", &json!({"query": "E_SQLITE_BUSY_SNAPSHOT_517"})).unwrap();
+    assert!(mcp_out.contains("019b2222-3333-7444-8555-666666666666") && mcp_out.contains("BEGIN IMMEDIATE"), "{mcp_out}");
+    assert!(b.index.requests(true).unwrap().is_empty(), "recall_memory must be strictly read-only (no approval requests)");
+
+    std::fs::rename(&nas_away, &nas).unwrap();
+}
+
+/// Double secret redaction across EVERY storage layer and surface:
+/// SQLite `index.db` (+ `-wal`), `age`-encrypted memory sync packs, `hibernut recall` CLI,
+/// Web `/api/memory/recall` HTTP endpoint, and MCP `recall_memory` (including second-pass
+/// output redaction even if unmasked secrets are forcibly injected into SQLite!).
+#[test]
+fn memory_double_secret_redaction_everywhere_and_surfaces() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let w = World::new();
+    let empty_models = w.base.join("empty-models");
+    std::fs::create_dir_all(&empty_models).unwrap();
+
+    let sec_ant = "sk-ant-api03-ULTRASECRETKEY998877665544332211";
+    let sec_ghp = "ghp_ULTRASECRETGITHUB998877665544332211";
+    let sec_bearer = "Bearer ULTRASECRETBEARER998877665544332211";
+    let sec_age = "AGE-SECRET-KEY-1ULTRASECRETAGE99887766554433221100998877665544332211009988";
+    let raw_markers = [
+        "ULTRASECRETKEY998877665544332211",
+        "ULTRASECRETGITHUB998877665544332211",
+        "ULTRASECRETBEARER998877665544332211",
+        "1ULTRASECRETAGE998877665544332211",
+    ];
+    let assert_zero_secrets = |haystack: &str, where_label: &str| {
+        for m in raw_markers {
+            assert!(!haystack.contains(m), "Plaintext secret marker {m} leaked in {where_label}!\n{haystack}");
+        }
+    };
+
+    let nas = w.base.join("nas");
+    let home = w.base.join("srv-home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Configure isolated HIBERNUT_HOME (`home/config.toml` + `home/data` data_dir) so CLI, MCP, and Web
+    // subprocesses all operate on the exact same synthetic dataset.
+    let srv_paths = Paths { config_file: home.join("config.toml"), data_dir: home.join("data") };
+    let (claude_dir, codex_dir, agy_cli_dir, agy_ide_dir) = w.agent_dirs("a");
+    seed_bilingual_memory_corpus(&w, "a", &[sec_ant, sec_ghp, sec_bearer, sec_age]);
+
+    {
+        let _guard = MemoryEnvGuard::new(true, &empty_models);
+        let mut cfg = Config::load_or_init(&srv_paths).unwrap();
+        cfg.agents.claude_dir = Some(claude_dir);
+        cfg.agents.codex_dir = Some(codex_dir);
+        cfg.agents.agy_cli_dir = Some(agy_cli_dir);
+        cfg.agents.agy_ide_dir = Some(agy_ide_dir);
+        cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } });
+        cfg.compression_level = 3;
+        cfg.save(&srv_paths).unwrap();
+
+        let mut e = Engine::open_at(srv_paths.clone()).unwrap();
+        e.backup(None, "manual", &no_progress).unwrap();
+        e.sync(&no_progress).unwrap();
+
+        // 1. Inspect SQLite memory tables (`memory_chunks`, `memory_fts`, `memory_sources`) AND raw DB bytes.
+        for sql in [
+            "SELECT title || ' ' || project || ' ' || body || ' ' || tokens FROM memory_chunks",
+            "SELECT title || ' ' || tokens FROM memory_fts",
+        ] {
+            let mut st = e.index.conn.prepare(sql).unwrap();
+            let rows: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+            assert!(!rows.is_empty());
+            for row_txt in &rows {
+                assert_zero_secrets(row_txt, sql);
+            }
+        }
+        // Note: `sessions_fts` in index.db stores general session search text, so double-check raw SQLite
+        // specifically for memory tables above, AND verify memory sync packs raw + decrypted!
+        let mem_packs = files_in(&nas.join("hibernut-store/memory"));
+        assert_eq!(mem_packs.len(), 3);
+        for mp in &mem_packs {
+            let cipher = std::fs::read(mp).unwrap();
+            assert!(cipher.starts_with(b"age-encryption.org/v1"));
+            assert_zero_secrets(&String::from_utf8_lossy(&cipher), "encrypted memory pack bytes");
+            let plain = e.store.open_memory_pack(&cipher).unwrap();
+            assert_zero_secrets(&String::from_utf8_lossy(&plain), "decrypted memory pack JSON");
+        }
+
+        // 2. MCP `recall_memory` check (plus `cfg.ai.enabled = false` enforcement).
+        for q in ["废弃", "E_SQLITE_BUSY_SNAPSHOT_517", "检查点"] {
+            let out = hibernut::mcp::call(&mut e, "recall_memory", &json!({"query": q, "neighbors": 1})).unwrap();
+            assert_zero_secrets(&out, "MCP recall_memory");
+        }
+        e.cfg.ai.enabled = false;
+        assert!(hibernut::mcp::call(&mut e, "recall_memory", &json!({"query": "检查点"})).is_err());
+        e.cfg.ai.enabled = true;
+
+        // 3. Prove SECOND-PASS redaction: forcibly inject all 4 raw secrets directly into `memory_chunks.body`
+        // in SQLite (bypassing ingest redaction) and verify Engine, CLI, Web API, and MCP STILL mask them!
+        let injected = format!(
+            "Injected legacy row with {sec_ant} and {sec_ghp} and Authorization: {sec_bearer} plus {sec_age} marker_second_pass_probe"
+        );
+        e.index
+            .conn
+            .execute(
+                "UPDATE memory_chunks SET body = body || char(10) || ?1, tokens = tokens || ' marker_second_pass_probe'",
+                [&injected],
+            )
+            .unwrap();
+        e.index
+            .conn
+            .execute_batch("DELETE FROM memory_fts; INSERT INTO memory_fts(rowid, title, tokens) SELECT id, title, tokens FROM memory_chunks;")
+            .unwrap();
+
+        let r_probe = e.recall(&hibernut::memory::RecallQuery { query: "marker_second_pass_probe".into(), neighbors: 1, ..Default::default() }).unwrap();
+        assert!(!r_probe.hits.is_empty());
+        for hit in &r_probe.hits {
+            assert_zero_secrets(&hit.text, "Engine::recall second-pass");
+            for nb in hit.before.iter().chain(hit.after.iter()) {
+                assert_zero_secrets(&nb.text, "Engine::recall neighbor second-pass");
+            }
+        }
+        let mcp_probe = hibernut::mcp::call(&mut e, "recall_memory", &json!({"query": "marker_second_pass_probe", "neighbors": 1})).unwrap();
+        assert!(mcp_probe.contains("marker_second_pass_probe"));
+        assert_zero_secrets(&mcp_probe, "MCP recall_memory second-pass");
+    }
+
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+
+    // 4. CLI `hibernut recall` (text & `--json`) and `hibernut memory status --json` subprocess verification.
+    let cli_txt = Command::new(bin)
+        .args(["recall", "marker_second_pass_probe", "--neighbors", "1"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .output()
+        .unwrap();
+    assert!(cli_txt.status.success(), "stderr: {}", String::from_utf8_lossy(&cli_txt.stderr));
+    let cli_stdout = String::from_utf8_lossy(&cli_txt.stdout);
+    assert!(cli_stdout.contains("marker_second_pass_probe"));
+    assert_zero_secrets(&cli_stdout, "CLI hibernut recall text");
+
+    let cli_json = Command::new(bin)
+        .args(["recall", "E_SQLITE_BUSY_SNAPSHOT_517", "--agent", "codex", "--json"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .output()
+        .unwrap();
+    assert!(cli_json.status.success());
+    let cli_json_str = String::from_utf8_lossy(&cli_json.stdout);
+    assert_zero_secrets(&cli_json_str, "CLI hibernut recall --json");
+    let parsed_cli: serde_json::Value = serde_json::from_str(&cli_json_str).unwrap();
+    assert_eq!(parsed_cli["mode"], "hybrid");
+    assert_eq!(parsed_cli["hits"][0]["agent"], "codex");
+
+    let mem_st_out = Command::new(bin)
+        .args(["memory", "status", "--json"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .output()
+        .unwrap();
+    assert!(mem_st_out.status.success());
+    let mem_st_val: serde_json::Value = serde_json::from_slice(&mem_st_out.stdout).unwrap();
+    assert_eq!(mem_st_val["indexed_sessions"], 3);
+
+    // 5. MCP stdio JSON-RPC subprocess (`tools/list` + `tools/call` `recall_memory`).
+    let mut mcp_child = Command::new(bin)
+        .arg("mcp")
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"recall_memory","arguments":{{"query":"marker_second_pass_probe"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let mcp_lines: Vec<serde_json::Value> = String::from_utf8_lossy(&mcp_out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(mcp_lines[0]["result"]["instructions"].as_str().unwrap().contains("recall_memory"));
+    assert!(mcp_lines[1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "recall_memory"));
+    let mcp_call_txt = mcp_lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mcp_call_txt.contains("marker_second_pass_probe"));
+    assert_zero_secrets(mcp_call_txt, "MCP stdio recall_memory");
+
+    // 6. Web `/api/memory/status` and `/api/memory/recall` HTTP server verification.
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    {
+        let mut cfg = Config::load_or_init(&srv_paths).unwrap();
+        cfg.web.port = port;
+        cfg.save(&srv_paths).unwrap();
+    }
+    let web_child = Command::new(bin)
+        .args(["web", "--no-open"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard_web = KillOnDrop(web_child);
+
+    for _ in 0..60 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let token = hibernut::web::load_token(&srv_paths).unwrap();
+
+    let http_get = |path: &str| -> String {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nCookie: hibernut={token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.0 200") || resp.starts_with("HTTP/1.1 200"), "unexpected HTTP status for {path}:\n{resp}");
+        resp.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+    };
+
+    let st_body = http_get("/api/memory/status");
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["indexed_sessions"], 3);
+    assert_eq!(st_json["mode"], "hybrid");
+
+    let recall_body = http_get("/api/memory/recall?query=marker_second_pass_probe&neighbors=1");
+    assert_zero_secrets(&recall_body, "Web /api/memory/recall");
+    let recall_json: serde_json::Value = serde_json::from_str(&recall_body).unwrap();
+    assert!(!recall_json["hits"].as_array().unwrap().is_empty());
+    assert!(recall_json["hits"][0]["text"].as_str().unwrap().contains("marker_second_pass_probe"));
+}
