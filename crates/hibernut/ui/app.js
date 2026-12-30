@@ -118,7 +118,9 @@ const rootLabel = (r) => ({
   "agy-ide": L("Antigravity 应用", "Antigravity app"),
 }[r.label] || r.label);
 const n = (x) => Number(x || 0).toLocaleString(S.lang === "zh" ? "zh-CN" : "en-US");
-const sessionsN = (x) => L(`${n(x)} 个会话`, `${n(x)} session${Number(x) === 1 ? "" : "s"}`);
+const enPl = (x, sing, plur) => `${n(x)} ${Number(x) === 1 ? sing : (plur || sing + "s")}`;
+const sessionsN = (x) => L(`${n(x)} 个会话`, enPl(x, "session"));
+const passagesN = (x) => L(`${n(x)} 段对话`, enPl(x, "passage"));
 
 const SEARCH_PLACEHOLDER = () => L(
   "搜上次修好的报错、配通的环境变量、忘掉的命令…",
@@ -745,7 +747,12 @@ function putAwayOldNow() {
     const doneCount = Array.isArray(r.archived) ? r.archived.length : 0;
     const skipped = Array.isArray(r.skipped_in_use) ? r.skipped_in_use.length : 0;
     if (doneCount > 0) {
-      toast(L(`已归档 ${n(doneCount)} 个旧会话，释放 ${bytes(r.freed || 0)}`, `Archived ${sessionsN(doneCount)}, freeing ${bytes(r.freed || 0)}`), "ok");
+      toast(
+        r.freed > 0
+          ? L(`已归档 ${n(doneCount)} 个旧会话，释放 ${bytes(r.freed)}`, `Archived ${sessionsN(doneCount)}, freeing ${bytes(r.freed)}`)
+          : L(`已归档 ${n(doneCount)} 个旧会话（已校验并归档）`, `Archived ${sessionsN(doneCount)} (verified & stored)`),
+        "ok",
+      );
     } else if (skipped > 0) {
       toast(L(`${n(skipped)} 个会话正在使用中，已自动跳过`, `Skipped ${n(skipped)} active session${skipped === 1 ? "" : "s"}`), "info");
     } else {
@@ -761,13 +768,16 @@ function butlerReportCard(o) {
   const archiving = !!(j && j.running && j.kind === "archive");
 
   const headline = m.putAway > 0
-    ? L(`已自动归档 ${n(m.putAway)} 个旧会话，释放 ${bytes(m.freed)} 空间，随时可一键恢复。`,
-        `Archived ${sessionsN(m.putAway)}, freeing ${bytes(m.freed)}. Restore anytime in one click.`)
+    ? (m.freed > 0
+        ? L(`已自动归档 ${n(m.putAway)} 个旧会话，释放 ${bytes(m.freed)} 空间，随时可一键恢复。`,
+            `Archived ${sessionsN(m.putAway)}, freeing ${bytes(m.freed)}. Restore anytime in one click.`)
+        : L(`已归档 ${n(m.putAway)} 个会话，随时可一键恢复。`,
+            `Archived ${sessionsN(m.putAway)}. Restore anytime in one click.`))
     : m.onHand > 0
       ? L(`当前 ${n(m.onHand)} 个活跃会话（占 ${bytes(o.local_bytes || 0)}），全文检索已就绪。`,
           `${sessionsN(m.onHand)} active (${bytes(o.local_bytes || 0)}), indexed and ready to search.`)
-      : L("已归档 0 个会话，释放 0 B 空间，随时可一键恢复。",
-          "Archived 0 sessions, freeing 0 B. Restore anytime in one click.");
+      : L("暂无会话记录，超过未打开天数的旧会话将自动归档。",
+          "No sessions yet. Inactive sessions are archived automatically.");
 
   const subline = m.putAway > 0 && m.onHand > 0
     ? L(`另有 ${n(m.onHand)} 个活跃会话（占 ${bytes(o.local_bytes || 0)}）` + (hasDest() ? ` · 已加密同步至 ${destName()}` : ""),
@@ -863,13 +873,14 @@ function heroMemoryCard(o) {
   } else if (rawMem && (mv.embedding || mv.vectorPending > 0)) {
     const pct = mv.totalSess > 0 ? Math.max(3, Math.round((mv.embeddedSess / mv.totalSess) * 100)) : 0;
     const chunkPart = mv.chunks > 0 && mv.embChunks > 0
-      ? L(` · ${n(mv.embChunks)} / ${n(mv.chunks)} 段`, ` · ${n(mv.embChunks)} / ${n(mv.chunks)} passages`)
+      ? L(` · ${n(mv.embChunks)} / ${n(mv.chunks)} 段`, ` · ${n(mv.embChunks)} / ${enPl(mv.chunks, "passage")}`)
       : "";
+    const sessTotalEn = enPl(mv.totalSess, "session");
     strip = h("div", { class: "hero-strip" },
       h("div", { class: "hero-strip-row" },
         h("span", {}, mv.embedding
-          ? L(`正在建立语义索引（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话${chunkPart}）…`, `Building semantic index (${n(mv.embeddedSess)} / ${n(mv.totalSess)} sessions${chunkPart})…`)
-          : L(`语义索引待补齐（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话）`, `Semantic index pending (${n(mv.embeddedSess)} / ${n(mv.totalSess)} sessions)`)),
+          ? L(`正在建立语义索引（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话${chunkPart}）…`, `Building semantic index (${n(mv.embeddedSess)} / ${sessTotalEn}${chunkPart})…`)
+          : L(`语义索引待补齐（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话）`, `Semantic index pending (${n(mv.embeddedSess)} / ${sessTotalEn})`)),
         !mv.embedding ? h("button", { type: "button", class: "btn ghost sm", disabled: mv.busy, onclick: startMemoryBackfill }, L("立即索引", "Index now")) : null),
       h("div", { class: "bar" + (mv.embedding && !pct ? " indet" : ""), style: "margin-top:0" }, h("span", { style: pct ? `width:${pct}%` : "" })));
   }
@@ -912,8 +923,8 @@ function heroMemoryCard(o) {
     h("div", { class: "hero-metric" },
       h("div", { class: "hero-figure" },
         h("span", { class: "hero-num" }, n(shownSessions)),
-        h("span", { class: "hero-unit" }, L("个可检索会话", "searchable sessions"))),
-      h("div", { class: "hero-sub" }, L(`${n(mv.chunks)} 段原话片段`, `${n(mv.chunks)} verbatim passages`)),
+        h("span", { class: "hero-unit" }, L("个可检索会话", Number(shownSessions) === 1 ? "searchable session" : "searchable sessions"))),
+      h("div", { class: "hero-sub" }, L(`${n(mv.chunks)} 段原话片段`, enPl(mv.chunks, "verbatim passage"))),
       h("div", { class: "hero-meta" }, L("跨 Claude Code、Codex、Antigravity，活跃与已归档混排直出", "Searches active and archived sessions together"))),
     strip,
     h("div", { class: "hero-search" },
@@ -941,7 +952,7 @@ function heroLedgerCard(o) {
         : L(`${approxUsd(usd)} API 标价折算`, `${approxUsd(usd)} API list-price equiv.`)),
       h("div", { class: "hero-meta" }, mu.ready === false
         ? L("正在后台统计会话 Token 账本…", "Counting local token ledger in background…")
-        : L(`${n(mu.calls || 0)} 次模型请求 · 缓存命中率 ${hr}`, `${n(mu.calls || 0)} requests · ${hr} cache hit rate`))),
+        : L(`${n(mu.calls || 0)} 次模型请求 · 缓存命中率 ${hr}`, `${enPl(mu.calls || 0, "request")} · ${hr} cache hit rate`))),
     h("div", { class: "hero-foot" },
       h("button", { type: "button", class: "btn", id: "hero-share-card", onclick: () => openShareModal("30d") }, IC.card(), L("生成分享卡", "Share card")),
       h("button", { type: "button", class: "btn ghost", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看账本", "Open ledger"))));
@@ -1226,7 +1237,7 @@ function compactMemoryBars() {
     return [h("section", { class: "card mem-status" },
       h("div", { class: "mem-status-row" },
         h("span", { class: "mem-pill" }, L("全文检索", "Full-text")),
-        h("span", { class: "mem-status-stats" }, L(`正在建立全文索引（${n(mv.idxSess)} / ${n(mv.totalSess)} 个会话）…`, `Indexing full-text (${n(mv.idxSess)} / ${n(mv.totalSess)} sessions)…`))),
+        h("span", { class: "mem-status-stats" }, L(`正在建立全文索引（${n(mv.idxSess)} / ${n(mv.totalSess)} 个会话）…`, `Indexing full-text (${n(mv.idxSess)} / ${enPl(mv.totalSess, "session")})…`))),
       h("div", { class: "bar" + (pct ? "" : " indet") }, h("span", { style: pct ? `width:${pct}%` : "" })))];
   }
 
@@ -1234,7 +1245,7 @@ function compactMemoryBars() {
   if (!mv.modelReady) {
     const stats = L(
       `全文检索已就绪（${n(mv.idxSess)} 个会话 · ${n(mv.chunks)} 段对话）`,
-      `Full-text ready (${n(mv.idxSess)} sessions · ${n(mv.chunks)} passages)`,
+      `Full-text ready (${sessionsN(mv.idxSess)} · ${passagesN(mv.chunks)})`,
     );
     return [h("section", { class: "card mem-status" },
       h("div", { class: "mem-status-row" },
@@ -1247,14 +1258,15 @@ function compactMemoryBars() {
 
   // State C: Computing semantic vectors (or pending vector backfill)
   const pct = mv.totalSess > 0 ? Math.max(3, Math.round((mv.embeddedSess / mv.totalSess) * 100)) : 0;
+  const sessTotalEn = enPl(mv.totalSess, "session");
   const chunkPart = mv.chunks > 0 && mv.embChunks > 0
-    ? L(` · ${n(mv.embChunks)} / ${n(mv.chunks)} 段`, ` · ${n(mv.embChunks)} / ${n(mv.chunks)} passages`)
-    : (mv.chunks > 0 ? L(` · ${n(mv.chunks)} 段`, ` · ${n(mv.chunks)} passages`) : "");
+    ? L(` · ${n(mv.embChunks)} / ${n(mv.chunks)} 段`, ` · ${n(mv.embChunks)} / ${enPl(mv.chunks, "passage")}`)
+    : (mv.chunks > 0 ? L(` · ${n(mv.chunks)} 段`, ` · ${enPl(mv.chunks, "passage")}`) : "");
   const stats = mv.embedding
     ? L(`正在建立语义索引（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话${chunkPart}）…`,
-        `Building semantic index (${n(mv.embeddedSess)} / ${n(mv.totalSess)} sessions${chunkPart})…`)
+        `Building semantic index (${n(mv.embeddedSess)} / ${sessTotalEn}${chunkPart})…`)
     : L(`语义索引待补齐（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话）`,
-        `Semantic index pending (${n(mv.embeddedSess)} / ${n(mv.totalSess)} sessions)`);
+        `Semantic index pending (${n(mv.embeddedSess)} / ${sessTotalEn})`);
 
   return [h("section", { class: "card mem-status" },
     h("div", { class: "mem-status-row" },
@@ -1465,7 +1477,12 @@ async function confirmPermanentDelete(r) {
     }
     if (S.open === r.key) S.open = "";
     if (S.woken && S.woken.key === r.key) S.woken = null;
-    toast(L(`已永久删除，释放 ${bytes(res.freed || 0)}`, `Permanently deleted, freeing ${bytes(res.freed || 0)}`), "ok");
+    toast(
+      res.freed > 0
+        ? L(`已永久删除，释放 ${bytes(res.freed)}`, `Permanently deleted, freeing ${bytes(res.freed)}`)
+        : L("已永久删除", "Permanently deleted"),
+      "ok",
+    );
     loadRows();
   });
 }
@@ -1841,7 +1858,7 @@ function paintFindResults(hostEl) {
       host.append(h("section", { class: "card" }, h("div", { class: "empty" },
         h("span", { class: "ic" }, IC.search()),
         h("span", { class: "h" }, L("没有找到匹配的原话片段", "No matching verbatim passages")),
-        pending > 0 ? h("span", {}, L(`还有 ${n(pending)} 个会话尚未建立检索索引`, `${n(pending)} sessions have not been indexed yet`)) : null,
+        pending > 0 ? h("span", {}, L(`还有 ${n(pending)} 个会话尚未建立检索索引`, `${sessionsN(pending)} ${pending === 1 ? "has" : "have"} not been indexed yet`)) : null,
         pending > 0
           ? h("button", { type: "button", class: "btn sm", onclick: startMemoryBackfill }, L("立即索引", "Index now"))
           : (f.agent || f.state !== "all"
@@ -2301,7 +2318,7 @@ function settings() {
     row(
       L("手动批量归档", "Manual batch archive"),
       readyCount > 0
-        ? L(`立即按当前存储策略归档 ${n(readyCount)} 个到期旧会话`, `Archive ${sessionsN(readyCount)} inactive sessions using your active policy`)
+        ? L(`立即按当前存储策略归档 ${n(readyCount)} 个到期旧会话`, `Archive ${enPl(readyCount, "inactive session")} using your active policy`)
         : L("按当前存储策略立即检查并归档到期旧会话", "Run archive pass immediately using your active storage policy"),
       h("button", { type: "button", class: "btn ghost sm", disabled: !!(S.job && S.job.running), onclick: putAwayOldNow }, L("立即归档", "Archive now")),
     ),
@@ -2331,7 +2348,12 @@ function settings() {
       h("button", {
         type: "button",
         class: "btn ghost sm",
-        onclick: () => runJob("/api/prune", {}, (j) => toast(j.error || L(`已回收 ${bytes(j.result && j.result.bytes_freed)}`, `Freed ${bytes(j.result && j.result.bytes_freed)}`), j.error ? "err" : "ok")),
+        onclick: () => runJob("/api/prune", {}, (j) => toast(
+          j.error || ((j.result && j.result.bytes_freed > 0)
+            ? L(`已回收 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`)
+            : L("没有可回收的过期快照", "No expired snapshots to prune")),
+          j.error ? "err" : "ok",
+        )),
       }, L("清理", "Prune")),
     ),
     row(
@@ -2341,7 +2363,7 @@ function settings() {
         type: "button",
         class: "btn ghost sm",
         onclick: () => runJob("/api/verify", {}, (j) => toast(
-          j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${j.result.problems.length} issues`) : L(`${j.result.snapshots} 个快照全部完好`, `All ${j.result.snapshots} snapshots intact`)),
+          j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${enPl(j.result.problems.length, "issue")}`) : L(`${j.result.snapshots} 个快照全部完好`, `All ${enPl(j.result.snapshots, "snapshot")} intact`)),
           j.error || (j.result && j.result.problems && j.result.problems.length) ? "err" : "ok",
         )),
       }, L("校验", "Verify")),
@@ -3191,7 +3213,7 @@ function drawShareCard(canvas, report, theme, range) {
 
   ctx.fillStyle = pal.fg2;
   ctx.font = `400 14px ${fontSans}`;
-  ctx.fillText(L(`${n(tot.calls || 0)} 次模型请求`, `${n(tot.calls || 0)} model requests`), 654, 252);
+  ctx.fillText(L(`${n(tot.calls || 0)} 次模型请求`, enPl(tot.calls || 0, "model request")), 654, 252);
 
   vRule(922, 136, 268);
 
@@ -3316,17 +3338,18 @@ function drawShareCard(canvas, report, theme, range) {
 
   hRule(576);
 
-  // Editorial Footer (zero private paths, hostnames, emails, or titles)
+  // Editorial Footer (zero private paths, hostnames, emails, titles, or "0 B freed")
   const o = S.ov || {};
   const mem = o.memory || S.mem.status || {};
   const remembered = Math.max(Number(o.sessions || 0), Number(mem.indexed_sessions || 0));
   const freedBytes = overviewMetrics(o).freed;
-  const freedLabel = freedBytes > 0 ? bytes(freedBytes) : "0 B";
+  const chunkCount = Number(mem.total_chunks ?? mem.indexed_chunks ?? 0);
 
-  const footLeft = L(
-    `已索引 ${n(remembered)} 个会话  ·  已释放 ${freedLabel}`,
-    `${n(remembered)} sessions indexed  ·  ${freedLabel} freed`,
-  );
+  const footLeft = freedBytes > 0
+    ? L(`已索引 ${n(remembered)} 个会话  ·  已释放 ${bytes(freedBytes)}`, `${sessionsN(remembered)} indexed  ·  ${bytes(freedBytes)} freed`)
+    : chunkCount > 0
+      ? L(`已索引 ${n(remembered)} 个会话  ·  ${n(chunkCount)} 段原话`, `${sessionsN(remembered)} indexed  ·  ${enPl(chunkCount, "passage")}`)
+      : L(`已索引 ${n(remembered)} 个会话`, `${sessionsN(remembered)} indexed`);
   ctx.fillStyle = pal.fg2;
   ctx.font = `500 14px ${fontSans}`;
   ctx.fillText(footLeft, 64, 612);
@@ -3607,7 +3630,9 @@ $("backup-now").addEventListener("click", () => runJob("/api/backup", {}, (j) =>
   if (j.error) return toast(L("备份出错：", "Backup failed: ") + j.error, "err");
   const b = j.result.backup;
   toast(b.snapshots
-    ? L(`已备份 ${b.snapshots} 个有更新的会话，新增 ${bytes(b.new_bytes)}`, `Backed up ${b.snapshots} changed sessions (${bytes(b.new_bytes)} new)`)
+    ? (b.new_bytes > 0
+        ? L(`已备份 ${n(b.snapshots)} 个有更新的会话，新增 ${bytes(b.new_bytes)}`, `Backed up ${enPl(b.snapshots, "changed session")} (${bytes(b.new_bytes)} new)`)
+        : L(`已备份 ${n(b.snapshots)} 个有更新的会话`, `Backed up ${enPl(b.snapshots, "changed session")}`))
     : L("所有备份均已是最新", "Everything is up to date"));
 }));
 window.addEventListener("hashchange", () => {
