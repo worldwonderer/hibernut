@@ -404,8 +404,8 @@ async function pollJob(onDone) {
       if (onDone) onDone(j);
       break;
     }
-    if (S.page === "home") {
-      paintFreeProgress();
+    if (S.page === "home" || S.page === "settings") {
+      if (S.page === "home") paintFreeProgress();
       if (typeof j.kind === "string" && j.kind.startsWith("memory-")) {
         await api("/api/memory/status").then((st) => { S.mem.status = st; }).catch(() => {});
         paint();
@@ -484,7 +484,7 @@ function paintChrome() {
   const names = {
     home: L("概览", "Overview"),
     find: L("查找", "Find"),
-    usage: L("账本", "Usage"),
+    usage: L("用量", "Usage"),
     settings: L("设置", "Settings"),
   };
   let active = null;
@@ -558,7 +558,7 @@ function paintRun() {
       verify: L("正在校验", "Verifying"),
       request: L("正在执行", "Working"),
       scan: L("正在扫描", "Scanning"),
-      usage: L("正在统计账本", "Counting tokens"),
+      usage: L("正在统计用量", "Counting tokens"),
       upload: L("正在上传", "Uploading"),
       download: L("正在下载", "Downloading"),
       delete: L("正在删除", "Deleting"),
@@ -575,7 +575,7 @@ function paintRun() {
   } else if (o && o.scanning && o.scanning.running) {
     dot.className = "dot orange";
     if (o.scanning.stage === "usage") {
-      txt.textContent = L("正在统计账本", "Counting tokens") + (o.scanning.total > 0 ? ` ${o.scanning.done} / ${o.scanning.total}` : "…");
+      txt.textContent = L("正在统计用量", "Counting tokens") + (o.scanning.total > 0 ? ` ${o.scanning.done} / ${o.scanning.total}` : "…");
     } else {
       txt.textContent = o.scanning.total > 0
         ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`)
@@ -894,7 +894,7 @@ function heroMemoryCard(o) {
     autocomplete: "off",
     spellcheck: "false",
     placeholder: SEARCH_PLACEHOLDER(),
-    "aria-label": L("搜索原话记忆", "Search verbatim memory"),
+    "aria-label": L("搜索历史对话", "Search session memory"),
     oncompositionstart: () => { composing = true; },
     oncompositionend: (e) => {
       composing = false;
@@ -918,13 +918,13 @@ function heroMemoryCard(o) {
 
   return h("section", { class: "card hero-card", id: "hero-memory" },
     h("div", { class: "hero-head" },
-      h("span", { class: "hero-label" }, IC.memory(), L("原话检索", "Verbatim Recall")),
+      h("span", { class: "hero-label" }, IC.memory(), L("会话记忆", "Session Memory")),
       badge),
     h("div", { class: "hero-metric" },
       h("div", { class: "hero-figure" },
         h("span", { class: "hero-num" }, n(shownSessions)),
         h("span", { class: "hero-unit" }, L("个可检索会话", Number(shownSessions) === 1 ? "searchable session" : "searchable sessions"))),
-      h("div", { class: "hero-sub" }, L(`${n(mv.chunks)} 段原话片段`, enPl(mv.chunks, "verbatim passage"))),
+      h("div", { class: "hero-sub" }, passagesN(mv.chunks)),
       h("div", { class: "hero-meta" }, L("跨 Claude Code、Codex、Antigravity，活跃与已归档混排直出", "Searches active and archived sessions together"))),
     strip,
     h("div", { class: "hero-search" },
@@ -941,7 +941,7 @@ function heroLedgerCard(o) {
 
   return h("section", { class: "card hero-card", id: "hero-ledger" },
     h("div", { class: "hero-head" },
-      h("span", { class: "hero-label" }, IC.chart(), L("本月账本", "Monthly Ledger")),
+      h("span", { class: "hero-label" }, IC.chart(), L("本月用量", "Monthly Usage")),
       h("span", { class: "mem-pill" }, L("近 30 天", "Last 30d"))),
     h("div", { class: "hero-metric" },
       h("div", { class: "hero-figure" },
@@ -951,11 +951,11 @@ function heroLedgerCard(o) {
         ? L("暂无公开 API 牌价折算", "API list-price equiv. unavailable")
         : L(`${approxUsd(usd)} API 标价折算`, `${approxUsd(usd)} API list-price equiv.`)),
       h("div", { class: "hero-meta" }, mu.ready === false
-        ? L("正在后台统计会话 Token 账本…", "Counting local token ledger in background…")
+        ? L("正在后台统计会话 Token 用量…", "Counting local token usage in background…")
         : L(`${n(mu.calls || 0)} 次模型请求 · 缓存命中率 ${hr}`, `${enPl(mu.calls || 0, "request")} · ${hr} cache hit rate`))),
     h("div", { class: "hero-foot" },
       h("button", { type: "button", class: "btn", id: "hero-share-card", onclick: () => openShareModal("30d") }, IC.card(), L("生成分享卡", "Share card")),
-      h("button", { type: "button", class: "btn ghost", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看账本", "Open ledger"))));
+      h("button", { type: "button", class: "btn ghost", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看用量", "View usage"))));
 }
 
 function home() {
@@ -1426,7 +1426,7 @@ async function confirmPermanentDelete(r) {
   const step1 = await ask({
     title: L(`永久删除「${short(title)}」？`, `Permanently delete “${short(title)}”?`),
     body: L(
-      "平时只需「归档」即可释放本地磁盘空间，且以后仍可检索原话并一键恢复。永久删除会同时抹除本地原文件、检索索引与所有加密备份，无法恢复。",
+      "平时只需「归档」即可释放本地磁盘空间，且以后仍可搜索历史对话并一键恢复。永久删除会同时抹除本地原文件、检索索引与所有加密备份，无法恢复。",
       "Archiving frees local disk space while keeping the session searchable and restorable. Permanent deletion erases the local file, search index, and all encrypted backups forever.",
     ),
     ok: L("继续删除…", "Continue to delete…"),
@@ -1833,10 +1833,10 @@ function paintFindResults(hostEl) {
   const wb = wakeBannerCard();
   if (wb) host.append(wb);
 
-  // Mode A: Query entered -> Hybrid Verbatim Recall across Active + Archived
+  // Mode A: Query entered -> Hybrid Session Memory Recall across Active + Archived
   if (q) {
     if (f.loading && !f.res) {
-      host.append(h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在跨全部会话检索原话…", "Searching verbatim passages across all sessions…"))));
+      host.append(h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在跨全部会话搜索历史对话…", "Searching conversations across all sessions…"))));
       return;
     }
     if (f.error) {
@@ -1857,7 +1857,7 @@ function paintFindResults(hostEl) {
       const pending = st ? Math.max(0, (st.total_sessions || 0) - (st.indexed_sessions || 0)) : 0;
       host.append(h("section", { class: "card" }, h("div", { class: "empty" },
         h("span", { class: "ic" }, IC.search()),
-        h("span", { class: "h" }, L("没有找到匹配的原话片段", "No matching verbatim passages")),
+        h("span", { class: "h" }, L("没有找到匹配的对话片段", "No matching conversation passages")),
         pending > 0 ? h("span", {}, L(`还有 ${n(pending)} 个会话尚未建立检索索引`, `${sessionsN(pending)} ${pending === 1 ? "has" : "have"} not been indexed yet`)) : null,
         pending > 0
           ? h("button", { type: "button", class: "btn sm", onclick: startMemoryBackfill }, L("立即索引", "Index now"))
@@ -1876,7 +1876,7 @@ function paintFindResults(hostEl) {
       : L("全文检索", "Full-text");
     const elapsed = res.elapsed_ms ?? res.took_ms;
     const metaParts = [
-      L(`找到 ${n(hits.length)} 段原话（活跃与已归档混排）`, `${n(hits.length)} verbatim passage${hits.length === 1 ? "" : "s"}`),
+      L(`找到 ${n(hits.length)} 段匹配对话`, enPl(hits.length, "matching passage")),
       modeText,
       elapsed != null ? `${elapsed} ms` : null,
     ].filter(Boolean);
@@ -1888,16 +1888,14 @@ function paintFindResults(hostEl) {
     return;
   }
 
-  // Mode B: Empty query -> Everyday developer pain-point recall chips + Unified session list
+  // Mode B: Empty query -> 3 concise single-row quick-try chips + Unified session list
   const examples = [
-    L("打包后页面白屏当时怎么修好的", "How did we fix the blank screen after production build?"),
-    L("本地联调登录加了哪几个环境变量", "Which env vars did we set to make local OAuth callback work?"),
-    L("CORS 跨域带不上 Cookie 最后改了哪行配置", "Exact CORS and SameSite cookie config that fixed auth"),
-    L("Docker 镜像从 1.2GB 压到 80MB 改了哪几行", "Dockerfile changes that shrank the image from 1.2GB to 80MB"),
-    L("当时为什么放弃 WebSocket 改用 SSE 流式推送", "Why did we drop WebSockets for SSE streaming?"),
+    L("打包后页面白屏怎么修的", "Blank screen after production build"),
+    L("本地登录加了哪些环境变量", "Env vars for local OAuth login"),
+    L("为什么放弃 WebSocket 改用 SSE", "Why we dropped WebSockets for SSE"),
   ];
   host.append(h("div", { class: "mem-chips-bar" },
-    h("span", {}, L("试着搜：", "Try recalling:")),
+    h("span", {}, L("试着搜：", "Try:")),
     ...examples.map((ex) => h("button", {
       type: "button",
       class: "mem-chip",
@@ -2173,7 +2171,7 @@ function settings() {
   out.push(...group(L("自动归档", "Auto-Archive"), [
     row(
       L("自动归档旧会话", "Auto-archive inactive sessions"),
-      L("自动整理长期未打开的会话；归档后依然支持原话检索并一键恢复", "Automatically archives inactive sessions while keeping them searchable and restorable"),
+      L("自动整理长期未打开的会话；归档后依然支持搜索历史对话并一键恢复", "Automatically archives inactive sessions while keeping them searchable and restorable"),
       toggle("auto_archive_days", autoEnabled, false, () => setKey("auto_archive_days", autoEnabled ? 0 : Number(unopenedDays))),
     ),
     row(
@@ -2276,6 +2274,39 @@ function settings() {
         h("button", { type: "button", class: "btn ghost sm", onclick: showKey }, L("查看", "Show")),
       );
 
+  const rawMem = S.mem.status || (S.ov && S.ov.memory);
+  const mv = deriveMemoryViewState(rawMem, S.job, S.ov && S.ov.sessions);
+  const semModelShort = (() => {
+    const id = String((rawMem && rawMem.model_id) || "");
+    if (rawMem && rawMem.test_embedder) return L("离线测试向量器", "Offline test embedder");
+    if (!id || id.includes("granite-embedding-107m")) return L("Granite 107M 多语言", "Granite 107M Multilingual");
+    if (id.includes("bge-small-zh")) return "BGE Small ZH";
+    if (id.includes("multilingual-e5-small")) return "Multilingual E5 Small";
+    return (rawMem && rawMem.model_name) || id;
+  })();
+  const semModelSize = rawMem && rawMem.model_bytes > 0 ? bytes(rawMem.model_bytes) : "223 MB";
+  const semModelRow = mv.downloading
+    ? row(
+        L("本地语义模型", "Local semantic model"),
+        mv.dlTotal > 10000
+          ? L(`正在下载（${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)}）…`, `Downloading (${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)})…`)
+          : L("正在下载本地语义模型…", "Downloading local semantic model…"),
+        h("span", { class: "value", id: "adv-semantic-status" }, L("下载中…", "Downloading…")),
+      )
+    : mv.modelReady
+      ? row(
+          L("本地语义模型", "Local semantic model"),
+          rawMem && rawMem.test_embedder
+            ? L("已就绪（离线测试向量器）", "Ready (offline test embedder)")
+            : L(`已就绪（${semModelShort} · ${semModelSize}）`, `Ready (${semModelShort} · ${semModelSize})`),
+          h("span", { class: "value good", id: "adv-semantic-status" }, L("已启用", "Active")),
+        )
+      : row(
+          L("本地语义模型", "Local semantic model"),
+          L(`未下载（${semModelShort} · ${semModelSize}，按需下载一次后纯本地运行）`, `Not downloaded (${semModelShort} · ${semModelSize}, runs 100% locally)`),
+          h("button", { type: "button", class: "btn ghost sm", id: "adv-semantic-enable", disabled: mv.busy, onclick: enableMemoryModel }, L("启用", "Enable")),
+        );
+
   const advDetails = h("details", {
     class: "card adv-details",
     id: "adv-details",
@@ -2285,7 +2316,7 @@ function settings() {
   h("summary", { class: "row click adv-summary" },
     h("span", { class: "grow" },
       h("span", { class: "t" }, L("高级设置与维护", "Advanced & maintenance")),
-      h("span", { class: "sub" }, L("语言、恢复密钥、MCP 接入、手动批量归档、完整性校验与快照清理", "Language, recovery key, MCP integration, manual batch archive, verify & prune"))),
+      h("span", { class: "sub" }, L("语言、本地语义模型、MCP 接入、恢复密钥、手动批量归档与完整性校验", "Language, local semantic model, MCP integration, recovery key, manual batch archive & verify"))),
     h("span", { class: "chev" }, IC.chev())),
   h("div", { class: "adv-body" }, [
     row(
@@ -2297,10 +2328,11 @@ function settings() {
         ["en", "English"],
       ]),
     ),
+    semModelRow,
     keyRow,
     row(
       L("接入 AI 工具（MCP）", "Connect AI tools (MCP)"),
-      L("配置到 Claude Code 或 Codex，让 AI 调用 recall_memory 检索历史原话", "Configure hibernut MCP in Claude Code or Codex for recall_memory"),
+      L("配置到 Claude Code 或 Codex，让 AI 调用 recall_memory 搜索历史对话中的技术决策与排障记录", "Configure hibernut MCP in Claude Code or Codex for recall_memory"),
       h("span", { class: "actions" },
         h("button", { type: "button", class: "btn ghost sm", onclick: () => mcpInstall(["claude"]) }, brandSvg("claude", 13), "Claude Code"),
         h("button", { type: "button", class: "btn ghost sm", onclick: () => mcpInstall(["codex"]) }, brandSvg("codex", 13), "Codex")),
@@ -2730,7 +2762,7 @@ function usagePage() {
   if (!r && u.error) {
     return [...out, h("section", { class: "card" }, h("div", { class: "empty" },
       h("span", { class: "ic bad" }, IC.warn()),
-      h("span", { class: "h selectable" }, L("读取账本出错：", "Could not load usage: ") + u.error),
+      h("span", { class: "h selectable" }, L("读取用量出错：", "Could not load usage: ") + u.error),
       h("button", { type: "button", id: "usage-retry", class: "btn", onclick: () => loadUsage() }, L("重试", "Try again"))))];
   }
   if (!r) return [...out, h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")))];
@@ -2740,7 +2772,7 @@ function usagePage() {
     const done = sc && sc.stage === "usage" && sc.total > 0 ? Math.round((sc.done / sc.total) * 100) : 0;
     out.push(h("section", { class: "card" }, h("div", { class: "free" }, h("span", { class: "spin" }),
       h("span", { class: "grow" },
-        h("span", { class: "t" }, L("正在首次统计所有会话的 Token 账本，数字会陆续更新。", "Counting tokens across all sessions for the first time — numbers update automatically.")),
+        h("span", { class: "t" }, L("正在首次统计所有会话的 Token 用量，数字会陆续更新。", "Counting tokens across all sessions for the first time — numbers update automatically.")),
         h("div", { class: "bar" + (done ? "" : " indet") }, h("span", { style: `width:${Math.max(3, done)}%` }))))));
   }
   const t = r.total;
@@ -2762,8 +2794,8 @@ function usagePage() {
     usageChart(r),
     usageTable(r),
     h("p", { class: "note" }, L(
-      "仅统计本机用量（含子代理与后台任务）。折算金额按各厂商公开 API 标价估算；会话归档或清理后，历史账本记录依然完整保留。",
-      "Counts usage on this Mac (including sub-agents and background runs) at public API list prices. Ledger totals persist even after sessions are archived.",
+      "仅统计本机用量（含子代理与后台任务）。折算金额按各厂商公开 API 标价估算；会话归档或清理后，历史用量记录依然完整保留。",
+      "Counts usage on this Mac (including sub-agents and background runs) at public API list prices. Usage totals persist even after sessions are archived.",
     )));
   out.push(body);
   return out;
@@ -3151,7 +3183,7 @@ function drawShareCard(canvas, report, theme, range) {
   const brandW = ctx.measureText("hibernut").width;
   ctx.fillStyle = pal.fg3;
   ctx.font = `400 14.5px ${fontSans}`;
-  ctx.fillText(L("·  本地 AI 编程账本", "·  Local AI Coding Ledger"), 110 + brandW + 10, 75);
+  ctx.fillText(L("·  本地 AI 编程记忆与 Token 用量", "·  Local AI Coding Memory & Token Usage"), 110 + brandW + 10, 75);
 
   const rangeLabel = {
     "30d": L("近 30 天", "Last 30 days"),
@@ -3348,7 +3380,7 @@ function drawShareCard(canvas, report, theme, range) {
   const footLeft = freedBytes > 0
     ? L(`已索引 ${n(remembered)} 个会话  ·  已释放 ${bytes(freedBytes)}`, `${sessionsN(remembered)} indexed  ·  ${bytes(freedBytes)} freed`)
     : chunkCount > 0
-      ? L(`已索引 ${n(remembered)} 个会话  ·  ${n(chunkCount)} 段原话`, `${sessionsN(remembered)} indexed  ·  ${enPl(chunkCount, "passage")}`)
+      ? L(`已索引 ${n(remembered)} 个会话  ·  ${n(chunkCount)} 段对话`, `${sessionsN(remembered)} indexed  ·  ${enPl(chunkCount, "passage")}`)
       : L(`已索引 ${n(remembered)} 个会话`, `${sessionsN(remembered)} indexed`);
   ctx.fillStyle = pal.fg2;
   ctx.font = `500 14px ${fontSans}`;
@@ -3559,7 +3591,11 @@ function placeSegs(root) {
 
 async function loadSettings() {
   try {
-    [S.settings, S.devices] = await Promise.all([api("/api/settings"), api("/api/devices")]);
+    [S.settings, S.devices, S.mem.status] = await Promise.all([
+      api("/api/settings"),
+      api("/api/devices"),
+      api("/api/memory/status").catch(() => S.mem.status),
+    ]);
   } catch (e) { toast(e.message, "err"); }
   if (S.page === "settings") paint();
 }

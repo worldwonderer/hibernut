@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>hibernut — Local AI Coding Session Archiver, Verbatim Recall &amp; Token Ledger</title>
+<title>hibernut — Local AI Coding Session Archiver, Session Memory &amp; Token Usage</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='8' fill='%2318181B'/%3E%3Cpath d='M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z' fill='%23F4F4F5'/%3E%3C/svg%3E">
 <style>
 /* hibernut UI design tokens — warm graphite stone & archival paper, zero external requests */
@@ -907,10 +907,9 @@ main {
 }
 
 .chips-block {
-  padding-top: 12px;
-  border-top: 0.5px solid var(--line);
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 
@@ -919,23 +918,27 @@ main {
   line-height: 16px;
   font-weight: 500;
   color: var(--fg-3);
+  white-space: nowrap;
 }
 
 .chips-grid {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .q-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: var(--r-ctl);
-  background: var(--bg-sunken);
-  font-size: 12.5px;
-  line-height: 18px;
+  background: var(--bg-group);
+  box-shadow: inset 0 0 0 0.5px var(--line-strong);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
   color: var(--fg-2);
   text-align: left;
   transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
@@ -1729,7 +1732,7 @@ main {
     </svg>
     <div class="demo-title">
       <strong id="hdr-title">hibernut — Interactive Web Demo</strong>
-      <span id="hdr-sub">Synthetic sessions · 30-day auto-archive · Verbatim cross-tool recall · 1-click restore &amp; Share Card</span>
+      <span id="hdr-sub">Synthetic sessions · 30-day auto-archive · Cross-tool session memory · 1-click restore &amp; Share Card</span>
     </div>
   </div>
   <div class="demo-ctls">
@@ -1869,11 +1872,11 @@ const AG = {
 const QUERIES = [
   {
     id: "q1",
-    chipZh: "打包后页面白屏当时怎么修好的",
-    chipEn: "How did we fix the blank screen after production build?",
-    queryZh: "打包后页面白屏当时怎么修好的",
-    queryEn: "How did we fix the blank screen after production build?",
-    keywords: ["blank", "white screen", "vite", "base", "modulepreload", "safari", "build", "打包", "白屏", "静态资源"],
+    chipZh: "打包后页面白屏怎么修的",
+    chipEn: "Blank screen after production build",
+    queryZh: "打包后页面白屏怎么修的",
+    queryEn: "Blank screen after production build",
+    keywords: ["blank", "white screen", "vite", "base", "modulepreload", "safari", "build", "打包", "白屏", "静态资源", "页面"],
     fullTextMatch: true,
     agent: "codex",
     sessionId: "4b9e10d4",
@@ -1908,11 +1911,11 @@ const QUERIES = [
   },
   {
     id: "q2",
-    chipZh: "本地联调登录加了哪几个环境变量",
-    chipEn: "Which env vars did we set to make local OAuth callback work?",
-    queryZh: "本地联调登录加了哪几个环境变量",
-    queryEn: "Which env vars did we set to make local OAuth callback work?",
-    keywords: ["env", "oauth", "callback", "login", "localhost", "cookie_domain", "环境变量", "本地联调", "登录"],
+    chipZh: "本地登录加了哪些环境变量",
+    chipEn: "Env vars for local OAuth login",
+    queryZh: "本地登录加了哪些环境变量",
+    queryEn: "Env vars for local OAuth login",
+    keywords: ["env", "oauth", "callback", "login", "localhost", "cookie_domain", "环境变量", "本地联调", "本地登录", "登录"],
     fullTextMatch: true,
     redactedDemo: true,
     agent: "claude",
@@ -2022,11 +2025,11 @@ const QUERIES = [
   },
   {
     id: "q5",
-    chipZh: "当时为什么放弃 WebSocket 改用 SSE 流式推送",
-    chipEn: "Why did we drop WebSockets for SSE streaming?",
-    queryZh: "当时为什么放弃 WebSocket 改用 SSE 流式推送",
-    queryEn: "Why did we drop WebSockets for SSE streaming?",
-    keywords: ["websocket", "sse", "event-stream", "streaming", "proxy", "流式", "推送", "缓冲"],
+    chipZh: "为什么放弃 WebSocket 改用 SSE",
+    chipEn: "Why we dropped WebSockets for SSE",
+    queryZh: "为什么放弃 WebSocket 改用 SSE",
+    queryEn: "Why we dropped WebSockets for SSE",
+    keywords: ["websocket", "websockets", "sse", "event-stream", "streaming", "proxy", "流式", "推送", "缓冲", "放弃"],
     fullTextMatch: true,
     agent: "claude",
     sessionId: "d4092a6b",
@@ -2162,11 +2165,11 @@ const QUERIES = [
   }
 ];
 
-/* Synthetic Usage Ledger & Editorial Share Card presets */
+/* Synthetic Token Usage & Editorial Share Card presets */
 const SHARE_RANGES = {
   "7d": {
     badgeEn: "Last 7 days",
-    badgeZh: "近 7 天账本",
+    badgeZh: "近 7 天用量",
     tokens: "51.6M",
     inOutEn: "7.8M input · 2.1M output · 41.7M cache read",
     inOutZh: "输入 7.8M · 输出 2.1M · 缓存读取 41.7M",
@@ -2186,7 +2189,7 @@ const SHARE_RANGES = {
   },
   "30d": {
     badgeEn: "Last 30 days",
-    badgeZh: "近 30 天账本",
+    badgeZh: "近 30 天用量",
     tokens: "184.6M",
     inOutEn: "26.0M input · 7.0M output · 151.2M cache read",
     inOutZh: "输入 26.0M · 输出 7.0M · 缓存读取 151.2M",
@@ -2205,8 +2208,8 @@ const SHARE_RANGES = {
     ]
   },
   "all": {
-    badgeEn: "All-time ledger",
-    badgeZh: "全部历史账本",
+    badgeEn: "All-time usage",
+    badgeZh: "全部累计用量",
     tokens: "842.0M",
     inOutEn: "114.5M input · 31.2M output · 696.3M cache read",
     inOutZh: "输入 114.5M · 输出 31.2M · 缓存读取 696.3M",
@@ -2438,8 +2441,8 @@ function renderOverviewPage() {
       h("div", { class: "archive-headline" },
         h("strong", { id: "butler-report-headline" }, headlineText),
         h("span", {}, L(
-          `当前活跃 ${m.active} 个会话 · 加密归档于 NAS-Backup（age X25519 + zstd），归档后原文检索与用量账本照常可用`,
-          `${sessEn(m.active)} active · Encrypted archive on NAS-Backup (age X25519 + zstd) with offline recall and usage ledger`
+          `当前活跃 ${m.active} 个会话 · 加密归档于 NAS-Backup（age X25519 + zstd），归档后会话记忆与 Token 用量照常可用`,
+          `${sessEn(m.active)} active · Encrypted archive on NAS-Backup (age X25519 + zstd) with offline recall and token usage`
         ))
       ),
       h("span", { class: "quiet-tag" }, L("自动归档已开启 · 30 天未打开", "Auto-archive on · 30d inactive"))
@@ -2516,16 +2519,16 @@ function renderOverviewPage() {
   const memoryHero = h("section", { class: "card hero-card", id: "hero-memory" },
     h("div", { class: "hero-top" },
       h("div", { class: "card-head-row" },
-        h("span", { class: "card-title" }, L("原文记忆索引", "Verbatim memory")),
+        h("span", { class: "card-title" }, L("会话记忆", "Session Memory")),
         h("span", { class: "card-meta" }, L("语义 + 全文", "Semantic + Full-text"))
       ),
       h("div", { class: "hero-num-row" },
         h("span", { class: "hero-num" }, String(BENCH.sessionsIndexed)),
         h("span", { class: "hero-unit" }, L("个可检索会话", "searchable sessions")),
-        h("span", { class: "hero-sub-stat" }, L(`${BENCH.chunksIndexed.toLocaleString()} 段原话`, `${BENCH.chunksIndexed.toLocaleString()} passages`))
+        h("span", { class: "hero-sub-stat" }, L(`${BENCH.chunksIndexed.toLocaleString()} 段对话`, `${BENCH.chunksIndexed.toLocaleString()} passages`))
       ),
       h("span", { class: "hero-desc" }, L(
-        `跨 Claude Code、Codex、Antigravity 本地确定性切块检索（索引 ${BENCH.indexSizeMB} MB，占 ${BENCH.rawCorpusGB} GB 原会话 <0.8%），会话归档后依然毫秒级命中原话。`,
+        `跨 Claude Code、Codex、Antigravity 搜索历史对话中的技术决策、报错修复与配置记录（索引 ${BENCH.indexSizeMB} MB，占 ${BENCH.rawCorpusGB} GB 原会话 <0.8%），归档后照常毫秒级命中。`,
         `Deterministic local search across Claude Code, Codex, and Antigravity (${BENCH.indexSizeMB} MB index, <0.8% of ${BENCH.rawCorpusGB} GB raw), active or archived.`
       ))
     ),
@@ -2546,7 +2549,7 @@ function renderOverviewPage() {
         [
           ["q1", L("打包后页面白屏", "Blank screen after build")],
           ["q2", L("本地登录环境变量", "Local OAuth env vars")],
-          ["q3", L("CORS 带不上 Cookie", "CORS SameSite cookie")]
+          ["q5", L("WebSocket 改用 SSE", "WebSockets to SSE")]
         ].map(([qid, label]) => h("button", {
           type: "button",
           class: "mini-chip",
@@ -2559,8 +2562,8 @@ function renderOverviewPage() {
   const ledgerHero = h("section", { class: "card hero-card", id: "hero-ledger" },
     h("div", { class: "hero-top" },
       h("div", { class: "card-head-row" },
-        h("span", { class: "card-title" }, L("本月用量账本（30 天）", "Monthly usage ledger (30d)")),
-        h("span", { class: "card-meta" }, L("85.3% 缓存命中", "85.3% cache hit"))
+        h("span", { class: "card-title" }, L("本月用量", "Monthly Usage")),
+        h("span", { class: "card-meta" }, L("近 30 天", "Last 30d"))
       ),
       h("div", { class: "hero-num-row" },
         h("span", { class: "hero-num" }, "184.6M"),
@@ -2568,8 +2571,8 @@ function renderOverviewPage() {
         h("span", { class: "hero-sub-stat" }, L("≈ $412.80 API 牌价", "≈ $412.80 list-price equiv."))
       ),
       h("span", { class: "hero-desc" }, L(
-        "输入 26.0M · 输出 7.0M · 缓存读取 151.2M · 共 4,218 次去重请求（含子代理与 codex exec），旧会话归档后账本完整保留。",
-        "26.0M input · 7.0M output · 151.2M cache read across 4,218 deduplicated requests (sub-agents and codex exec included). Preserved after archiving."
+        "输入 26.0M · 输出 7.0M · 缓存读取 151.2M · 缓存命中率 85.3% · 共 4,218 次去重请求（含子代理与 codex exec），归档后历史用量完整保留。",
+        "26.0M input · 7.0M output · 151.2M cache read (85.3% hit rate) across 4,218 deduplicated requests. Preserved after archiving."
       ))
     ),
     h("div", { class: "hero-btns" },
@@ -2578,12 +2581,12 @@ function renderOverviewPage() {
         class: "btn",
         id: "hero-share-card",
         onclick: openShareCardModal
-      }, IC.card(), h("span", {}, L("生成分享卡", "Usage Share Card"))),
+      }, IC.card(), h("span", {}, L("生成分享卡", "Share card"))),
       h("button", {
         type: "button",
         class: "btn ghost",
         onclick: () => { S.page = "usage"; paint(); }
-      }, L("查看账本明细", "Open ledger"))
+      }, L("查看用量", "View usage"))
     )
   );
 
@@ -2745,49 +2748,52 @@ function renderFindPage() {
     }, L("仅全文检索", "Full-text only"))
   );
 
-  /* Lead with the 5 everyday developer pain-point chips */
-  const featuredChips = QUERIES.filter((q) => !S.deletedIds[q.id]).slice(0, 5);
+  /* Keep 3 concise single-row quick-try chips */
+  const primaryChipIds = ["q1", "q2", "q5"];
+  const featuredChips = primaryChipIds
+    .map((id) => QUERIES.find((q) => q.id === id && !S.deletedIds[q.id]))
+    .filter(Boolean);
+  if (featuredChips.length < 3) {
+    for (const q of QUERIES) {
+      if (featuredChips.length >= 3) break;
+      if (!S.deletedIds[q.id] && !featuredChips.includes(q)) featuredChips.push(q);
+    }
+  }
 
-  out.push(h("section", { class: "card" },
-    h("div", { class: "recall-box" },
-      h("div", { class: "search-field" },
-        h("span", { class: "lead-ic" }, IC.search()),
-        input,
-        h("span", { class: "trail-slot" },
-          qText ? clearBtn : null,
-          h("kbd", { class: "kbd" }, "⌘K")
-        )
-      ),
-      h("div", { class: "filter-bar" },
-        h("div", { class: "filter-left" }, toolSeg, stateSeg),
-        modeSeg
-      ),
-      h("div", { class: "chips-block" },
-        h("span", { class: "chips-label" }, L(
-          "常见回忆场景（活跃与已归档会话统一混排，点击「恢复并继续」直接还原对话）：",
-          "Everyday recall examples (Active and Archived sessions ranked together with 1-click Restore):"
-        )),
-        h("div", { class: "chips-grid" },
-          featuredChips.map((q) => h("button", {
-            type: "button",
-            class: "q-chip" + (!S.browseAll && !S.customQuery.trim() && S.selectedQueryId === q.id ? " on" : ""),
-            onclick: () => {
-              S.browseAll = false;
-              S.selectedQueryId = q.id;
-              S.customQuery = "";
-              S.agentFilter = "";
-              S.stateFilter = "";
-              S.openNeighbors[q.id] = true;
-              paint();
-            }
-          },
-            brandSvg(q.agent, 13),
-            h("span", {}, S.lang === "zh" ? q.chipZh : q.chipEn)
-          ))
+  out.push(
+    h("section", { class: "card" },
+      h("div", { class: "recall-box" },
+        h("div", { class: "search-field" },
+          h("span", { class: "lead-ic" }, IC.search()),
+          input,
+          h("span", { class: "trail-slot" },
+            qText ? clearBtn : null,
+            h("kbd", { class: "kbd" }, "⌘K")
+          )
+        ),
+        h("div", { class: "filter-bar" },
+          h("div", { class: "filter-left" }, toolSeg, stateSeg),
+          modeSeg
         )
       )
+    ),
+    h("div", { class: "chips-block" },
+      h("span", { class: "chips-label" }, L("试着搜：", "Try:")),
+      ...featuredChips.map((q) => h("button", {
+        type: "button",
+        class: "q-chip" + (!S.browseAll && !S.customQuery.trim() && S.selectedQueryId === q.id ? " on" : ""),
+        onclick: () => {
+          S.browseAll = false;
+          S.selectedQueryId = q.id;
+          S.customQuery = "";
+          S.agentFilter = "";
+          S.stateFilter = "";
+          S.openNeighbors[q.id] = true;
+          paint();
+        }
+      }, S.lang === "zh" ? q.chipZh : q.chipEn))
     )
-  ));
+  );
 
   const host = h("div", { id: "results-host", class: "results-list" });
   fillResults(host);
@@ -2806,7 +2812,7 @@ function fillResults(host) {
   if (!hits.length) {
     host.append(h("section", { class: "card empty" },
       h("span", {}, S.mode === "fulltext"
-        ? L("仅全文检索未命中该语义表述，切回「语义 + 全文」即可命中当时的原话。", "Full-text keyword search missed this phrasing — switch to Semantic + Full-text to recall the turn.")
+        ? L("仅全文检索未命中该语义表述，切回「语义 + 全文」即可搜出对应的历史对话。", "Full-text keyword search missed this phrasing — switch to Semantic + Full-text to find the matching conversation.")
         : L("当前筛选条件下没有匹配的会话。", "No sessions match the current filters.")),
       h("button", {
         type: "button",
@@ -2937,7 +2943,7 @@ Restored -> ${resumeCmd}`;
   });
 }
 
-/* ---------------- Page 3: Usage Ledger + Editorial Share Card (账本 / Usage) ---------------- */
+/* ---------------- Page 3: Token Usage + Editorial Share Card (用量 / Usage) ---------------- */
 function renderUsagePage() {
   const hd = USAGE_DAYS[S.hoverDay] || USAGE_DAYS[USAGE_DAYS.length - 1];
   const rows = S.usageBy === "tool" ? USAGE_TOOLS : USAGE_MODELS;
@@ -2947,7 +2953,7 @@ function renderUsagePage() {
       tileEl("184.6M", L("去重总 Token（30 天）", "Deduplicated tokens (30d)"), L("输入 26.0M · 输出 7.0M", "26.0M input · 7.0M output")),
       tileEl("151.2M", L("缓存读取", "Cache read"), L("缓存命中率 85.3%", "85.3% cache hit rate")),
       tileEl("4,218", L("去重请求数", "Deduped requests"), L("含子代理与 codex exec", "Includes sub-agents & codex exec")),
-      tileEl("$412.80", L("API 牌价折算", "List-price equiv."), L("归档旧会话后账本完整保留", "Preserved after archiving"))
+      tileEl("$412.80", L("API 牌价折算", "List-price equiv."), L("归档旧会话后历史用量完整保留", "Preserved after archiving"))
     ),
     h("section", { class: "card chart" },
       h("div", { class: "chart-head" },
@@ -3285,7 +3291,7 @@ function drawShareCardCanvas() {
 
   ctx.fillStyle = pal.fg3;
   ctx.font = `400 14px ${sans}`;
-  ctx.fillText(L("本地 AI 编程记忆与用量账本", "Local AI coding memory & usage ledger"), padX + 52, hy + 24);
+  ctx.fillText(L("本地 AI 编程记忆与 Token 用量", "Local AI coding memory & token usage"), padX + 52, hy + 24);
 
   /* Quiet sentence-case period tag */
   const periodTxt = S.lang === "zh" ? d.badgeZh : d.badgeEn;
@@ -3441,7 +3447,7 @@ function drawShareCardCanvas() {
   ctx.font = `500 15.5px ${sans}`;
   ctx.fillText(
     L(
-      `${BENCH.sessionsIndexed} 个可检索会话（${BENCH.chunksIndexed.toLocaleString()} 段原话）${freedSuffixZh}`,
+      `${BENCH.sessionsIndexed} 个可检索会话（${BENCH.chunksIndexed.toLocaleString()} 段对话）${freedSuffixZh}`,
       `${sessEn(BENCH.sessionsIndexed)} searchable (${BENCH.chunksIndexed.toLocaleString()} passages)${freedSuffixEn}`
     ),
     padX,
@@ -3544,12 +3550,12 @@ function paint() {
   applyTheme();
 
   $("hdr-title").textContent = L(
-    "hibernut — AI 编程会话归档、原文检索与用量账本演示",
-    "hibernut — Local Session Archiver, Verbatim Recall & Token Ledger Demo"
+    "hibernut — AI 编程会话归档、会话记忆与 Token 用量演示",
+    "hibernut — Local Session Archiver, Session Memory & Token Usage Demo"
   );
   $("hdr-sub").textContent = L(
-    "100% 合成示例数据 · 30 天自动归档 · 跨三工具原文检索 · 一键恢复会话与高清用量分享卡",
-    "100% synthetic sessions · 30-day auto-archive · Cross-tool verbatim recall · 1-click restore & Retina Share Card"
+    "100% 合成示例数据 · 30 天自动归档 · 跨三工具会话检索 · 一键恢复会话与高清用量分享卡",
+    "100% synthetic sessions · 30-day auto-archive · Cross-tool session memory · 1-click restore & Retina Share Card"
   );
 
   const tabs = [
@@ -3565,7 +3571,7 @@ function paint() {
     },
     {
       id: "usage",
-      label: L("账本", "Usage"),
+      label: L("用量", "Usage"),
       icon: strokeIcon(16, [["path", { d: "M2.5 13.5h11M4.5 10.5v-3M8 10.5v-7M11.5 10.5v-5" }]])
     }
   ];
@@ -3587,9 +3593,9 @@ function paint() {
     : L("自动归档已开启 · NAS-Backup", "Auto-archive on · NAS-Backup");
 
   const titles = {
-    home:  [L("概览", "Overview"), L("自动归档 30 天未打开会话，保留本地原文索引与月度 Token 账本", "Auto-archive 30-day inactive sessions while keeping verbatim memory and token ledger local")],
+    home:  [L("概览", "Overview"), L("自动归档 30 天未打开会话，保留本地会话记忆与月度 Token 用量", "Auto-archive 30-day inactive sessions while keeping session memory and monthly token usage local")],
     find:  [L("查找", "Find"), L("跨 Claude Code、Codex、Antigravity 统一检索活跃与已归档会话，支持一键恢复", "Unified bilingual recall across Active and Archived sessions with 1-click Restore")],
-    usage: [L("账本", "Usage"), L("请求级去重的 Token、缓存命中率与离线牌价折算", "Request-deduplicated tokens, cache hit rate, and offline list-price ledger")],
+    usage: [L("用量", "Usage"), L("请求级去重的 Token 用量、缓存命中率与离线牌价折算", "Request-deduplicated token usage, cache hit rate, and offline list-price equivalent")],
   };
   $("page-title").textContent = titles[S.page][0];
   $("page-sub").textContent = titles[S.page][1];

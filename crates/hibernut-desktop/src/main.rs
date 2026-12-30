@@ -567,8 +567,8 @@ fn status_text(port: u16, token: &str) -> String {
                 }
                 if tokens > 0 {
                     text.push_str(&hibernut::t!(
-                        " · 近30天 {} (${cost:.0})",
-                        " · 30d {} (${cost:.0})",
+                        " · 近 30 天用量 {} (${cost:.0})",
+                        " · 30d usage {} (${cost:.0})",
                         hibernut::usage::human_count(tokens)
                     ));
                 }

@@ -440,7 +440,7 @@ const CMD_ZH: HelpZh = &[
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
     (
         "usage",
-        "用了多少 token：按模型、工具或日期统计，并按牌价估算费用",
+        "Token 用量统计：按模型、工具或日期汇总，并按牌价估算费用",
         &[
             ("range", "today、7d、30d（任意天数）或 all"),
             AGENT_ZH,
@@ -474,13 +474,13 @@ const CMD_ZH: HelpZh = &[
     ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
     (
         "recall",
-        "原话回忆：跨工具检索过去的架构决策、报错解法与代码原因（含已归档会话）",
+        "会话记忆：搜索历史对话中的技术决策、报错修复与配置记录（含已归档会话）",
         &[
-            ("query", "要回忆的问题、决策主题、代码标识符或报错原文"),
+            ("query", "要搜索的问题、决策主题、代码标识符或报错信息"),
             AGENT_ZH,
             ("project", "只看项目路径包含这段文字的会话"),
             ("since", "只看最近这段时间，例如 30d、7d、12h"),
-            ("limit", "最多显示多少条原话片段"),
+            ("limit", "最多显示多少段匹配对话"),
             ("neighbors", "每条结果附带前后相邻片段数（0-3）"),
             JSON_ZH,
         ],
@@ -622,7 +622,7 @@ fn cli_command() -> Command {
         return cmd;
     }
     let cmd = cmd
-        .about("自动归档旧的 AI 编程会话，原话检索历史决策，随时一键恢复。")
+        .about("自动归档旧的 AI 编程会话，跨工具搜索历史对话与统计 Token 用量，随时一键恢复。")
         .disable_help_flag(true)
         .disable_version_flag(true)
         .arg(Arg::new("help").short('h').long("help").action(ArgAction::Help).global(true).help("显示帮助"))
@@ -1532,7 +1532,7 @@ fn status(json: bool) -> Result<()> {
         println!(
             "{}",
             t!(
-                "  记忆：{sess_summary} · {} 段原话（{mode}）",
+                "  记忆：{sess_summary} · {} 段对话（{mode}）",
                 "  Memory: {sess_summary} · {} {chunk_noun} ({mode})",
                 ms.total_chunks
             )
@@ -1541,8 +1541,8 @@ fn status(json: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "  近 30 天账本：{} tokens · ≈ ${:.2}（{} 次请求）",
-            "  30-day ledger: {} tokens · ≈ ${:.2} ({} requests)",
+            "  近 30 天用量：{} tokens · ≈ ${:.2}（{} 次请求）",
+            "  30-day usage: {} tokens · ≈ ${:.2} ({} requests)",
             crate::usage::human_count(o.month_usage.tokens),
             o.month_usage.cost,
             o.month_usage.calls
@@ -1981,7 +1981,7 @@ fn recall_cmd(
     println!(
         "{}",
         t!(
-            "找到 {} 段原话记忆（{} · {} ms）",
+            "找到 {} 段匹配对话（{} · {} ms）",
             "Recalled {} verbatim {hit_noun} ({} · {} ms)",
             res.hits.len(),
             mode_desc,

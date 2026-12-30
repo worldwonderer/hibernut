@@ -44,8 +44,8 @@ pub fn serve() -> Result<()> {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "hibernut", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": s(
-                    "hibernut 保存并索引了用户过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已收起和已移走的会话）。\
-                     优先使用 recall_memory 检索过去的架构决策原因、报错解法和代码改动背景（支持中英文与代码混合检索，返回脱敏原话片段、相邻上下文与完整出处）；\
+                    "hibernut 保存并索引了用户过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括活跃与已归档会话）。\
+                     优先使用 recall_memory 搜索历史对话中的技术决策、报错修复和代码改动背景（支持中英文与代码混合检索，返回脱敏对话片段、相邻上下文与完整出处）；\
                      需要阅读完整对话上下文时，再用返回的 session_id 与轮次范围调用 read_session，或用 search_sessions 浏览会话列表。\
                      restore_session 和 archive_sessions 只会发起请求，需要用户在 hibernut 里确认。",
                     "hibernut backs up and indexes the user's past AI coding sessions (Claude Code, Codex, Antigravity, including hibernating and moved-out sessions). \
@@ -100,15 +100,15 @@ fn tools() -> Value {
         {
             "name": "recall_memory",
             "description": s(
-                "跨工具语义+关键词检索过去 AI 编程会话中的原话记忆（Claude Code、Codex、Antigravity，含已收起与已移走会话）。优先用于回忆过去为什么做某项架构/代码决策、某个报错或 Bug 当时怎么解决的。只读无需确认，返回双重脱敏的原话片段、前后相邻片段和完整出处（session_id、agent、title、project、date、turn_start..turn_end），之后可用 read_session 继续查看对应轮次。",
+                "跨工具语义+全文搜索历史 AI 编程会话（Claude Code、Codex、Antigravity，含活跃与已归档会话）。优先用于查找过去的技术与代码决策原因、报错修复与配置记录。只读无需确认，返回双重脱敏的对话片段、前后相邻片段和完整出处（session_id、agent、title、project、date、turn_start..turn_end），之后可用 read_session 继续查看对应轮次。",
                 "Recall verbatim passages from past AI coding sessions (Claude Code, Codex, Antigravity, including hibernating and moved-out sessions) via hybrid semantic + BM25 search. Primary way to verify why past decisions were made or how past errors/bugs were fixed. Read-only (no approval needed); returns double-masked verbatim passages, neighboring context blocks, and full provenance (session_id, agent, title, project, date, turn_start..turn_end) for follow-up with read_session."
             ),
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
-                "query": {"type": "string", "description": s("要回忆的自然语言问题、决策背景、报错原文或代码标识符（支持中英双语与代码）。", "Natural-language question, architectural rationale, exact error string, or code identifier (supports Chinese, English, and code).")},
+                "query": {"type": "string", "description": s("要搜索的自然语言问题、决策背景、报错信息或代码标识符（支持中英双语与代码）。", "Natural-language question, architectural rationale, exact error string, or code identifier (supports Chinese, English, and code).")},
                 "agent": {"type": "string", "enum": ["claude", "codex", "agy"], "description": s("只看指定工具：claude、codex 或 agy。", "Filter to one tool: claude, codex, or agy.")},
                 "project": {"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Filter to sessions whose project path contains this text.")},
                 "since_days": {"type": "integer", "description": s("只看最近 N 天内的记忆。", "Only recall passages from the last N days.")},
-                "limit": {"type": "integer", "default": 8, "description": s("最多返回多少条原话片段（1-30）。", "Max passages to return (1-30).")},
+                "limit": {"type": "integer", "default": 8, "description": s("最多返回多少段匹配对话（1-30）。", "Max passages to return (1-30).")},
                 "neighbors": {"type": "integer", "default": 1, "description": s("每条命中附带前后相邻片段数（0-3）。", "Neighboring context chunks (±N) around each hit (0-3).")}
             }}
         },
@@ -333,7 +333,7 @@ fn recall_memory(engine: &mut Engine, a: &Value) -> Result<String> {
 
     let clean = |text: &str| crate::redact::mask(&crate::redact::strip_blobs(text));
     let mut out = crate::t!(
-        "检索到 {} 段原话记忆（模式：{} · {} ms）：\n",
+        "找到 {} 段匹配对话（模式：{} · {} ms）：\n",
         "Recalled {} verbatim memory passages (mode: {} · {} ms):\n",
         res.hits.len(),
         res.mode.as_str(),

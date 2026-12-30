@@ -727,7 +727,7 @@ pub fn test_embed(text: &str) -> Vec<f32> {
         ("concept:hibernate_archive", &["归档", "收起", "休眠", "移走", "hibernate", "archive", "offload"][..]),
         ("concept:release_notes", &["发布说明", "发版", "release", "changelog"][..]),
         ("concept:memory_recall", &["记忆", "回忆", "语义", "向量", "memory", "recall", "embedding"][..]),
-        ("concept:cache_token", &["缓存", "用量", "账本", "cache", "token", "usage"][..]),
+        ("concept:cache_token", &["缓存", "用量", "消耗", "cache", "token", "usage"][..]),
     ] {
         if triggers.iter().any(|t| lower.contains(t)) {
             feats.push(concept.to_string());

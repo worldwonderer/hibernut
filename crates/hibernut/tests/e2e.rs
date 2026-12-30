@@ -4014,9 +4014,9 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
     let old_claude_id = "91919191-1111-4222-8333-111111111111";
     let old_ts = (chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let recent_ts = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let repeated = "压测吞吐与幂等账本校验记录 ".repeat(240);
+    let repeated = "压测吞吐与幂等用量校验记录 ".repeat(240);
     let old_claude_body = [
-        json!({"type":"user","cwd":proj_str,"sessionId":old_claude_id,"timestamp":old_ts,"message":{"role":"user","content":"梳理月度账本批处理检查点"}}),
+        json!({"type":"user","cwd":proj_str,"sessionId":old_claude_id,"timestamp":old_ts,"message":{"role":"user","content":"梳理月度用量批处理检查点"}}),
         json!({"type":"assistant","cwd":proj_str,"sessionId":old_claude_id,"timestamp":old_ts,"requestId":"req-old-c1","message":{"id":"msg-old-c1","model":"claude-opus-5-5","usage":{"input_tokens":1200,"cache_read_input_tokens":8400,"cache_creation_input_tokens":0,"output_tokens":600},"content":[{"type":"text","text":format!("已完成批处理设计：{repeated}")}]}}),
     ]
     .iter()
