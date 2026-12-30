@@ -17,14 +17,19 @@ pub fn interactive() -> bool {
 /// `--passphrase-stdin`, or `HIBERNUT_PASSPHRASE`.
 pub fn given_passphrase(from_stdin: bool) -> Result<Option<String>> {
     if from_stdin {
-        let p = if interactive() { hidden(s("备份密码：", "Backup passphrase: "))? } else { stdin_line()? };
+        // Somebody will type it: ask when it's needed, and twice for a new one.
+        if interactive() {
+            return Ok(None);
+        }
+        let p = stdin_line()?;
         anyhow::ensure!(!p.is_empty(), "{}", s("标准输入里没有备份密码", "No backup passphrase on stdin"));
         return Ok(Some(p));
     }
     match std::env::var(ENV) {
         Ok(p) if !p.is_empty() => Ok(Some(p)),
         Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(e).context(ENV),
+        // The error itself would show it.
+        Err(std::env::VarError::NotUnicode(_)) => bail!("{}", crate::t!("环境变量 {ENV} 不是有效的 UTF-8 文本", "{ENV} isn't valid UTF-8 text")),
     }
 }
 

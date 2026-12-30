@@ -1264,14 +1264,12 @@ fn run(cli: Cli) -> Result<()> {
                         }
                         r => r.with_context(|| t!("写入失败：{}", "Couldn't write {}", file.display()))?,
                     }
-                    e.cfg.recovery_key_saved = true;
-                    e.save_config()?;
+                    e.confirm_recovery_key()?;
                     println!("{}", t!("✓ 已保存到 {}（请存到安全的地方）", "✓ Saved to {} (store it somewhere safe)", file.display()));
                 }
                 KeyCmd::Passphrase { passphrase_stdin } => set_passphrase(&mut e, passphrase_stdin)?,
                 KeyCmd::Saved => {
-                    e.cfg.recovery_key_saved = true;
-                    e.save_config()?;
+                    e.confirm_recovery_key()?;
                     println!("{}", s("✓ 好的", "✓ Got it"));
                 }
             }
@@ -1397,8 +1395,7 @@ fn confirm_recovery_key(e: &mut Engine, yes: bool) -> Result<bool> {
     if !yes && !confirm(s("已经把恢复密钥保存好了？", "Have you saved the recovery key?"))? {
         return Ok(false);
     }
-    e.cfg.recovery_key_saved = true;
-    e.save_config()?;
+    e.confirm_recovery_key()?;
     Ok(true)
 }
 
@@ -1911,6 +1908,10 @@ fn dest(cmd: DestCmd) -> Result<()> {
                         "Google Drive needs your own OAuth client: pass --client-id and --client-secret (see README)",
                     ))?;
                     let secret = client_secret.context(s("缺少 --client-secret", "Missing --client-secret"))?;
+                    // Signing in waits for the browser. Say what's missing before that.
+                    if given.is_none() && !prompt::interactive() && !e.passphrase_set() {
+                        bail!("{}\n{}", KeyError::PassphraseNew, prompt::how_to_give());
+                    }
                     let token = crate::web::google_oauth(&cid, &secret)?;
                     ("Google Drive".to_string(), DestinationKind::Gdrive { refresh_token: token, client_id: cid, client_secret: secret, root: root.clone() })
                 }

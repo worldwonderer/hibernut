@@ -244,6 +244,16 @@ fn a_late_failure_is_undone() {
     assert_eq!(std::fs::read(&b.paths.config_file).unwrap(), config);
     let mut b = Engine::open_at(b.paths.clone()).unwrap();
     assert_eq!(b.store.keys().public_key(), own);
+    // Later still: what the old key made here can't be cleared away, so the
+    // store can't be opened with the new one.
+    let store = b.paths.store_dir();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(b.add_destination(w.folder("nas"), Some(PASS)).is_err());
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(all_of(&w.base.join("nas")) == nas);
+    assert_eq!(std::fs::read(&b.paths.config_file).unwrap(), config);
+    let mut b = Engine::open_at(b.paths.clone()).unwrap();
+    assert!(b.store.keys().public_key() == own && !b.passphrase_set());
     // And then it works.
     assert!(b.add_destination(w.folder("nas"), Some(PASS)).unwrap());
     assert_eq!(b.store.keys().public_key(), a.store.keys().public_key());
@@ -386,6 +396,45 @@ fn originals_stay_until_the_recovery_key_is_saved() {
     assert!(!file.exists());
 }
 
+/// The settings say saved, but the data folder is gone and with it the key.
+#[test]
+fn a_new_key_isnt_saved_yet() {
+    let w = World::new();
+    let mut a = w.engine("a");
+    a.confirm_recovery_key().unwrap();
+    let paths = a.paths.clone();
+    drop(a);
+    assert!(Engine::open_at(paths.clone()).unwrap().cfg.recovery_key_saved);
+    std::fs::remove_dir_all(&paths.data_dir).unwrap();
+    assert!(!Engine::open_at(paths.clone()).unwrap().cfg.recovery_key_saved);
+    assert!(!Config::load_or_init(&paths).unwrap().recovery_key_saved);
+}
+
+/// Somebody sits at a question while the settings change in the app.
+#[test]
+fn settings_changed_meanwhile_stay() {
+    let w = World::new();
+    let (mut asking, mut app) = (w.engine("a"), w.engine("a"));
+    app.cfg.old_after_days = 77;
+    app.save_config().unwrap();
+    app.add_destination(w.folder("disk"), Some(PASS)).unwrap();
+    asking.add_destination(w.folder("nas"), None).unwrap();
+    let mut asking_too = w.engine("a");
+    app.reload().unwrap();
+    app.cfg.old_after_days = 78;
+    app.save_config().unwrap();
+    asking_too.confirm_recovery_key().unwrap();
+    let cfg = Config::load_or_init(&w.paths("a")).unwrap();
+    assert_eq!(cfg.destinations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["disk", "nas"]);
+    assert!(cfg.old_after_days == 78 && cfg.recovery_key_saved);
+    // Nor is another key confirmed than the one that was shown.
+    let other = w.engine("x").store.keys().recovery_key();
+    let mut b = w.engine("b");
+    Engine::recover(&b.paths, &other).unwrap();
+    assert!(b.confirm_recovery_key().is_err() && b.add_destination(w.folder("more"), Some(PASS)).is_err());
+    assert!(!w.base.join("more").exists());
+}
+
 /// `hibernut key recover` while the app runs with the key it replaces.
 #[test]
 fn a_replaced_key_isnt_used_any_more() {
@@ -452,7 +501,8 @@ fn passphrases_on_the_command_line() {
     w.session("a", OLD, "hi");
     let nas = w.base.join("nas");
     // Nobody to ask, and stdin stays open: it says what's missing and ends.
-    for args in [vec!["dest", "add", "folder", nas.to_str().unwrap()], vec!["key", "passphrase"]] {
+    let gdrive = vec!["dest", "add", "gdrive", "--client-id", "x", "--client-secret", "y"];
+    for args in [vec!["dest", "add", "folder", nas.to_str().unwrap()], vec!["key", "passphrase"], gdrive] {
         let start = Instant::now();
         let mut child = w.cli("a").args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let _open = child.stdin.take();
@@ -467,6 +517,13 @@ fn passphrases_on_the_command_line() {
         assert!(!out.status.success());
         assert!(text(&out).contains("--passphrase-stdin") && text(&out).contains("HIBERNUT_PASSPHRASE"), "{}", text(&out));
         assert!(!nas.exists());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"zebramarker\xff");
+        let out = w.cli("a").args(["key", "passphrase"]).env("HIBERNUT_PASSPHRASE", odd).output().unwrap();
+        assert!(!out.status.success() && text(&out).contains("HIBERNUT_PASSPHRASE") && !text(&out).contains("zebramarker"), "{}", text(&out));
     }
     let add = |who: &str, name: &str| {
         let mut c = w.cli(who);
@@ -612,6 +669,11 @@ fn typing_a_passphrase() {
     let (ok, out) = answer(add("a"), &[("New backup", "short"), ("New backup", PASS), ("again", "something else"), ("New backup", PASS), ("again", PASS)]);
     assert!(ok && out.contains("don't match") && !out.contains(PASS) && !out.contains("something else"), "{out}");
     assert!(blob(&w.base.join("nas")).open(PASS).is_ok());
+    // A new one is asked for twice, also if stdin is said to have it.
+    let mut c = w.cli("a");
+    c.args(["key", "passphrase", "--passphrase-stdin"]);
+    let (ok, out) = answer(c, &[("New backup", PASS), ("again", PASS)]);
+    assert!(ok && !out.contains(PASS), "{out}");
     let (ok, out) = answer(add("b"), &[("passphrase: ", "wrong horse battery"), ("passphrase: ", PASS)]);
     assert!(ok && out.contains("Wrong backup passphrase") && !out.contains(PASS), "{out}");
     let (ok, out) = answer(add("c"), &[("passphrase: ", "wrong 1"), ("passphrase: ", "wrong 2"), ("passphrase: ", "wrong 3")]);

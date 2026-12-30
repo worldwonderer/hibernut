@@ -923,8 +923,7 @@ async fn get_key(AxState(app): AxState<Shared>) -> ApiResult {
 
 async fn key_saved(AxState(app): AxState<Shared>) -> ApiResult {
     read(&app, |e| {
-        e.cfg.recovery_key_saved = true;
-        e.save_config()?;
+        e.confirm_recovery_key()?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -1542,9 +1541,9 @@ mod tests {
         cfg.agents.agy_cli_dir = Some(base.join("agy-cli"));
         cfg.agents.agy_ide_dir = Some(base.join("agy-ide"));
         cfg.compression_level = 3;
-        cfg.recovery_key_saved = true;
         cfg.save(&paths).unwrap();
-        let engine = Engine::open_at(paths).unwrap();
+        let mut engine = Engine::open_at(paths).unwrap();
+        engine.confirm_recovery_key().unwrap();
         let app = Arc::new(App {
             reader: Mutex::new(engine),
             job: Default::default(),

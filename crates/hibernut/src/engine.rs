@@ -300,11 +300,17 @@ impl Engine {
 
     pub fn open_at(paths: Paths) -> Result<Engine> {
         crate::util::private_dir(&paths.data_dir)?;
-        let cfg = Config::load_or_init(&paths)?;
+        let mut cfg = Config::load_or_init(&paths)?;
         crate::i18n::set(&cfg.language);
         let keys = match Keys::load(&paths.identity_file())? {
             Some(k) => k,
             None => {
+                // Settings can outlive the data (on Linux they're elsewhere):
+                // nobody has saved the key that is made now.
+                if cfg.recovery_key_saved {
+                    cfg.recovery_key_saved = false;
+                    cfg.save(&paths)?;
+                }
                 let k = Keys::generate();
                 k.save(&paths.identity_file())?;
                 k
@@ -372,7 +378,7 @@ impl Engine {
     /// computer switches to their key so that they open here: true then.
     /// If it fails, nothing has changed, here or there. See `KeyError`.
     pub fn add_destination(&mut self, d: crate::config::Destination, passphrase: Option<&str>) -> Result<bool> {
-        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == d.name), "{}", crate::t!("已有叫 {} 的备份位置，请换个名字", "Backup location {} already exists. Pick another name.", d.name));
+        self.ensure_new_name(&d.name)?;
         let remote = backend::open_destination(&d)?;
         let remote = remote.as_ref();
         // Only looks. A wrong passphrase is found out before anything is written.
@@ -443,10 +449,20 @@ impl Engine {
         Ok((None, wrapped))
     }
 
+    fn ensure_new_name(&self, name: &str) -> Result<()> {
+        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == name), "{}", crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name."));
+        Ok(())
+    }
+
     /// The part of `add_destination` that changes things here.
     fn start_using(&mut self, d: crate::config::Destination, remote: &dyn Backend, keys: Option<Keys>, wrapped: &WrappedKey) -> Result<bool> {
         let joined = keys.is_some();
         let _lock = if joined { Some(alone(&self.paths)?) } else { None };
+        // Typing the passphrase takes a while. What was changed elsewhere
+        // meanwhile mustn't be undone by saving the settings below.
+        self.ensure_current_key()?;
+        self.cfg = Config::load_or_init(&self.paths)?;
+        self.ensure_new_name(&d.name)?;
         if joined {
             // Another process may have backed up since `key_for`.
             self.check_no_backups(remote)?;
@@ -456,34 +472,39 @@ impl Engine {
                 remote.put(WRAPPED_KEY_FILE, &wrapped.to_bytes()?)?;
             }
         }
-        let name = d.name.clone();
-        self.forget_destination(&name)?;
+        self.forget_destination(&d.name)?;
         let (old_cfg, old_wrapped) = (self.cfg.clone(), std::fs::read(self.paths.wrapped_key_file()).ok());
-        let saved = (|| -> Result<()> {
-            crate::util::write_atomic(&self.paths.wrapped_key_file(), &wrapped.to_bytes()?)?;
+        let opened = (|| -> Result<Engine> {
             if let Some(k) = &keys {
+                crate::util::write_atomic(&self.paths.wrapped_key_file(), &wrapped.to_bytes()?)?;
                 // In this order: without `hibernut.json`, the store goes with
                 // whichever key is there.
                 leave_old_key(&self.paths.store_dir());
                 k.save(&self.paths.identity_file())?;
                 // It was the old key that was saved.
                 self.cfg.recovery_key_saved = false;
+            } else {
+                self.keep_wrapped_key(wrapped)?;
             }
             self.cfg.destinations.push(d);
-            self.save_config()
+            self.save_config()?;
+            Engine::open_at(self.paths.clone())
         })();
-        if let Err(e) = saved {
-            self.cfg = old_cfg;
-            if joined {
-                let _ = self.store.keys().save(&self.paths.identity_file());
+        match opened {
+            Ok(e) => *self = e,
+            Err(e) => {
+                self.cfg = old_cfg;
+                let _ = self.save_config();
+                if joined {
+                    let _ = self.store.keys().save(&self.paths.identity_file());
+                }
+                let _ = match old_wrapped {
+                    Some(b) => crate::util::write_atomic(&self.paths.wrapped_key_file(), &b),
+                    None => std::fs::remove_file(self.paths.wrapped_key_file()),
+                };
+                return Err(e);
             }
-            let _ = match old_wrapped {
-                Some(b) => crate::util::write_atomic(&self.paths.wrapped_key_file(), &b),
-                None => std::fs::remove_file(self.paths.wrapped_key_file()),
-            };
-            return Err(e);
         }
-        *self = Engine::open_at(self.paths.clone())?;
         Ok(joined)
     }
 
@@ -3991,8 +4012,22 @@ impl Engine {
     pub fn lock(&self) -> Result<FileLock> {
         let lock = FileLock::acquire_then(&self.paths.lock_file(), || self.recover_unfinished())?;
         // Nothing may be written with a key that isn't this computer's any more.
-        anyhow::ensure!(self.has_current_key(), "{}", crate::i18n::s("这台电脑刚刚换了密钥，请重试", "This computer has just switched to another key. Try again."));
+        self.ensure_current_key()?;
         Ok(lock)
+    }
+
+    fn ensure_current_key(&self) -> Result<()> {
+        anyhow::ensure!(self.has_current_key(), "{}", crate::i18n::s("这台电脑刚刚换了密钥，请重试", "This computer has just switched to another key. Try again."));
+        Ok(())
+    }
+
+    /// The user has saved the recovery key of this engine, maybe after looking
+    /// at it for a while: keep what was changed elsewhere meanwhile.
+    pub fn confirm_recovery_key(&mut self) -> Result<()> {
+        self.ensure_current_key()?;
+        self.cfg = Config::load_or_init(&self.paths)?;
+        self.cfg.recovery_key_saved = true;
+        self.save_config()
     }
 
     /// Another process or window hasn't replaced the key since this one started.

@@ -46,9 +46,10 @@ impl World {
         cfg.agents.agy_cli_dir = Some(ac);
         cfg.agents.agy_ide_dir = Some(ai);
         cfg.compression_level = 3;
-        cfg.recovery_key_saved = true;
         cfg.save(&paths).unwrap();
-        Engine::open_at(paths).unwrap()
+        let mut e = Engine::open_at(paths).unwrap();
+        e.confirm_recovery_key().unwrap();
+        e
     }
 
     fn paths(&self, who: &str) -> Paths {
@@ -4060,8 +4061,8 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
         cfg.agents.agy_ide_dir = Some(agy_ide_dir);
         cfg.compression_level = 3;
         cfg.web.port = port;
-        cfg.recovery_key_saved = true;
         cfg.save(&paths).unwrap();
+        Engine::open_at(paths.clone()).unwrap().confirm_recovery_key().unwrap();
     }
 
     let bin = env!("CARGO_BIN_EXE_hibernut");
@@ -4280,8 +4281,8 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
         cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas } });
         cfg.compression_level = 3;
         cfg.web.port = port;
-        cfg.recovery_key_saved = true;
         cfg.save(&paths).unwrap();
+        Engine::open_at(paths.clone()).unwrap().confirm_recovery_key().unwrap();
     }
 
     let claude_key = format!("claude:{claude_id}");

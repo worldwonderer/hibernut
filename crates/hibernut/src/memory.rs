@@ -2304,7 +2304,6 @@ pub(crate) mod tests {
             cfg.agents.agy_ide_dir = Some(base.join(format!("{who}/agy-ide")));
             cfg.in_use_minutes = 0;
             cfg.compression_level = 3;
-            cfg.recovery_key_saved = true;
             if with_nas {
                 cfg.destinations = vec![Destination {
                     name: "nas".into(),
@@ -2312,7 +2311,9 @@ pub(crate) mod tests {
                 }];
             }
             cfg.save(&paths).unwrap();
-            Engine::open_at(paths).unwrap()
+            let mut e = Engine::open_at(paths).unwrap();
+            e.confirm_recovery_key().unwrap();
+            e
         };
 
         // Seed synthetic Claude, Codex, and Antigravity sessions with embedded secrets.
