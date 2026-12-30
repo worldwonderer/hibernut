@@ -3,10 +3,12 @@
 //! on the disk, and limits that turn into "everything".
 
 
+use hibernut::backend::{Backend, LocalBackend};
 use hibernut::config::{Config, Destination, DestinationKind, Paths};
-use hibernut::engine::{no_progress, ArchiveMode, Engine};
+use hibernut::engine::{no_progress, ArchiveMode, Engine, RestoreOpts};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use std::time::{Duration, SystemTime};
 
@@ -92,4 +94,70 @@ fn an_absurd_age_is_no_age() {
     let mut cfg = Config::load_or_init(&e.paths).unwrap();
     cfg.set_key("auto-archive", "4294967300d").unwrap();
     assert!(cfg.old_after_days > 100_000, "{}", cfg.old_after_days);
+}
+
+/// A disk that takes everything, but can't keep it: it fills up or breaks while
+/// the data is still in memory.
+struct Forgetful {
+    disk: LocalBackend,
+    fails: bool,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Backend for Forgetful {
+    fn label(&self) -> String {
+        self.disk.label()
+    }
+    fn put(&self, key: &str, data: &[u8]) -> anyhow::Result<()> {
+        self.disk.put(key, data)
+    }
+    fn get(&self, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.disk.get(key)
+    }
+    fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        self.disk.exists(key)
+    }
+    fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.disk.list(prefix)
+    }
+    fn delete(&self, key: &str) -> anyhow::Result<()> {
+        self.disk.delete(key)
+    }
+    fn persist(&self, key: &str) -> anyhow::Result<()> {
+        self.asked.lock().unwrap().push(key.to_string());
+        if self.fails {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        self.disk.persist(key)
+    }
+}
+
+/// An original only goes once everything it can be restored from is on the disk itself.
+#[test]
+fn originals_go_after_the_backup_is_on_the_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let key = format!("claude:{ID}");
+    for mode in [ArchiveMode::Keep, ArchiveMode::Move] {
+        let base = base.join(format!("{mode:?}"));
+        let file = session(&base);
+        let mut e = engine(&base);
+        e.add_destination(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: base.join("nas") } }, Some("correct horse battery")).unwrap();
+        let dir = if mode == ArchiveMode::Keep { e.paths.store_dir() } else { base.join("nas/hibernut-store") };
+        for fails in [true, false] {
+            let asked = Arc::default();
+            let disk = Box::new(Forgetful { disk: LocalBackend::new(dir.clone(), "nas"), fails, asked: Arc::clone(&asked) });
+            if mode == ArchiveMode::Keep { e.store.local = disk } else { e.store.remotes[0] = disk }
+            let r = e.archive(std::slice::from_ref(&key), mode, false, &no_progress).unwrap();
+            assert_eq!((r.archived.len(), r.failed.len(), file.exists()), if fails { (0, 1, true) } else { (1, 0, false) }, "{mode:?} {:?}", r.failed);
+            if !fails {
+                let asked = asked.lock().unwrap();
+                for kind in ["packs/", "index/", "snapshots/"] {
+                    assert!(asked.iter().any(|k| k.starts_with(kind)), "{mode:?}: {asked:?}");
+                }
+            }
+        }
+        let opts = RestoreOpts { project_dir: Some(base.to_string_lossy().into()), ..Default::default() };
+        assert_eq!(e.restore(&key, &opts).unwrap().files, 1);
+    }
 }

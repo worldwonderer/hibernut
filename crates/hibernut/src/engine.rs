@@ -1787,11 +1787,30 @@ impl Engine {
                 return Err(why(archive::VERIFY_FAILED, failed()));
             }
         }
+        // What was just read back may only be in memory yet: a power cut would
+        // take the backup, and the original would be gone as well.
+        let places: Vec<&dyn Backend> = match mode {
+            ArchiveMode::Keep => vec![self.store.local.as_ref()],
+            ArchiveMode::Move => self.store.remotes.iter().map(|r| r.as_ref()).collect(),
+        };
+        let lists = packs.iter().map(|p| format!("index/{p}"));
+        let needed: Vec<String> = packs.iter().map(|p| pack_key(p)).chain(lists).chain([format!("snapshots/{}/{}", snap.device, snap.id)]).collect();
+        for place in places {
+            for k in &needed {
+                // A list that is missing there isn't needed: this computer knows it.
+                if k.starts_with("packs/") || place.exists(k)? {
+                    place.persist(k).map_err(unverified)?;
+                }
+            }
+        }
         stage("archive");
-        self.remove_originals(&root, &row, &found, || {
+        self.index.durable(true)?;
+        let removed = self.remove_originals(&root, &row, &found, || {
             self.index.set_backed_up(key, &snap.id, row.backed_up.max(snap.created))?;
             self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })
-        })
+        });
+        self.index.durable(false)?;
+        removed
     }
 
     fn unfinished(&self, key: &str) -> Result<bool> {
@@ -2140,8 +2159,11 @@ impl Engine {
         let Ok(_lock) = FileLock::acquire_within(&self.paths.lock_file(), 20) else { return Ok(0) };
         let mut freed = 0;
         for (id, size) in self.evictable(&sets)? {
-            self.store.evict(&id)?;
-            freed += size;
+            // Unless it's only on its way to the disk there. Then the next sync makes room.
+            if self.store.remotes.iter().all(|r| r.persist(&pack_key(&id)).is_ok()) {
+                self.store.evict(&id)?;
+                freed += size;
+            }
         }
         Ok(freed)
     }
@@ -3887,6 +3909,7 @@ impl Engine {
 
     fn repack_flush(&mut self, packer: &mut Packer, retired: &mut Vec<String>, rep: &mut PruneReport) -> Result<()> {
         if let Some(p) = packer.flush(&self.store)? {
+            [pack_key(&p.id), format!("index/{}", p.id)].iter().try_for_each(|k| self.store.local.persist(k))?;
             // Once the old packs are recorded as deleted, adding the new one
             // moves their chunks to it.
             self.record_deleted(retired)?;

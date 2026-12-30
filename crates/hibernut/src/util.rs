@@ -113,6 +113,25 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// Wait until a file is on the disk itself. Only one that is lost is an error:
+/// some network drives don't know how to do this, and are taken at their word.
+pub fn sync_file(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    // Windows wants it open for writing.
+    let f = std::fs::File::options().read(true).write(cfg!(windows)).open(path)?;
+    let io_error = if cfg!(windows) { 1117 } else { 5 };
+    match f.sync_all() {
+        Err(e) if matches!(e.kind(), StorageFull | QuotaExceeded) || e.raw_os_error() == Some(io_error) => return Err(e),
+        _ => {}
+    }
+    // Its name too.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
 /// Truncate a string to at most `max` chars, adding an ellipsis.
 pub fn clip(s: &str, max: usize) -> String {
     let s = s.trim();

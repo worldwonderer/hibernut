@@ -307,6 +307,12 @@ impl Index {
         Index::set_up(conn)
     }
 
+    /// From now on, wait until what is written is on the disk itself. Otherwise
+    /// a power cut may take back the last of it.
+    pub fn durable(&self, on: bool) -> Result<()> {
+        Ok(self.conn.execute_batch(if on { "PRAGMA synchronous=FULL;" } else { "PRAGMA synchronous=NORMAL;" })?)
+    }
+
     pub fn open_memory() -> Result<Index> {
         Index::set_up(Connection::open_in_memory()?)
     }
