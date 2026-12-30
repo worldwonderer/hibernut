@@ -86,6 +86,7 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(title) = v["customTitle"].as_str().filter(|s| !s.is_empty()) {
                     parsed.meta.title = title.to_string();
+                    parsed.meta.title_derived = false;
                 }
             }
         }

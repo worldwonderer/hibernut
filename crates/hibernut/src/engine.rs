@@ -1,6 +1,8 @@
 //! The core: scan → back up → archive / restore → sync → prune.
 //! Every front end (CLI, web UI, MCP, TUI, tray app) calls into this.
 
+pub use crate::archive::{ArchiveItem, ArchiveReport, ArchiveSelect, ArchiveSelection};
+use crate::archive::{self, code_of, why};
 use crate::agents::{self, AgentKind, FileStat, Found, Meta, Root};
 use crate::backend::{self, Backend, LocalBackend};
 use crate::config::{Config, Paths, PutAwayMode};
@@ -24,6 +26,9 @@ const META_VERSION: &str = "5";
 
 /// Notes in the index's `kv` about sessions being put away or woken.
 const UNFINISHED: &str = "unfinished:";
+
+/// In `kv`: titles kept from a backup, see `settle_title`.
+const KEPT_TITLE: &str = "title:";
 
 /// In `kv`: content of some sessions is gone from the backup.
 const READ_AGAIN: &str = "read-again";
@@ -74,6 +79,9 @@ pub struct BackupReport {
     pub new_bytes: u64,
     pub stored_bytes: u64,
     pub failed: Vec<(String, String)>,
+    /// The code of each of `failed`, see `archive::code_of`.
+    #[serde(skip)]
+    pub failed_codes: Vec<&'static str>,
 }
 
 /// What to do with old sessions' original files.
@@ -85,19 +93,6 @@ pub enum ArchiveMode {
     Keep,
     /// 移走: keep it only in the backup destinations.
     Move,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct ArchiveReport {
-    pub mode: ArchiveMode,
-    pub archived: Vec<String>,
-    /// Bytes brought back to this computer (moved-out sessions kept here again).
-    pub fetched: u64,
-    /// Net space given back on this computer (originals minus what we keep).
-    pub freed: u64,
-    pub skipped_in_use: Vec<String>,
-    pub skipped_other: Vec<(String, String)>,
-    pub dry_run: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -118,6 +113,8 @@ pub struct RestoreOpts {
     pub snapshot: Option<String>,
     /// Re-point the project path: (old prefix, new prefix).
     pub map: Option<(String, String)>,
+    /// The project is in this folder now. Like `map`, from wherever it was.
+    pub project_dir: Option<String>,
     /// Save as a new session (new id) instead of putting the original back.
     pub as_new: bool,
     /// Overwrite a different version already on disk (it is backed up first).
@@ -125,27 +122,34 @@ pub struct RestoreOpts {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Default, Serialize)]
+/// What was put back, and where. The receipt every front end shows.
+#[derive(Debug, Clone, Serialize)]
 pub struct RestoreReport {
     pub key: String,
     pub session_id: String,
+    pub agent: AgentKind,
+    pub title: String,
+    pub project: String,
+    /// Command to go on with it, if its tool has one.
+    pub resume: Option<String>,
+    /// The file that holds the conversation, and the folder it's in.
+    pub path: String,
+    pub dir: String,
+    /// Files written, and their size in the backup.
     pub files: usize,
     pub bytes: u64,
+    /// Files that were there already, with the same content.
     pub skipped_same: usize,
-    pub resume: Option<String>,
-    pub project: String,
-    pub dry_run: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct WakeReport {
-    pub key: String,
-    pub session_id: String,
-    pub agent: AgentKind,
-    pub project: String,
-    pub resume: Option<String>,
-    pub woken: bool,
+    /// Every file on disk was read back and has the content that was backed up.
+    pub verified: bool,
+    /// blake3 of the file at `path`.
+    pub hash: Option<String>,
+    /// Automatic and batch archiving leave it alone until then (ms).
+    pub protected_until: Option<i64>,
+    /// It was here all along; nothing was written.
     pub already_local: bool,
+    pub woken: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -193,6 +197,8 @@ pub struct SyncReport {
     /// Versions there that only a newer hibernut can read.
     pub newer: usize,
     pub error: Option<String>,
+    /// What kind of error: `destination_unreachable`, `disk_full` or `other`.
+    pub code: Option<&'static str>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -411,54 +417,68 @@ impl Engine {
         }
     }
 
-    fn is_recently_woken(&self, key: &str, now: i64) -> bool {
-        let grace_ms = self.cfg.in_use_minutes.max(30) as i64 * 60_000;
-        self.index
-            .kv_get(&format!("woken:{key}"))
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<i64>().ok())
-            .is_some_and(|t| now.saturating_sub(t) < grace_ms)
-    }
-
-    /// Run one background scheduled Butler cycle (backup, token scan, automatic put-away, optional prune, sync).
+    /// One round of automatic work: back up, count tokens, archive old
+    /// sessions, clean up now and then, sync. A step that fails is noted in
+    /// `errors` and doesn't keep the others from running.
     pub fn run_scheduled(&mut self, do_prune: bool, progress: Progress) -> Result<serde_json::Value> {
+        use serde_json::json;
         let _ = self.reload();
         if self.cfg.paused {
-            return Ok(serde_json::json!({"paused": true}));
+            return Ok(json!({"paused": true}));
         }
-        let mut out = serde_json::json!({});
+        let mut out = json!({});
+        let mut errors = vec![];
+        let mut failed = |step: &str, e: anyhow::Error| errors.push(json!({"step": step, "error": format!("{e:#}"), "code": code_of(&e)}));
         let do_auto_backup = self.cfg.auto_backup && !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty();
         if do_auto_backup {
-            out["backup"] = serde_json::to_value(self.backup(None, "auto", progress)?)?;
-        } else {
-            self.scan(progress)?;
+            match self.backup(None, "auto", progress) {
+                Ok(r) => out["backup"] = serde_json::to_value(r)?,
+                Err(e) => failed("backup", e),
+            }
+        } else if let Err(e) = self.scan(progress) {
+            failed("scan", e);
         }
         let _ = self.scan_usage(progress);
-        if let Some(days) = self.cfg.auto_archive_days {
-            let now = now_ms();
-            let keys: Vec<String> = self
-                .archive_candidates(days.max(1) as i64 * 86_400_000)?
-                .into_iter()
-                .filter(|r| !self.is_recently_woken(&r.key, now))
-                .map(|r| r.key)
-                .collect();
-            if !keys.is_empty() {
-                let mut mode = self.effective_put_away_mode();
-                if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
-                    mode = ArchiveMode::Keep;
-                }
-                out["archive"] = serde_json::to_value(self.archive(&keys, mode, false, progress)?)?;
+        if self.cfg.onboarding_pending() {
+            // The default number of days is only a suggestion until then.
+            out["archive_skipped"] = json!(crate::scheduler::ONBOARDING);
+        } else if let Some(days) = self.cfg.auto_archive_days {
+            match self.archive_old(days, progress) {
+                Ok(Some(r)) => out["archive"] = serde_json::to_value(r)?,
+                Ok(None) => {}
+                Err(e) => failed("archive", e),
             }
         }
         if do_prune {
-            out["prune"] = serde_json::to_value(self.prune(false, progress)?)?;
+            match self.prune(false, progress) {
+                Ok(r) => out["prune"] = serde_json::to_value(r)?,
+                Err(e) => failed("prune", e),
+            }
         }
-        if !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty() {
-            let sync_rep = if do_auto_backup { self.sync_fully(progress)? } else { self.sync(progress)? };
-            out["sync"] = serde_json::to_value(sync_rep)?;
+        if !self.cfg.destinations.is_empty() {
+            match if do_auto_backup { self.sync_fully(progress) } else { self.sync(progress) } {
+                Ok(r) => out["sync"] = serde_json::to_value(r)?,
+                Err(e) => failed("sync", e),
+            }
+        }
+        if !errors.is_empty() {
+            out["errors"] = json!(errors);
         }
         Ok(out)
+    }
+
+    /// The scheduler's archiving, right after a scan. None: nothing is due.
+    fn archive_old(&mut self, days: u32, progress: Progress) -> Result<Option<ArchiveReport>> {
+        let sel = ArchiveSelect { idle_ms: Some(days.max(1) as i64 * 86_400_000), ..Default::default() };
+        let keys = self.select_archive(&sel)?.keys();
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let mut mode = self.effective_put_away_mode();
+        if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
+            mode = ArchiveMode::Keep;
+        }
+        self.archive(&keys, mode, false, progress).map(Some)
     }
 
     pub fn roots(&self) -> Vec<Root> {
@@ -495,6 +515,9 @@ impl Engine {
             self.index.kv_set("meta_version", META_VERSION)?;
         }
         let mut seen: HashSet<String> = HashSet::new();
+        let ctx = agents::DescribeCtx::default();
+        // Sessions shown under the title from their backup, until the tool has one.
+        let kept_titles: HashSet<String> = self.index.kv_with(KEPT_TITLE)?.into_iter().map(|(k, _)| k[KEPT_TITLE.len()..].to_string()).collect();
         let device = self.device().to_string();
         let roots = self.roots();
         // Walking the folders can take a while on a big machine; say so.
@@ -557,7 +580,7 @@ impl Engine {
             }
             let fp = f.fingerprint();
             let need_meta = self.index.session_meta_fp(&key)?.as_deref() != Some(fp.as_str()) || !self.index.has_text(&key)?;
-            if need_meta {
+            if need_meta || (kept_titles.contains(&key) && agents::has_tool_title(root, &f.id, &ctx)) {
                 todo.push(i);
             } else {
                 self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp)?;
@@ -569,7 +592,6 @@ impl Engine {
         progress("scan", done, total, "");
         if !todo.is_empty() {
             let threads = crate::util::io_threads().min(todo.len());
-            let ctx = agents::DescribeCtx::default();
             let next = std::sync::atomic::AtomicUsize::new(0);
             let (send, recv) = std::sync::mpsc::sync_channel::<(usize, (Meta, String))>(threads * 2);
             let (ctx, next, todo, all_found_ref) = (&ctx, &next, &todo, &all_found);
@@ -587,13 +609,14 @@ impl Engine {
                     });
                 }
                 drop(send);
-                for (i, (meta, text)) in recv {
+                for (i, (mut meta, text)) in recv {
                     maybe_commit!();
                     let (root, f) = &all_found_ref[i];
                     let key = session_key(&f.root, &f.id);
                     if left(root, f, &key)? {
                         continue;
                     }
+                    self.settle_title(&key, &mut meta, None)?;
                     self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
                     self.index.set_text(&key, &meta.title, &text)?;
                     rep.changed += 1;
@@ -799,6 +822,32 @@ impl Engine {
         Ok(counted)
     }
 
+    /// The title a session is listed under. One restored from another computer
+    /// has a title in its backup that the tool here doesn't know, so what would
+    /// be made up from its first words doesn't replace that one. As soon as the
+    /// tool has a title of its own (a rename), that one counts.
+    /// `backup`: the title in the version that is being put back.
+    fn settle_title(&self, key: &str, meta: &mut Meta, backup: Option<&str>) -> Result<()> {
+        let note = format!("{KEPT_TITLE}{key}");
+        let mut kept = self.index.kv_get(&note)?;
+        if let Some(t) = backup.filter(|t| !t.trim().is_empty() && meta.title_derived) {
+            kept = Some(t.to_string());
+            if t != meta.title {
+                self.index.kv_set(&note, t)?;
+            } else {
+                self.index.kv_remove(&note)?;
+            }
+        }
+        match kept {
+            Some(t) if meta.title_derived => {
+                meta.title = t;
+                Ok(())
+            }
+            Some(_) => self.index.kv_remove(&note),
+            None => Ok(()),
+        }
+    }
+
     /// Find one session on disk right now.
     fn find_on_disk(&self, root: &Root, id: &str) -> Option<Found> {
         agents::discover_one(root, id)
@@ -856,6 +905,7 @@ impl Engine {
             }
             if self.unfinished(&key)? {
                 rep.failed.push((key.clone(), self.check_finished(&key).unwrap_err().to_string()));
+                rep.failed_codes.push(archive::OTHER);
                 continue;
             }
             if let Some(s) = self.current_snapshot(&f.root, &f.id)?.filter(|s| s.fingerprint == f.fingerprint()) {
@@ -888,7 +938,10 @@ impl Engine {
             match self.snapshot_session(root, f, reason, &mut packer, &mut same, &mut rep) {
                 Ok(Some(m)) => pending.push(m),
                 Ok(None) => rep.unchanged += 1,
-                Err(e) => rep.failed.push((key, format!("{e:#}"))),
+                Err(e) => {
+                    rep.failed_codes.push(code_of(&e));
+                    rep.failed.push((key, format!("{e:#}")));
+                }
             }
             if packer.is_full() {
                 self.flush(&mut packer, &mut pending, &mut same, &mut rep)?;
@@ -1196,44 +1249,43 @@ impl Engine {
 
     // --------------------------------------------------------------- archive
 
-    /// Sessions that could be archived: on this computer, not opened for `idle_ms`.
-    pub fn archive_candidates(&self, idle_ms: i64) -> Result<Vec<SessionRow>> {
-        let f = Filter { states: vec![State::Local], device: Some(self.cfg.device_id.clone()), idle_ms: Some(idle_ms), ..Default::default() };
-        let in_use = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
-        Ok(self.index.list_sessions(&f)?.0.into_iter().filter(|r| r.mtime < in_use).collect())
-    }
-
     /// 收起 or 移走: back up (if needed), verify, then remove the original files.
     /// Works in batches, so it never needs much free disk space at once.
+    /// Archives exactly `keys`; `select_archive` tells which those should be.
+    /// A session or batch that fails is in the report, next to what was done.
     pub fn archive(&mut self, keys: &[String], mode: ArchiveMode, dry_run: bool, progress: Progress) -> Result<ArchiveReport> {
+        // Decide from what's on disk right now, not a stale index.
+        self.scan(progress)?;
+        self.archive_scanned(keys, mode, dry_run, progress)
+    }
+
+    pub(crate) fn archive_scanned(&mut self, keys: &[String], mode: ArchiveMode, dry_run: bool, progress: Progress) -> Result<ArchiveReport> {
         let mut rep = ArchiveReport { mode, dry_run, ..Default::default() };
         if mode == ArchiveMode::Move {
             anyhow::ensure!(
-                !self.store.remotes.is_empty(),
+                !self.cfg.destinations.is_empty(),
                 "{}",
                 crate::t!("移走前要先添加备份位置（移动硬盘、NAS 或网盘）", "Add a backup location first (drive, NAS, or cloud storage) before moving sessions out")
             );
         }
-        // Decide from what's on disk right now, not a stale index.
-        self.scan(progress)?;
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         let mut ok: Vec<(String, u64)> = vec![];
         // Already put away: only where the compressed copy lives changes.
         let mut shift: Vec<(String, u64)> = vec![];
         for key in keys {
             let Some(row) = self.index.session(key)? else {
-                rep.skipped_other.push((key.clone(), crate::t!("找不到", "Not found")));
+                rep.add(self.archive_item(key, archive::NOT_FOUND, crate::t!("找不到", "Not found")));
                 continue;
             };
             let mine = row.device == self.cfg.device_id;
             if mine && ((row.state == State::Archived && mode == ArchiveMode::Move) || (row.state == State::Moved && mode == ArchiveMode::Keep)) {
                 shift.push((key.clone(), row.size));
             } else if mine && row.state == if mode == ArchiveMode::Keep { State::Archived } else { State::Moved } {
-                rep.skipped_other.push((key.clone(), if mode == ArchiveMode::Keep { crate::t!("已经收起了", "Already hibernating") } else { crate::t!("已经移走了", "Already moved out") }));
+                rep.add(self.archive_item(key, archive::ALREADY, if mode == ArchiveMode::Keep { crate::t!("已经收起了", "Already hibernating") } else { crate::t!("已经移走了", "Already moved out") }));
             } else if row.state != State::Local || !mine {
-                rep.skipped_other.push((key.clone(), crate::t!("不在本机", "Not on this computer")));
+                rep.add(self.archive_item(key, archive::NOT_HERE, crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
-                rep.skipped_in_use.push(key.clone());
+                rep.add(self.archive_item(key, archive::IN_USE, crate::t!("正在使用", "In use")));
             } else {
                 ok.push((key.clone(), row.size));
             }
@@ -1241,10 +1293,12 @@ impl Engine {
         if dry_run {
             let raw: u64 = ok.iter().map(|k| k.1).sum();
             let ratio = self.ratio_or_estimate().max(1.0);
+            rep.originals_removed_bytes = raw;
             rep.freed = match mode {
                 ArchiveMode::Move => raw,
                 ArchiveMode::Keep => (raw as f64 * (1.0 - 1.0 / ratio)) as u64,
             };
+            rep.store_growth_bytes = raw - rep.freed;
             // A hibernated session moving out gives back the packs no other
             // hibernated session still needs.
             if mode == ArchiveMode::Move && !shift.is_empty() {
@@ -1270,15 +1324,28 @@ impl Engine {
             rep.archived = ok.into_iter().chain(shift).map(|k| k.0).collect();
             return Ok(rep);
         }
+        if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
+            // Not one could be opened. Don't pack anything here for nothing.
+            let why = crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", self.archive_place(mode));
+            for (k, _) in ok.iter().chain(&shift) {
+                rep.add(self.archive_item(k, archive::UNREACHABLE, why.clone()));
+            }
+            return Ok(rep);
+        }
         // Count their tokens while the files (or the copies here) still exist.
         let chosen: Vec<String> = ok.iter().chain(&shift).map(|k| k.0.clone()).collect();
         let counted = self.count_sessions(&chosen).unwrap_or_default();
         if !shift.is_empty() {
             let keys: Vec<String> = shift.into_iter().map(|k| k.0).collect();
-            self.shift(&keys, mode, &mut rep, progress)?;
+            if let Err(e) = self.shift(&keys, mode, &mut rep, progress) {
+                for k in &keys {
+                    if !rep.archived.contains(k) && rep.not_archived().all(|i| i.key != *k) {
+                        rep.add(self.archive_item(k, code_of(&e), format!("{e:#}")));
+                    }
+                }
+            }
         }
         let before = self.store.local.usage().unwrap_or(0);
-        let mut originals = 0u64;
         let total = ok.len();
         let mut done = 0;
         let mut i = 0;
@@ -1288,7 +1355,7 @@ impl Engine {
             // 收起 keeps a compressed copy here; 移走 needs room while uploading.
             if free.map(|f| f < ok[i].1.min(BATCH_MAX) + (64 << 20)).unwrap_or(false) {
                 for (k, _) in &ok[i..] {
-                    rep.skipped_other.push((k.clone(), crate::t!("磁盘空间不足，请清理后再试", "Not enough disk space — free up space and retry")));
+                    rep.add(self.archive_item(k, archive::DISK_FULL, crate::t!("磁盘空间不足，请清理后再试", "Not enough disk space — free up space and retry")));
                 }
                 break;
             }
@@ -1299,39 +1366,37 @@ impl Engine {
                 batch.push(ok[i].0.clone());
                 i += 1;
             }
-            self.backup(Some(&batch), if mode == ArchiveMode::Keep { "archive" } else { "move" }, progress)?;
-            {
-                let _lock = self.lock()?;
-                batch.iter().try_for_each(|key| self.pin(key))?;
-            }
-            let _ = crate::memory::index_keys_incremental(self, &batch);
-            let present = if mode == ArchiveMode::Move {
-                let reps = self.sync(progress)?;
-                if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
-                    let why = crate::t!("{} 同步失败：{}", "Sync to {} failed: {}", r.destination, r.error.clone().unwrap_or_default());
-                    for k in batch.iter().chain(ok[i..].iter().map(|k| &k.0)) {
-                        rep.skipped_other.push((k.clone(), why.clone()));
+            let (batch, present, _lock) = match self.ready_to_archive(batch.clone(), mode, &mut rep, progress) {
+                Ok(r) => r,
+                Err(e) => {
+                    let code = code_of(&e);
+                    // A full disk or a missing destination won't be better for the rest.
+                    let stop = code == archive::DISK_FULL || mode == ArchiveMode::Move;
+                    let rest = if stop { &ok[i..] } else { &[] };
+                    for k in batch.iter().chain(rest.iter().map(|k| &k.0)) {
+                        if rep.not_archived().all(|it| it.key != *k) {
+                            rep.add(self.archive_item(k, code, format!("{e:#}")));
+                        }
                     }
-                    break;
+                    if stop {
+                        break;
+                    }
+                    continue;
                 }
-                Some(self.remote_pack_sets()?)
-            } else {
-                None
             };
-            let _lock = self.lock()?;
             for key in &batch {
-                progress("archive", done, total, key);
+                let at = done;
                 done += 1;
-                match self.archive_one(key, mode, present.as_deref()) {
+                match self.archive_one(key, mode, present.as_deref(), &|stage| progress(stage, at, total, key)) {
                     Ok(n) => {
                         // Only saves reading it again later; never a reason to stop here.
                         if let (true, Ok(Some(r))) = (counted.contains(key), self.index.session(key)) {
                             let _ = self.index.set_usage_file(&r.root, &usage_mark(&r), 0, 0);
                         }
-                        originals += n;
+                        rep.originals_removed_bytes += n;
                         rep.archived.push(key.clone());
                     }
-                    Err(e) => rep.skipped_other.push((key.clone(), format!("{e:#}"))),
+                    Err(e) => rep.add(self.archive_item(key, code_of(&e), format!("{e:#}"))),
                 }
             }
         }
@@ -1340,8 +1405,37 @@ impl Engine {
             let _ = self.offload_local();
         }
         let after = self.store.local.usage().unwrap_or(0);
-        rep.freed += originals.saturating_sub(after.saturating_sub(before));
+        rep.store_growth_bytes = after.saturating_sub(before);
+        rep.freed += rep.originals_removed_bytes.saturating_sub(rep.store_growth_bytes);
         Ok(rep)
+    }
+
+    /// Back up a batch and, to move it out, get it to every destination. Hands
+    /// back those that made it, what the destinations hold, and the lock to
+    /// remove the originals under. An error is one for the whole batch.
+    fn ready_to_archive(&mut self, batch: Vec<String>, mode: ArchiveMode, rep: &mut ArchiveReport, progress: Progress) -> Result<(Vec<String>, Option<Vec<HashSet<String>>>, FileLock)> {
+        let backed = self.backup(Some(&batch), if mode == ArchiveMode::Keep { "archive" } else { "move" }, progress)?;
+        for ((key, why), code) in backed.failed.iter().zip(&backed.failed_codes) {
+            rep.add(self.archive_item(key, code, why.clone()));
+        }
+        let mut good = vec![];
+        {
+            let _lock = self.lock()?;
+            for key in batch.into_iter().filter(|k| backed.failed.iter().all(|f| f.0 != *k)) {
+                match self.pin(&key) {
+                    Ok(()) => good.push(key),
+                    Err(e) => rep.add(self.archive_item(&key, code_of(&e), format!("{e:#}"))),
+                }
+            }
+        }
+        let _ = crate::memory::index_keys_incremental(self, &good);
+        let present = if mode == ArchiveMode::Move && !good.is_empty() {
+            all_synced(&self.sync(progress)?)?;
+            Some(self.remote_pack_sets()?)
+        } else {
+            None
+        };
+        Ok((good, present, self.lock()?))
     }
 
     /// 收起 ↔ 移走 for sessions already put away: move the compressed copy
@@ -1354,12 +1448,7 @@ impl Engine {
             let _ = crate::memory::index_keys_incremental(self, keys);
         }
         let present = if mode == ArchiveMode::Move {
-            let reps = self.sync(progress)?;
-            if let Some(r) = reps.iter().find(|r| r.error.is_some()) {
-                let why = crate::t!("{} 同步失败：{}", "Sync to {} failed: {}", r.destination, r.error.clone().unwrap_or_default());
-                rep.skipped_other.extend(keys.iter().map(|k| (k.clone(), why.clone())));
-                return Ok(());
-            }
+            all_synced(&self.sync(progress)?)?;
             self.remote_pack_sets()?
         } else {
             vec![]
@@ -1372,22 +1461,24 @@ impl Engine {
                     let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
                     let snap = self.put_away_snapshot(&row)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?;
                     let m = self.manifest(&snap.id)?;
-                    self.check_complete(&m)?;
+                    self.check_complete(&m).map_err(unverified)?;
                     let packs = self.packs_of(&m)?;
                     if mode == ArchiveMode::Move {
-                        self.check_present(&packs, &present)?;
+                        self.check_present(&packs, &present).map_err(unverified)?;
                     } else {
                         for p in &packs {
                             rep.fetched += self.store.ensure_local(p)?;
                         }
                     }
                     // It may have been woken while this was syncing or fetching.
-                    anyhow::ensure!(self.index.change_state(key, from, to)?, "{}", crate::t!("状态刚刚变了，先跳过", "It changed in the meantime; skipped"));
+                    if !self.index.change_state(key, from, to)? {
+                        return Err(why(archive::CHANGED, crate::t!("状态刚刚变了，先跳过", "It changed in the meantime; skipped")));
+                    }
                     Ok(())
                 })();
                 match r {
                     Ok(()) => rep.archived.push(key.clone()),
-                    Err(e) => rep.skipped_other.push((key.clone(), format!("{e:#}"))),
+                    Err(e) => rep.add(self.archive_item(key, code_of(&e), format!("{e:#}"))),
                 }
             }
         }
@@ -1435,22 +1526,24 @@ impl Engine {
         Ok(self.index.list_sessions(&f)?.0.into_iter().map(|r| r.key).collect())
     }
 
-    fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>) -> Result<u64> {
+    /// `stage`: tells that checking ("verify") and removing ("archive") start.
+    fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>, stage: &dyn Fn(&str)) -> Result<u64> {
+        stage("verify");
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
-        let found = self.find_on_disk(&root, &row.session_id).with_context(|| crate::t!("原文件已经不在了", "The original files are already gone"))?;
+        let found = self.find_on_disk(&root, &row.session_id).ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
         // Last check right before deleting: still idle, and no open SQLite write-ahead log.
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
-        anyhow::ensure!(found.mtime() < in_use_cutoff, "{}", crate::t!("正在使用中，先跳过", "In use; skipped"));
-        anyhow::ensure!(
-            !found.files.iter().any(|f| f.rel.ends_with("-wal") && f.size > 0),
-            "{}",
-            crate::t!("数据库正在使用（存在 -wal 文件），请关闭工具后再试", "Database is still open (-wal file) — close the tool first")
-        );
+        if found.mtime() >= in_use_cutoff {
+            return Err(crate::archive::in_use_error().into());
+        }
+        if found.files.iter().any(|f| f.rel.ends_with("-wal") && f.size > 0) {
+            return Err(why(archive::IN_USE, crate::t!("数据库正在使用（存在 -wal 文件），请关闭工具后再试", "Database is still open (-wal file) — close the tool first")));
+        }
         let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.device == self.cfg.device_id);
         let snap = snap.with_context(|| crate::t!("还没有备份，请先备份再收起", "Not backed up yet — back up before hibernating"))?;
         let m = self.manifest(&snap.id)?;
-        self.check_complete(&m)?;
+        self.check_complete(&m).map_err(unverified)?;
         let packs = self.packs_of(&m)?;
         match mode {
             // Its compressed copy must live on this computer.
@@ -1460,17 +1553,23 @@ impl Engine {
                 }
             }
             // Every destination must hold every piece before the original goes.
-            ArchiveMode::Move => self.check_present(&packs, present.unwrap_or(&[]))?,
+            ArchiveMode::Move => self.check_present(&packs, present.unwrap_or(&[])).map_err(unverified)?,
         }
         // Every file on disk must be in the snapshot, byte for byte, and restorable.
         for stat in &found.files {
-            let e = m.files.iter().find(|e| e.stat.rel == stat.rel).with_context(|| crate::t!("备份缺少 {}", "The backup is missing {}", stat.rel))?;
+            let e = m.files.iter().find(|e| e.stat.rel == stat.rel).ok_or_else(|| why(archive::CHANGED, crate::t!("备份缺少 {}", "The backup is missing {}", stat.rel)))?;
             let disk = hash_file(&root.path.join(&stat.rel))?;
-            anyhow::ensure!(disk == e.hash, "{}", crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel));
+            if disk != e.hash {
+                return Err(why(archive::CHANGED, crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel)));
+            }
             // Read the whole file back out of the backup; every chunk and the whole file are checked.
-            let n = std::io::copy(&mut self.file_reader(e), &mut std::io::sink()).with_context(|| crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel))?;
-            anyhow::ensure!(n == e.stat.size, "{}", crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel));
+            let failed = || crate::t!("{} 还原校验失败", "{} failed the restore check", stat.rel);
+            let n = std::io::copy(&mut self.file_reader(e), &mut std::io::sink()).with_context(failed).map_err(unverified)?;
+            if n != e.stat.size {
+                return Err(why(archive::VERIFY_FAILED, failed()));
+            }
         }
+        stage("archive");
         self.remove_originals(&root, &row, &found, || {
             self.index.set_backed_up(key, &snap.id, row.backed_up.max(snap.created))?;
             self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })
@@ -1931,25 +2030,17 @@ impl Engine {
 
     /// 1-step wake: if already on hand with local files intact, return the resume
     /// command immediately; otherwise restore from local compressed store or backup.
-    pub fn wake(&mut self, key_or_id: &str, project_dir: Option<&str>, force: bool) -> Result<WakeReport> {
+    pub fn wake(&mut self, key_or_id: &str, project_dir: Option<&str>, force: bool) -> Result<RestoreReport> {
         let row = match self.index.session(key_or_id)? {
             Some(r) => r,
             None => self.resolve(key_or_id)?,
         };
         let clean_dir = project_dir.map(str::trim).filter(|d| !d.is_empty());
-        let local_files_intact = row.state == State::Local
-            && row.device == self.cfg.device_id
-            && self
-                .root(&row.root)
-                .and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)))
-                .is_some_and(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists()));
-        if local_files_intact {
+        let here = Some(&row).filter(|r| r.state == State::Local && r.device == self.cfg.device_id).and_then(|r| self.root(&r.root));
+        let here = here.and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)));
+        if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists())) {
             if let Some(dir) = clean_dir {
-                anyhow::ensure!(
-                    Path::new(dir).exists(),
-                    "{}",
-                    crate::t!("指定的项目目录不存在：{dir}", "Project folder does not exist: {dir}")
-                );
+                project_folder(dir)?;
             }
             let project = clean_dir.map(str::to_string).unwrap_or_else(|| row.meta.project.clone());
             let resume_proj = if row.agent == AgentKind::Claude && !project.is_empty() && !Path::new(&project).exists() {
@@ -1959,34 +2050,57 @@ impl Engine {
             };
             let resume = agents::resume_command(row.agent, &row.session_id, resume_proj);
             self.index.kv_set(&format!("woken:{}", row.key), &now_ms().to_string())?;
-            return Ok(WakeReport {
+            let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
+            let main = root.path.join(main_file(row.agent, &row.session_id, &rels));
+            let hash = hash_file(&main).ok();
+            // Nothing was written; it's as good as its backup if that has the same.
+            let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.fingerprint == found.fingerprint());
+            let same = |m: Manifest| m.files.iter().any(|e| root.path.join(&e.stat.rel) == main && Some(&e.hash) == hash.as_ref());
+            return Ok(RestoreReport {
+                protected_until: self.protected_until(&row.key),
+                verified: snap.and_then(|s| self.manifest(&s.id).ok()).is_some_and(same),
                 key: row.key,
                 session_id: row.session_id,
                 agent: row.agent,
+                title: row.meta.title,
                 project,
                 resume,
-                woken: false,
+                dir: folder_of(&main),
+                path: main.to_string_lossy().into(),
+                files: 0,
+                bytes: 0,
+                skipped_same: found.files.len(),
+                hash,
                 already_local: true,
+                woken: false,
+                dry_run: false,
             });
         }
-        let map = clean_dir.map(|d| (row.meta.project.clone(), d.to_string()));
-        let opts = RestoreOpts {
-            snapshot: None,
-            map,
-            as_new: false,
-            force,
-            dry_run: false,
+        self.restore(&row.key, &RestoreOpts { project_dir: clean_dir.map(str::to_string), force, ..Default::default() })
+    }
+
+    /// Where the project of a session lives from now on, and what to replace
+    /// in its files, if anything.
+    fn new_place(&self, old: &str, opts: &RestoreOpts) -> Result<(String, Option<(String, String)>)> {
+        let clean = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(dir) = opts.project_dir.as_deref().and_then(clean) {
+            project_folder(&dir)?;
+            let map = Some((old.to_string(), dir.clone())).filter(|_| !old.is_empty() && old != dir);
+            return Ok((dir, map));
+        }
+        let Some((from, to)) = &opts.map else { return Ok((old.to_string(), None)) };
+        let Some(project) = crate::repoint::map_path(old, from, to) else {
+            bail!(
+                "{}",
+                crate::t!(
+                    "--map 的旧路径 {from} 对不上这个会话的项目目录：{}",
+                    "--map: {from} isn't this session's project folder or a folder above it: {}",
+                    if old.is_empty() { crate::i18n::s("（没有记录）", "(none recorded)") } else { old }
+                )
+            );
         };
-        let rep = self.restore(&row.key, &opts)?;
-        Ok(WakeReport {
-            key: rep.key,
-            session_id: rep.session_id,
-            agent: row.agent,
-            project: rep.project,
-            resume: rep.resume,
-            woken: true,
-            already_local: false,
-        })
+        project_folder(&project)?;
+        Ok((project, Some((from.clone(), to.clone()))))
     }
 
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
@@ -2018,16 +2132,32 @@ impl Engine {
             m.session_id.clone()
         };
         // Where does the project live on this computer?
-        let mut project = m.meta.project.clone();
-        if let Some((from, to)) = &opts.map {
-            if project.starts_with(from.as_str()) {
-                project = format!("{}{}", to, &project[from.len()..]);
-            }
-        }
-        if agent == AgentKind::Claude && !project.is_empty() && opts.map.is_none() && !Path::new(&project).exists() {
+        let (project, map) = self.new_place(&m.meta.project, opts)?;
+        let given = opts.map.is_some() || opts.project_dir.as_deref().is_some_and(|d| !d.trim().is_empty());
+        if agent == AgentKind::Claude && !project.is_empty() && !given && !Path::new(&project).exists() {
             return Err(PathGone { project }.into());
         }
-        let mut rep = RestoreReport { key: session_key(&m.root, &new_id), session_id: new_id.clone(), project: project.clone(), dry_run: opts.dry_run, ..Default::default() };
+        // Claude keeps a session in a folder named after its project.
+        let moved = map.is_some() || (given && project != m.meta.project);
+        let mut rep = RestoreReport {
+            key: session_key(&m.root, &new_id),
+            session_id: new_id.clone(),
+            agent,
+            title: Some(&m.meta.title).filter(|t| !t.is_empty()).unwrap_or(&row.meta.title).clone(),
+            project: project.clone(),
+            resume: None,
+            path: String::new(),
+            dir: String::new(),
+            files: 0,
+            bytes: 0,
+            skipped_same: 0,
+            verified: false,
+            hash: None,
+            protected_until: None,
+            already_local: false,
+            woken: !opts.dry_run,
+            dry_run: opts.dry_run,
+        };
         let mut new_ids = vec![(m.session_id.clone(), new_id.clone())];
         if opts.as_new && agent == AgentKind::Codex {
             // The threads it started are files with ids of their own.
@@ -2039,17 +2169,13 @@ impl Engine {
             }
         }
         let renamed = |s: &str| new_ids.iter().fold(s.to_string(), |s, (old, new)| s.replace(old, new));
-        let rewrite = |line: &str, as_new: bool, map: &Option<(String, String)>| -> String {
-            let mut s = if as_new { renamed(line) } else { line.to_string() };
-            if let Some((from, to)) = map {
-                // Paths sit inside JSON strings, so match their escaped form (Windows backslashes).
-                s = s.replace(&format!("\"cwd\":\"{}", json_inner(from)), &format!("\"cwd\":\"{}", json_inner(to)));
+        let f = |line: &str| -> String {
+            let s = if opts.as_new { renamed(line) } else { line.to_string() };
+            match &map {
+                Some((from, to)) => crate::repoint::rewrite_cwd(&s, from, to),
+                None => s,
             }
-            s
         };
-        let as_new = opts.as_new;
-        let map = opts.map.clone();
-        let f = |line: &str| rewrite(line, as_new, &map);
         // Produce one restored file into any writer (streamed, verified).
         let produce = |eng: &Engine, e: &FileEntry, transform: bool, w: &mut dyn std::io::Write| -> Result<()> {
             if transform {
@@ -2061,19 +2187,23 @@ impl Engine {
         };
         let mut writes: Vec<(PathBuf, &FileEntry, bool, Option<Stamp>)> = vec![];
         let mut same_logs = vec![];
+        // Where each file goes, and what it has there once that was checked.
+        let mut rels: Vec<String> = vec![];
+        let mut hashes: HashMap<PathBuf, String> = HashMap::new();
         for e in &m.files {
             let mut rel = e.stat.rel.clone();
             if opts.as_new {
                 rel = renamed(&rel);
             }
-            if agent == AgentKind::Claude && opts.map.is_some() {
+            if agent == AgentKind::Claude && moved {
                 // First path component is the project folder name.
                 if let Some(pos) = rel.find('/') {
                     rel = format!("{}{}", agents::claude::project_dir_name(&project), &rel[pos..]);
                 }
             }
             let text_like = rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst");
-            let transform = text_like && (opts.as_new || opts.map.is_some());
+            let transform = text_like && (opts.as_new || map.is_some());
+            rels.push(rel.clone());
             let target = root.path.join(&rel);
             let was = size_and_time(&target);
             if was.is_some() {
@@ -2086,6 +2216,7 @@ impl Engine {
                 };
                 if hash_file(&target)? == want {
                     rep.skipped_same += 1;
+                    hashes.insert(target.clone(), want);
                     if rel.ends_with(".db-wal") || rel.ends_with(".db-shm") {
                         same_logs.push((target, e, transform, was));
                     }
@@ -2106,7 +2237,7 @@ impl Engine {
             }
         }
         // In two project folders at once, it would be one session with two contents.
-        if agent == AgentKind::Claude && opts.map.is_some() && !opts.as_new {
+        if agent == AgentKind::Claude && moved && !opts.as_new {
             let there = format!("{}/", agents::claude::project_dir_name(&project));
             let elsewhere = agents::discover(&root)?.into_iter().filter(|f| f.id == new_id).flat_map(|f| f.files).find(|f| !f.rel.starts_with(&there));
             if let Some(f) = elsewhere {
@@ -2141,6 +2272,9 @@ impl Engine {
         }
         rep.files = writes.len() + logs.len();
         rep.resume = agents::resume_command(agent, &new_id, &project);
+        let main = root.path.join(main_file(agent, &new_id, &rels));
+        rep.path = main.to_string_lossy().into();
+        rep.dir = folder_of(&main);
         if opts.dry_run {
             return Ok(rep);
         }
@@ -2189,12 +2323,13 @@ impl Engine {
         let done = (|| -> Result<()> {
             for (step, (target, e, transform, _)) in swap.steps.iter().filter(|s| s.new.is_some()).zip(&writes) {
                 let Some(new) = &step.new else { continue };
-                let write = || -> Result<()> {
+                let write = || -> Result<String> {
                     if let Some(p) = target.parent() {
                         std::fs::create_dir_all(p)?;
                     }
-                    let mut file = std::fs::File::create(new)?;
-                    produce(self, e, *transform, &mut file)?;
+                    let mut out = Hashing { file: std::fs::File::create(new)?, hash: blake3::Hasher::new(), failed: None };
+                    produce(self, e, *transform, &mut out)?;
+                    let (file, sent) = out.finish()?;
                     file.sync_all()?;
                     // Keep the session's own time: tools (and hibernut) sort and
                     // age sessions by it, so a woken session must not look new.
@@ -2204,9 +2339,14 @@ impl Engine {
                     }
                     drop(file);
                     set_mode(new, e.mode);
-                    Ok(())
+                    // What was sent came out of the backup checked. Look at
+                    // what arrived, before anything here is replaced.
+                    let same = hash_file(new)? == sent && (*transform || sent == e.hash);
+                    anyhow::ensure!(same, "{}", crate::t!("写入后校验不一致，磁盘可能有问题", "The written file doesn't match the backup; the disk may have a problem"));
+                    Ok(sent)
                 };
-                write().with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", target.display()))?;
+                let hash = write().with_context(|| crate::t!("写入失败：{}", "Couldn't write {}", target.display()))?;
+                hashes.insert(target.clone(), hash);
             }
             swap.ready();
             self.note_unfinished(&k, &swap)?;
@@ -2227,7 +2367,9 @@ impl Engine {
         let cleaned = swap.clean().is_ok();
         // Refresh this session's row.
         if let Some(found) = self.find_on_disk(&root, &new_id) {
-            let (meta, text) = agents::describe(&root, &found);
+            let (mut meta, text) = agents::describe(&root, &found);
+            self.settle_title(&k, &mut meta, Some(&m.meta.title))?;
+            rep.title = meta.title.clone();
             let dev = self.cfg.device_id.clone();
             self.index.upsert_local(&root.label, agent, &new_id, &dev, Some(&meta), found.size(), found.mtime(), found.files.len() as u32, &found.fingerprint())?;
             self.index.set_text(&k, &meta.title, &text)?;
@@ -2245,6 +2387,9 @@ impl Engine {
             self.note_finished(&k)?;
         }
         self.index.kv_set(&format!("woken:{k}"), &now_ms().to_string())?;
+        rep.protected_until = self.protected_until(&k);
+        rep.verified = rels.iter().all(|r| hashes.contains_key(&root.path.join(r)));
+        rep.hash = hashes.remove(&main);
         Ok(rep)
     }
 
@@ -2284,7 +2429,11 @@ impl Engine {
                 }
                 Err(e) => {
                     self.index.kv_set(&format!("sync-error:{name}"), &format!("{e:#}"))?;
-                    SyncReport { destination: name, error: Some(format!("{e:#}")), ..Default::default() }
+                    let code = match code_of(&e) {
+                        archive::OTHER if !self.reachable(i) => archive::UNREACHABLE,
+                        c => c,
+                    };
+                    SyncReport { destination: name, error: Some(format!("{e:#}")), code: Some(code), ..Default::default() }
                 }
             };
             out.push(rep);
@@ -2295,7 +2444,7 @@ impl Engine {
             if !self.store.remotes.iter().any(|r| r.label() == d.name) {
                 let why = crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", d.name);
                 self.index.kv_set(&format!("sync-error:{}", d.name), &why)?;
-                out.push(SyncReport { destination: d.name.clone(), error: Some(why), ..Default::default() });
+                out.push(SyncReport { destination: d.name.clone(), error: Some(why), code: Some(archive::UNREACHABLE), ..Default::default() });
             }
         }
         if !out.is_empty() && out.iter().all(|r| r.error.is_none()) {
@@ -2653,6 +2802,12 @@ impl Engine {
         Ok(self.index.kv_get(&format!("sync:{}", remote.label()))?.is_none())
     }
 
+    /// Whether a destination answers, and still has the backups it had.
+    fn reachable(&self, i: usize) -> bool {
+        let r = self.store.remotes[i].as_ref();
+        r.exists("hibernut.json").is_ok_and(|there| there || self.never_synced(r).unwrap_or(false))
+    }
+
     /// Whether a destination is there, and the same one as at the last sync.
     fn known_place(&self, i: usize) -> Result<bool> {
         let r = &self.store.remotes[i];
@@ -2661,7 +2816,7 @@ impl Engine {
     }
 
     /// Destinations with backups that can't be read now, e.g. an unplugged drive.
-    fn not_connected(&self) -> Result<Vec<String>> {
+    pub fn not_connected(&self) -> Result<Vec<String>> {
         let mut out = vec![];
         for d in &self.cfg.destinations {
             let there = match self.store.remotes.iter().find(|r| r.label() == d.name) {
@@ -3652,13 +3807,14 @@ impl Engine {
             ratio_estimate: self.ratio_estimate(),
             free_bytes: crate::util::free_space(&self.paths.data_dir).unwrap_or(0),
             onboarding_done: self.cfg.onboarding_done,
-            onboarding_needed: self.cfg.destinations.is_empty() && !self.cfg.onboarding_done,
+            onboarding_needed: self.cfg.onboarding_pending(),
             auto_put_away_enabled: self.cfg.auto_archive_days.is_some(),
             auto_put_away_days: self.cfg.auto_archive_days.unwrap_or(days),
             put_away_mode: self.cfg.put_away_mode,
             effective_put_away_mode: eff_mode,
             ..Default::default()
         };
+        let protected = self.protected()?;
         let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
         for r in &rows {
             let a = per.entry(r.agent).or_insert_with(|| AgentStat { agent: r.agent, name: r.agent.name(), sessions: 0, raw: 0, archivable: 0, archivable_bytes: 0, archived: 0, here: 0, here_bytes: 0 });
@@ -3671,7 +3827,7 @@ impl Engine {
                     o.here += 1;
                     a.here += 1;
                     a.here_bytes += r.size;
-                    if r.mtime < cutoff && r.mtime < in_use {
+                    if r.mtime < cutoff && r.mtime < in_use && !protected.contains_key(&r.key) {
                         a.archivable += 1;
                         a.archivable_bytes += r.size;
                         o.archivable += 1;
@@ -3804,6 +3960,20 @@ impl Engine {
     /// Serialize mutating work across processes (CLI, daemon, desktop app).
     pub fn lock(&self) -> Result<FileLock> {
         FileLock::acquire_then(&self.paths.lock_file(), || self.recover_unfinished())
+    }
+}
+
+/// Sessions can't move out while a destination doesn't have them.
+fn all_synced(reps: &[SyncReport]) -> Result<()> {
+    let Some(r) = reps.iter().find(|r| r.error.is_some()) else { return Ok(()) };
+    Err(why(r.code.unwrap_or(archive::OTHER), archive::sync_problems(std::slice::from_ref(r)).remove(0)))
+}
+
+/// The backup of a session isn't good enough to remove the original.
+fn unverified(e: anyhow::Error) -> anyhow::Error {
+    match code_of(&e) {
+        archive::OTHER => why(archive::VERIFY_FAILED, format!("{e:#}")),
+        _ => e,
     }
 }
 
@@ -3949,10 +4119,57 @@ impl std::io::Read for ChunkStream<'_> {
     }
 }
 
-/// A string as it appears between the quotes of a JSON string.
-fn json_inner(s: &str) -> String {
-    let j = serde_json::to_string(s).unwrap_or_default();
-    j[1..j.len() - 1].to_string()
+/// The file that holds the conversation, else the session's first one.
+fn main_file(agent: AgentKind, id: &str, rels: &[String]) -> String {
+    agents::primary_file(agent, id, rels).or_else(|| rels.first().cloned()).unwrap_or_default()
+}
+
+fn folder_of(p: &Path) -> String {
+    p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// A folder a session is pointed to must be there.
+fn project_folder(dir: &str) -> Result<()> {
+    let p = Path::new(dir);
+    anyhow::ensure!(p.is_absolute() && p.is_dir(), "{}", crate::t!("指定的项目目录不存在：{dir}", "Project folder does not exist: {dir}"));
+    Ok(())
+}
+
+/// Writes to a file and remembers what was sent there.
+struct Hashing {
+    file: std::fs::File,
+    hash: blake3::Hasher,
+    /// Compressing writers drop errors at the end.
+    failed: Option<std::io::Error>,
+}
+
+impl Hashing {
+    fn finish(self) -> Result<(std::fs::File, String)> {
+        match self.failed {
+            Some(e) => Err(e.into()),
+            None => Ok((self.file, self.hash.finalize().to_hex().to_string())),
+        }
+    }
+}
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.file.write(buf) {
+            Ok(n) => {
+                self.hash.update(&buf[..n]);
+                Ok(n)
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
+                }
+                Err(e)
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// blake3 of a file's first bytes.

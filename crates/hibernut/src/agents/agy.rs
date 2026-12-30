@@ -135,6 +135,7 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
     if let Some(s) = summaries.get(&found.id) {
         if !s.title.is_empty() {
             meta.title = s.title.clone();
+            meta.title_derived = false;
         }
         if meta.first_user.is_empty() {
             meta.first_user = crate::util::one_line(&s.preview, 200);
@@ -148,6 +149,7 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
     }
     meta.origin = if root.label == "agy-ide" { crate::t!("Antigravity 应用", "Antigravity app") } else { "agy".into() };
     if meta.title.is_empty() {
+        meta.title_derived = true;
         meta.title = crate::t!("Antigravity 会话 {}", "Antigravity session {}", super::short_id(&found.id));
     }
     Ok((meta, text))

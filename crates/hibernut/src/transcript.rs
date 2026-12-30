@@ -142,6 +142,7 @@ fn finish(p: &mut Parsed) {
     p.meta.last_reply = p.last_reply.clone();
     if p.meta.title.is_empty() {
         p.meta.title = title_from_turns(&p.turns);
+        p.meta.title_derived = true;
     }
 }
 

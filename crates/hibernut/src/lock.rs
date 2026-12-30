@@ -203,7 +203,7 @@ fn clear(path: &Path) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return false };
     // SAFETY: signal 0 only checks whether the process exists.
     let there = unsafe { libc::kill(pid, 0) } == 0;
@@ -212,7 +212,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
@@ -239,7 +239,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn pid_alive(_: u32) -> bool {
+pub(crate) fn pid_alive(_: u32) -> bool {
     true
 }
 

@@ -171,6 +171,10 @@ pub struct Meta {
     pub first_user: String,
     pub last_reply: String,
     pub started: i64,
+    /// The tool has no title for it: this one is made from what was said. Only
+    /// known right after parsing; never stored.
+    #[serde(skip)]
+    pub title_derived: bool,
 }
 
 impl Meta {
@@ -224,6 +228,16 @@ impl DescribeCtx {
     }
 }
 
+/// Whether the tool keeps a title for this session outside of its own files
+/// (which would show a change by themselves).
+pub fn has_tool_title(root: &Root, id: &str, ctx: &DescribeCtx) -> bool {
+    match root.agent {
+        AgentKind::Claude => false,
+        AgentKind::Codex => ctx.codex_names(root).contains_key(id),
+        AgentKind::Agy => ctx.agy_summaries(root).get(id).is_some_and(|s| !s.title.is_empty()),
+    }
+}
+
 /// Read a session's files from disk and work out its metadata and text.
 pub fn describe(root: &Root, found: &Found) -> (Meta, String) {
     describe_with(root, found, &DescribeCtx::default())
@@ -240,11 +254,12 @@ pub fn describe_with(root: &Root, found: &Found, ctx: &DescribeCtx) -> (Meta, St
     match parsed {
         Ok((mut m, t)) => {
             if m.title.trim().is_empty() {
+                m.title_derived = true;
                 m.title = if m.last_reply.is_empty() { fallback() } else { crate::util::one_line(&m.last_reply, 40) };
             }
             (m, t)
         }
-        Err(_) => (Meta { title: fallback(), ..Default::default() }, String::new()),
+        Err(_) => (Meta { title: fallback(), title_derived: true, ..Default::default() }, String::new()),
     }
 }
 

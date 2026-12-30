@@ -307,7 +307,7 @@ fn can_move(path: &Path) -> bool {
 }
 
 fn in_use() -> std::io::Error {
-    std::io::Error::other(crate::t!("正在使用中，先跳过", "In use; skipped"))
+    crate::archive::in_use_error()
 }
 
 fn with_end(db: &Path, end: &str) -> PathBuf {
@@ -441,7 +441,7 @@ impl Swap {
     fn swap_database(&self, db: &Path, strict: bool) -> Result<()> {
         let (it, logs) = self.steps_of(db);
         if strict && is_open(db) {
-            anyhow::bail!("{}", crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first"));
+            return Err(crate::archive::why(crate::archive::IN_USE, crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first")));
         }
         for s in it.iter().chain(&logs).filter(|s| s.path.exists()) {
             if !can_move(&s.path) {

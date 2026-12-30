@@ -746,6 +746,11 @@ function putAwayOldNow() {
     const r = j.result || {};
     const doneCount = Array.isArray(r.archived) ? r.archived.length : 0;
     const skipped = Array.isArray(r.skipped_in_use) ? r.skipped_in_use.length : 0;
+    const failed = r.failed || [];
+    if (failed.length) {
+      toast(L(`已归档 ${n(doneCount)} 个，${n(failed.length)} 个没有归档：${failed[0].reason}`, `Archived ${n(doneCount)}; ${n(failed.length)} not archived: ${failed[0].reason}`), "err");
+      return;
+    }
     if (doneCount > 0) {
       toast(
         r.freed > 0
@@ -1407,8 +1412,9 @@ function putAwaySession(item) {
       toast(L("该会话正在使用中，请关闭后再归档", "This session is currently open. Close it first."), "info");
       return;
     }
-    if (Array.isArray(res.skipped_other) && res.skipped_other.length) {
-      toast(res.skipped_other[0][1], "err");
+    const why = [...(res.failed || []), ...(res.skipped || [])][0];
+    if (why) {
+      toast(why.reason, "err");
       return;
     }
     if (S.woken && S.woken.key === item.key) S.woken = null;

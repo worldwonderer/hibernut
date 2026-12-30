@@ -6,7 +6,7 @@
 
 use crate::agents::{self, AgentKind};
 use crate::config::{Config, Destination, DestinationKind, Paths};
-use crate::engine::{ArchiveMode, Engine, PathGone, RestoreOpts};
+use crate::engine::{ArchiveMode, ArchiveReport, ArchiveSelect, Engine, PathGone, Progress, RestoreOpts};
 use crate::i18n::s;
 use crate::index::{Filter, State};
 use crate::usage::{self, Range, RequestFilter, Sort};
@@ -37,6 +37,9 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 pub struct Job {
     pub running: bool,
     pub kind: String,
+    /// The stages this job goes through, in order (only for archiving). With
+    /// many sessions it goes through them more than once.
+    pub steps: Vec<&'static str>,
     pub stage: String,
     pub done: usize,
     pub total: usize,
@@ -403,10 +406,13 @@ where
         }
         *j = Job { running: true, kind: kind.into(), started: now_ms(), ..Default::default() };
     }
+    let archiving = kind == "archive";
     let app2 = app.clone();
     std::thread::spawn(move || {
         let paths = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let progress = |stage: &str, done: usize, total: usize, detail: &str| {
+            // Which way data goes to a backup location is a detail here.
+            let stage = if archiving && matches!(stage, "upload" | "download") { "sync" } else { stage };
             let mut j = app2.job.lock().unwrap();
             j.stage = stage.into();
             j.done = done;
@@ -419,7 +425,12 @@ where
         j.running = false;
         j.finished = now_ms();
         match res {
-            Ok(v) => j.result = v,
+            Ok(v) => {
+                // Automatic work goes on after a step that failed.
+                let failed = v["errors"].as_array().into_iter().flatten().filter_map(|e| e["error"].as_str());
+                j.error = failed.collect::<Vec<_>>().join("\n");
+                j.result = v;
+            }
             Err(e) => {
                 j.error = match e.downcast_ref::<PathGone>() {
                     Some(g) => json!({"path_gone": g.project}).to_string(),
@@ -473,6 +484,7 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         v["lang"] = json!(crate::i18n::code());
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
+        v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
         if let Ok(ms) = build_memory_status(e, &app_for_mem) {
             v["memory"] = ms;
         }
@@ -546,6 +558,8 @@ struct SessQ {
     offset: Option<usize>,
     sort: Option<String>,
     idle_days: Option<i64>,
+    /// `can_archive=1`: just what archiving old sessions would take now.
+    can_archive: Option<u8>,
 }
 
 async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiResult {
@@ -569,7 +583,15 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
             offset: p.offset.unwrap_or(0),
             sort_size: p.sort.as_deref() == Some("size"),
         };
-        let (rows, total) = e.index.list_sessions(&f)?;
+        let (rows, total) = if p.can_archive == Some(1) {
+            let sel = ArchiveSelect { agent: f.agent, device: f.device, account: f.account, query: f.query, idle_ms: f.idle_ms.or(Some(e.default_idle_ms())), sort_size: f.sort_size, ..Default::default() };
+            let picked = e.select_archive(&sel)?;
+            (picked.candidates.into_iter().skip(f.offset).take(f.limit.unwrap_or(100)).collect(), picked.total)
+        } else {
+            let (mut rows, total) = e.index.list_sessions(&f)?;
+            e.mark_protected(&mut rows)?;
+            (rows, total)
+        };
         let items: Vec<Value> = rows
             .iter()
             .map(|r| {
@@ -594,7 +616,8 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
 
 async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
     read(&app, move |e| {
-        let r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?;
+        let mut r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?;
+        e.mark_protected(std::slice::from_mut(&mut r))?;
         let versions = e.index.versions_of(&r.root, &r.session_id, &e.cfg.device_id)?;
         let mut v = serde_json::to_value(&r)?;
         v["account_label"] = json!(e.account_label(r.agent, &r.meta));
@@ -667,42 +690,79 @@ async fn start_backup(AxState(app): AxState<Shared>) -> ApiResult {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct ArchiveReq {
     keys: Option<Vec<String>>,
+    /// `keys` were ticked in the preview: whatever is in use, was just restored
+    /// or doesn't qualify any more by now is reported instead of archived.
+    batch: bool,
     older_than_days: Option<i64>,
     agent: Option<String>,
-    #[serde(default)]
+    account: Option<String>,
+    query: Option<String>,
+    project: Option<String>,
+    limit: Option<usize>,
     mode: Option<ArchiveMode>,
     /// Every hibernating session (to move them all out).
-    #[serde(default)]
     hibernated: bool,
 }
 
-fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
-    if let Some(k) = &r.keys {
-        return Ok(k.clone());
+impl ArchiveReq {
+    fn days(&self, e: &Engine) -> i64 {
+        self.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64).max(0)
     }
-    if r.hibernated {
-        return e.hibernated_keys();
+
+    /// Dry or not, the same request picks the same sessions.
+    fn run(&self, e: &mut Engine, mode: ArchiveMode, dry_run: bool, p: Progress) -> Result<ArchiveReport> {
+        if self.hibernated && self.keys.is_none() {
+            let keys = e.hibernated_keys()?;
+            return e.archive(&keys, mode, dry_run, p);
+        }
+        let some = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+        let named = self.keys.is_some() && !self.batch;
+        let agent = match some(&self.agent) {
+            Some(a) => Some(AgentKind::parse(&a).with_context(|| crate::t!("不认识的工具：{a}（可选 claude、codex、agy）", "Unknown tool: {a} (choose claude, codex, or agy)"))?),
+            None => None,
+        };
+        let sel = ArchiveSelect {
+            agent,
+            account: some(&self.account),
+            query: some(&self.query),
+            project: some(&self.project),
+            idle_ms: self.older_than_days.or((!named).then(|| self.days(e))).map(|d| d.max(0) * 86_400_000),
+            ids: self.keys.clone(),
+            batch: self.batch,
+            limit: self.limit,
+            ..Default::default()
+        };
+        // One the user picked just now: no filters, only the safety checks.
+        if named && sel.agent.is_none() && sel.account.is_none() && sel.query.is_none() && sel.project.is_none() && sel.idle_ms.is_none() {
+            return e.archive(self.keys.as_deref().unwrap_or_default(), mode, dry_run, p);
+        }
+        e.archive_selected(&sel, mode, dry_run, p)
     }
-    let days = r.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64);
-    let agent = r.agent.as_deref().and_then(AgentKind::parse);
-    Ok(e.archive_candidates(days * 86_400_000)?.into_iter().filter(|s| agent.map(|a| a == s.agent).unwrap_or(true)).map(|s| s.key).collect())
 }
 
 async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
     read(&app, move |e| {
-        let keys = archive_keys(e, &r)?;
-        let eff_mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
-        let plan = e.archive(&keys, eff_mode, true, &crate::engine::no_progress)?;
-        let raw: u64 = plan.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
+        let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
+        let plan = r.run(e, mode, true, &crate::engine::no_progress)?;
+        let items = e.archive_rows(&plan.archived, mode)?;
+        let raw: u64 = items.iter().filter_map(|i| i["size"].as_u64()).sum();
         Ok(json!({
-            "sessions": plan.archived.len(),
+            "sessions": items.len(),
             "keys": plan.archived,
+            "items": items,
             "raw": raw,
             "freed": plan.freed,
-            "effective_mode": eff_mode,
+            "effective_mode": mode,
+            "destination": e.archive_place(mode),
+            "not_connected": if mode == ArchiveMode::Move { e.not_connected()? } else { vec![] },
+            "older_than_days": r.days(e),
+            "free_bytes": crate::util::free_space(&e.paths.data_dir),
             "skipped_in_use": plan.skipped_in_use,
+            "skipped_grace": plan.skipped_grace,
+            "skipped": plan.skipped,
             "ratio_estimate": e.ratio_or_estimate()
         }))
     })
@@ -710,14 +770,26 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
 }
 
 async fn start_archive(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
+    let app2 = app.clone();
     start_job(&app, "archive", move |e, p| {
-        let keys = archive_keys(e, &r)?;
         let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
-        let rep = e.archive(&keys, mode, false, p)?;
-        if !e.cfg.destinations.is_empty() {
-            let _ = e.sync(p);
-        }
-        Ok(serde_json::to_value(rep)?)
+        app2.job.lock().unwrap().steps = match mode {
+            // It has to be in the backup location before the original goes.
+            ArchiveMode::Move => vec!["scan", "backup", "sync", "verify", "archive"],
+            ArchiveMode::Keep if e.cfg.destinations.is_empty() => vec!["scan", "backup", "verify", "archive"],
+            ArchiveMode::Keep => vec!["scan", "backup", "verify", "archive", "sync"],
+        };
+        let rep = r.run(e, mode, false, p)?;
+        let mut v = serde_json::to_value(rep)?;
+        // What was archived stays archived, also if this fails.
+        (v["sync"], v["sync_error"]) = match if e.cfg.destinations.is_empty() { Ok(vec![]) } else { e.sync(p) } {
+            Ok(reps) => {
+                let bad = crate::archive::sync_problems(&reps);
+                (json!(reps), if bad.is_empty() { Value::Null } else { json!(bad.join("\n")) })
+            }
+            Err(e) => (json!([]), json!(format!("{e:#}"))),
+        };
+        Ok(v)
     })
 }
 
@@ -740,17 +812,12 @@ struct RestoreReq {
 }
 
 async fn start_restore(AxState(app): AxState<Shared>, Json(r): Json<RestoreReq>) -> ApiResult {
-    start_job(&app, "restore", move |e, _| {
-        let row = e.index.session(&r.key)?.context(s("找不到会话", "Session not found"))?;
-        let map = r.project_dir.filter(|d| !d.is_empty()).map(|d| (row.meta.project.clone(), d));
-        let opts = RestoreOpts {
-            snapshot: r.version,
-            map,
-            as_new: r.as_new.unwrap_or(false),
-            force: r.force.unwrap_or(false),
-            dry_run: false,
-        };
-        Ok(serde_json::to_value(e.restore(&r.key, &opts)?)?)
+    start_job(&app, "restore", move |e, p| {
+        p("restore", 0, 1, &r.key);
+        let opts = RestoreOpts { snapshot: r.version, project_dir: r.project_dir, as_new: r.as_new.unwrap_or(false), force: r.force.unwrap_or(false), ..Default::default() };
+        let rep = e.restore(&r.key, &opts)?;
+        p("restore", 1, 1, &r.key);
+        Ok(serde_json::to_value(rep)?)
     })
 }
 
@@ -762,8 +829,10 @@ struct WakeReq {
 }
 
 async fn start_wake(AxState(app): AxState<Shared>, Json(r): Json<WakeReq>) -> ApiResult {
-    start_job(&app, "wake", move |e, _| {
+    start_job(&app, "wake", move |e, p| {
+        p("restore", 0, 1, &r.key);
         let rep = e.wake(&r.key, r.project_dir.as_deref(), r.force.unwrap_or(false))?;
+        p("restore", 1, 1, &r.key);
         Ok(serde_json::to_value(rep)?)
     })
 }
@@ -802,7 +871,8 @@ async fn get_settings(AxState(app): AxState<Shared>) -> ApiResult {
         v["paths"] = json!({"config": e.paths.config_file, "data": e.paths.data_dir});
         v["roots"] = json!(e.roots().iter().map(|r| json!({"label": r.label, "agent": r.agent, "path": r.path, "exists": r.path.exists()})).collect::<Vec<_>>());
         v["effective_put_away_mode"] = json!(e.effective_put_away_mode());
-        v["onboarding_needed"] = json!(e.cfg.destinations.is_empty() && !e.cfg.onboarding_done);
+        v["onboarding_needed"] = json!(e.cfg.onboarding_pending());
+        v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
         Ok(v)
     })
     .await
@@ -1198,12 +1268,20 @@ async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPau
 
 // -------------------------------------------------------------- scheduler
 
+/// How often the scheduler looks whether something is due.
+const TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn scheduler_loop(app: Shared) {
+    use crate::scheduler::{self, Heartbeat};
+    let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
     let mut last_backup = 0i64;
     let mut last_prune = 0i64;
+    let soon = || now_ms() + TICK.as_millis() as i64;
+    let mut hb = Heartbeat { working: false, reason: String::new(), next_check: soon(), ..Heartbeat::load(&paths) };
+    hb.beat(&paths);
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+        std::thread::sleep(TICK);
+        hb.beat(&paths);
         let Ok(cfg) = Config::load_or_init(&paths) else { continue };
         if cfg.check_updates && crate::update::due(&paths) {
             crate::update::check(&paths);
@@ -1211,54 +1289,80 @@ fn scheduler_loop(app: Shared) {
         if !cfg.paused {
             kick_memory_backfill(&app, 12);
         }
+        hb.next_check = (last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000).max(soon());
         let has_backup_work = cfg.auto_backup && !cfg.destinations.is_empty();
-        let has_archive_work = cfg.auto_archive_days.is_some();
-        if cfg.paused || (!has_backup_work && !has_archive_work) {
+        if cfg.paused || !scheduler::has_work(&cfg) {
+            hb.beat(&paths);
             continue;
         }
         if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
+            hb.beat(&paths);
             continue;
         }
-        if app.job.lock().unwrap().running || app.scan.lock().unwrap().running {
+        let do_prune = now_ms() - last_prune > 86_400_000;
+        let job_kind = if has_backup_work { "backup" } else { "archive" };
+        let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
+        let started = !busy
+            && start_job(&app, job_kind, move |e, p| {
+                // Scheduled work shouldn't make the machine feel slow.
+                crate::util::background_thread();
+                e.run_scheduled(do_prune, p)
+            })
+            .is_ok();
+        if !started {
+            // Not skipped until the next round: it's still due.
+            hb.reason = scheduler::WAITING_FOR_JOB.into();
+            hb.beat(&paths);
             continue;
         }
         last_backup = now_ms();
-        let do_prune = now_ms() - last_prune > 86_400_000;
         if do_prune {
             last_prune = now_ms();
         }
-        let job_kind = if has_backup_work { "backup" } else { "archive" };
-        let r = start_job(&app, job_kind, move |e, p| {
-            // Scheduled work shouldn't make the machine feel slow.
-            crate::util::background_thread();
-            e.run_scheduled(do_prune, p)
-        });
-        if r.is_err() {
-            continue;
-        }
+        hb.reason.clear();
+        hb.working = true;
+        hb.next_check = last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000;
+        hb.beat(&paths);
         // Wait for it so the log line has the result.
-        loop {
+        let j = loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let j = app.job.lock().unwrap().clone();
             if !j.running {
-                let summary = if j.error.is_empty() {
-                    if j.result.get("backup").is_some() {
-                        let b = &j.result["backup"];
-                        format!("scheduled ok: {} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0)))
-                    } else if let Some(a) = j.result.get("archive") {
-                        let n = a["archived"].as_array().map(Vec::len).unwrap_or(0);
-                        format!("scheduled archive ok: {n} sessions, {} freed", crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0)))
-                    } else {
-                        "scheduled check ok".to_string()
-                    }
-                } else {
-                    format!("error: {}", j.error)
-                };
-                eprintln!("[{}] {summary}", chrono::Local::now().format("%F %T"));
-                break;
+                break j;
             }
+            if now_ms() - hb.at > 20_000 {
+                hb.beat(&paths);
+            }
+        };
+        hb.finished(&j.result, &j.error);
+        hb.beat(&paths);
+        eprintln!("[{}] {}", chrono::Local::now().format("%F %T"), scheduled_summary(&j));
+    }
+}
+
+/// The daemon's log line about a finished round.
+fn scheduled_summary(j: &Job) -> String {
+    let mut parts = vec![];
+    if let Some(b) = j.result.get("backup") {
+        parts.push(format!("{} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0))));
+    }
+    if let Some(a) = j.result.get("archive") {
+        let n = |k: &str| a[k].as_array().map(Vec::len).unwrap_or(0);
+        parts.push(format!("archived {} sessions, {} freed", n("archived"), crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0))));
+        for f in a["failed"].as_array().into_iter().flatten() {
+            parts.push(format!("not archived ({}): {}", f["code"].as_str().unwrap_or_default(), f["key"].as_str().unwrap_or_default()));
         }
     }
+    if let Some(why) = j.result["archive_skipped"].as_str() {
+        parts.push(format!("archive skipped ({why})"));
+    }
+    let bad = crate::scheduler::problems(&j.result, &j.error);
+    let head = if bad.is_empty() { "scheduled ok" } else { "scheduled with problems" };
+    parts.extend(bad.into_iter().map(|b| format!("error: {b}")));
+    if parts.is_empty() {
+        return head.to_string();
+    }
+    format!("{head}: {}", parts.join("; "))
 }
 
 // ------------------------------------------------------- Google Drive OAuth

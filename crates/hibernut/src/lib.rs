@@ -7,6 +7,7 @@
 #![allow(clippy::type_complexity)]
 
 pub mod agents;
+pub mod archive;
 pub mod backend;
 pub mod cli;
 pub mod config;
@@ -18,6 +19,8 @@ pub mod lock;
 pub mod mcp;
 pub mod memory;
 pub mod redact;
+mod repoint;
+pub mod scheduler;
 pub mod store;
 mod swap;
 pub mod transcript;
