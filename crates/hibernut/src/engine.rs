@@ -2351,7 +2351,7 @@ impl Engine {
         let clean = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(dir) = opts.project_dir.as_deref().and_then(clean) {
             let dir = project_folder(&dir)?;
-            let map = Some((old.to_string(), dir.clone())).filter(|_| !old.is_empty() && old != dir);
+            let map = (!old.is_empty() && old != dir).then(|| (old.to_string(), dir.clone()));
             return Ok((dir, map));
         }
         let Some((from, to)) = &opts.map else { return Ok((old.to_string(), None)) };
