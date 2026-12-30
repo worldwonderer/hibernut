@@ -984,9 +984,10 @@ function heroMemoryCard(o) {
 function heroLedgerCard(o) {
   const mu = o.month_usage || {};
   const dates = periodText(mu);
-  const cost = mu.cost_state && mu.cost_state !== "none"
+  const cost = mu.calls
     ? h("div", { class: "hero-sub" }, h("span", { "data-tip": costTip(mu) }, L(`API 标价折算 ${costText(mu)}`, `API list-price equiv. ${costText(mu)}`)))
-    : h("div", { class: "hero-sub" }, L("这段时间没有请求", "No requests in this period"));
+    // While counting, nobody knows yet.
+    : mu.ready ? h("div", { class: "hero-sub" }, L("这段时间没有请求", "No requests in this period")) : null;
 
   return h("section", { class: "card hero-card", id: "hero-ledger" },
     h("div", { class: "hero-head" },
@@ -2734,9 +2735,21 @@ function scopeParams(scope) {
 }
 
 function pickUsage(patch) {
+  // A conversation still being looked up belongs to what was shown before.
+  openRequest.seq = (openRequest.seq || 0) + 1;
   Object.assign(S.use, { limit: 50, open: "", at: -1, error: "" }, patch, { stale: true });
-  paint();
+  paintUsage();
   loadUsage();
+}
+
+/** Draws the page again. If the button that had the focus is gone, `next` or the chosen period gets it. */
+function paintUsage(next) {
+  const main = $("main");
+  const had = main.contains(document.activeElement);
+  paint();
+  if (!had || main.contains(document.activeElement)) return;
+  const to = (next && $(next)) || $("usage-range-" + S.use.range);
+  if (to) to.focus({ preventScroll: true });
 }
 
 function showRequests(session) {
@@ -2771,6 +2784,7 @@ async function loadUsage() {
   const u = S.use;
   const seq = (loadUsage.seq = (loadUsage.seq || 0) + 1);
   const p = scopeParams(u);
+  let firstNew = "";
   try {
     const q = new URLSearchParams(p);
     if (u.model) q.set("model", u.model === NO_MODEL ? "" : u.model);
@@ -2793,7 +2807,12 @@ async function loadUsage() {
     if (same) return;
     u.data = data;
     u.projects = projects.items;
-    if (reqs) u.reqs = reqs;
+    if (reqs) {
+      // After the last "Show more" its button is gone: go on at the first request it brought.
+      const x = u.reqs && u.limit > 50 && reqs.items[u.reqs.items.length];
+      firstNew = x ? "req-" + x.id : "";
+      u.reqs = reqs;
+    }
     u.error = "";
     const ae = document.activeElement;
     if (auto && ae && ae.tagName === "SELECT" && $("main").contains(ae) && $("main").querySelector(".usage")) {
@@ -2806,7 +2825,7 @@ async function loadUsage() {
     else toast(e.message, "err");
   }
   u.stale = false;
-  if (S.page === "usage") paint();
+  if (S.page === "usage") paintUsage(firstNew);
 }
 
 function projectSelect() {
@@ -2814,9 +2833,15 @@ function projectSelect() {
   const all = u.projects.map((x) => x.project);
   if (u.project && !all.includes(u.project)) all.push(u.project);
   if (!all.length) return null;
-  const names = all.map(projName);
-  // Two folders of the same name: say which.
-  const label = (p, i) => (names.filter((x) => x === names[i]).length > 1 ? tilde(p) : names[i]);
+  const parts = all.map((p) => p.split(/[\\/]/).filter(Boolean));
+  // Two folders of the same name: with as much of the path before it as tells them apart.
+  const label = (p, i) => {
+    for (let k = 1; k <= parts[i].length; k++) {
+      const end = parts[i].slice(-k).join("/");
+      if (parts.filter((x) => x.slice(-k).join("/") === end).length === 1) return end;
+    }
+    return p;
+  };
   return h("select", { id: "usage-project", class: "pick", "aria-label": L("项目", "Project"), onchange: (e) => pickUsage({ project: e.target.value }) },
     h("option", { value: "" }, L("全部项目", "All projects")),
     all.map((p, i) => h("option", { value: p, selected: u.project === p }, label(p, i))));
@@ -2861,7 +2886,7 @@ function usagePage() {
     return [...out, h("section", { class: "card" }, h("div", { class: "empty" },
       h("span", { class: "ic bad" }, IC.warn()),
       h("span", { class: "h selectable" }, L("读取用量出错：", "Could not load usage: ") + u.error),
-      h("button", { type: "button", id: "usage-retry", class: "btn", onclick: () => loadUsage() }, L("重试", "Try again"))))];
+      h("button", { type: "button", id: "usage-retry", class: "btn", onclick: () => pickUsage({ limit: u.limit }) }, L("重试", "Try again"))))];
   }
   if (!r) return [...out, h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")))];
 
@@ -3656,6 +3681,7 @@ function openShareModal(scope) {
 
   const drawModels = () => {
     const models = (sh.report && sh.report.models) || [];
+    const y = modelHost.lastElementChild ? modelHost.lastElementChild.scrollTop : 0;
     modelHost.hidden = !models.length;
     modelHost.replaceChildren(
       h("div", { class: "share-models-head", id: "share-models-label" }, L("可以写在图上的模型名（只写用量最大的几个）", "Model names allowed on the image (only the biggest are named)")),
@@ -3668,11 +3694,14 @@ function openShareModal(scope) {
         }),
         h("span", { class: "nm" }, m.label || modelLabel("")),
         h("span", { class: "muted" }, fmtTok(m.input + m.output))))));
+    modelHost.lastElementChild.scrollTop = y;
   };
 
   const draw = () => {
     const fid = dlg.contains(document.activeElement) ? document.activeElement.id : "";
-    const r = sh.report;
+    // Still counting and nothing found yet: that is not "no requests".
+    const r = sh.report && (sh.report.ready || sh.report.total.calls) ? sh.report : null;
+    const counting = sh.report && !sh.report.ready;
     const seg = (host, id, list, now, set) => host.replaceChildren(...list.map(([v, label]) => h("button", {
       type: "button",
       id: `share-${id}-${v}`,
@@ -3697,14 +3726,21 @@ function openShareModal(scope) {
         ? h("div", { class: "empty" },
             h("span", { class: "h selectable" }, L("读取用量出错：", "Could not load usage: ") + sh.error),
             h("button", { type: "button", id: "share-retry", class: "btn", onclick: load }, L("重试", "Try again")))
-        : h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+        : h("div", { class: "loading" }, h("span", { class: "spin" }), counting ? L("正在统计…", "Counting…") : L("加载中…", "Loading…")));
 
+    const { project, session } = sh.scope;
+    const named = [
+      L("总数", "totals"),
+      L("工具名", "tool names"),
+      project && sh.named ? L("项目名", "the project name") : null,
+      session && sh.named ? L("会话标题", "the session title") : null,
+    ].filter(Boolean);
     const empty = r && r.ready && !r.total.calls;
     status.textContent = sh.error ? "" : empty
       ? L("这个范围内没有请求，没有可以分享的数字。换个时间，或去掉筛选。", "There are no requests in this range, so nothing to share. Pick another period or remove a filter.")
-      : r && !r.ready
+      : counting
         ? L("还在统计用量，数完就能导出。", "Still counting usage. You can export once it is done.")
-        : L("图上只有总数、工具名和勾选的模型名。没勾选的模型算进“其他”，总数不变。", "The image shows totals, tool names and the ticked model names. Models you untick count as “other”; totals stay the same.");
+        : L(`图上只有${named.join("、")}和勾选的模型名。没勾选的模型算进“其他”，总数不变。`, `The image shows ${named.join(", ")} and the ticked model names. Models you untick count as “other”; totals stay the same.`);
     const off = !r || !r.ready || !r.total.calls || sh.loading;
     const file = r ? ["hibernut-usage", sh.scope.agent, r.start_date, r.end_date !== r.start_date ? r.end_date : ""].filter(Boolean).join("-") + ".png" : "";
     actions.replaceChildren(

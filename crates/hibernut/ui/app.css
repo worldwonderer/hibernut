@@ -904,7 +904,8 @@ details.adv-details[open] > summary .chev { transform: rotate(90deg); }
 .share-models-head { font: 500 12px/16px var(--font); color: var(--fg-3); }
 .share-model-list { display: flex; flex-wrap: wrap; gap: 6px 18px; max-height: 92px; overflow-y: auto; padding: 2px; }
 .share-model-list .check { max-width: 100%; }
-.share-model-list .nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* In full: long names often differ only at the end. */
+.share-model-list .nm { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .share-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .dialog .share-status { flex: 1; min-width: 220px; font-size: 12px; line-height: 17px; color: var(--fg-3); }
 .share-view { position: absolute; inset: 0; z-index: 2; background: var(--bg-side); cursor: zoom-out; }
@@ -1409,7 +1410,7 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
 .chart { padding: 16px; overflow: visible; }
 .chart-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .chart-head .t { font-size: 13.5px; font-weight: 600; }
-.chart-head .dates { margin-left: 6px; font-size: 12px; font-weight: 400; color: var(--fg-3); }
+.chart-head .dates { margin-left: 6px; white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--fg-3); }
 .legend { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--fg-3); }
 .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 .legend i + i, .legend i.out { margin-left: 8px; }
@@ -1741,7 +1742,7 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
   .utable th, .utable td { padding-left: 10px; padding-right: 10px; }
   .utable .sort { min-height: 40px; margin-top: -8px; margin-bottom: -8px; }
   .utable.reqs tr:not(.rq-detail) > :first-child { padding-left: 6px; }
-  .utable.reqs thead th:first-child { padding-left: 16px; }
+  .utable.reqs thead tr:not(.rq-detail) > :first-child { padding-left: 16px; }
   .rq-name { gap: 0; }
   .rq-more { margin: -8px 0 0; }
   .utable tbody .rq-detail td { padding: 0; }
@@ -1752,7 +1753,9 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
   .dialog.share-dlg { gap: 12px; }
   .dialog > * { flex-shrink: 0; }
   .dialog .actions { flex-wrap: wrap; }
-  .share-model-list { gap: 0 18px; max-height: 128px; }
+  /* Half a line shows that there is more to scroll to. */
+  .share-model-list { gap: 0 18px; max-height: 142px; }
+  .share-model-list .check { padding: 4px 0; }
   .share-foot .actions { flex: 1 1 100%; }
   .share-foot .actions > * { flex: 1; }
   .drawer-panel { width: 100%; border-left: 0; }
