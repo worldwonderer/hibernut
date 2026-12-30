@@ -199,7 +199,7 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
                 return Ok(crate::t!("会话 {} 已经在这台电脑上，不需要恢复。", "Session {} is already on this computer, so there is nothing to restore.", row.session_id));
             }
             let payload = json!({"key": row.key, "as_new": a["as_new"], "project_dir": a["project_dir"]});
-            let summary = crate::t!("恢复会话「{}」（{}）", "Restore session \"{}\" ({})", row.meta.title, row.agent.name());
+            let summary = crate::t!("恢复会话「{}」（{}）", "Restore session \"{}\" ({})", crate::redact::mask(&row.meta.title), row.agent.name());
             new_request(engine, "restore", &payload, &summary)
         }
         "archive_sessions" => {
@@ -216,8 +216,14 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
             if keys.is_empty() {
                 return Ok(s("没有可以归档的会话。", "No sessions to archive.").into());
             }
-            let bytes: u64 = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).map(|r| r.size).sum();
-            let summary = crate::t!("归档 {} 个会话，共 {}", "Archive {} session(s), {} in total", keys.len(), human_bytes(bytes));
+            let rows: Vec<_> = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).collect();
+            let bytes: u64 = rows.iter().map(|r| r.size).sum();
+            // Whoever approves it has to see which ones it is about.
+            let mut names: Vec<_> = rows.iter().take(3).map(|r| format!("{}{}{}", s("「", "\""), crate::redact::mask(&r.meta.title), s("」", "\""))).collect();
+            if rows.len() > names.len() {
+                names.push(crate::t!("另外 {} 个", "and {} more", rows.len() - names.len()));
+            }
+            let summary = crate::t!("归档 {} 个会话，共 {}：{}", "Archive {} session(s), {} in total: {}", keys.len(), human_bytes(bytes), names.join(s("、", ", ")));
             new_request(engine, "archive", &json!({"keys": keys, "named": ids.is_some()}), &summary)
         }
         "check_request" => {

@@ -325,6 +325,32 @@ function toast(msg, kind) {
   }, kind === "err" ? 9000 : 4500);
 }
 
+/**
+ * What had the focus on the page, by name: painting puts new elements in place
+ * of old ones, and a button that is switched off for a while loses it too.
+ */
+let lastFocus = null;
+document.addEventListener("focusin", (e) => {
+  const t = e.target;
+  if (!$("main").contains(t)) return;
+  lastFocus = t.id ? { id: t.id } : t.dataset.f ? { f: t.dataset.f } : t.dataset.key ? { key: t.dataset.key } : null;
+});
+document.addEventListener("pointerdown", (e) => {
+  // Clicked somewhere else: then that is where the user is.
+  const a = document.activeElement;
+  if ($("main").contains(e.target) && !(a && a.contains(e.target))) lastFocus = null;
+}, true);
+
+/** Gives the focus back if it got lost. Does nothing if something else has it. */
+function refocus() {
+  let a = document.activeElement;
+  if (a && a.closest(".modal.closing")) a = null;
+  if (!lastFocus || S.dlg || (a && a !== document.body && !a.disabled)) return;
+  const { id, f, key } = lastFocus;
+  const e = id ? $(id) : [...$("main").querySelectorAll(f ? "[data-f]" : ".row[data-key]")].find((x) => (f ? x.dataset.f === f : x.dataset.key === key));
+  if (e && !e.disabled) e.focus({ preventScroll: true });
+}
+
 function closeActiveDialog(val) {
   if (S.dlg && S.dlg.close) S.dlg.close(val);
 }
@@ -340,6 +366,7 @@ function openModal(dialogEl, onCancel) {
     modal.classList.add("closing");
     setTimeout(() => modal.remove(), 140);
     if (prev && prev.focus && document.contains(prev)) prev.focus({ preventScroll: true });
+    refocus();
     if (onCancel) onCancel(val);
   };
   const modal = h("div", {
@@ -380,10 +407,10 @@ function copy(text, msg) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(
       () => toast(msg || L("已复制到剪贴板", "Copied to clipboard"), "ok"),
-      () => toast(text, "info"),
+      () => toast(L("没能复制，请选中文字手动复制", "Couldn't copy it. Select the text and copy it by hand"), "err"),
     );
   } else {
-    toast(text, "info");
+    toast(L("这里不能直接复制，请选中文字手动复制", "Copying isn't possible here. Select the text and copy it by hand"), "err");
   }
 }
 
@@ -398,19 +425,26 @@ const destName = () => (hasDest() ? S.ov.destinations.map((d) => d.name).join(L(
 
 // -------------------------------------------------------------- job runner
 const KEY_UNSAVED = "recovery_key_unconfirmed";
-const working = () => !!(S.arc.starting || (S.job && S.job.running));
+const working = () => !!(S.arc.starting || runJob.sending || (S.job && S.job.running));
 
-async function runJob(path, body, onDone) {
-  const again = () => runJob(path, body, onDone);
+/** wait: if something else is running, start when that is over instead of giving up. */
+async function runJob(path, body, onDone, wait) {
+  if (runJob.sending) return; // a double click
+  const again = () => runJob(path, body, onDone, wait);
+  runJob.sending = true;
   try {
     await api(path, { body: body || {} });
+    S.job = { running: true, kind: "", stage: "", done: 0, total: 0 };
   } catch (e) {
+    runJob.sending = false;
     if (e.code === KEY_UNSAVED) { recoveryKeyDialog(again); return; }
-    toast(e.message, "err");
+    if (e.status === 409 && wait) pollJob.next = again;
+    else toast(e.message, "err");
     // Something else is running. Show it, so there is a reason to wait.
     if (e.status === 409) pollJob();
     return;
   }
+  runJob.sending = false;
   pollJob((j) => {
     if (j.code === KEY_UNSAVED) recoveryKeyDialog(again);
     else if (onDone) onDone(j);
@@ -422,6 +456,8 @@ async function pollJob(onDone) {
   const me = (pollJob.on = {});
   let started = 0;
   let missed = 0;
+  // Its buttons can't be used until the job is over.
+  if (S.page === "find" && S.job && S.job.running) paintFindResults();
   for (;;) {
     let j;
     try {
@@ -434,8 +470,12 @@ async function pollJob(onDone) {
       continue;
     }
     if (pollJob.on !== me) return;
-    // Another job has taken the place of this one.
-    if (started && j.started !== started) break;
+    if (started && j.started !== started) {
+      // Another job has taken the place of this one, or hibernut was started anew.
+      S.job = j;
+      resumeJob(j);
+      break;
+    }
     started = j.started;
     S.job = j;
     if ((j.steps || []).includes(j.stage)) S.arc.step = j.stage;
@@ -456,13 +496,28 @@ async function pollJob(onDone) {
   }
   if (pollJob.on === me) pollJob.on = null;
   await refresh();
+  refocus();
+  const { next } = pollJob;
+  pollJob.next = null;
+  if (next) next();
 }
 
 /** After a reload: go on showing what was started before, and what came of it. */
 function resumeJob(j) {
   if (!j) return;
+  const note = keptArchive();
+  if (note && note.req && !note.over && !j.kind) {
+    // Nothing is known of it any more: hibernut was closed in the middle.
+    archiveDone({
+      error: L("归档时 hibernut 停止了。已经归档的会话不受影响，其余会话的原文件还在原处。", "hibernut stopped while archiving. Sessions that were archived already are fine, and the others still have their original files."),
+      result: {},
+    }, note.req, note.single);
+    paint();
+    return;
+  }
+  if (note && !note.over && j.kind && j.kind !== "archive") keepArchive({ ...note, over: true });
   const mine = j.kind === "archive" && Array.isArray(j.steps) && j.steps.length > 0;
-  const kept = mine ? keptArchive() : null;
+  const kept = mine ? note : null;
   const done = mine
     ? (x) => archiveDone(x, kept && kept.req, kept && kept.single)
     : j.kind === "wake" || j.kind === "restore"
@@ -472,7 +527,9 @@ function resumeJob(j) {
     S.job = j;
     pollJob(done);
   } else if (mine && j.finished && kept && !kept.seen) {
-    done(j);
+    // Said before, but not dismissed yet: only put it back in its place.
+    if (kept.over) S.arc.done = { j, req: kept.req, single: kept.single };
+    else done(j);
     paint();
   }
 }
@@ -524,17 +581,17 @@ async function recoveryKeyDialog(then) {
     toast(L("读不到恢复密钥：", "Couldn't get the recovery key: ") + e.message, "err");
     return;
   }
-  const ask = !k.saved;
+  const unsaved = !k.saved;
   let ctl;
   const err = h("p", { class: "dlg-err", role: "alert", hidden: true });
   const okB = h("button", {
     type: "button",
     class: "btn",
     id: "key-ok",
-    disabled: ask,
+    disabled: unsaved,
     "data-dlg-ok": "1",
     onclick: async () => {
-      if (!ask) return ctl.close(true);
+      if (!unsaved) return ctl.close(true);
       okB.disabled = true;
       err.hidden = true;
       try {
@@ -547,7 +604,7 @@ async function recoveryKeyDialog(then) {
         okB.disabled = false;
       }
     },
-  }, ask ? (then ? L("继续", "Continue") : L("确认", "Confirm")) : L("完成", "Done"));
+  }, unsaved ? (then ? L("继续", "Continue") : L("确认", "Confirm")) : L("完成", "Done"));
   const tick = h("input", { type: "checkbox", id: "key-saved", onchange: () => { okB.disabled = !tick.checked; } });
   const copyB = h("button", { type: "button", class: "btn ghost", id: "key-copy", onclick: () => copy(k.key.replace(/\s+/g, ""), L("恢复密钥已复制", "Recovery key copied")) }, L("复制", "Copy"));
   const dlg = h("div", { class: "dialog key-dlg", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
@@ -561,17 +618,17 @@ async function recoveryKeyDialog(then) {
     h("div", { class: "actions start" },
       copyB,
       h("a", { class: "btn ghost", id: "key-file", href: "/api/key/file", download: "hibernut-recovery-key.txt" }, L("存为文件", "Save to a file"))),
-    ask ? h("label", { class: "check wrap" }, tick, h("span", {}, L("我已保存", "I've saved it"))) : null,
+    unsaved ? h("label", { class: "check wrap" }, tick, h("span", {}, L("我已保存", "I've saved it"))) : null,
     err,
     h("div", { class: "actions" },
-      ask ? h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, then ? L("取消", "Cancel") : L("以后再说", "Not now")) : null,
+      unsaved ? h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, then ? L("取消", "Cancel") : L("以后再说", "Not now")) : null,
       okB));
   ctl = openModal(dlg, (ok) => {
     if (!ok) { if (then) toast(L("没有归档。保存恢复密钥后才能归档。", "Nothing was archived. Save the recovery key first."), "info"); return; }
     if (then) then();
-    else if (ask) refresh();
+    else if (unsaved) refresh();
   });
-  (ask ? copyB : okB).focus({ preventScroll: true });
+  (unsaved ? copyB : okB).focus({ preventScroll: true });
 }
 
 /**
@@ -858,8 +915,6 @@ function languageSeg(id) {
       S.lang = lang;
       if (S.settings) S.settings.language = lang;
       paint();
-      const on = document.querySelector(`#${id} button.on`);
-      if (on) on.focus({ preventScroll: true });
       refresh();
     } catch (e) { toast(e.message, "err"); }
   };
@@ -868,6 +923,7 @@ function languageSeg(id) {
       type: "button",
       lang: v === "zh" ? "zh-CN" : "en",
       class: S.lang === v ? "on" : "",
+      id: `${id}-${v}`,
       "aria-pressed": String(S.lang === v),
       onclick: () => set(v),
     }, l)));
@@ -876,6 +932,12 @@ function languageSeg(id) {
 async function finishOnboarding() {
   const w = S.onb;
   if (!w.choice || w.busy) return;
+  // Filled in but never added: going on would drop it without a word.
+  if (S.addDest && Object.values(S.destDraft).some((v) => String(v).trim())) {
+    w.error = L("备份位置还没有添加。请先点「测试并添加」，或者取消它。", "The backup location hasn't been added yet. Click “Test and add” first, or cancel it.");
+    paint();
+    return;
+  }
   w.busy = true;
   w.error = "";
   paint();
@@ -1153,7 +1215,7 @@ function archiveReason(code, count, items, r) {
   }
 }
 
-function archiveGroups(items, r) {
+function archiveGroups(items, r, single) {
   const by = new Map();
   for (const i of items) {
     // Errors without a code of their own differ, so each kind is told apart.
@@ -1165,13 +1227,13 @@ function archiveGroups(items, r) {
     const code = list[0].code;
     const names = h("ul", {}, list.map((i) => h("li", {}, h("span", {}, i.title || untitled()), " ", h("span", { class: "mono" }, shortId(i.id)))));
     return h("div", { class: "why" },
-      h("p", {}, archiveReason(code, list.length, list, r), code === "other" && list[0].reason ? h("span", { class: "why-detail" }, list[0].reason) : null),
+      h("p", {}, archiveReason(code, single ? 0 : list.length, list, r), code === "other" && list[0].reason ? h("span", { class: "why-detail" }, list[0].reason) : null),
       list.length > 5 ? h("details", {}, h("summary", {}, L("看看是哪些", "Show which")), names) : names);
   });
 }
 
-/** What came of archiving: {tone, title, body}. For the card and the dialog. */
-function archiveOutcome(j, req) {
+/** What came of archiving: {tone, title, body}. For the card, and for the dialog about a single one. */
+function archiveOutcome(j, req, single) {
   // Out of the compressed copies here, not out of a tool's folder.
   const moved = req && req.mode === "move";
   const r = j.result || {};
@@ -1191,9 +1253,11 @@ function archiveOutcome(j, req) {
   const body = [
     failed.length || skipped.length ? h("p", { class: "tally" }, L(`已归档 ${n(count)} · 跳过 ${n(skipped.length)} · 失败 ${n(failed.length)}`, `${n(count)} archived · ${n(skipped.length)} skipped · ${n(failed.length)} failed`)) : null,
     j.error ? h("p", { class: "selectable" }, j.error) : null,
-    archiveGroups(failed, r),
-    failed.length ? h("p", { class: "muted" }, L("没归档成的会话，原文件都还在原处。", "Sessions that failed still have their original files where they were.")) : null,
-    archiveGroups(skipped, r),
+    archiveGroups(failed, r, single),
+    failed.length ? h("p", { class: "muted" }, single
+      ? L("原文件还在原处。", "Its original file is still where it was.")
+      : L("没归档成的会话，原文件都还在原处。", "Sessions that failed still have their original files where they were.")) : null,
+    archiveGroups(skipped, r, single),
     // Moving out needs the sync; then the failures above say it already.
     r.sync_error && (count || r.mode !== "move")
       ? h("div", { class: "why" }, h("p", {},
@@ -1249,18 +1313,21 @@ function archiveDone(j, req, single) {
     recoveryKeyDialog(() => startArchive(req, single));
     return;
   }
-  keepArchive({ req, single, seen: Boolean(single) });
+  keepArchive({ req, single, over: true, seen: Boolean(single) });
   const res = j.result || {};
   for (const key of res.archived || []) markRows(key, { state: res.mode === "move" ? "moved" : "archived", is_put_away: true });
   if (S.woken && (res.archived || []).includes(S.woken.key)) S.woken = null;
-  const out = archiveOutcome(j, req);
+  const out = archiveOutcome(j, req, single);
   if (single) {
     if (out.count && !out.sync) { toast(out.title, "ok"); return; }
     archiveProblem({ j, req, single }, out);
     return;
   }
   S.arc.done = { j, req, single };
-  if (S.page === "home" || S.page === "settings") announce(out.title);
+  if (S.page === "home" || S.page === "settings") {
+    announce(out.title);
+    if (lastFocus) lastFocus = { id: "archive-result" }; // where to go on from, unless the focus is elsewhere by now
+  }
   else toast(out.title + (out.tone === "err" || out.tone === "warn" ? L("。详情见概览。", ". Details are in Overview.") : ""), out.tone === "ok" ? "ok" : out.tone === "info" ? "info" : "err");
 }
 
@@ -1313,7 +1380,7 @@ function archiveRunCard() {
   const done = S.arc.done;
   if (!done) return null;
   const out = archiveOutcome(done.j, done.req);
-  return h("section", { class: "card run-card", id: "archive-result", "data-tone": out.tone, "aria-label": L("归档结果", "Archiving result") },
+  return h("section", { class: "card run-card", id: "archive-result", "data-tone": out.tone, tabindex: "-1", "aria-label": L("归档结果", "Archiving result") },
     h("div", { class: "run-head" },
       toneIcon(out.tone),
       h("span", { class: "t" }, out.title),
@@ -1321,7 +1388,7 @@ function archiveRunCard() {
         type: "button",
         class: "icon-btn",
         "aria-label": L("关闭", "Dismiss"),
-        onclick: () => { S.arc.done = null; keepArchive({ seen: true }); paintArchiveRun(); },
+        onclick: () => { S.arc.done = null; keepArchive({ over: true, seen: true }); paintArchiveRun(); },
       }, IC.close())),
     out.body.length ? h("div", { class: "outcome" }, out.body) : null,
     out.failed.length || out.sync || done.j.error
@@ -1897,16 +1964,31 @@ function compactMemoryBars() {
     h("div", { class: "bar" + (mv.embedding && !pct ? " indet" : "") }, h("span", { style: pct ? `width:${pct}%` : "" })))];
 }
 
-// 1-Step Restore with seamless path_gone folder recovery
-function askPathGoneRecovery(oldPath, go) {
-  let picked = "";
+/** The project folder of a session is gone: ask for the present one. dir, problem: what was tried before. */
+function askPathGoneRecovery(oldPath, go, dir = "", problem = "") {
+  let ctl;
+  const err = h("p", { class: "dlg-err", id: "folder-err", role: "alert", hidden: !problem }, problem);
+  const submit = () => {
+    const to = inp.value.trim();
+    if (!to) {
+      err.textContent = L("先选择或填写一个文件夹。", "Choose or enter a folder first.");
+      err.hidden = false;
+      inp.focus({ preventScroll: true });
+      return;
+    }
+    ctl.close(true);
+    go(to);
+  };
   const inp = h("input", {
     type: "text",
     class: "inp full",
-    placeholder: L("输入或选择现在的项目文件夹路径", "Enter or choose current project folder path"),
+    id: "project-dir",
+    value: dir,
+    placeholder: L("选择文件夹，或粘贴绝对路径", "Choose a folder, or paste an absolute path"),
     autocomplete: "off",
     "aria-label": L("现在的项目文件夹", "Current project folder"),
-    oninput: (e) => { picked = e.target.value; },
+    "aria-describedby": "folder-err",
+    onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } },
   });
   const chooseBtn = h("button", {
     type: "button",
@@ -1915,32 +1997,21 @@ function askPathGoneRecovery(oldPath, go) {
       chooseBtn.disabled = true;
       try {
         const r = await api("/api/pick-folder", { body: { project: true } });
-        if (r && r.path) { inp.value = r.path; picked = r.path; }
+        if (r && r.path) inp.value = r.path;
       } catch (e) { toast(e.message, "err"); }
       chooseBtn.disabled = false;
+      if (ctl.modal.isConnected) inp.focus({ preventScroll: true });
     },
   }, L("选择…", "Choose…"));
-
-  let ctl;
-  const okB = h("button", {
-    type: "button",
-    class: "btn",
-    "data-dlg-ok": "1",
-    onclick: () => {
-      const dir = inp.value.trim() || picked.trim();
-      if (!dir) { toast(L("请指定项目文件夹路径", "Please choose a project folder"), "info"); return; }
-      ctl.close(true);
-      go(dir);
-    },
-  }, L("关联并恢复", "Link & restore"));
-  const noB = h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, L("取消", "Cancel"));
-
   const dlg = h("div", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
-    h("h2", { id: "dlg-title" }, L("原项目目录已移动或重命名", "Original project folder moved")),
-    h("p", {}, L(`找不到原目录 ${oldPath}。请选择该会话现在对应的文件夹（仅用于关联会话，不会修改目录内文件）：`,
-      `Could not find ${oldPath}. Choose the folder to link this session to (no project files will be modified):`)),
+    h("h2", { id: "dlg-title" }, L("找不到原来的项目文件夹", "The project folder is gone")),
+    h("p", {}, L(`这个会话属于 ${oldPath}，但它已经不在了。请选择项目现在所在的文件夹，恢复后会话会关联到那里。文件夹里的内容不会改动。`,
+      `This session belongs to ${oldPath}, which no longer exists. Choose the folder the project is in now, and the restored session is linked to it. Nothing in that folder is changed.`)),
     h("div", { class: "pickrow" }, inp, chooseBtn),
-    h("div", { class: "actions" }, noB, okB));
+    err,
+    h("div", { class: "actions" },
+      h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, L("取消", "Cancel")),
+      h("button", { type: "button", class: "btn", "data-dlg-ok": "1", onclick: submit }, L("恢复到这里", "Restore here"))));
   ctl = openModal(dlg);
   inp.focus({ preventScroll: true });
 }
@@ -1974,15 +2045,23 @@ function surfaceWokenResult(item, res) {
   paintFindResults();
   announce(said);
   const card = $("wake-banner");
-  if (card) card.scrollIntoView({ block: "nearest" });
+  if (!card) return;
+  card.scrollIntoView({ block: "nearest" });
+  if (lastFocus) lastFocus = { id: "wake-banner" };
 }
 
-/** Restore one. If its project folder is gone, ask for the new one and go on. */
-function restoreJob(item, path, body) {
+/** Restore one. If its project folder is gone, ask for the new one and go on. gone: that folder, once it was asked. */
+function restoreJob(item, path, body, gone) {
+  const retry = (old) => (dir) => restoreJob(item, path, { ...body, project_dir: dir }, old);
   runJob(path, body, (j) => {
     const err = jobError(j);
     if (err && err.pathGone) {
-      askPathGoneRecovery(err.pathGone, (dir) => restoreJob(item, path, { ...body, project_dir: dir }));
+      askPathGoneRecovery(err.pathGone, retry(err.pathGone));
+      return;
+    }
+    if (err && gone) {
+      // A typo in the path shouldn't mean starting over.
+      askPathGoneRecovery(gone, retry(gone), body.project_dir, err.msg);
       return;
     }
     if (err) {
@@ -2122,7 +2201,7 @@ function wakeBannerCard() {
     ? L("就在这台电脑上，没有改动任何文件", "Already on this computer, nothing was written")
     : L(`${n(w.files)} 个文件，${bytes(w.bytes)}`, `${enPl(w.files, "file")}, ${bytes(w.bytes)}`)
       + (w.skipped_same ? L(`（另有 ${n(w.skipped_same)} 个本来就一样）`, ` (${n(w.skipped_same)} more ${w.skipped_same === 1 ? "was" : "were"} the same already)`) : "");
-  return h("section", { class: "card wake-banner", id: "wake-banner", "aria-label": L("恢复结果", "Restore receipt") },
+  return h("section", { class: "card wake-banner", id: "wake-banner", tabindex: "-1", "aria-label": L("恢复结果", "Restore receipt") },
     h("div", { class: "run-head" },
       toneIcon("ok"),
       h("span", { class: "t" }, w.already_local
@@ -2145,18 +2224,19 @@ function wakeBannerCard() {
     w.cmd ? null : h("p", { class: "muted" }, L(`打开 ${agName} 就能继续这个会话。`, `Open ${agName} to continue this session.`)),
     h("div", { class: "actions" },
       w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, L("续聊命令已复制", "Resume command copied")) }, L("复制续聊命令", "Copy resume command")) : null,
-      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, meta: { title: w.title } }) }, L("查看对话", "Open transcript"))));
+      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open transcript"))));
 }
 
 function sessionRow(r) {
   const open = S.open === r.key;
   const putAway = isPutAway(r.state, r);
-  const busy = !!(S.job && S.job.running);
+  const busy = working();
 
   const primaryBtn = putAway
     ? h("button", {
         type: "button",
         class: "btn sm",
+        "data-f": `act:${r.key}`,
         disabled: busy,
         onclick: stop(() => wakeSession(r)),
       }, L("恢复", "Restore"))
@@ -2164,6 +2244,7 @@ function sessionRow(r) {
         ? h("button", {
             type: "button",
             class: "btn ghost sm",
+            "data-f": `act:${r.key}`,
             disabled: busy,
             onclick: stop(() => putAwaySession(r)),
           }, L("归档", "Archive"))
@@ -2276,7 +2357,7 @@ function detail(r) {
       r.meta.last_reply ? h("span", {}, h("span", { class: "who" }, "AI"), plainMd(r.meta.last_reply)) : null));
   }
 
-  const busy = !!(S.job && S.job.running);
+  const busy = working();
   const resumeCmd = (d && d.resume) || r.resume || (S.woken && S.woken.key === r.key ? S.woken.cmd : null);
 
   if (!putAway && resumeCmd) {
@@ -2311,10 +2392,10 @@ function detail(r) {
 
   box.append(h("div", { class: "actions" },
     putAway
-      ? h("button", { type: "button", class: "btn", disabled: busy, onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
+      ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
       : [
           resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd, L("续聊命令已复制", "Resume command copied"))) }, L("复制续聊命令", "Copy resume command")) : null,
-          r.here !== false ? h("button", { type: "button", class: "btn ghost", disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
+          r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
         ],
     h("button", { type: "button", class: "btn ghost", onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open transcript")),
     h("a", {
@@ -2332,6 +2413,7 @@ function detail(r) {
           h("button", {
             type: "button",
             class: "icon-btn more-menu-btn",
+            "data-f": `more:${r.key}`,
             "aria-label": L("更多操作", "More actions"),
             "aria-expanded": String(moreOpen),
             "data-tip": L("更多操作", "More actions"),
@@ -2343,6 +2425,7 @@ function detail(r) {
                   type: "button",
                   role: "menuitem",
                   class: "more-item danger",
+                  "data-f": `more:${r.key}`,
                   disabled: busy,
                   onclick: stop(() => confirmPermanentDelete(r)),
                 }, L("永久删除…", "Delete permanently…")))
@@ -2405,7 +2488,7 @@ function memoryHitCard(hit, idx) {
   const { before, after } = splitNeighbors(hit);
   const hitKey = hit.key || `${agentKey}:${hit.session_id || idx}`;
   const putAway = isPutAway(hit.state, hit);
-  const busy = !!(S.job && S.job.running);
+  const busy = working();
 
   return h("article", { class: "card mem-hit", "data-key": hitKey },
     h("div", { class: "mem-hit-head" },
@@ -2426,6 +2509,7 @@ function memoryHitCard(hit, idx) {
               ? h("button", {
                   type: "button",
                   class: "btn sm",
+                  "data-f": `act:${hitKey}`,
                   disabled: busy,
                   onclick: () => wakeSession(hit),
                 }, L("恢复", "Restore"))
@@ -2455,6 +2539,7 @@ function paintFindResults(hostEl) {
   if (!host) return;
   const f = S.find;
   const q = f.q.trim();
+  queueMicrotask(refocus); // when all of it is painted
   host.replaceChildren();
 
   const wb = wakeBannerCard();
@@ -2537,7 +2622,6 @@ function paintFindResults(hostEl) {
     }, ex))));
 
   const card = h("section", { class: "card", id: "rows" });
-  const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
   const items = rowsCache.items || [];
   const scanning = S.ov && S.ov.scanning && S.ov.scanning.running;
 
@@ -2570,12 +2654,6 @@ function paintFindResults(hostEl) {
   }
 
   host.append(card);
-  if (fk) {
-    queueMicrotask(() => {
-      const r = [...card.querySelectorAll(".row[data-key]")].find((x) => x.dataset.key === fk);
-      if (r) r.focus({ preventScroll: true });
-    });
-  }
 }
 
 function findPage() {
@@ -3125,7 +3203,7 @@ function schedulerRow(c, row) {
   } else {
     state = idle
       ? L("运行中。自动归档和自动备份都没有开启，所以没有要做的。", "Running. Auto-archive and automatic backup are both off, so there is nothing to do.")
-      : L(`运行中，每 ${every} 分钟检查一次。`, `Running, checks every ${every} minutes.`)
+      : L(`运行中，每 ${every} 分钟检查一次。`, `Running, checks every ${enPl(every, "minute")}.`)
         + (reason === "nothing_to_do" ? L("上次检查没有要备份或归档的。", " Nothing to back up or archive last time.") : "");
     tone = idle ? "gray" : "";
   }
@@ -3207,7 +3285,10 @@ async function setKey(key, value) {
   try {
     await api("/api/settings", { body: { key, value } });
     await refresh();
-  } catch (e) { toast(e.message, "err"); }
+  } catch (e) {
+    toast(L("没能保存：", "Not saved: ") + e.message, "err");
+    paint(); // or a list would go on showing what wasn't saved
+  }
 }
 
 async function removeDest(name) {
@@ -3254,10 +3335,10 @@ async function addLocation(body, place) {
 function locationAdded(r) {
   S.addDest = "";
   S.destDraft = {};
-  S.destError = "";
+  S.destError = S.onb.error = "";
   S.passSet = true;
   refresh(); // so that it is listed while the first backup runs
-  runJob("/api/backup", {}, (j) => backupDone(j, !r.joined));
+  runJob("/api/backup", {}, (j) => backupDone(j, !r.joined), true);
   if (r.joined) {
     // Said in a dialog: a recovery key saved before is no longer the right one.
     ask({
@@ -3373,7 +3454,7 @@ function destForm() {
         $("dest-" + keys[0]).focus({ preventScroll: true });
         return;
       }
-      S.destError = "";
+      S.destError = S.onb.error = "";
       S.destBusy = true;
       paint();
       try {
@@ -3385,6 +3466,8 @@ function destForm() {
         S.destError = locationError(e);
       }
       paint();
+      // It was switched off meanwhile, and a disabled button can't keep the focus.
+      if ($("dest-save") && !S.dlg) $("dest-save").focus({ preventScroll: true });
     },
   }, S.destBusy ? L("正在测试…", "Testing…") : L("测试并添加", "Test and add"));
   return h("div", { class: "form" },
@@ -3396,7 +3479,7 @@ function destForm() {
       h("span", { class: "cmd" }, "hibernut dest add gdrive")),
     err,
     h("div", { class: "full actions end" },
-      h("button", { type: "button", class: "btn ghost", onclick: () => { S.addDest = ""; S.destDraft = {}; S.destError = ""; paint(); } }, L("取消", "Cancel")),
+      h("button", { type: "button", class: "btn ghost", onclick: () => { S.addDest = ""; S.destDraft = {}; S.destError = S.onb.error = ""; paint(); } }, L("取消", "Cancel")),
       okB));
 }
 
@@ -4325,6 +4408,7 @@ function paint() {
     main.classList.add("view-in");
   }
   if (fid && $(fid) && document.activeElement !== $(fid)) $(fid).focus({ preventScroll: true });
+  refocus();
   S.lastPage = S.page;
 }
 
@@ -4378,14 +4462,21 @@ async function refresh(auto) {
     ]);
   } catch (e) {
     if (S.restarting) return waitForRestart();
+    S.lost = true;
     paintChrome();
     $("run-dot").className = "dot red";
     $("run-text").textContent = L("未连接", "Not connected");
     $("page-tools").replaceChildren();
     $("main").replaceChildren(h("div", { class: "empty" },
       h("span", { class: "ic bad" }, IC.plug()),
-      h("span", { class: "h selectable" }, L("无法连接 hibernut（请确认后台服务正在运行）：", "Cannot reach hibernut (is it running?): ") + e.message)));
+      h("span", { class: "h selectable" }, e.message),
+      h("button", { type: "button", class: "btn ghost sm", id: "reconnect", onclick: () => refresh() }, L("重新连接", "Try again"))));
     return;
+  }
+  if (S.lost) {
+    // Back again: see what became of the job that ran when it went away.
+    S.lost = false;
+    api("/api/job").then(resumeJob).catch(() => {});
   }
   if (S.ov.lang) S.lang = S.ov.lang;
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
@@ -4487,7 +4578,7 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       S.dlg.ok();
     } else if (e.key === "Tab") {
-      const focusables = [...S.dlg.el.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href]")];
+      const focusables = [...S.dlg.el.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], summary")].filter((x) => x.getClientRects().length);
       if (!focusables.length) return;
       const i = focusables.indexOf(document.activeElement);
       e.preventDefault();

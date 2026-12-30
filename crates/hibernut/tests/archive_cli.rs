@@ -463,7 +463,12 @@ fn an_approved_request_that_fails_says_so() {
     let mut e = pc.engine();
     e.scan(&no_progress).unwrap();
     hibernut::mcp::call(&mut e, "archive_sessions", &json!({"ids": old})).unwrap();
-    let id = e.index.requests(true).unwrap()[0].id.clone();
+    let asked = e.index.requests(true).unwrap().remove(0);
+    for key in &old {
+        let title = e.index.session(key).unwrap().unwrap().meta.title;
+        assert!(asked.summary.contains(&title), "it names what it is about: {}", asked.summary);
+    }
+    let id = asked.id;
     e.store.local = Box::new(Full(LocalBackend::new(pc.paths().store_dir(), "here")));
     let err = format!("{:#}", hibernut::mcp::execute_request(&mut e, &id).unwrap_err());
     assert!(err.starts_with("Nothing was archived: ") || err.starts_with("没有归档任何会话："), "{err}");

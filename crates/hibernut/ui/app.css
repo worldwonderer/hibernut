@@ -882,7 +882,7 @@ input[type=checkbox]:indeterminate {
 }
 .notice > svg { flex: none; align-self: flex-start; margin-top: 2px; color: var(--orange-text); }
 .notice > span { flex: 1; min-width: min(100% - 26px, 180px); }
-.notice .cmd, .row .sub .cmd { white-space: nowrap; }
+.notice .cmd, .row .sub .cmd { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .butler-top .grow { flex: 1; min-width: min(100%, 320px); }
 
 /* The host is there on every paint, also when nothing is running */

@@ -102,13 +102,18 @@ pub fn problems(result: &serde_json::Value, error: &str) -> Vec<String> {
     if result["errors"].is_null() {
         add(error);
     }
-    for r in list(&result["sync"]) {
+    let synced = list(&result["sync"]);
+    for r in &synced {
         if let Some(why) = r["error"].as_str() {
             add(&format!("{}: {why}", r["destination"].as_str().unwrap_or_default()));
         }
     }
     for f in list(&result["archive"]["failed"]) {
-        add(f["reason"].as_str().unwrap_or_default());
+        let reason = f["reason"].as_str().unwrap_or_default();
+        // Sessions that stayed because of a backup location repeat its error.
+        if !synced.iter().any(|r| r["error"].as_str().is_some_and(|why| reason.contains(why))) {
+            add(reason);
+        }
     }
     for f in list(&result["backup"]["failed"]) {
         add(f[1].as_str().unwrap_or_default());
@@ -237,6 +242,8 @@ mod tests {
         assert!(hb.last_success == 0 && hb.last_error == "nas: gone");
         hb.finished(&json!({"errors": [{"step": "backup", "error": "full"}], "archive": {"archived": [], "failed": [{"reason": "full"}]}}), "full");
         assert_eq!(hb.last_error, "full", "each problem once");
+        hb.finished(&json!({"archive": {"archived": [], "failed": [{"reason": "Sync to nas failed: gone"}]}, "sync": [{"destination": "nas", "error": "gone"}]}), "");
+        assert_eq!(hb.last_error, "nas: gone", "the same problem in other words");
         hb.finished(&json!(null), "boom");
         assert_eq!(hb.last_error, "boom");
         hb.finished(&json!({"backup": {"snapshots": 0, "failed": []}, "sync": [{"destination": "nas", "error": null}]}), "");
