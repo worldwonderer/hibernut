@@ -19,7 +19,7 @@ use std::path::PathBuf;
 mod sessions;
 
 #[derive(Parser)]
-#[command(name = "hibernut", version, about = "Archive inactive AI coding sessions, recall verbatim passages, and track token usage.")]
+#[command(name = "hibernut", version, about = "Archive old AI coding sessions, recall verbatim passages, and track token usage.")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -71,7 +71,7 @@ enum Cmd {
         /// Only archived sessions
         #[arg(long, conflicts_with = "can_archive")]
         archived: bool,
-        /// Only what `hibernut archive` would archive now (not opened for 30 days by default)
+        /// Only what `hibernut archive` would archive now (not modified for 30 days by default)
         #[arg(long)]
         can_archive: bool,
         /// Only sessions from this computer (its id or name, see `hibernut devices`)
@@ -150,11 +150,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<MemoryCmd>,
     },
-    /// Archive inactive sessions: compress/back up and verify, then remove originals; restore anytime
+    /// Archive old sessions: compress/back up and verify, then remove originals; restore anytime
     Archive {
         /// Sessions to archive (leave out for all that are old enough)
         ids: Vec<String>,
-        /// Sessions not opened for this long, e.g. 30d or 14d (default: the old-after setting)
+        /// Sessions not modified for this long, e.g. 30d or 14d (default: the old-after setting)
         #[arg(long)]
         older_than: Option<String>,
         /// Only this tool: claude, codex or agy
@@ -494,7 +494,7 @@ const CMD_ZH: HelpZh = &[
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
     (
         "usage",
-        "Token 用量统计：按模型、工具或日期汇总，并按牌价估算费用",
+        "Token 用量统计：按模型、工具或日期汇总，并按 API 标价折算费用",
         &[
             ("range", "today、7d、30d（任意天数）或 all"),
             AGENT_ZH,
@@ -511,7 +511,7 @@ const CMD_ZH: HelpZh = &[
         &[
             AGENT_ZH,
             ("archived", "只看已归档会话"),
-            ("can_archive", "只看 `hibernut archive` 现在会归档的旧会话（默认 30 天未打开）"),
+            ("can_archive", "只看 `hibernut archive` 现在会归档的旧会话（默认 30 天未修改）"),
             DEVICE_ZH,
             ("account", "只看这个账号的"),
             ("query", "只看包含这些词的"),
@@ -546,7 +546,7 @@ const CMD_ZH: HelpZh = &[
         "归档旧会话：先压缩校验（或存入备份位置），再移除原文件；随时可恢复",
         &[
             ("ids", "要归档的会话 id（不填则归档所有够旧的）"),
-            ("older_than", "多久未打开，例如 30d、14d（默认按 old-after 设置）"),
+            ("older_than", "多久未修改，例如 30d、14d（默认按 old-after 设置）"),
             AGENT_ZH,
             ("device", "只看这台电脑的（id 或名字）；其他电脑上的会话不能在这里归档"),
             ("account", "只看这个账号的"),
@@ -1379,8 +1379,8 @@ fn init() -> Result<()> {
         println!(
             "\n{}",
             t!(
-                "后台运行时，超过 {days} 天未打开的会话会自动归档（校验后才移除原文件，随时可恢复）。不想要：hibernut settings auto-archive off",
-                "While it runs in the background, sessions not opened for {days} days are archived automatically (verified first, restorable anytime). To turn that off: hibernut settings auto-archive off"
+                "后台运行时，超过 {days} 天未修改的会话会自动归档（校验后才移除原文件，随时可恢复）。不想要：hibernut settings auto-archive off",
+                "While it runs in the background, sessions not modified for {days} days are archived automatically (verified first, restorable anytime). To turn that off: hibernut settings auto-archive off"
             )
         );
     }
@@ -1410,7 +1410,7 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
             let cells: String = cells.iter().zip([10, 10, 10, 10, 13]).map(|(c, w)| right(c, w)).collect();
             println!("  {} {} {cells}  {}", crate::util::fit(at, 14), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
         };
-        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("牌价", "Cost")], s("会话", "Session"));
+        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("折算", "Cost")], s("会话", "Session"));
         for r in &list {
             let at = chrono::DateTime::from_timestamp_millis(r.ts).map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
             let model = [r.model.as_str(), r.effort.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
@@ -1439,7 +1439,7 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
     };
     let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
     let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests")];
-    println!("  {} {}{}", " ".repeat(24), head.iter().map(|c| right(c, 10)).collect::<String>(), right(s("牌价", "Cost"), 13));
+    println!("  {} {}{}", " ".repeat(24), head.iter().map(|c| right(c, 10)).collect::<String>(), right(s("折算", "Cost"), 13));
     match by {
         "tool" => r.agents.iter().for_each(|a| row(a.name, &a.sum)),
         "day" => {
@@ -1457,10 +1457,10 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
     }
     row(s("合计", "Total"), &r.total);
     println!();
-    println!("{}", s("  输入不含缓存读取。费用按各家 API 牌价估算，订阅用户不会真的付这笔钱。", "  Input leaves out cache reads. Cost is an estimate at API list prices, not what a subscription charges."));
+    println!("{}", s("  输入不含缓存读取。费用按各家 API 标价折算，订阅用户不会真的付这笔钱。", "  Input leaves out cache reads. Cost is an estimate at API list prices, not what a subscription charges."));
     let unknown: Vec<&str> = r.models.iter().filter(|m| m.sum.unpriced_calls > 0 && !m.model.is_empty()).map(|m| m.model.as_str()).collect();
     if !unknown.is_empty() {
-        println!("{}", t!("  没有牌价、未计入费用：{}", "  No list price, not in the cost: {}", unknown.join(s("、", ", "))));
+        println!("{}", t!("  没有公开标价、未计入费用：{}", "  No list price, not in the cost: {}", unknown.join(s("、", ", "))));
     }
     Ok(())
 }
@@ -1536,9 +1536,9 @@ fn status(json: bool) -> Result<()> {
         )
     );
     let policy = if o.auto_put_away_enabled && o.onboarding_needed {
-        t!("自动归档：等你选择（建议 {} 天未打开）", "Auto-archive: waiting for your choice ({}d inactive suggested)", o.auto_put_away_days)
+        t!("自动归档：等你选择（建议 {} 天未修改）", "Auto-archive: waiting for your choice (suggested: not modified for {}d)", o.auto_put_away_days)
     } else if o.auto_put_away_enabled {
-        t!("自动归档已开启 · {} 天未打开", "Auto-archive on · {}d inactive", o.auto_put_away_days)
+        t!("自动归档已开启 · {} 天未修改", "Auto-archive on · not modified for {}d", o.auto_put_away_days)
     } else {
         s("自动归档：已关闭", "Auto-archive: off").to_string()
     };
@@ -1599,16 +1599,16 @@ fn status(json: bool) -> Result<()> {
             println!(
                 "{}",
                 t!(
-                    "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
-                    "\n  {n} {noun} inactive for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
+                    "\n  有 {n} 个超过 {days} 天未修改的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                    "\n  {n} {noun} not modified for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
                 )
             );
         } else {
             println!(
                 "{}",
                 t!(
-                    "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档：hibernut archive（随时用 hibernut restore <id> 恢复）",
-                    "\n  {n} {noun} inactive for {days} days ready to archive: hibernut archive (restore anytime with hibernut restore <id>)"
+                    "\n  有 {n} 个超过 {days} 天未修改的旧会话可归档：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                    "\n  {n} {noun} not modified for {days} days ready to archive: hibernut archive (restore anytime with hibernut restore <id>)"
                 )
             );
         }
@@ -1626,7 +1626,7 @@ fn print_settings(e: &Engine, only: Option<&str>) -> Result<()> {
     lines.push(format!("old-after        {}d", c.old_after_days));
     lines.push(format!(
         "auto-archive     {}",
-        c.auto_archive_days.map(|d| t!("超过 {d} 天未打开自动归档", "archive after {d} days inactive")).unwrap_or(s("关（手动）", "off (manual)").into())
+        c.auto_archive_days.map(|d| t!("超过 {d} 天未修改自动归档", "archive after {d} days without changes")).unwrap_or(s("关（手动）", "off (manual)").into())
     ));
     lines.push(format!("put-away-mode    {}", c.put_away_mode.as_str()));
     lines.push(format!("compression      {}", c.compression_level));

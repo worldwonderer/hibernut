@@ -172,7 +172,7 @@ fn tools() -> Value {
                 "Request to archive old sessions (compressed on this computer, restorable anytime). Creates a request the user must approve in hibernut."
             ),
             "inputSchema": {"type": "object", "properties": {
-                "older_than_days": {"type": "integer", "description": s("多少天没打开才算旧，默认按 hibernut 的设置。", "How many days unopened counts as old. Default: hibernut's setting.")},
+                "older_than_days": {"type": "integer", "description": s("多少天没修改才算旧，默认按 hibernut 的设置。", "How many days without changes count as old. Default: hibernut's setting.")},
                 "ids": {"type": "array", "items": {"type": "string"}, "description": s("指定要归档的会话，而不是所有旧会话。", "Specific sessions instead of all old sessions.")}
             }}
         },

@@ -107,9 +107,9 @@ pub struct Config {
     pub auto_backup: bool,
     /// Minutes between automatic backups.
     pub backup_interval_min: u64,
-    /// Sessions not opened for this many days count as old.
+    /// Sessions not modified for this many days count as old.
     pub old_after_days: u32,
-    /// Automatically put away sessions not opened for this many days (`None` = off).
+    /// Automatically put away sessions not modified for this many days (`None` = off).
     /// TOML omits `None` on save, so field-level `#[serde(default)]` preserves `None` on reload.
     #[serde(default, deserialize_with = "deserialize_auto_archive_days")]
     pub auto_archive_days: Option<u32>,

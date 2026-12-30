@@ -165,7 +165,7 @@ pub struct Filter {
     pub query: Option<String>,
     /// Exactly this folder (`ProjectRow::project`).
     pub project: Option<String>,
-    /// Only sessions not opened for at least this long (ms).
+    /// Only sessions not modified for at least this long (ms).
     pub idle_ms: Option<i64>,
     pub limit: Option<usize>,
     pub offset: usize,

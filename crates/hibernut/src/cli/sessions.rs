@@ -369,7 +369,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     if !a.json {
         let noun = en_sessions(n);
         if n == 0 {
-            println!("{}", s("没有待归档的会话。", "No inactive sessions ready to archive."));
+            println!("{}", s("没有待归档的会话。", "No old sessions ready to archive."));
         } else if plan.freed > 0 {
             let freed = human_bytes(plan.freed);
             println!("{}", t!("将归档 {n} 个会话，预计释放 {freed}。", "Will archive {n} {noun}, freeing ~{freed}."));

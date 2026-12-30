@@ -271,7 +271,7 @@ function costAmount(s, decimals = 2) {
 const unpricedNote = (s) => (s && s.unpriced_calls > 0 ? L(`${n(s.unpriced_calls)} 次未计价`, `${n(s.unpriced_calls)} unpriced`) : "");
 /** With what it leaves out: "≥$1.67 · 3 unpriced". */
 const costText = (s) => [costAmount(s), unpricedNote(s)].filter(Boolean).join(" · ");
-const noPriceTip = () => L("暂无公开牌价", "No public API pricing");
+const noPriceTip = () => L("暂无公开标价", "No public API pricing");
 const roundingTip = () => L("每行单独四舍五入，相加可能与总计相差几分钱。", "Rows are rounded one by one, so they may not add up to the total to the cent.");
 const costTip = (s) => (s && s.unpriced_calls > 0
   ? L(`${noPriceTip()}：${n(s.unpriced_calls)} 次请求未计入金额。`, `${noPriceTip()} for ${enPl(s.unpriced_calls, "request")}, not included in the amount.`)
@@ -3607,7 +3607,7 @@ function settings() {
 
   // 1. Top Card: Auto-Archive
   const autoEnabled = !c.onboarding_needed && c.auto_archive_days != null && Number(c.auto_archive_days) > 0;
-  const unopenedDays = String(c.auto_archive_days || c.old_after_days || 30);
+  const oldDays = String(c.auto_archive_days || c.old_after_days || 30);
   const policyMode = c.put_away_mode === "local" ? "local" : "auto";
   const inMove = c.effective_put_away_mode === "move";
   const policyDesc = policyMode === "local"
@@ -3624,17 +3624,17 @@ function settings() {
       c.onboarding_needed
         ? L("还没有选择。选好之前不会自动归档。", "Not chosen yet. Nothing is archived automatically until you do.")
         : autoEnabled
-          ? L(`超过 ${unopenedDays} 天未修改的会话会自动归档。归档后仍能搜索，随时可以恢复。`, `Sessions not modified for ${unopenedDays}+ days are archived automatically. They stay searchable, and you can restore them anytime.`)
+          ? L(`超过 ${oldDays} 天未修改的会话会自动归档。归档后仍能搜索，随时可以恢复。`, `Sessions not modified for ${oldDays}+ days are archived automatically. They stay searchable, and you can restore them anytime.`)
           : L("已关闭，只在你手动操作时归档。", "Off. Sessions are archived only when you do it."),
-      toggle("auto_archive_days", autoEnabled, false, () => setKey("auto_archive_days", autoEnabled ? null : Number(unopenedDays))),
+      toggle("auto_archive_days", autoEnabled, false, () => setKey("auto_archive_days", autoEnabled ? null : Number(oldDays))),
     ),
     row(
       L("多久算旧", "What counts as old"),
       AGE_RULE() + L("正在使用的会话不会被动。", " Sessions in use are left alone."),
       select(
         autoEnabled ? "auto_archive_days" : "old_after_days",
-        unopenedDays,
-        [...new Set(["7", "14", "30", "90", unopenedDays])].sort((a, b) => a - b).map((d) => [d, L(`${d} 天未修改`, `${d} days`)]),
+        oldDays,
+        [...new Set(["7", "14", "30", "90", oldDays])].sort((a, b) => a - b).map((d) => [d, L(`${d} 天未修改`, `${d} days`)]),
         true,
       ),
     ),
@@ -4568,7 +4568,7 @@ function usagePage() {
     usageChart(r),
     usageTable(r),
     h("p", { class: "note", id: "usage-note" }, L(
-      "仅统计本机用量（含子代理与后台任务），会话归档或清理后仍保留。金额按各厂商公开 API 标价折算，不是账单；“未计价”表示暂无公开牌价。每行单独四舍五入，相加可能与总计相差几分钱。",
+      "仅统计本机用量（含子代理与后台任务），会话归档或清理后仍保留。金额按各厂商公开 API 标价折算，不是账单；“未计价”表示暂无公开标价。每行单独四舍五入，相加可能与总计相差几分钱。",
       "Counts usage on this computer, including sub-agents and background runs; it stays after sessions are archived. Amounts use public API list prices and are not a bill. “Unpriced” means no public API pricing. Rows are rounded one by one, so they may not add up to the total to the cent.",
     )));
   out.push(body);
@@ -4805,7 +4805,7 @@ function requestTable(r, head) {
   if (!items.length) {
     return h("section", { class: "card" }, head, h("div", { class: "empty" },
       h("span", { class: "h" }, u.unpriced && !u.model
-        ? L("这里的请求都有公开牌价", "Every request here has a public price")
+        ? L("这里的请求都有公开标价", "Every request here has a public price")
         : L("没有符合条件的请求", "No matching requests")),
       h("button", { type: "button", id: "req-clear", class: "btn ghost sm", onclick: () => pickUsage({ model: "", unpriced: false }) }, L("显示全部请求", "Show all requests"))));
   }
