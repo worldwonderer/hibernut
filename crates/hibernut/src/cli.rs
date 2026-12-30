@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "hibernut", version, about = "Let old AI coding sessions hibernate. Wake them anytime.")]
+#[command(name = "hibernut", version, about = "Archive inactive AI coding sessions, recall verbatim passages, and track token usage.")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -67,10 +67,10 @@ enum Cmd {
         /// Only this tool: claude, codex or agy
         #[arg(long)]
         agent: Option<String>,
-        /// Only hibernating sessions
+        /// Only archived sessions
         #[arg(long)]
         archived: bool,
-        /// Only sessions ready to put away (not opened for 30 days by default)
+        /// Only inactive sessions ready to archive (not opened for 30 days by default)
         #[arg(long)]
         can_archive: bool,
         /// Only sessions from this device (device id)
@@ -103,7 +103,7 @@ enum Cmd {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Search all sessions (including hibernating ones and other computers')
+    /// Search all sessions (including archived ones and other computers')
     Search {
         /// Words to look for
         query: Vec<String>,
@@ -143,9 +143,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<MemoryCmd>,
     },
-    /// Put away old sessions: compress/back up and verify, then remove the originals; wake them anytime
+    /// Archive inactive sessions: compress/back up and verify, then remove originals; restore anytime
+    #[command(alias = "put-away")]
     Archive {
-        /// Sessions to put away (leave out to pick by --older-than or configured old_after_days)
+        /// Sessions to archive (leave out to pick by --older-than or configured old_after_days)
         ids: Vec<String>,
         /// Sessions not opened for this long, e.g. 30d or 14d (defaults to configured old-after days)
         #[arg(long)]
@@ -156,7 +157,7 @@ enum Cmd {
         /// Offload to backup locations instead of keeping a compressed copy here
         #[arg(long = "move")]
         move_away: bool,
-        /// With --move: offload every locally compressed put-away session
+        /// With --move: offload every locally compressed archived session
         #[arg(long, requires = "move_away")]
         hibernated: bool,
         /// Show what would happen without doing it
@@ -175,11 +176,11 @@ enum Cmd {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Wake a session up: put it back where its tool keeps it, ready to continue
+    /// Restore an archived session: put it back where its tool keeps it, ready to continue
     Restore {
-        /// Session to wake up
+        /// Session to restore
         id: String,
-        /// Wake up an older version
+        /// Restore an older version
         #[arg(long)]
         version: Option<String>,
         /// Save as a new session instead of replacing the current one
@@ -195,7 +196,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Wake a session in 1 step and print the command to continue it
+    /// Restore a session in 1 step and print the command to continue it
     Wake {
         /// Session id or key (the first few characters are enough)
         session: String,
@@ -263,7 +264,7 @@ enum Cmd {
     },
     /// Computers that back up here
     Devices,
-    /// Run in the background: scheduled backups, sync, auto-hibernate, and the web UI
+    /// Run in the background: scheduled backups, sync, auto-archive, and the web UI
     Daemon,
     /// Start automatically at login
     Service {
@@ -396,7 +397,7 @@ enum MemoryCmd {
     },
     /// Download the local bilingual embedding model and index sessions
     Enable {
-        /// Index at most this many sessions right now (default: 64; 0 to only download model)
+        /// Index at most this many sessions right now (default: all; 0 to only download model)
         #[arg(long)]
         limit: Option<usize>,
         /// Print JSON
@@ -455,8 +456,8 @@ const CMD_ZH: HelpZh = &[
         "列出会话",
         &[
             AGENT_ZH,
-            ("archived", "只看收起来的"),
-            ("can_archive", "只看待收起的旧会话（默认 30 天未打开）"),
+            ("archived", "只看已归档会话"),
+            ("can_archive", "只看待归档的旧会话（默认 30 天未打开）"),
             ("device", "只看这台设备的（设备 id）"),
             ("account", "只看这个账号的"),
             ("query", "只看包含这些词的"),
@@ -470,10 +471,10 @@ const CMD_ZH: HelpZh = &[
         "查看一个会话的对话内容",
         &[("id", "会话 id（前几位就够）"), ("tools", "显示工具调用"), ("version", "看某个历史版本（`hibernut versions` 里的序号或 id）")],
     ),
-    ("search", "搜索所有会话（包括已收起的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
+    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
     (
         "recall",
-        "原话回忆：跨工具检索过去的架构决策、报错解法与代码原因（含已收起和已移走会话）",
+        "原话回忆：跨工具检索过去的架构决策、报错解法与代码原因（含已归档会话）",
         &[
             ("query", "要回忆的问题、决策主题、代码标识符或报错原文"),
             AGENT_ZH,
@@ -487,12 +488,12 @@ const CMD_ZH: HelpZh = &[
     ("memory", "语义记忆索引与本地双语向量模型", &[JSON_ZH]),
     (
         "archive",
-        "收起旧会话：先压缩校验（或存入备份盘），再移除原文件；随时可用 wake 唤醒",
+        "归档旧会话：先压缩校验（或存入备份位置），再移除原文件；随时可恢复",
         &[
-            ("ids", "要收起的会话 id（不填则按 --older-than）"),
+            ("ids", "要归档的会话 id（不填则按 --older-than）"),
             ("older_than", "多久未打开，例如 30d、14d"),
             AGENT_ZH,
-            ("move_away", "存至外部备份盘并释放本机全部空间"),
+            ("move_away", "归档至外部备份位置并释放本机全部空间"),
             DRY_RUN_ZH,
             YES_ZH,
         ],
@@ -500,10 +501,10 @@ const CMD_ZH: HelpZh = &[
     ("delete", "删除：彻底删除会话，原文件和所有备份版本都不留", &[("ids", "要删除的会话 id"), YES_ZH]),
     (
         "restore",
-        "放回：把会话恢复到工具原来的位置，可以接着聊",
+        "恢复：把会话恢复到工具原来的位置，可以接着聊",
         &[
-            ("id", "要放回的会话 id"),
-            ("version", "放回某个历史版本"),
+            ("id", "要恢复的会话 id"),
+            ("version", "恢复某个历史版本"),
             ("as_new", "另存为新会话（不覆盖原来的）"),
             ("map", "项目换了位置：旧路径=新路径"),
             ("force", "覆盖本机已有的不同版本（会先备份）"),
@@ -512,7 +513,7 @@ const CMD_ZH: HelpZh = &[
     ),
     (
         "wake",
-        "唤醒：一步唤醒收起来的会话，并打印继续对话命令",
+        "一键恢复：恢复已归档会话，并打印继续对话命令",
         &[
             ("session", "会话 id 或 key（前几位就够）"),
             ("project_dir", "项目在这台电脑上的目录（原目录不存在时指定）"),
@@ -534,7 +535,7 @@ const CMD_ZH: HelpZh = &[
     ("key", "恢复密钥", &[]),
     ("settings", "查看或修改设置", &[("key", "设置名称（不填则列出全部）"), ("value", "新的值")]),
     ("devices", "有哪些电脑", &[]),
-    ("daemon", "后台运行：定时备份、同步、自动收起，并提供网页界面", &[]),
+    ("daemon", "后台运行：定时备份、同步、自动归档，并提供网页界面", &[]),
     ("service", "开机自动运行", &[]),
     ("web", "打开网页界面", &[("no_open", "不自动打开浏览器")]),
     ("mcp", "MCP 服务（给 AI 用）；`hibernut mcp install claude codex` 注册", &[]),
@@ -577,7 +578,7 @@ const MCP_ZH: HelpZh = &[("install", "注册到 claude / codex / agy", &[("targe
 
 const MEMORY_ZH: HelpZh = &[
     ("status", "查看记忆索引进度与本地向量模型状态", &[JSON_ZH]),
-    ("enable", "下载本地双语向量模型并建立语义记忆索引", &[("limit", "本次最多索引多少个会话（默认 64；0 表示只下载模型）"), JSON_ZH]),
+    ("enable", "下载本地双语向量模型并建立语义记忆索引", &[("limit", "本次最多索引多少个会话（默认全部；0 表示只下载模型）"), JSON_ZH]),
     ("download", "下载本地双语向量模型（缓存在本机，离线运行）", &[JSON_ZH]),
     ("backfill", "增量建立记忆索引（可限制单次会话数）", &[("limit", "本次最多索引多少个会话"), JSON_ZH]),
     ("rebuild", "从头重建本机语义记忆索引", &[JSON_ZH]),
@@ -621,7 +622,7 @@ fn cli_command() -> Command {
         return cmd;
     }
     let cmd = cmd
-        .about("让旧的 AI 编程会话冬眠，随时唤醒。")
+        .about("自动归档旧的 AI 编程会话，原话检索历史决策，随时一键恢复。")
         .disable_help_flag(true)
         .disable_version_flag(true)
         .arg(Arg::new("help").short('h').long("help").action(ArgAction::Help).global(true).help("显示帮助"))
@@ -683,7 +684,7 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         "scan" => s("扫描", "Scanning"),
         "usage" => s("统计 token", "Counting tokens"),
         "backup" => s("备份", "Backing up"),
-        "archive" => s("收起", "Hibernating"),
+        "archive" => s("归档", "Archiving"),
         "delete" => s("删除", "Deleting"),
         "sync" => s("同步", "Syncing"),
         "upload" => s("上传", "Uploading"),
@@ -691,8 +692,9 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         "prune" => s("清理", "Cleaning up"),
         "verify" => s("校验", "Verifying"),
         "reindex" => s("重建索引", "Rebuilding index"),
-        "memory" | "backfill" => s("建立记忆索引", "Indexing memory"),
-        "model" => s("下载向量模型", "Downloading model"),
+        "embed" => s("建立语义索引", "Embedding sessions"),
+        "index" | "memory" | "backfill" => s("建立记忆索引", "Indexing memory"),
+        "model" => s("下载语义模型", "Downloading model"),
         _ => stage,
     };
     if done == total || done.is_multiple_of(25) {
@@ -874,12 +876,12 @@ fn run(cli: Cli) -> Result<()> {
                 ids.iter().map(|i| e.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
             };
             if keys.is_empty() {
-                println!("{}", s("没有待收起的会话。", "No sessions ready to put away."));
+                println!("{}", s("没有待归档的会话。", "No inactive sessions ready to archive."));
                 return Ok(());
             }
             let plan = e.archive(&keys, mode, true, &progress)?;
             let (n, freed) = (plan.archived.len(), human_bytes(plan.freed));
-            println!("{}", t!("将收起 {n} 个会话，预计腾出 {freed}。", "Will put away {n} sessions, freeing ~{freed}."));
+            println!("{}", t!("将归档 {n} 个会话，预计释放 {freed}。", "Will archive {n} sessions, freeing ~{freed}."));
             for k in &plan.skipped_in_use {
                 println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
             }
@@ -896,12 +898,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             let rep = e.archive(&plan.archived, mode, false, &progress)?;
             let (n, freed) = (rep.archived.len(), human_bytes(rep.freed));
-            println!("{}", t!("✓ 已收起 {n} 个会话，腾出 {freed}", "✓ Put away {n} sessions, freeing {freed}"));
+            println!("{}", t!("✓ 已归档 {n} 个会话，释放 {freed}", "✓ Archived {n} sessions, freeing {freed}"));
             if !offloaded {
                 let at = crate::util::tilde(&e.paths.store_dir());
-                println!("{}", t!("  压缩存在 {at}，随时用 hibernut wake <id> 唤醒", "  Compressed in {at}; wake anytime with hibernut wake <id>"));
+                println!("{}", t!("  压缩存在 {at}，随时用 hibernut restore <id> 恢复", "  Compressed in {at}; restore anytime with hibernut restore <id>"));
             } else {
-                println!("{}", s("  已安全存入备份位置，随时用 hibernut wake <id> 唤醒", "  Stored in your backup location; wake anytime with hibernut wake <id>"));
+                println!("{}", s("  已安全存入备份位置，随时用 hibernut restore <id> 恢复", "  Stored in your backup location; restore anytime with hibernut restore <id>"));
             }
             for (k, why) in &rep.skipped_other {
                 println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
@@ -968,7 +970,7 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!(
                     "{}",
-                    t!("✓ 已放回「{}」：{} 个文件，{}", "✓ Woke up “{}”: {} files, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
+                    t!("✓ 已恢复「{}」：{} 个文件，{}", "✓ Restored “{}”: {} files, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
                 );
             }
             if let Some(cmd) = rep.resume {
@@ -989,8 +991,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!(
                     "{}",
                     t!(
-                        "✓ 「{}」已在手边（{}）",
-                        "✓ “{}” is already on hand ({})",
+                        "✓ 「{}」处于活跃状态（{}）",
+                        "✓ “{}” is already active ({})",
                         row.meta.title,
                         row.agent.name()
                     )
@@ -999,8 +1001,8 @@ fn run(cli: Cli) -> Result<()> {
                 println!(
                     "{}",
                     t!(
-                        "✓ 已唤醒「{}」（{}）",
-                        "✓ Woke “{}” ({})",
+                        "✓ 已恢复「{}」（{}）",
+                        "✓ Restored “{}” ({})",
                         row.meta.title,
                         row.agent.name()
                     )
@@ -1020,7 +1022,7 @@ fn run(cli: Cli) -> Result<()> {
                     .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
                 let why = match s.reason.as_str() {
-                    "archive" => crate::i18n::s("收起前", "before hibernating"),
+                    "archive" => crate::i18n::s("归档前", "before archiving"),
                     "external-change" => crate::i18n::s("检测到外部改写", "changed outside hibernut"),
                     "before-restore" => crate::i18n::s("覆盖前", "before being overwritten"),
                     "manual" => crate::i18n::s("手动", "manual"),
@@ -1044,8 +1046,8 @@ fn run(cli: Cli) -> Result<()> {
             println!(
                 "{}",
                 t!(
-                    "放回某个版本：hibernut restore {} --version <序号或 id> [--as-new]",
-                    "Wake up a version: hibernut restore {} --version <number or id> [--as-new]",
+                    "恢复某个版本：hibernut restore {} --version <序号或 id> [--as-new]",
+                    "Restore a version: hibernut restore {} --version <number or id> [--as-new]",
                     agents::short_id(&row.session_id)
                 )
             );
@@ -1236,9 +1238,9 @@ fn agent_mark(a: AgentKind) -> &'static str {
 
 fn state_tag(e: &Engine, r: &crate::index::SessionRow) -> String {
     match r.state {
-        State::Local => s("在手边", "on hand").into(),
-        State::Remote => t!("收起来了（{}）", "put away ({})", e.device_label(&r.device)),
-        _ => s("收起来了", "put away").into(),
+        State::Local => s("活跃", "active").into(),
+        State::Remote => t!("已归档（{}）", "archived ({})", e.device_label(&r.device)),
+        _ => s("已归档", "archived").into(),
     }
 }
 
@@ -1404,19 +1406,33 @@ fn status(json: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "  在手边 {here} 个会话（{local_size}） · 收起来了 {put_away} 个会话（已腾出 {freed}）",
-            "  {here} session{here_sn} on hand ({local_size}) · {put_away} put away ({freed} freed)"
+            "  活跃 {here} 个会话（{local_size}） · 已归档 {put_away} 个会话（已释放 {freed}）",
+            "  {here} active session{here_sn} ({local_size}) · {put_away} archived ({freed} freed)"
         )
     );
     if let Ok(ms) = e.memory_status() {
         let mode = ms.mode.label();
+        let sess_summary = if ms.model_ready && ms.embedded_sessions < ms.indexed_sessions {
+            t!(
+                "{}/{} 个会话已建立语义索引（全文检索已就绪 {} 个）",
+                "{}/{} semantically indexed ({} full-text ready)",
+                ms.embedded_sessions,
+                ms.total_sessions,
+                ms.indexed_sessions
+            )
+        } else {
+            t!(
+                "{}/{} 个会话可检索",
+                "{}/{} searchable sessions",
+                ms.indexed_sessions,
+                ms.total_sessions
+            )
+        };
         println!(
             "{}",
             t!(
-                "  记忆：{}/{} 个会话可回忆 · {} 段原话（{mode}）",
-                "  Memory: {}/{} recallable sessions · {} passages ({mode})",
-                ms.indexed_sessions,
-                ms.total_sessions,
+                "  记忆：{sess_summary} · {} 段原话（{mode}）",
+                "  Memory: {sess_summary} · {} passages ({mode})",
                 ms.total_chunks
             )
         );
@@ -1432,12 +1448,12 @@ fn status(json: bool) -> Result<()> {
         )
     );
     let policy = if o.auto_put_away_enabled {
-        t!("自动管家：超过 {} 天未打开自动收起", "Auto butler: put away after {} days unopened", o.auto_put_away_days)
+        t!("自动归档已开启 · {} 天未打开", "Auto-archive on · {}d inactive", o.auto_put_away_days)
     } else {
-        s("自动管家：已关闭", "Auto butler: off").to_string()
+        s("自动归档：已关闭", "Auto-archive: off").to_string()
     };
     let backup = if o.destinations.is_empty() {
-        s("本机压缩（未设外部备份盘）", "local compression (no backup drive)").to_string()
+        s("本地存储（未设外部备份盘）", "local store (no backup drive)").to_string()
     } else {
         let names = o.destinations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(s("、", ", "));
         let when = if o.last_backup > 0 { ago(o.last_backup) } else { s("还没同步", "not synced yet").into() };
@@ -1447,15 +1463,15 @@ fn status(json: bool) -> Result<()> {
     println!();
     for a in &o.agents {
         let put_away_tool = if a.archived > 0 {
-            t!(" · 收起来了 {} 个", " · {} put away", a.archived)
+            t!(" · 已归档 {} 个", " · {} archived", a.archived)
         } else {
             String::new()
         };
         println!(
             "{}",
             t!(
-                "  {} {:<12} 在手边 {:>4} 个  {:>9}{put_away_tool}",
-                "  {} {:<12} {:>4} on hand  {:>9}{put_away_tool}",
+                "  {} {:<12} 活跃 {:>4} 个  {:>9}{put_away_tool}",
+                "  {} {:<12} {:>4} active  {:>9}{put_away_tool}",
                 agent_mark(a.agent),
                 a.name,
                 a.here,
@@ -1487,8 +1503,8 @@ fn status(json: bool) -> Result<()> {
         println!(
             "{}",
             t!(
-                "\n  有 {n} 个超过 {days} 天未打开的旧会话可收起（预计腾出 {est}）：hibernut archive（随时用 hibernut wake <id> 唤醒）",
-                "\n  {n} session{sn} unopened for {days} days ready to put away (~{est} freed): hibernut archive (wake anytime with hibernut wake <id>)"
+                "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                "\n  {n} session{sn} inactive for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
             )
         );
     }
@@ -1530,7 +1546,7 @@ fn print_settings(e: &Engine) {
     println!("old-after        {}d", c.old_after_days);
     println!(
         "auto-archive     {}",
-        c.auto_archive_days.map(|d| t!("超过 {d} 天未打开自动收起", "put away after {d} days unopened")).unwrap_or(s("关（手动）", "off (manual)").into())
+        c.auto_archive_days.map(|d| t!("超过 {d} 天未打开自动归档", "archive after {d} days inactive")).unwrap_or(s("关（手动）", "off (manual)").into())
     );
     println!("put-away-mode    {}", c.put_away_mode.as_str());
     println!("compression      {}", c.compression_level);
@@ -1827,10 +1843,10 @@ fn recall_cmd(
         return Ok(());
     }
     let mode_desc = match res.mode {
-        crate::memory::RecallMode::Hybrid => s("混合检索：语义向量 + BM25", "Hybrid: semantic + BM25"),
+        crate::memory::RecallMode::Hybrid => s("语义 + 全文", "Semantic + Full-text"),
         crate::memory::RecallMode::Bm25 => s(
-            "关键词检索：BM25（运行 `hibernut memory enable` 启用本地双语语义向量）",
-            "BM25-only (run `hibernut memory enable` for local bilingual semantic recall)",
+            "全文检索（运行 `hibernut memory enable` 启用本地双语语义理解）",
+            "Full-text (run `hibernut memory enable` for local bilingual semantic search)",
         ),
     };
     if res.hits.is_empty() {
@@ -1868,7 +1884,11 @@ fn recall_cmd(
             crate::util::tilde(std::path::Path::new(&h.project))
         };
         let turns = fmt_turn_range(h.turn_start, h.turn_end);
-        let state_note = if h.state == State::Local { String::new() } else { format!(" · {}", h.state.label()) };
+        let state_note = match h.state {
+            State::Local => String::new(),
+            State::Remote => format!(" · {}", t!("已归档（{}）", "Archived ({})", e.device_label(&h.device))),
+            _ => format!(" · {}", s("已归档", "Archived")),
+        };
         let turns_part = if turns.is_empty() { String::new() } else { format!(" · {turns}") };
         println!(
             "\n[{}] {} {} · {} · {} · {}{} · {:.2}{}",
@@ -1916,13 +1936,15 @@ fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
         if quiet || total == 0 {
             return;
         }
-        let is_bytes = matches!(stage, "download" | "model") && total > 100_000;
+        let is_bytes = matches!(stage, "download" | "model") && total > 10_000;
         let step = if is_bytes { done >> 18 } else { done };
         if done < total && step == last_step.swap(step, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let label = match stage {
-            "download" | "model" => s("下载向量模型", "Downloading model"),
+            "download" | "model" => s("下载语义模型", "Downloading semantic model"),
+            "embed" => s("建立语义索引", "Embedding sessions"),
+            "index" | "memory" | "backfill" => s("建立全文索引", "Indexing sessions"),
             "rebuild" => s("重建记忆索引", "Rebuilding memory"),
             "scan" => s("扫描会话", "Scanning"),
             _ => s("建立记忆索引", "Indexing memory"),
@@ -1999,13 +2021,33 @@ fn memory_status_cmd(json: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "  已索引会话：{} / {}（待索引 {}）",
-            "  Sessions:        {} / {} indexed ({} pending)",
+            "  全文索引：{} / {} 个会话",
+            "  Full-text index: {} / {} sessions",
             st.indexed_sessions,
-            st.total_sessions,
-            st.pending_sessions
+            st.total_sessions
         )
     );
+    if st.model_ready {
+        println!(
+            "{}",
+            t!(
+                "  语义索引：{} / {} 个会话（待处理 {}）",
+                "  Semantic index:  {} / {} sessions ({} pending)",
+                st.embedded_sessions,
+                st.total_sessions,
+                st.pending_sessions
+            )
+        );
+    } else if st.pending_sessions > 0 {
+        println!(
+            "{}",
+            t!(
+                "  待索引会话：{} 个",
+                "  Pending:         {} sessions",
+                st.pending_sessions
+            )
+        );
+    }
     println!(
         "{}",
         t!(
@@ -2084,12 +2126,12 @@ fn memory_cmd(cmd: Option<MemoryCmd>, top_json: bool) -> Result<()> {
             let mut e = Engine::open()?;
             let prog = memory_progress_fn(json);
             let dl = e.memory_download_model(&prog)?;
-            let batch = limit.unwrap_or(64);
-            let bf = if batch > 0 {
-                e.scan(&prog)?;
-                Some(e.memory_backfill(Some(batch), &prog)?)
-            } else {
-                None
+            let bf = match limit {
+                Some(0) => None,
+                other => {
+                    e.scan(&prog)?;
+                    Some(e.memory_backfill(other, &prog)?)
+                }
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&serde_json::json!({"download": dl, "backfill": bf}))?);
@@ -2189,5 +2231,8 @@ mod tests {
         assert!(Cli::try_parse_from(["hibernut", "memory", "backfill", "--limit", "25"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "memory", "rebuild"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "wake", "2c81d0e4", "--project-dir", "/tmp/proj", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "restore", "2c81d0e4", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "archive", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "put-away", "--dry-run"]).is_ok());
     }
 }

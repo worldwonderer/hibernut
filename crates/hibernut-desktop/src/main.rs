@@ -517,18 +517,27 @@ fn main() -> anyhow::Result<()> {
 
 fn pause_text(paused: bool) -> &'static str {
     if paused {
-        s("继续自动管家", "Resume Automatic Butler")
+        s("继续自动归档", "Resume Auto-Archive")
     } else {
-        s("暂停自动管家", "Pause Automatic Butler")
+        s("暂停自动归档", "Pause Auto-Archive")
     }
 }
 
 fn status_text(port: u16, token: &str) -> String {
     match call(port, token, "GET", "/api/job") {
         Some(j) if j["running"].as_bool() == Some(true) => {
+            let stage = j["stage"].as_str().unwrap_or("");
+            let done = j["done"].as_u64().unwrap_or(0);
             let total = j["total"].as_u64().unwrap_or(0);
-            if total > 0 {
-                hibernut::t!("正在处理 {} / {}", "Processing {} / {}", j["done"], total)
+            if stage == "download" && total > 10_000 {
+                hibernut::t!(
+                    "正在下载语义模型 {} / {}",
+                    "Downloading model {} / {}",
+                    hibernut::util::human_bytes(done),
+                    hibernut::util::human_bytes(total)
+                )
+            } else if total > 0 {
+                hibernut::t!("正在处理 {} / {}", "Processing {} / {}", done, total)
             } else {
                 s("正在处理…", "Working…").to_string()
             }
@@ -549,12 +558,12 @@ fn status_text(port: u16, token: &str) -> String {
                 let tokens = o["month_usage"]["tokens"].as_u64().unwrap_or(0);
                 let cost = o["month_usage"]["cost"].as_f64().unwrap_or(0.0);
 
-                let mut text = hibernut::t!("在手边 {here} · 收起来了 {put_away}", "{here} on hand · {put_away} put away");
+                let mut text = hibernut::t!("活跃 {here} · 已归档 {put_away}", "{here} active · {put_away} archived");
                 if freed > 0 {
-                    text.push_str(&hibernut::t!(" · 腾出 {}", " · {} freed", hibernut::util::human_bytes(freed)));
+                    text.push_str(&hibernut::t!(" · 已释放 {}", " · {} freed", hibernut::util::human_bytes(freed)));
                 }
                 if recalled > 0 {
-                    text.push_str(&hibernut::t!(" · 可回忆 {recalled}", " · {recalled} recallable"));
+                    text.push_str(&hibernut::t!(" · 可检索 {recalled}", " · {recalled} indexed"));
                 }
                 if tokens > 0 {
                     text.push_str(&hibernut::t!(

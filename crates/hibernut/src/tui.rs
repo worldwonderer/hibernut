@@ -1,7 +1,7 @@
-//! Terminal UI: browse, search, read, hibernate and wake sessions.
+//! Terminal UI: browse, search, read, archive and restore sessions.
 //!
-//! Keys: ↑↓/jk move · / search · Tab filter · Enter read · a hibernate ·
-//! r wake · b back up · q quit
+//! Keys: ↑↓/jk move · / search · Tab filter · Enter read · a archive ·
+//! r restore · b back up · q quit
 
 use crate::engine::{no_progress, Engine};
 use crate::i18n::s;
@@ -18,9 +18,9 @@ use ratatui::{
     DefaultTerminal, Frame,
 };
 
-/// Filter tabs: all, on hand, put away, ready to put away.
+/// Filter tabs: all, active, archived, ready to archive.
 fn filters() -> [&'static str; 4] {
-    [s("全部", "All"), s("在手边", "On hand"), s("收起来了", "Put away"), s("待收起", "Ready")]
+    [s("全部", "All"), s("活跃", "Active"), s("已归档", "Archived"), s("待归档", "Inactive")]
 }
 
 struct Ui {
@@ -49,8 +49,8 @@ pub fn run() -> Result<()> {
         reading: None,
         scroll: 0,
         status: s(
-            "↑↓ 选择 · / 搜索 · Tab 切换 · Enter 阅读 · a 收起 · r 唤醒 · b 备份 · q 退出",
-            "↑↓ select · / search · Tab filter · Enter read · a put away · r wake · b back up · q quit",
+            "↑↓ 选择 · / 搜索 · Tab 切换 · Enter 阅读 · a 归档 · r 恢复 · b 备份 · q 退出",
+            "↑↓ select · / search · Tab filter · Enter read · a archive · r restore · b back up · q quit",
         )
         .into(),
         confirm: None,
@@ -184,13 +184,13 @@ impl Ui {
                         if r.state == State::Local {
                             self.confirm = Some(('a', r.key.clone()));
                             self.status = crate::t!(
-                                "收起「{}」（{}）？先校验完整再腾出空间，随时可唤醒。按 y 确认",
-                                "Put away \"{}\" ({})? Verified before freeing space, wake anytime. Press y to confirm",
+                                "归档「{}」（{}）？先压缩校验再释放空间，随时可恢复。按 y 确认",
+                                "Archive \"{}\" ({})? Verified before freeing space, restore anytime. Press y to confirm",
                                 r.meta.title,
                                 human_bytes(r.size)
                             );
                         } else {
-                            self.status = s("这个会话已经收起来了", "This session is already put away").into();
+                            self.status = s("该会话已归档", "This session is already archived").into();
                         }
                     }
                 }
@@ -198,9 +198,9 @@ impl Ui {
                     if let Some(r) = self.selected().cloned() {
                         if r.state != State::Local {
                             self.confirm = Some(('r', r.key.clone()));
-                            self.status = crate::t!("唤醒「{}」到 {}？按 y 确认", "Wake \"{}\" into {}? Press y to confirm", r.meta.title, r.agent.name());
+                            self.status = crate::t!("恢复「{}」到 {}？按 y 确认", "Restore \"{}\" into {}? Press y to confirm", r.meta.title, r.agent.name());
                         } else {
-                            self.status = s("这个会话已在手边", "This session is already on hand").into();
+                            self.status = s("该会话处于活跃状态", "This session is already active").into();
                         }
                     }
                 }
@@ -221,18 +221,18 @@ impl Ui {
                 let mode = self.engine.effective_put_away_mode();
                 let rep = self.engine.archive(&[key.to_string()], mode, false, &no_progress)?;
                 if let Some(k) = rep.skipped_in_use.first() {
-                    return Ok(crate::t!("{k} 正在使用，请先关闭再收起", "{k} is in use — close it first to put away"));
+                    return Ok(crate::t!("{k} 正在使用，请先关闭再归档", "{k} is in use — close it first to archive"));
                 }
                 if let Some((_, why)) = rep.skipped_other.first() {
                     anyhow::bail!("{why}");
                 }
-                Ok(crate::t!("✓ 已收起，腾出 {}", "✓ Put away, freeing {}", human_bytes(rep.freed)))
+                Ok(crate::t!("✓ 已归档，释放 {}", "✓ Archived, freeing {}", human_bytes(rep.freed)))
             }
             'r' => {
                 let rep = self.engine.wake(key, None, false)?;
                 Ok(match rep.resume {
-                    Some(c) => crate::t!("✓ 已唤醒。继续对话：{c}", "✓ Woken up. Resume with: {c}"),
-                    None => s("✓ 已唤醒", "✓ Woken").into(),
+                    Some(c) => crate::t!("✓ 已恢复。继续对话：{c}", "✓ Restored. Resume with: {c}"),
+                    None => s("✓ 已恢复", "✓ Restored").into(),
                 })
             }
             'b' => {
@@ -279,9 +279,9 @@ impl Ui {
                         crate::agents::AgentKind::Agy => ("A", Color::Rgb(59, 111, 224)),
                     };
                     let state = match r.state {
-                        State::Local => format!(" · {}", r.state.butler_label()),
-                        State::Remote => format!(" · {} ({})", r.state.butler_label(), self.engine.device_label(&r.device)),
-                        st => format!(" · {}", st.butler_label()),
+                        State::Local => format!(" · {}", s("活跃", "Active")),
+                        State::Remote => format!(" · {} ({})", s("已归档", "Archived"), self.engine.device_label(&r.device)),
+                        _ => format!(" · {}", s("已归档", "Archived")),
                     };
                     ListItem::new(Line::from(vec![
                         Span::styled(format!(" {mark} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),

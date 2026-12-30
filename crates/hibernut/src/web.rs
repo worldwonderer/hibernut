@@ -434,16 +434,16 @@ where
 fn job_label(k: &str) -> &'static str {
     match k {
         "backup" => s("备份", "backing up"),
-        "archive" => s("收起", "putting away"),
+        "archive" => s("归档", "archiving"),
         "delete" => s("删除", "deleting"),
-        "restore" => s("放回", "waking"),
-        "wake" => s("唤醒", "waking"),
+        "restore" => s("恢复", "restoring"),
+        "wake" => s("恢复", "restoring"),
         "sync" => s("同步", "syncing"),
         "prune" => s("清理", "cleaning up"),
         "verify" => s("校验", "verifying"),
         "update" => s("更新", "updating"),
-        "memory-enable" => s("启用向量模型", "enabling semantic model"),
-        "memory-backfill" => s("建立记忆索引", "indexing memory"),
+        "memory-enable" => s("启用语义检索", "enabling semantic search"),
+        "memory-backfill" => s("建立语义索引", "indexing sessions"),
         "memory-rebuild" => s("重建记忆索引", "rebuilding memory index"),
         _ => s("工作", "working"),
     }
@@ -551,7 +551,7 @@ struct SessQ {
 async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiResult {
     read(&app, move |e| {
         let states = match p.state.as_deref() {
-            Some("local" | "on_hand") => vec![State::Local],
+            Some("local" | "on_hand" | "active") => vec![State::Local],
             Some("put_away") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
             Some("archived") => vec![State::Archived],
             Some("moved") => vec![State::Moved],
@@ -1082,7 +1082,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         let mut res = e.recall(&rq)?;
         if let Some(sf) = state_filter {
             res.hits.retain(|h| match sf {
-                "local" | "on_hand" => h.state == State::Local,
+                "local" | "on_hand" | "active" => h.state == State::Local,
                 "put_away" => h.state.is_put_away(),
                 "archived" => h.state == State::Archived,
                 "moved" => h.state == State::Moved,
@@ -1129,7 +1129,16 @@ async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
         let _ = e.index.kv_remove("memory_paused");
         let dl = e.memory_download_model(p)?;
         let _ = e.scan(p);
-        let bf = e.memory_backfill(Some(64), p)?;
+        let mut bf = e.memory_backfill(None, p)?;
+        if !bf.paused && bf.failed.is_empty() && e.memory_status().map(|s| s.pending_sessions > 0).unwrap_or(false) {
+            let extra = e.memory_backfill(None, p)?;
+            bf.indexed_sessions += extra.indexed_sessions;
+            bf.chunks_written += extra.chunks_written;
+            bf.chunks_embedded += extra.chunks_embedded;
+            bf.packs_written += extra.packs_written;
+            bf.remaining_sessions = extra.remaining_sessions;
+            bf.failed.extend(extra.failed);
+        }
         if !e.cfg.destinations.is_empty() {
             let _ = e.sync(p);
         }
@@ -1238,7 +1247,7 @@ fn scheduler_loop(app: Shared) {
                         format!("scheduled ok: {} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0)))
                     } else if let Some(a) = j.result.get("archive") {
                         let n = a["archived"].as_array().map(Vec::len).unwrap_or(0);
-                        format!("scheduled put-away ok: {n} sessions, {} freed", crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0)))
+                        format!("scheduled archive ok: {n} sessions, {} freed", crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0)))
                     } else {
                         "scheduled check ok".to_string()
                     }
@@ -1741,6 +1750,81 @@ mod tests {
             assert!(sched.get("archive").is_none(), "recently woken session must not be re-archived during grace window");
             assert!(restored_file.exists());
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn memory_enable_embeds_beyond_64_sessions_and_exposes_embedded_sessions() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tmp, app) = test_app(port);
+        let app_srv = app.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app_srv)).await;
+        });
+
+        // Seed 70 Claude sessions (>64 old batch cap) and BM25-index them first.
+        let claude_dir = tmp.path().join("claude/projects/-w-bulk");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        for i in 0..70 {
+            let sid = format!("70000000-1111-4222-8333-{i:012}");
+            let line_u = json!({"type":"user","cwd":"/w/bulk","sessionId":sid,"timestamp":"2026-12-10T10:00:00Z","message":{"role":"user","content":format!("Bulk session {i} question")}});
+            let line_a = json!({"type":"assistant","cwd":"/w/bulk","sessionId":sid,"timestamp":"2026-12-10T10:00:02Z","message":{"model":"claude-sonnet-4-5","content":[{"type":"text","text":format!("Bulk session {i} answer")}]}});
+            std::fs::write(claude_dir.join(format!("{sid}.jsonl")), format!("{line_u}\n{line_a}\n")).unwrap();
+        }
+
+        let empty_models = tmp.path().join("empty-models");
+        std::fs::create_dir_all(&empty_models).unwrap();
+
+        let (st_before, st_after, job_done) = tokio::task::spawn_blocking({
+            let app = app.clone();
+            move || {
+                let _env_guard = crate::memory::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+                std::env::set_var("HIBERNUT_MODEL_DIR", &empty_models);
+                {
+                    let mut e = app.reader.lock().unwrap();
+                    e.scan(&crate::engine::no_progress).unwrap();
+                    e.memory_backfill(None, &crate::engine::no_progress).unwrap();
+                }
+                let (_, _, before) = http_call(port, &app.token, "GET", "/api/memory/status", None);
+
+                std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
+                let (code, _, _) = http_call(port, &app.token, "POST", "/api/memory/enable", Some(json!({})));
+                assert_eq!(code, 200);
+                let mut fin = Job::default();
+                for _ in 0..400 {
+                    let j = app.job.lock().unwrap().clone();
+                    if !j.running {
+                        fin = j;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                let (_, _, after) = http_call(port, &app.token, "GET", "/api/memory/status", None);
+                std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+                std::env::remove_var("HIBERNUT_MODEL_DIR");
+                (before, after, fin)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(st_before["indexed_sessions"], 70);
+        assert_eq!(st_before["embedded_sessions"], 0);
+        assert_eq!(st_before["model_ready"], false);
+
+        assert!(job_done.error.is_empty(), "memory-enable failed: {}", job_done.error);
+        assert_eq!(job_done.stage, "embed");
+        assert_eq!(job_done.done, 70);
+        assert_eq!(job_done.total, 70);
+
+        assert_eq!(st_after["model_ready"], true);
+        assert_eq!(st_after["indexed_sessions"], 70);
+        assert_eq!(st_after["embedded_sessions"], 70);
+        assert_eq!(st_after["pending_sessions"], 0);
+        assert!(st_after["embedded_chunks"].as_u64().unwrap() >= 70);
 
         srv.abort();
     }

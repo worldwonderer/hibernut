@@ -64,8 +64,8 @@ impl RecallMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            RecallMode::Hybrid => crate::i18n::s("混合语义 + 关键词", "Hybrid semantic + BM25"),
-            RecallMode::Bm25 => crate::i18n::s("关键词 (BM25)", "BM25 keyword"),
+            RecallMode::Hybrid => crate::i18n::s("语义 + 全文", "Semantic + Full-text"),
+            RecallMode::Bm25 => crate::i18n::s("全文检索", "Full-text"),
         }
     }
 }
@@ -82,6 +82,8 @@ pub struct MemoryStatus {
     pub test_embedder: bool,
     pub mode: RecallMode,
     pub indexed_sessions: u64,
+    #[serde(default)]
+    pub embedded_sessions: u64,
     pub total_sessions: u64,
     pub pending_sessions: u64,
     pub total_chunks: u64,
@@ -155,6 +157,8 @@ pub struct RecallResult {
     pub model_id: String,
     pub model_ready: bool,
     pub indexed_sessions: u64,
+    #[serde(default)]
+    pub embedded_sessions: u64,
     pub total_sessions: u64,
     pub elapsed_ms: u64,
     pub hits: Vec<RecallHit>,
@@ -325,6 +329,7 @@ pub fn pack_snapshot_id(key: &str) -> &str {
 pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownloadReport> {
     let spec = active_model_spec();
     if is_test_embedder_enabled() {
+        progress("download", 0, 0, &spec.id);
         return Ok(ModelDownloadReport {
             model_id: spec.id,
             model_dir: paths.models_dir().display().to_string(),
@@ -336,7 +341,8 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
     let dir = model_dir_for(paths, &spec.id);
     if is_model_downloaded(&dir) {
         let total = model_disk_bytes(&dir);
-        progress("model", 100, 100, &spec.id);
+        let total_u = total.min(usize::MAX as u64) as usize;
+        progress("download", total_u, total_u, &spec.id);
         return Ok(ModelDownloadReport {
             model_id: spec.id,
             model_dir: dir.display().to_string(),
@@ -380,12 +386,14 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
         ];
         let mut downloaded = 0u64;
         let est_total = spec.expected_bytes.max(1);
-        progress("model", 0, (est_total / 1024) as usize, &spec.id);
+        progress("download", 0, est_total.min(usize::MAX as u64) as usize, &spec.id);
 
         for (rel, required) in files {
             let dest = dir.join(rel);
             if dest.metadata().map(|m| m.is_file() && m.len() > 64).unwrap_or(false) {
                 downloaded += dest.metadata().map(|m| m.len()).unwrap_or(0);
+                let total_u = est_total.max(downloaded).min(usize::MAX as u64) as usize;
+                progress("download", downloaded.min(usize::MAX as u64) as usize, total_u.max(1), rel);
                 continue;
             }
             let url = format!("{endpoint}/{}/resolve/main/{rel}", spec.id);
@@ -435,19 +443,17 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
                 }
                 out.write_all(&buf[..n])?;
                 downloaded += n as u64;
-                progress(
-                    "model",
-                    ((downloaded / 1024) as usize).min((total_goal / 1024) as usize),
-                    (total_goal / 1024).max(1) as usize,
-                    rel,
-                );
+                let total_u = total_goal.min(usize::MAX as u64) as usize;
+                let done_u = downloaded.min(total_goal).min(usize::MAX as u64) as usize;
+                progress("download", done_u, total_u.max(1), rel);
             }
             out.sync_all()?;
             drop(out);
             std::fs::rename(&tmp, &dest)?;
         }
         let total_bytes = model_disk_bytes(&dir);
-        progress("model", (total_bytes / 1024).max(1) as usize, (total_bytes / 1024).max(1) as usize, &spec.id);
+        let final_u = total_bytes.max(1).min(usize::MAX as u64) as usize;
+        progress("download", final_u, final_u, &spec.id);
         Ok(ModelDownloadReport {
             model_id: spec.id,
             model_dir: dir.display().to_string(),
@@ -711,7 +717,7 @@ pub fn test_embed(text: &str) -> Vec<f32> {
         ("concept:rollback", &["回滚", "rollback", "revert"][..]),
         ("concept:deadlock_race", &["死锁", "竞态", "并发", "deadlock", "race", "lock", "sqlite_busy"][..]),
         ("concept:encryption_key", &["加密", "密钥", "恢复密钥", "encrypt", "age", "x25519", "recovery"][..]),
-        ("concept:hibernate_archive", &["收起", "休眠", "移走", "hibernate", "archive", "offload"][..]),
+        ("concept:hibernate_archive", &["归档", "收起", "休眠", "移走", "hibernate", "archive", "offload"][..]),
         ("concept:release_notes", &["发布说明", "发版", "release", "changelog"][..]),
         ("concept:memory_recall", &["记忆", "回忆", "语义", "向量", "memory", "recall", "embedding"][..]),
         ("concept:cache_token", &["缓存", "用量", "账本", "cache", "token", "usage"][..]),
@@ -1472,6 +1478,15 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
         .index
         .conn
         .query_row("SELECT COUNT(*) FROM memory_sources s WHERE EXISTS(SELECT 1 FROM sessions x WHERE x.key=s.key)", [], |r| r.get(0))?;
+    let embedded_sessions: i64 = if model_ready {
+        engine.index.conn.query_row(
+            "SELECT COUNT(*) FROM memory_sources s WHERE s.model_id = ?1 AND EXISTS(SELECT 1 FROM sessions x WHERE x.key=s.key)",
+            [&spec.id],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
     let total_chunks: i64 = engine.index.conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))?;
     let embedded_chunks: i64 = if model_ready {
         engine
@@ -1521,6 +1536,7 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
         test_embedder,
         mode,
         indexed_sessions: indexed_sessions.max(0) as u64,
+        embedded_sessions: embedded_sessions.max(0) as u64,
         total_sessions: total_sessions.max(0) as u64,
         pending_sessions: pending_sessions.max(0) as u64,
         total_chunks: total_chunks.max(0) as u64,
@@ -1561,8 +1577,10 @@ pub fn backfill(
     }
 
     let embedder = ActiveEmbedder::try_load(&engine.paths);
+    let model_ready = embedder.is_some();
+    let stage = if model_ready { "embed" } else { "index" };
     let target_model = embedder.as_ref().map(|e| e.model_id().to_string()).unwrap_or_default();
-    let mode = if embedder.is_some() { RecallMode::Hybrid } else { RecallMode::Bm25 };
+    let mode = if model_ready { RecallMode::Hybrid } else { RecallMode::Bm25 };
 
     let (all_rows, _) = engine.index.list_sessions(&crate::index::Filter::default())?;
     let mut rep = BackfillReport {
@@ -1582,7 +1600,7 @@ pub fn backfill(
 
     let cap = max_sessions.unwrap_or(todo.len()).min(todo.len());
     rep.remaining_sessions = todo.len().saturating_sub(cap);
-    progress("memory", 0, cap, "");
+    progress(stage, 0, cap, "");
 
     for (i, row) in todo.into_iter().take(cap).enumerate() {
         if respect_pause && i > 0 && i % 4 == 0 {
@@ -1594,7 +1612,7 @@ pub fn backfill(
                 }
             }
         }
-        progress("memory", i, cap, &row.key);
+        progress(stage, i, cap, &row.key);
         match index_one_session(engine, &row, embedder.as_ref()) {
             Ok((c, e, packed)) => {
                 rep.indexed_sessions += 1;
@@ -1610,8 +1628,11 @@ pub fn backfill(
                 rep.failed.push((row.key.clone(), format!("{err:#}")));
             }
         }
+        progress(stage, i + 1, cap, &row.key);
     }
-    progress("memory", cap, cap, "");
+    if !rep.paused {
+        progress(stage, cap, cap, "");
+    }
     Ok(rep)
 }
 
@@ -1720,6 +1741,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
             model_id: st.model_id,
             model_ready: st.model_ready,
             indexed_sessions: st.indexed_sessions,
+            embedded_sessions: st.embedded_sessions,
             total_sessions: st.total_sessions,
             elapsed_ms: 0,
             hits: vec![],
@@ -1866,6 +1888,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
             model_id: refreshed.model_id,
             model_ready: refreshed.model_ready,
             indexed_sessions: refreshed.indexed_sessions,
+            embedded_sessions: refreshed.embedded_sessions,
             total_sessions: refreshed.total_sessions,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             hits: vec![],
@@ -2039,6 +2062,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
         model_id: refreshed.model_id,
         model_ready: refreshed.model_ready,
         indexed_sessions: refreshed.indexed_sessions,
+        embedded_sessions: refreshed.embedded_sessions,
         total_sessions: refreshed.total_sessions,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         hits,
@@ -2104,8 +2128,10 @@ fn compute_proximity(hay: &str, query_tokens: &[String]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn cjk_and_code_tokenizer() {
@@ -2242,6 +2268,7 @@ mod tests {
         .collect::<String>();
         std::fs::write(&agy_p, agy_body).unwrap();
 
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Enable deterministic test embedder to test full hybrid vector + BM25 + encrypted sync pipeline.
         std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
         // point model dir to empty temp dir so local machine doesn't affect unit test
@@ -2253,6 +2280,7 @@ mod tests {
         let st = a.memory_status().unwrap();
         assert_eq!(st.mode, RecallMode::Hybrid);
         assert_eq!(st.indexed_sessions, 3);
+        assert_eq!(st.embedded_sessions, 3);
         assert!(st.embedded_chunks >= 3);
 
         // 1. Bilingual + exact error recall across all 3 tools, with neighbor chunks.
@@ -2328,6 +2356,114 @@ mod tests {
 
         let rb_cn = b.recall(&RecallQuery { query: "指数退避 死锁".into(), ..Default::default() }).unwrap();
         assert_eq!(rb_cn.hits[0].session_id, claude_id);
+
+        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+        std::env::remove_var("HIBERNUT_MODEL_DIR");
+    }
+
+    #[test]
+    fn separates_fulltext_indexed_sessions_from_embedded_sessions_and_stages() {
+        use crate::config::{Config, Paths};
+        use crate::engine::{no_progress, Engine};
+        use serde_json::json;
+
+        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        let empty_models = base.join("empty-models");
+        std::fs::create_dir_all(&empty_models).unwrap();
+
+        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+        std::env::set_var("HIBERNUT_MODEL_DIR", &empty_models);
+
+        let paths = Paths {
+            config_file: base.join("home/config.toml"),
+            data_dir: base.join("home/data"),
+        };
+        let mut cfg = Config::load_or_init(&paths).unwrap();
+        cfg.agents.claude_dir = Some(base.join("claude"));
+        cfg.agents.codex_dir = Some(base.join("codex"));
+        cfg.agents.agy_cli_dir = Some(base.join("agy-cli"));
+        cfg.agents.agy_ide_dir = Some(base.join("agy-ide"));
+        cfg.save(&paths).unwrap();
+
+        for i in 0..3 {
+            let sid = format!("11111111-2222-4333-8444-55555555550{i}");
+            let p = base.join("claude/-w-proj").join(format!("{sid}.jsonl"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let body = format!(
+                "{}\n{}\n",
+                json!({"type":"user","cwd":"/w/proj","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":format!("Session {i} fulltext question")}}),
+                json!({"type":"assistant","cwd":"/w/proj","timestamp":"2026-12-01T10:00:05Z","message":{"model":"claude-sonnet-4-5","content":[{"type":"text","text":format!("Session {i} verbatim answer")}]}})
+            );
+            std::fs::write(&p, body).unwrap();
+        }
+
+        let mut e = Engine::open_at(paths).unwrap();
+        e.scan(&no_progress).unwrap();
+
+        // 1. Before semantic model is enabled: backfill runs with stage "index" (BM25 full-text only).
+        let stages = Mutex::new(Vec::<(String, usize, usize)>::new());
+        let rep_bm25 = e
+            .memory_backfill(None, &|st, done, total, _| {
+                stages.lock().unwrap().push((st.to_string(), done, total));
+            })
+            .unwrap();
+        assert_eq!(rep_bm25.indexed_sessions, 3);
+        assert_eq!(rep_bm25.chunks_embedded, 0);
+        let recorded = stages.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|(s, _, _)| s == "index"), "expected stage 'index', got {recorded:?}");
+        assert_eq!(recorded.last().cloned(), Some(("index".into(), 3, 3)));
+
+        let st0 = e.memory_status().unwrap();
+        assert!(!st0.model_ready);
+        assert_eq!(st0.mode, RecallMode::Bm25);
+        assert_eq!(st0.total_sessions, 3);
+        assert_eq!(st0.indexed_sessions, 3);
+        assert_eq!(st0.embedded_sessions, 0);
+        assert_eq!(st0.embedded_chunks, 0);
+        assert_eq!(st0.pending_sessions, 0);
+
+        // 2. Semantic model becomes ready, BEFORE vector backfill runs:
+        // indexed_sessions is 3 (full-text ready), while embedded_sessions MUST be 0 and pending_sessions 3!
+        std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
+        let st1 = e.memory_status().unwrap();
+        assert!(st1.model_ready);
+        assert_eq!(st1.indexed_sessions, 3);
+        assert_eq!(st1.embedded_sessions, 0);
+        assert_eq!(st1.embedded_chunks, 0);
+        assert_eq!(st1.pending_sessions, 3);
+
+        // 3. Partial vector backfill (1 session) reports stage "embed" and increments embedded_sessions to 1.
+        stages.lock().unwrap().clear();
+        let rep_part = e
+            .memory_backfill(Some(1), &|st, done, total, _| {
+                stages.lock().unwrap().push((st.to_string(), done, total));
+            })
+            .unwrap();
+        assert_eq!(rep_part.indexed_sessions, 1);
+        assert!(rep_part.chunks_embedded >= 1);
+        let recorded_embed = stages.lock().unwrap().clone();
+        assert!(recorded_embed.iter().all(|(s, _, _)| s == "embed"), "expected stage 'embed', got {recorded_embed:?}");
+
+        let st2 = e.memory_status().unwrap();
+        assert_eq!(st2.indexed_sessions, 3);
+        assert_eq!(st2.embedded_sessions, 1);
+        assert_eq!(st2.pending_sessions, 2);
+
+        // 4. Model download reports stage "download" and unbounded backfill embeds all remaining sessions.
+        let dl_stages = Mutex::new(Vec::<String>::new());
+        e.memory_download_model(&|st, _, _, _| dl_stages.lock().unwrap().push(st.to_string())).unwrap();
+        assert!(dl_stages.lock().unwrap().iter().all(|s| s == "download"));
+
+        let rep_rest = e.memory_backfill(None, &no_progress).unwrap();
+        assert_eq!(rep_rest.indexed_sessions, 2);
+        let st3 = e.memory_status().unwrap();
+        assert_eq!(st3.indexed_sessions, 3);
+        assert_eq!(st3.embedded_sessions, 3);
+        assert_eq!(st3.pending_sessions, 0);
+        assert_eq!(st3.embedded_chunks, st3.total_chunks);
 
         std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
         std::env::remove_var("HIBERNUT_MODEL_DIR");
