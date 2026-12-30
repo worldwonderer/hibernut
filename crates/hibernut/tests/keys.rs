@@ -116,7 +116,7 @@ fn paired(w: &World) -> Engine {
     let mut a = w.engine("a");
     a.backup(None, "auto", &no_progress).unwrap();
     let r = a.archive(&[format!("claude:{OLD}")], ArchiveMode::Move, false, &no_progress).unwrap();
-    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(r.archived.len(), 1, "{:?}", r.failed);
     synced(&mut a);
     a
 }

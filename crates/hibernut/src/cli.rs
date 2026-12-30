@@ -6,14 +6,17 @@ use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser, Subc
 use crate::agents::{self, AgentKind};
 use crate::config::{Destination, DestinationKind, Paths};
 use crate::crypto::KeyError;
-use crate::engine::{Engine, PathGone, RestoreOpts};
+use crate::engine::{Engine, PathGone};
 use crate::i18n::s;
-use crate::index::{Filter, State};
+use crate::index::State;
 use crate::prompt;
 use crate::t;
 use crate::util::{ago, human_bytes, parse_duration_ms};
+use sessions::{sync_print, Partly};
 use std::io::Write;
 use std::path::PathBuf;
+
+mod sessions;
 
 #[derive(Parser)]
 #[command(name = "hibernut", version, about = "Archive inactive AI coding sessions, recall verbatim passages, and track token usage.")]
@@ -66,12 +69,12 @@ enum Cmd {
         #[arg(long)]
         agent: Option<String>,
         /// Only archived sessions
-        #[arg(long)]
+        #[arg(long, conflicts_with = "can_archive")]
         archived: bool,
-        /// Only inactive sessions ready to archive (not opened for 30 days by default)
+        /// Only what `hibernut archive` would archive now (not opened for 30 days by default)
         #[arg(long)]
         can_archive: bool,
-        /// Only sessions from this device (device id)
+        /// Only sessions from this computer (its id or name, see `hibernut devices`)
         #[arg(long)]
         device: Option<String>,
         /// Only sessions from this account
@@ -80,9 +83,12 @@ enum Cmd {
         /// Only sessions that match these words
         #[arg(long, short)]
         query: Option<String>,
-        /// Show at most this many
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
+        /// Show at most this many (default: 30 on screen, all with --json)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Show all of them
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
         /// Sort by size
         #[arg(long)]
         by_size: bool,
@@ -108,6 +114,9 @@ enum Cmd {
         /// Show at most this many
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Recall past decisions, bug fixes, and rationale verbatim across tools
     Recall {
@@ -152,11 +161,26 @@ enum Cmd {
         /// Only this tool: claude, codex or agy
         #[arg(long)]
         agent: Option<String>,
+        /// Only sessions from this computer (its id or name); others can't be archived here
+        #[arg(long)]
+        device: Option<String>,
+        /// Only sessions from this account
+        #[arg(long)]
+        account: Option<String>,
+        /// Only sessions that match these words
+        #[arg(long, short)]
+        query: Option<String>,
+        /// Archive at most this many: the first ones `hibernut sessions --can-archive` lists
+        #[arg(long)]
+        limit: Option<usize>,
+        /// With --limit: the largest ones first
+        #[arg(long)]
+        by_size: bool,
         /// Offload to backup locations instead of keeping a compressed copy here
         #[arg(long = "move")]
         move_away: bool,
         /// With --move: offload every locally compressed archived session
-        #[arg(long, requires = "move_away")]
+        #[arg(long, requires = "move_away", conflicts_with_all = ["ids", "older_than", "agent", "device", "account", "query", "limit"])]
         hibernated: bool,
         /// Show what would happen without doing it
         #[arg(long)]
@@ -164,6 +188,9 @@ enum Cmd {
         /// Don't ask before going ahead
         #[arg(long, short)]
         yes: bool,
+        /// Print JSON (needs --yes or --dry-run in a script)
+        #[arg(long)]
+        json: bool,
     },
     /// Delete sessions for good: the originals and every backed-up version
     Delete {
@@ -184,15 +211,21 @@ enum Cmd {
         /// Save as a new session instead of replacing the current one
         #[arg(long)]
         as_new: bool,
-        /// The project moved: OLD_PATH=NEW_PATH
+        /// The project moved: OLD_PATH=NEW_PATH (a folder above it works too)
         #[arg(long)]
         map: Option<String>,
+        /// Project folder on this computer, if the original folder moved
+        #[arg(long, conflicts_with = "map")]
+        project_dir: Option<String>,
         /// Overwrite a different version already here (it is backed up first)
         #[arg(long)]
         force: bool,
         /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Restore a session in 1 step and print the command to continue it
     #[command(hide = true)]
@@ -234,7 +267,11 @@ enum Cmd {
         cmd: DestCmd,
     },
     /// Sync with all backup locations
-    Sync,
+    Sync {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Clean up old versions by the retention policy and free space
     Prune {
         /// Show what would happen without doing it
@@ -262,7 +299,11 @@ enum Cmd {
         value: Option<String>,
     },
     /// Computers that back up here
-    Devices,
+    Devices {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run in the background: scheduled backups, sync, auto-archive, and the web UI
     Daemon,
     /// Start automatically at login
@@ -447,6 +488,7 @@ const DRY_RUN_ZH: (&str, &str) = ("dry_run", "只看会怎样，不真的执行"
 const JSON_ZH: (&str, &str) = ("json", "输出 JSON");
 const YES_ZH: (&str, &str) = ("yes", "不再询问，直接执行");
 const AGENT_ZH: (&str, &str) = ("agent", "只看这个工具：claude、codex 或 agy");
+const DEVICE_ZH: (&str, &str) = ("device", "只看这台电脑的（id 或名字，见 `hibernut devices`）");
 
 const CMD_ZH: HelpZh = &[
     ("init", "第一次使用：找到会话，告诉你下一步", &[]),
@@ -470,11 +512,12 @@ const CMD_ZH: HelpZh = &[
         &[
             AGENT_ZH,
             ("archived", "只看已归档会话"),
-            ("can_archive", "只看待归档的旧会话（默认 30 天未打开）"),
-            ("device", "只看这台设备的（设备 id）"),
+            ("can_archive", "只看 `hibernut archive` 现在会归档的旧会话（默认 30 天未打开）"),
+            DEVICE_ZH,
             ("account", "只看这个账号的"),
             ("query", "只看包含这些词的"),
-            ("limit", "最多显示多少个"),
+            ("limit", "最多显示多少个（默认屏幕上 30 个，--json 时全部）"),
+            ("all", "全部显示"),
             ("by_size", "按大小排序"),
             JSON_ZH,
         ],
@@ -484,7 +527,7 @@ const CMD_ZH: HelpZh = &[
         "查看一个会话的对话内容",
         &[("id", "会话 id（前几位就够）"), ("tools", "显示工具调用"), ("version", "看某个历史版本（`hibernut versions` 里的序号或 id）")],
     ),
-    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
+    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个"), JSON_ZH]),
     (
         "recall",
         "会话记忆：搜索历史对话中的技术决策、报错修复与配置记录（含已归档会话）",
@@ -506,9 +549,16 @@ const CMD_ZH: HelpZh = &[
             ("ids", "要归档的会话 id（不填则按 --older-than）"),
             ("older_than", "多久未打开，例如 30d、14d"),
             AGENT_ZH,
+            ("device", "只看这台电脑的（id 或名字）；其他电脑上的会话不能在这里归档"),
+            ("account", "只看这个账号的"),
+            ("query", "只看包含这些词的"),
+            ("limit", "最多归档多少个：按 `hibernut sessions --can-archive` 列出的顺序"),
+            ("by_size", "配合 --limit：从最大的开始"),
             ("move_away", "归档至外部备份位置并释放本机全部空间"),
+            ("hibernated", "配合 --move：把已压缩在本机的归档会话全部移到备份位置"),
             DRY_RUN_ZH,
             YES_ZH,
+            ("json", "输出 JSON（在脚本里要加 --yes 或 --dry-run）"),
         ],
     ),
     ("delete", "删除：彻底删除会话，原文件和所有备份版本都不留", &[("ids", "要删除的会话 id"), YES_ZH]),
@@ -519,9 +569,11 @@ const CMD_ZH: HelpZh = &[
             ("id", "要恢复的会话 id（前几位就够）"),
             ("version", "恢复某个历史版本"),
             ("as_new", "另存为新会话（不覆盖原来的）"),
-            ("map", "项目换了位置：旧路径=新路径"),
+            ("map", "项目换了位置：旧路径=新路径（也可以是它的上级目录）"),
+            ("project_dir", "项目在这台电脑上的目录（原目录不存在时指定）"),
             ("force", "覆盖本机已有的不同版本（会先备份）"),
             DRY_RUN_ZH,
+            JSON_ZH,
         ],
     ),
     (
@@ -541,13 +593,13 @@ const CMD_ZH: HelpZh = &[
         &[("id", "会话 id"), ("out", "写到这个文件，而不是显示在屏幕上"), ("tools", "包含工具调用"), ("no_mask", "不隐藏 API 密钥、token 等敏感信息")],
     ),
     ("dest", "备份位置（移动硬盘或 NAS 文件夹 / WebDAV / S3、R2 / Google Drive）", &[]),
-    ("sync", "和所有备份位置同步", &[]),
+    ("sync", "和所有备份位置同步", &[JSON_ZH]),
     ("prune", "按保留策略清理旧版本，回收空间", &[DRY_RUN_ZH]),
     ("verify", "检查备份是否完整", &[("deep", "逐块解密校验（较慢）")]),
     ("reindex", "从备份重建本机索引", &[]),
     ("key", "恢复密钥", &[]),
     ("settings", "查看或修改设置", &[("key", "设置名称（不填则列出全部）"), ("value", "新的值")]),
-    ("devices", "有哪些电脑", &[]),
+    ("devices", "有哪些电脑", &[JSON_ZH]),
     ("daemon", "后台运行：定时备份、同步、自动归档，并提供网页界面", &[]),
     ("service", "开机自动运行", &[]),
     ("web", "打开网页界面", &[("no_open", "不自动打开浏览器")]),
@@ -686,13 +738,37 @@ pub fn main() {
     let mut cmd = cli_command();
     let matches = cmd.get_matches_mut();
     let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd)).unwrap_or_else(|e| e.exit());
+    let json = cli.cmd.as_ref().is_some_and(wants_json);
     if let Err(e) = run(cli) {
-        if let Some(g) = e.downcast_ref::<PathGone>() {
+        // Whoever reads JSON gets some also when it fails. A report that says
+        // what failed was printed already.
+        if json && !e.is::<Partly>() {
+            println!("{}", serde_json::to_string_pretty(&sessions::error_json(&e)).unwrap_or_default());
+        }
+        if !json && e.is::<Partly>() {
+            eprintln!("✗ {}", s("没有全部完成，原因见上", "Not everything worked; see above"));
+        } else if let Some(g) = e.downcast_ref::<PathGone>() {
             eprintln!("✗ {g}");
         } else {
             eprintln!("✗ {e:#}");
         }
         std::process::exit(1);
+    }
+}
+
+/// Commands that promise JSON on stdout whatever happens.
+fn wants_json(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Status { json }
+        | Cmd::Backup { json }
+        | Cmd::Sessions { json, .. }
+        | Cmd::Search { json, .. }
+        | Cmd::Archive { json, .. }
+        | Cmd::Restore { json, .. }
+        | Cmd::Wake { json, .. }
+        | Cmd::Sync { json }
+        | Cmd::Devices { json } => *json,
+        _ => false,
     }
 }
 
@@ -800,71 +876,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Init => init(),
         Cmd::Status { json } => status(json),
         Cmd::Usage { range, agent, by, session, limit, json } => usage(&range, agent.as_deref(), &by, session.as_deref(), limit, json),
-        Cmd::Backup { json } => {
-            let mut e = Engine::open()?;
-            e.require_destination()?;
-            let rep = e.backup(None, "manual", &progress)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-                return Ok(());
-            }
-            let snap_noun = en_sessions(rep.snapshots);
-            println!(
-                "{}",
-                t!(
-                    "✓ 备份完成：{} 个会话有变化，新增 {}，压缩加密后 {}",
-                    "✓ Backed up {} changed {snap_noun}: {} new, {} compressed & encrypted",
-                    rep.snapshots,
-                    human_bytes(rep.new_bytes),
-                    human_bytes(rep.stored_bytes)
-                )
-            );
-            for (k, err) in &rep.failed {
-                println!("{}", t!("  ✗ {k}：{err}", "  ✗ {k}: {err}"));
-            }
-            if !e.cfg.destinations.is_empty() {
-                sync_print(&mut e)?;
-            }
-            Ok(())
-        }
-        Cmd::Sessions { agent, archived, can_archive, device, account, query, limit, by_size, json } => {
-            let mut e = Engine::open()?;
-            e.scan(&progress)?;
-            let rows = if can_archive {
-                let days = e.cfg.auto_archive_days.unwrap_or(e.cfg.old_after_days.max(1)) as i64;
-                e.archive_candidates(days * 86_400_000)?
-            } else {
-                let f = Filter {
-                    agent: agent.as_deref().map(parse_agent).transpose()?,
-                    states: if archived { vec![State::Archived, State::Moved, State::Gone, State::Remote] } else { vec![] },
-                    device,
-                    account,
-                    query,
-                    limit: Some(limit),
-                    sort_size: by_size,
-                    ..Default::default()
-                };
-                e.index.list_sessions(&f)?.0
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-                return Ok(());
-            }
-            if rows.is_empty() {
-                println!("{}", s("没有会话。", "No sessions."));
-            }
-            for r in rows.iter().take(limit) {
-                println!(
-                    "{:<9} {} {} {:>9}  {} {}",
-                    agents::short_id(&r.session_id),
-                    agent_mark(r.agent),
-                    crate::util::fit(&r.meta.title, 40),
-                    human_bytes(r.size),
-                    crate::util::fit(&ago(r.mtime), 9),
-                    state_tag(&e, r)
-                );
-            }
-            Ok(())
+        Cmd::Backup { json } => sessions::backup(json),
+        Cmd::Sessions { agent, archived, can_archive, device, account, query, limit, all, by_size, json } => {
+            sessions::sessions(sessions::Pick { agent, device, account, query, limit, by_size }, archived, can_archive, all, json)
         }
         Cmd::Show { id, tools, version } => {
             let e = Engine::open()?;
@@ -877,102 +891,14 @@ fn run(cli: Cli) -> Result<()> {
             println!("{md}");
             Ok(())
         }
-        Cmd::Search { query, limit } => {
-            let mut e = Engine::open()?;
-            e.scan(&progress)?;
-            let q = query.join(" ");
-            let f = Filter { query: Some(q.clone()), limit: Some(limit), ..Default::default() };
-            let (rows, total) = e.index.list_sessions(&f)?;
-            let total_noun = en_sessions(total);
-            println!("{}", t!("找到 {total} 个会话", "Found {total} {total_noun}"));
-            for r in rows {
-                println!("{} {}  {}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
-                let snip = e.index.snippet(&r.key, &q)?;
-                if !snip.is_empty() {
-                    println!("    …{snip}…");
-                }
-            }
-            Ok(())
-        }
+        Cmd::Search { query, limit, json } => sessions::search(&query, limit, json),
         Cmd::Recall { query, agent, project, since, limit, neighbors, json } => {
             recall_cmd(&query, agent.as_deref(), project.as_deref(), since.as_deref(), limit, neighbors, json)
         }
         Cmd::Memory { json, cmd } => memory_cmd(cmd, json),
-        Cmd::Archive { ids, older_than, agent, move_away, hibernated, dry_run, yes } => {
-            let mut e = Engine::open()?;
-            let mode = if move_away { crate::engine::ArchiveMode::Move } else { e.effective_put_away_mode() };
-            let offloaded = mode == crate::engine::ArchiveMode::Move;
-            e.scan(&progress)?;
-            let keys: Vec<String> = if hibernated {
-                e.hibernated_keys()?
-            } else if ids.is_empty() {
-                let ms = match &older_than {
-                    Some(d) => parse_duration_ms(d)?,
-                    None => e.cfg.old_after_days.max(1) as i64 * 86_400_000,
-                };
-                let agent = agent.as_deref().map(parse_agent).transpose()?;
-                e.archive_candidates(ms)?.into_iter().filter(|r| agent.map(|a| a == r.agent).unwrap_or(true)).map(|r| r.key).collect()
-            } else {
-                ids.iter().map(|i| e.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
-            };
-            if keys.is_empty() {
-                println!("{}", s("没有待归档的会话。", "No inactive sessions ready to archive."));
-                return Ok(());
-            }
-            let plan = e.archive(&keys, mode, true, &progress)?;
-            let n = plan.archived.len();
-            let noun = en_sessions(n);
-            if plan.freed > 0 {
-                let freed = human_bytes(plan.freed);
-                println!("{}", t!("将归档 {n} 个会话，预计释放 {freed}。", "Will archive {n} {noun}, freeing ~{freed}."));
-            } else {
-                println!("{}", t!("将归档 {n} 个会话。", "Will archive {n} {noun}."));
-            }
-            for k in &plan.skipped_in_use {
-                println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
-            }
-            if dry_run {
-                return Ok(());
-            }
-            if !yes
-                && !confirm(s(
-                    "会先压缩/备份并校验，确认完整后才移除原文件。继续？",
-                    "Sessions will be verified before originals are removed. Continue?",
-                ))?
-            {
-                return Ok(());
-            }
-            if e.check_recovery_key(&plan.archived).is_err() && !confirm_recovery_key(&mut e, yes)? {
-                return Ok(());
-            }
-            let rep = e.archive(&plan.archived, mode, false, &progress)?;
-            let n = rep.archived.len();
-            let noun = en_sessions(n);
-            if rep.freed > 0 {
-                let freed = human_bytes(rep.freed);
-                println!("{}", t!("✓ 已归档 {n} 个会话，释放 {freed}", "✓ Archived {n} {noun}, freeing {freed}"));
-            } else {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 已归档 {n} 个会话（已校验并归档）",
-                        "✓ Archived {n} {noun} (verified & stored in archive)"
-                    )
-                );
-            }
-            if !offloaded {
-                let at = crate::util::tilde(&e.paths.store_dir());
-                println!("{}", t!("  压缩存在 {at}，随时用 hibernut restore <id> 恢复", "  Compressed in {at}; restore anytime with hibernut restore <id>"));
-            } else {
-                println!("{}", s("  已安全存入备份位置，随时用 hibernut restore <id> 恢复", "  Stored in your backup location; restore anytime with hibernut restore <id>"));
-            }
-            for (k, why) in &rep.skipped_other {
-                println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
-            }
-            if !e.cfg.destinations.is_empty() {
-                sync_print(&mut e)?;
-            }
-            Ok(())
+        Cmd::Archive { ids, older_than, agent, device, account, query, limit, by_size, move_away, hibernated, dry_run, yes, json } => {
+            let pick = sessions::Pick { agent, device, account, query, limit, by_size };
+            sessions::archive(sessions::ArchiveArgs { ids, older_than, pick, move_away, hibernated, dry_run, yes, json })
         }
         Cmd::Delete { ids, yes } => {
             let mut e = Engine::open()?;
@@ -1016,110 +942,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Restore { id, version, as_new, map, force, dry_run } => {
-            let mut e = Engine::open()?;
-            let row = match e.resolve(&id) {
-                Ok(r) => r,
-                Err(_) => {
-                    e.scan(&progress)?;
-                    e.resolve(&id)?
-                }
-            };
-            if version.is_none() && !as_new && map.is_none() && !dry_run && row.state == State::Local && row.snapshot.is_empty() {
-                let rep = e.wake(&row.key, None, force)?;
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 「{}」处于活跃状态（{}）",
-                        "✓ “{}” is already active ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-                if let Some(cmd) = rep.resume {
-                    println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
-                }
-                return Ok(());
-            }
-            let map = map
-                .map(|m| {
-                    let (a, b) = m.split_once('=').context(s("--map 的格式是 旧路径=新路径", "--map takes OLD_PATH=NEW_PATH"))?;
-                    Ok::<_, anyhow::Error>((a.to_string(), b.to_string()))
-                })
-                .transpose()?;
-            let snapshot = match version {
-                Some(v) => Some(resolve_version(&e, &row, &v)?),
-                None => None,
-            };
-            let rep = e.restore(&row.key, &RestoreOpts { snapshot, map, as_new, force, dry_run })?;
-            let fnoun = if rep.files == 1 { "file" } else { "files" };
-            if dry_run {
-                println!(
-                    "{}",
-                    t!(
-                        "将写入 {} 个文件（{}），{} 个已是最新。",
-                        "Would restore {} {fnoun} ({}), {} already up to date.",
-                        rep.files,
-                        human_bytes(rep.bytes),
-                        rep.skipped_same
-                    )
-                );
-            } else if rep.files == 0 && rep.skipped_same > 0 {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 「{}」处于活跃状态（{}）",
-                        "✓ “{}” is already active ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-            } else {
-                println!(
-                    "{}",
-                    t!("✓ 已恢复「{}」：{} 个文件，{}", "✓ Restored “{}”: {} {fnoun}, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
-                );
-            }
-            if let Some(cmd) = rep.resume {
-                println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
-            }
-            Ok(())
+        Cmd::Restore { id, version, as_new, map, project_dir, force, dry_run, json } => {
+            sessions::restore(sessions::RestoreArgs { id, version, as_new, map, project_dir, force, dry_run, json })
         }
-        Cmd::Wake { session, project_dir, force, json } => {
-            let mut e = Engine::open()?;
-            e.scan(&progress)?;
-            let row = e.resolve(&session)?;
-            let rep = e.wake(&row.key, project_dir.as_deref(), force)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-                return Ok(());
-            }
-            if rep.already_local {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 「{}」处于活跃状态（{}）",
-                        "✓ “{}” is already active ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-            } else {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 已恢复「{}」（{}）",
-                        "✓ Restored “{}” ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-            }
-            if let Some(cmd) = &rep.resume {
-                println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
-            }
-            Ok(())
-        }
+        Cmd::Wake { session, project_dir, force, json } => sessions::wake(&session, project_dir, force, json),
         Cmd::Versions { id } => {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
@@ -1135,11 +961,12 @@ fn run(cli: Cli) -> Result<()> {
                     "manual" => crate::i18n::s("手动", "manual"),
                     _ => "",
                 };
+                let turns = if s.turns == 1 { "turn " } else { "turns" };
                 println!(
                     "{}",
                     t!(
                         "  {:>2}. {}  {}  {:>4} 轮  {:>9}  {}{}",
-                        "  {:>2}. {}  {}  {:>4} turns  {:>9}  {}{}",
+                        "  {:>2}. {}  {}  {:>4} {turns}  {:>9}  {}{}",
                         i + 1,
                         &s.id[..12.min(s.id.len())],
                         when,
@@ -1179,20 +1006,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Dest { cmd } => dest(cmd),
-        Cmd::Sync => {
-            let mut e = Engine::open()?;
-            if e.cfg.destinations.is_empty() {
-                println!(
-                    "{}",
-                    s(
-                        "还没有添加备份位置。用 `hibernut dest add folder <路径>` 添加。",
-                        "No backup locations yet. Add one with `hibernut dest add folder <path>`."
-                    )
-                );
-                return Ok(());
-            }
-            sync_print(&mut e)
-        }
+        Cmd::Sync { json } => sessions::sync(json),
         Cmd::Prune { dry_run } => {
             let mut e = Engine::open()?;
             let rep = e.prune(dry_run, &progress)?;
@@ -1287,15 +1101,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Devices => {
-            let e = Engine::open()?;
-            for (id, name, os, updated, n) in e.index.devices()? {
-                let me = if id == e.cfg.device_id { s("（这台）", " (this one)") } else { "" };
-                let noun = en_sessions_u64(n);
-                println!("{}", t!("{name}{me}  {os}  {n} 个会话  {}", "{name}{me}  {os}  {n} {noun}  {}", ago(updated)));
-            }
-            Ok(())
-        }
+        Cmd::Devices { json } => sessions::devices(json),
         Cmd::Daemon => crate::web::run_daemon(),
         Cmd::Service { cmd } => service(cmd),
         Cmd::Web { no_open } => crate::web::run_foreground(!no_open),
@@ -1549,7 +1355,19 @@ fn init() -> Result<()> {
     println!("{}", s("  hibernut backup                  立刻备份一次", "  hibernut backup                   back up now"));
     println!("{}", s("  hibernut service install         开机自动在后台备份", "  hibernut service install          back up in the background at login"));
     println!("{}", s("  hibernut web                     打开界面", "  hibernut web                      open the web UI"));
+    // Running this counts as choosing how old sessions are archived.
+    let first = !e.cfg.onboarding_done;
+    e.cfg.onboarding_done = true;
     e.save_config()?;
+    if let Some(days) = e.cfg.auto_archive_days.filter(|_| first) {
+        println!(
+            "\n{}",
+            t!(
+                "后台运行时，超过 {days} 天未打开的会话会自动归档（校验后才移除原文件，随时可恢复）。不想要：hibernut settings auto-archive off",
+                "While it runs in the background, sessions not opened for {days} days are archived automatically (verified first, restorable anytime). To turn that off: hibernut settings auto-archive off"
+            )
+        );
+    }
     Ok(())
 }
 
@@ -1641,8 +1459,11 @@ fn status(json: bool) -> Result<()> {
     let mut e = Engine::open()?;
     e.scan(&progress)?;
     let o = e.overview()?;
+    let scheduler = crate::scheduler::status(&e.paths, &e.cfg);
     if json {
-        println!("{}", serde_json::to_string_pretty(&o)?);
+        let mut v = serde_json::to_value(&o)?;
+        v["scheduler"] = serde_json::to_value(&scheduler)?;
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     println!("hibernut · {}", e.cfg.device_name);
@@ -1701,7 +1522,9 @@ fn status(json: bool) -> Result<()> {
             o.month_usage.calls
         )
     );
-    let policy = if o.auto_put_away_enabled {
+    let policy = if o.auto_put_away_enabled && o.onboarding_needed {
+        t!("自动归档：等你选择（建议 {} 天未打开）", "Auto-archive: waiting for your choice ({}d inactive suggested)", o.auto_put_away_days)
+    } else if o.auto_put_away_enabled {
         t!("自动归档已开启 · {} 天未打开", "Auto-archive on · {}d inactive", o.auto_put_away_days)
     } else {
         s("自动归档：已关闭", "Auto-archive: off").to_string()
@@ -1714,6 +1537,7 @@ fn status(json: bool) -> Result<()> {
         t!("备份盘：{names}（{when}）", "backup: {names} ({when})")
     };
     println!("  {policy} · {backup}");
+    println!("  {}", crate::scheduler::status_line(&scheduler));
     println!();
     for a in &o.agents {
         let put_away_tool = if a.archived > 0 {
@@ -1771,33 +1595,6 @@ fn status(json: bool) -> Result<()> {
                     "\n  {n} {noun} inactive for {days} days ready to archive: hibernut archive (restore anytime with hibernut restore <id>)"
                 )
             );
-        }
-    }
-    Ok(())
-}
-
-fn sync_print(e: &mut Engine) -> Result<()> {
-    for r in e.sync_fully(&progress)? {
-        let (damaged, newer) = (r.damaged, r.newer);
-        match r.error {
-            Some(err) => println!("{}", t!("  ✗ {}：{err}", "  ✗ {}: {err}", r.destination)),
-            None => println!(
-                "{}",
-                t!(
-                    "  ✓ {}：上传 {} 个（{}），获取 {} 个版本",
-                    "  ✓ {}: uploaded {} ({}), fetched {} versions",
-                    r.destination,
-                    r.uploaded,
-                    human_bytes(r.uploaded_bytes),
-                    r.imported_snapshots
-                )
-            ),
-        }
-        if damaged > 0 {
-            println!("    {}", crate::engine::damaged_text(damaged));
-        }
-        if newer > 0 {
-            println!("    {}", crate::engine::newer_text(newer));
         }
     }
     Ok(())

@@ -67,10 +67,8 @@ impl Paths {
 pub enum PutAwayMode {
     /// Offload encrypted to backup freeing 100% local space when a backup destination is set; compress locally otherwise.
     #[default]
-    #[serde(alias = "backup", alias = "move", alias = "offload")]
     Auto,
     /// Always keep an offline compressed copy on this computer, even when synced to backup.
-    #[serde(alias = "keep")]
     Local,
 }
 
@@ -83,8 +81,8 @@ impl PutAwayMode {
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "auto" | "backup" | "move" | "offload" => Some(PutAwayMode::Auto),
-            "local" | "keep" => Some(PutAwayMode::Local),
+            "auto" => Some(PutAwayMode::Auto),
+            "local" => Some(PutAwayMode::Local),
             _ => None,
         }
     }
@@ -118,7 +116,8 @@ pub struct Config {
     /// Where archived sessions live: "auto" (default: free local space when backup is set, else compress locally) or "local" (keep local offline copy).
     #[serde(default)]
     pub put_away_mode: PutAwayMode,
-    /// Whether the first-run optional backup question has been completed or skipped.
+    /// Whether the user has chosen how old sessions are archived (first-run question, `hibernut init`,
+    /// or setting auto-archive). Until then the default above is only a suggestion.
     #[serde(default)]
     pub onboarding_done: bool,
     /// Sessions modified within this many minutes count as "in use" and are never archived.
@@ -284,16 +283,24 @@ impl Config {
         Ok(())
     }
 
+    /// Nobody has said yet what should happen to old sessions, so nothing may
+    /// be archived automatically. Adding a backup location counts as an answer.
+    pub fn onboarding_pending(&self) -> bool {
+        !self.onboarding_done && self.destinations.is_empty()
+    }
+
     /// Set a setting from a JSON value (supports bool, number, null, and string).
     pub fn set_value(&mut self, key: &str, value: &serde_json::Value) -> Result<()> {
         match key {
             "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => match value {
                 serde_json::Value::Null | serde_json::Value::Bool(false) => {
                     self.auto_archive_days = None;
+                    self.onboarding_done = true;
                     Ok(())
                 }
                 serde_json::Value::Bool(true) => {
                     self.auto_archive_days = Some(self.old_after_days.max(1));
+                    self.onboarding_done = true;
                     Ok(())
                 }
                 serde_json::Value::Number(n) => {
@@ -308,6 +315,7 @@ impl Config {
                         self.auto_archive_days = Some(d);
                         self.old_after_days = d;
                     }
+                    self.onboarding_done = true;
                     Ok(())
                 }
                 serde_json::Value::String(s) => self.set_key(key, s),
@@ -372,7 +380,8 @@ impl Config {
                             Some(d)
                         }
                     }
-                }
+                };
+                self.onboarding_done = true;
             }
             "put-away-mode" | "put_away_mode" => {
                 self.put_away_mode = PutAwayMode::parse(value)
@@ -447,20 +456,11 @@ mod tests {
         c.set_value("auto_archive_days", &json!(null)).unwrap();
         assert_eq!(c.auto_archive_days, None);
 
-        c.set_value("put_away_mode", &json!("backup")).unwrap();
-        assert_eq!(c.put_away_mode, PutAwayMode::Auto);
-        c.set_key("put-away-mode", "offload").unwrap();
-        assert_eq!(c.put_away_mode, PutAwayMode::Auto);
-        c.set_key("put-away-mode", "local").unwrap();
-        assert_eq!(c.put_away_mode, PutAwayMode::Local);
-        c.set_key("put-away-mode", "keep").unwrap();
+        c.set_value("put_away_mode", &json!("local")).unwrap();
         assert_eq!(c.put_away_mode, PutAwayMode::Local);
         c.set_key("put-away-mode", "auto").unwrap();
         assert_eq!(c.put_away_mode, PutAwayMode::Auto);
-        let legacy: Config = toml::from_str("put_away_mode = \"backup\"\n").unwrap();
-        assert_eq!(legacy.put_away_mode, PutAwayMode::Auto);
-        let legacy_keep: Config = toml::from_str("put_away_mode = \"keep\"\n").unwrap();
-        assert_eq!(legacy_keep.put_away_mode, PutAwayMode::Local);
+        assert!(c.set_key("put-away-mode", "keep").is_err());
         c.set_value("onboarding_done", &json!(true)).unwrap();
         assert!(c.onboarding_done);
 

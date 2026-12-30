@@ -4,7 +4,7 @@
 
 use crate::agents::{self, AgentKind};
 use crate::crypto::KeyError;
-use crate::engine::{no_progress, Engine, RestoreOpts};
+use crate::engine::{no_progress, ArchiveSelect, Engine, RestoreOpts};
 use crate::i18n::{self, s};
 use crate::index::{Filter, State};
 use crate::transcript::{RenderOpts, Role};
@@ -167,7 +167,7 @@ fn tools() -> Value {
                 "Request to hibernate old sessions (compressed locally, wake anytime). Creates a request the user must approve in hibernut."
             ),
             "inputSchema": {"type": "object", "properties": {
-                "older_than_days": {"type": "integer", "default": 7},
+                "older_than_days": {"type": "integer", "description": s("多少天没打开才算旧，默认按 hibernut 的设置。", "How many days unopened counts as old. Default: hibernut's setting.")},
                 "ids": {"type": "array", "items": {"type": "string"}, "description": s("指定要收起的会话，而不是所有旧会话。", "Specific sessions instead of all old sessions.")}
             }}
         },
@@ -203,13 +203,14 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
             new_request(engine, "restore", &payload, &summary)
         }
         "archive_sessions" => {
-            let keys: Vec<String> = match a["ids"].as_array() {
-                Some(ids) if !ids.is_empty() => {
+            let ids = a["ids"].as_array().filter(|ids| !ids.is_empty());
+            let keys: Vec<String> = match ids {
+                Some(ids) => {
                     ids.iter().filter_map(|v| v.as_str()).map(|i| engine.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
                 }
                 _ => {
-                    let days = a["older_than_days"].as_i64().unwrap_or(7).max(1);
-                    engine.archive_candidates(days * 86_400_000)?.into_iter().map(|r| r.key).collect()
+                    let idle = a["older_than_days"].as_i64().map_or(engine.default_idle_ms(), |d| d.max(1) * 86_400_000);
+                    engine.select_archive(&ArchiveSelect { idle_ms: Some(idle), ..Default::default() })?.keys()
                 }
             };
             if keys.is_empty() {
@@ -217,7 +218,7 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
             }
             let bytes: u64 = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).map(|r| r.size).sum();
             let summary = crate::t!("收起 {} 个会话，本机约省 {}", "Hibernate {} sessions, saving about {} locally", keys.len(), human_bytes(bytes));
-            new_request(engine, "archive", &json!({"keys": keys}), &summary)
+            new_request(engine, "archive", &json!({"keys": keys, "named": ids.is_some()}), &summary)
         }
         "check_request" => {
             let id = a["request_id"].as_str().context(s("缺少 request_id", "Missing request_id"))?;
@@ -258,9 +259,8 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
     let res: Result<String> = match r.kind.as_str() {
         "restore" => {
             let key = p["key"].as_str().context("bad payload")?;
-            let row = engine.index.session(key)?.context(s("找不到会话", "Session not found"))?;
-            let map = p["project_dir"].as_str().filter(|s| !s.is_empty()).map(|d| (row.meta.project.clone(), d.to_string()));
-            let opts = RestoreOpts { as_new: p["as_new"].as_bool().unwrap_or(false), map, ..Default::default() };
+            let project_dir = p["project_dir"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let opts = RestoreOpts { as_new: p["as_new"].as_bool().unwrap_or(false), project_dir, ..Default::default() };
             engine.restore(key, &opts).map(|rep| {
                 let mut s = crate::t!("已放回 {} 个文件。", "Woke session ({} files).", rep.files);
                 if let Some(cmd) = rep.resume {
@@ -271,13 +271,17 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
         }
         "archive" => {
             let keys: Vec<String> = serde_json::from_value(p["keys"].clone())?;
-            engine.archive(&keys, crate::engine::ArchiveMode::Keep, false, &no_progress).map(|rep| {
+            // Approved maybe days later: unless they were asked for by name, one
+            // that was just restored stays.
+            let sel = ArchiveSelect { batch: p["named"].as_bool() != Some(true), ids: Some(keys), ..Default::default() };
+            engine.archive_selected(&sel, crate::engine::ArchiveMode::Keep, false, &no_progress).map(|rep| {
                 let mut s = crate::t!("已收起 {} 个会话，本机省出 {}。", "Hibernated {} sessions, freeing {} locally.", rep.archived.len(), human_bytes(rep.freed));
                 if !rep.skipped_in_use.is_empty() {
                     s.push_str(&crate::t!(" {} 个正在使用，已跳过。", " Skipped {} in use.", rep.skipped_in_use.len()));
                 }
-                if let Some((_, why)) = rep.skipped_other.first() {
-                    s.push_str(&crate::t!(" {} 个没收起：{why}", " {} not hibernated: {why}", rep.skipped_other.len()));
+                let rest: Vec<_> = rep.failed.iter().chain(&rep.skipped_grace).chain(&rep.skipped).collect();
+                if let Some(i) = rest.first() {
+                    s.push_str(&crate::t!(" {} 个没收起：{}", " {} not hibernated: {}", rest.len(), i.reason));
                 }
                 s
             })

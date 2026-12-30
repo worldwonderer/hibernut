@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// File size, modification time (`mtime_ns` when `2` is `Some(digest)`, or legacy `mtime_ms`
-/// when `2` is `None` from a v0.1.x `[size, mtime_ms]` unfinished note), and `blake3` digest.
-#[derive(Debug, Clone, Copy)]
+/// File size, modification time, and a `blake3` digest. The time is in ns, but
+/// in ms without a digest: for a file that can't be opened right now.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Stamp(pub u64, pub i64, pub Option<u64>);
 
 impl Stamp {
@@ -48,46 +48,6 @@ impl PartialEq for Stamp {
 }
 
 impl Eq for Stamp {}
-
-impl Serialize for Stamp {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeTuple;
-        match self.2 {
-            Some(digest) => {
-                let mut tup = serializer.serialize_tuple(3)?;
-                tup.serialize_element(&self.0)?;
-                tup.serialize_element(&self.1)?;
-                tup.serialize_element(&digest)?;
-                tup.end()
-            }
-            None => {
-                let mut tup = serializer.serialize_tuple(2)?;
-                tup.serialize_element(&self.0)?;
-                tup.serialize_element(&self.1)?;
-                tup.end()
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Stamp {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct StampVisitor;
-        impl<'de> serde::de::Visitor<'de> for StampVisitor {
-            type Value = Stamp;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a 2-element [size, mtime_ms] or 3-element [size, mtime_ns, digest] stamp")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Stamp, A::Error> {
-                let size: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let time: i64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let digest: Option<u64> = seq.next_element()?;
-                Ok(Stamp(size, time, digest))
-            }
-        }
-        deserializer.deserialize_seq(StampVisitor)
-    }
-}
 
 fn mtime_ns(m: &std::fs::Metadata) -> i64 {
     m.modified()
@@ -307,7 +267,7 @@ fn can_move(path: &Path) -> bool {
 }
 
 fn in_use() -> std::io::Error {
-    std::io::Error::other(crate::t!("正在使用中，先跳过", "In use; skipped"))
+    crate::archive::in_use_error()
 }
 
 fn with_end(db: &Path, end: &str) -> PathBuf {
@@ -441,7 +401,7 @@ impl Swap {
     fn swap_database(&self, db: &Path, strict: bool) -> Result<()> {
         let (it, logs) = self.steps_of(db);
         if strict && is_open(db) {
-            anyhow::bail!("{}", crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first"));
+            return Err(crate::archive::why(crate::archive::IN_USE, crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first")));
         }
         for s in it.iter().chain(&logs).filter(|s| s.path.exists()) {
             if !can_move(&s.path) {

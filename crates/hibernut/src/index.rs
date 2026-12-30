@@ -86,10 +86,14 @@ pub struct SessionRow {
     pub snapshot: String,
     pub backed_up: i64,
     pub archived_at: i64,
+    /// Just restored: automatic and batch archiving leave it alone until then
+    /// (ms). The engine fills it in, see `Engine::mark_protected`.
+    pub protected_until: Option<i64>,
 }
 
 /// The few columns of a session the overview needs.
 pub struct SessionStat {
+    pub key: String,
     pub agent: AgentKind,
     pub state: State,
     pub device: String,
@@ -203,6 +207,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
             first_user: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
             last_reply: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
             started: r.get::<_, Option<i64>>(15)?.unwrap_or(0),
+            title_derived: false,
         },
         size: r.get::<_, i64>(16)? as u64,
         mtime: r.get(17)?,
@@ -211,6 +216,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
         snapshot: r.get(20)?,
         backed_up: r.get(21)?,
         archived_at: r.get(22)?,
+        protected_until: None,
     })
 }
 
@@ -618,7 +624,7 @@ impl Index {
 
     /// Just what the overview counts, for every session (no text columns).
     pub fn session_stats(&self) -> Result<Vec<SessionStat>> {
-        let mut st = self.conn.prepare_cached("SELECT agent, state, device, size, mtime FROM sessions")?;
+        let mut st = self.conn.prepare_cached("SELECT agent, state, device, size, mtime, key FROM sessions")?;
         let rows = st.query_map([], |r| {
             Ok(SessionStat {
                 agent: AgentKind::parse(&r.get::<_, String>(0)?).unwrap_or(AgentKind::Claude),
@@ -626,6 +632,7 @@ impl Index {
                 device: r.get(2)?,
                 size: r.get::<_, i64>(3)? as u64,
                 mtime: r.get(4)?,
+                key: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
