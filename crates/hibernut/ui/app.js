@@ -404,6 +404,7 @@ function openModal(dialogEl, onCancel) {
     if (closed) return;
     closed = true;
     if (S.dlg && S.dlg.el === modal) S.dlg = null;
+    if (!S.dlg) $("toasts").classList.remove("up");
     modal.classList.add("closing");
     setTimeout(() => modal.remove(), 140);
     if (prev && prev.focus && document.contains(prev)) prev.focus({ preventScroll: true });
@@ -424,6 +425,8 @@ function openModal(dialogEl, onCancel) {
     },
   };
   $("dialog-host").append(modal);
+  // At the bottom, a message would lie on the buttons of a dialog.
+  $("toasts").classList.add("up");
   return { modal, close };
 }
 
@@ -1439,7 +1442,8 @@ function archiveOutcome(j, req, single) {
     failed.length || skipped.length ? h("p", { class: "tally" }, L(`已归档 ${n(count)} · 跳过 ${n(skipped.length)} · 失败 ${n(failed.length)}`, `${n(count)} archived · ${n(skipped.length)} skipped · ${n(failed.length)} failed`)) : null,
     j.error ? h("p", { class: "selectable" }, j.error) : null,
     archiveGroups(failed, r, single),
-    failed.length ? h("p", { class: "muted" }, single
+    // Stopped as a whole: that is when people fear for their files the most.
+    failed.length || (j.error && !j.result) ? h("p", { class: "muted" }, single
       ? L("原文件还在原处。", "Its original file is still where it was.")
       : L("没归档成的会话，原文件都还在原处。", "Sessions that failed still have their original files where they were.")) : null,
     archiveGroups(skipped, r, single),
@@ -1623,8 +1627,10 @@ function putAwayOldNow(hibernated) {
 function fillReview(body, foot, p, move, ctl) {
   const picked = new Set(p.items.map((i) => i.key));
   const held = [...(p.skipped_in_use || []), ...(p.skipped_grace || []), ...(p.skipped || [])];
-  // Freed space is known for all together; a part gets its share.
-  const rate = p.raw > 0 ? p.freed / p.raw : 0;
+  // Freed space is known for all together; a part gets its share. More than
+  // the sessions themselves: copies kept here of restored ones go too.
+  const rate = p.raw > 0 ? Math.min(1, p.freed / p.raw) : 0;
+  const extra = Math.max(0, p.freed - p.raw);
   const boxes = [];
   const all = h("input", { type: "checkbox", id: "review-all", onchange: () => { for (const b of boxes) b.checked = all.checked; count(); } });
   const total = h("span", { class: "sheet-total", role: "status" });
@@ -1646,9 +1652,10 @@ function fillReview(body, foot, p, move, ctl) {
     const k = picked.size;
     all.checked = k === p.items.length;
     all.indeterminate = k > 0 && k < p.items.length;
-    const frees = Math.round(sum * rate);
+    const frees = Math.round(sum * rate) + extra;
     total.textContent = k
       ? L(`已选 ${n(k)} / ${n(p.items.length)} 个，共 ${bytes(sum)}`, `${n(k)} of ${n(p.items.length)} selected, ${bytes(sum)}`) + (frees > 0 ? L(`，约可释放 ${bytes(frees)}`, `, frees about ${bytes(frees)}`) : "")
+        + (extra > 0 ? L("（包括本机不再需要的旧副本）", " (including old copies no longer needed here)") : "")
       : L("没有选中会话", "Nothing selected");
     go.disabled = !k;
     go.textContent = move ? L(`移动 ${n(k)} 个会话`, `Move ${sessionsN(k)}`) : L(`归档 ${n(k)} 个会话`, `Archive ${sessionsN(k)}`);
@@ -5267,15 +5274,17 @@ function openShareModal(scope) {
   };
   const pick = (patch) => { Object.assign(sh.scope, patch); load(); };
 
-  const copyImage = () => canvas.toBlob((blob) => {
-    if (!blob) { toast(L("生成图片失败，请再试一次", "Could not make the image. Try again"), "err"); return; }
+  const copyImage = () => {
     const instead = L("无法复制图片，请改用“下载 PNG”", "Could not copy the image. Use Download PNG instead");
     if (!(navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined")) { toast(instead, "err"); return; }
-    navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]).then(
+    // The picture is still being made when it is handed over: WebKit only lets a
+    // page write to the clipboard during the click, not once the picture is done.
+    const png = new Promise((ok, no) => canvas.toBlob((blob) => (blob ? ok(blob) : no(new Error("no image"))), "image/png"));
+    navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
       () => toast(L("图片已复制", "Image copied"), "ok"),
       () => toast(instead, "err"),
     );
-  }, "image/png");
+  };
 
   const drawFilters = () => {
     const chip = (id, label, icon, patch) => h("span", { class: "fchip" }, icon, h("span", { class: "fchip-t" }, label),
