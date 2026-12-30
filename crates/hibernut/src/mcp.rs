@@ -303,17 +303,8 @@ fn recall_memory(engine: &mut Engine, a: &Value) -> Result<String> {
     let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
     let neighbors = a.get("neighbors").and_then(Value::as_u64).unwrap_or(1).clamp(0, 3) as usize;
 
-    if let Ok(st) = engine.memory_status() {
-        if st.total_chunks == 0 && !st.paused {
-            if st.total_sessions == 0 {
-                let _ = engine.scan(&no_progress);
-            }
-            let _ = engine.memory_backfill(Some(32), &no_progress);
-        }
-    }
-
     let rq = crate::memory::RecallQuery { query: q.to_string(), agent, project, since_ms, limit, neighbors, ..Default::default() };
-    if !engine.cfg.paused {
+    if !crate::memory::paused(engine)? {
         crate::memory::catch_up(engine, crate::memory::CATCH_UP, || true)?;
     }
     let res = engine.recall(&rq)?;

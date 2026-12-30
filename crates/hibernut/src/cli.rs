@@ -1946,10 +1946,10 @@ fn recall_cmd(
     let agent = agent.map(parse_agent).transpose()?;
     let since_ms = parse_since_ms(since)?;
     let mut e = Engine::open()?;
-    if !e.cfg.paused {
-        if crate::memory::engine_coverage(&e)?.discovered_sessions == 0 {
-            e.scan(&crate::engine::no_progress)?;
-        }
+    // What is new since is part of the library too: without it, coverage would
+    // claim to be complete.
+    e.scan(&crate::engine::no_progress)?;
+    if !crate::memory::paused(&e)? {
         crate::memory::catch_up(&e, crate::memory::CATCH_UP, || true)?;
     }
     let rq = crate::memory::RecallQuery {

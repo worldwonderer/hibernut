@@ -385,6 +385,87 @@ fn no_part_of_a_secret_is_kept_or_shown() {
     }
 }
 
+/// Titles and folders come from other places than the messages.
+#[test]
+fn titles_and_folders_are_masked_too() {
+    let w = World::new(false);
+    let secrets: Vec<String> = ["custom", "codex", "folder"].iter().map(|n| hex(n)).collect();
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    let p = w.claude(id, &format!("/w/token={}/app", secrets[2]), &[user("a question"), ai("an answer")]);
+    let mut lines = std::fs::read_to_string(&p).unwrap();
+    lines += &format!("{}\n", json!({"type": "custom-title", "customTitle": format!("Rotate AUTH_SECRET={}", secrets[0]), "sessionId": id}));
+    write(&p, &lines);
+    let codex = "019c0000-1111-7222-8333-444444444444";
+    w.codex(codex, "/w/x", &[user("another question"), ai("another answer")]);
+    write(&w.base().join("codex/session_index.jsonl"), &format!("{}\n", json!({"id": codex, "thread_name": format!("DB_PASSWORD={}", secrets[1])})));
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    assert!(e.index.session(&format!("claude:{id}")).unwrap().unwrap().meta.title.contains("AUTH_SECRET=***"));
+    // From the backup's own list, too, as after losing the index. (The folder is
+    // part of the paths files are put back to, so there it has to stay.)
+    drop(e);
+    let gone: Vec<String> = secrets.iter().map(|s| s[..9].to_string()).collect();
+    for round in ["backup", "reindex"] {
+        for f in ["index.db", "index.db-wal"] {
+            clean(&format!("{f} after {round}"), &String::from_utf8_lossy(&std::fs::read(w.paths().data_dir.join(f)).unwrap_or_default()), &gone[..2]);
+        }
+        for f in ["index.db", "index.db-wal", "index.db-shm"] {
+            let _ = std::fs::remove_file(w.paths().data_dir.join(f));
+        }
+        w.engine(|_| ()).reindex(&no_progress).unwrap();
+    }
+    let shown = [w.cli(&["show", "aaaaaaaa"]), w.cli(&["sessions", "--json"]), w.cli(&["recall", "question"])].join("\n");
+    clean("the command line", &shown, &gone);
+}
+
+/// Another computer gets every version's text; only the latest counts, in
+/// whatever order they arrive.
+#[test]
+fn an_older_versions_text_never_stands_in_for_the_latest() {
+    let w = World::new(false);
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    let mut e = w.engine(|_| ());
+    let mut packs = vec![];
+    for (i, word) in ["aardvark", "buffalo"].iter().enumerate() {
+        w.claude(id, "/w/x", &[user("which animal"), ai(format!("the {word} {}", "x".repeat(i)))]);
+        e.backup(None, "manual", &no_progress).unwrap();
+        for k in e.store.local.list("memory").unwrap() {
+            if !packs.iter().any(|(p, _)| *p == k) {
+                packs.push((k.clone(), e.store.local.get(&k).unwrap()));
+            }
+        }
+    }
+    assert_eq!(packs.len(), 2);
+    let latest = e.index.session(&format!("claude:{id}")).unwrap().unwrap().snapshot;
+    packs.sort_by_key(|(k, _)| memory::pack_snapshot_id(k) == latest);
+    e.index.conn.execute_batch("DELETE FROM memory_sources; DELETE FROM memory_fts; DELETE FROM memory_chunks; DELETE FROM kv WHERE k LIKE 'mem-imported:%'").unwrap();
+    for (k, sealed) in &packs {
+        memory::import_encrypted_pack(&e, k, sealed).unwrap();
+    }
+    assert!(ask(&e, "animal").hits[0].text.contains("buffalo"));
+}
+
+/// `search` reads the full text of a session that is only in the backup, also
+/// after the index was lost.
+#[test]
+fn a_lost_index_finds_put_away_sessions_again() {
+    let w = World::new(false);
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    w.claude(id, "/w/x", &[user("first question"), ai("the wombat did it"), user("thanks"), ai("welcome")]);
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    e.archive(&[format!("claude:{id}")], ArchiveMode::Keep, false, &no_progress).unwrap();
+    drop(e);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths().data_dir.join(f));
+    }
+    let mut e = w.engine(|_| ());
+    e.reindex(&no_progress).unwrap();
+    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    assert_eq!(ask(&e, "wombat").hits.len(), 1);
+    assert_eq!(e.index.list_sessions(&Filter { query: Some("wombat".into()), ..Default::default() }).unwrap().1, 1);
+}
+
 /// With masking off the person sees their own conversation as it is; what is
 /// kept for search stays masked.
 #[test]

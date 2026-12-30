@@ -132,12 +132,12 @@ fn kick_memory(app: &Shared, batch: usize) {
     std::thread::spawn(move || {
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let res = Engine::open_at(paths).and_then(|mut e| {
-            if memory_paused(&e)? {
+            if crate::memory::paused(&e)? {
                 return Ok(());
             }
-            crate::memory::catch_up(&e, std::time::Duration::MAX, || !memory_paused(&e).unwrap_or(true))?;
+            crate::memory::catch_up(&e, std::time::Duration::MAX, || !crate::memory::paused(&e).unwrap_or(true))?;
             let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
-            if !busy && !memory_paused(&e)? && e.memory_status()?.unembedded_sessions > 0 {
+            if !busy && !crate::memory::paused(&e)? && e.memory_status()?.unembedded_sessions > 0 {
                 e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
             }
             Ok(())
@@ -148,10 +148,6 @@ fn kick_memory(app: &Shared, batch: usize) {
         app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
     });
-}
-
-fn memory_paused(e: &Engine) -> Result<bool> {
-    Ok(e.cfg.paused || e.index.kv_get("memory_paused")?.as_deref() == Some("1"))
 }
 
 fn token_file(paths: &Paths) -> std::path::PathBuf {
@@ -992,7 +988,6 @@ fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     let mut v = serde_json::to_value(&st)?;
     v["indexed_chunks"] = json!(st.total_chunks);
     v["backfill_running"] = json!(backfill_running);
-    v["paused"] = json!(memory_paused(e)?);
     Ok(v)
 }
 
