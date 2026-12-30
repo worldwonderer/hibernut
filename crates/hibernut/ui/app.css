@@ -179,13 +179,6 @@ code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 input:focus-visible { outline: none; }
 
-/* Strict tabular numerals across every metric, size, count, latency, and table */
-.tile .v, .hero-num, .hero-meta, .row .right, .size, .status, .run-text, .bar-label,
-.mem-status-stats, .mem-meta-bar, .mem-prov, .mem-pill, .utable, .yaxis, .xaxis,
-.chart-tip, .vers button, .policy-pill, .butler-headline, .butler-sub, .butler-ready-info {
-  font-variant-numeric: tabular-nums;
-}
-
 /* ------------------------------------------------------------- scrollbars */
 html:not(.mac) ::-webkit-scrollbar { width: 10px; height: 10px; }
 html:not(.mac) ::-webkit-scrollbar-track, html:not(.mac) ::-webkit-scrollbar-corner { background: transparent; }
@@ -1564,4 +1557,11 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
   color: var(--fg-2);
   font-size: 13px;
   z-index: 50;
+}
+
+/* Strict tabular numerals placed after all `font:` shorthands so cascade never resets font-variant-numeric */
+.tile .v, .hero-num, .hero-sub, .hero-meta, .row .right, .size, .status, .run-text, .bar-label,
+.mem-status-stats, .mem-meta-bar, .mem-prov, .mem-pill, .utable, .utable td, .yaxis, .xaxis,
+.chart-tip, .vers button, .policy-pill, .butler-headline, .butler-sub, .butler-ready-info {
+  font-variant-numeric: tabular-nums;
 }

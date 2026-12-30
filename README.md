@@ -97,19 +97,6 @@ LLM‑summarized memory tools smooth over exact error codes, config flags, and t
 - **`< 0.8%` disk footprint**: Inline base64 screenshots are stripped before indexing, keeping double‑redacted text, `FTS5` postings, and `int8` vectors in a compact SQLite index (`~86 MB` full SQLite index and `12.7 MB` `int8` vector table for `11.74 GB` / `27,827` chunks of raw sessions). Queries complete in **`18–56 ms` `p50`** on Apple silicon (**`0.5 ms` `p50`** in full‑text mode).
 - **5.2 MB macOS DMG (~14 MB CLI binary), quiet fans**: Pure Rust with zero bundled weights or external C++ runtime dylibs. Full‑text search works instantly; `hibernut memory enable` downloads `ibm-granite/granite-embedding-107m-multilingual` (`223.1 MB`, Apache‑2.0) once and embeds on `PRIO_DARWIN_BG` efficiency cores without blocking queries.
 
-## Benchmarks
-
-Empirical measurements on **Apple M4 Pro** across a real‑world `11.74 GB` multi‑tool corpus (`280` sessions, `51,136` turns, `27,827` chunks across Claude Code, Codex, and Antigravity) using `ibm-granite/granite-embedding-107m-multilingual` (`384d` `int8`‑quantized, pure‑Rust `candle` CPU inference):
-
-| Metric | Measured on M4 Pro (`11.74 GB` / `27,827` chunks) |
-| :-- | :-- |
-| **App & model footprint** | `5.2 MB` macOS `.dmg` (`~14 MB` CLI binary); `223.1 MB` neural model downloaded once on demand |
-| **Initial full‑text index (`FTS5`)** | **`3.2 s`** cold build (`280` sessions immediately searchable) |
-| **Background neural vector backfill** | **`~9–10 chunks/s`** on `PRIO_DARWIN_BG` efficiency cores (non‑blocking, pausable anytime) |
-| **Vector & total index overhead** | **`12.7 MB`** `int8` vector table (**`0.11%`** of raw) · **`~86 MB`** total SQLite index (**`< 0.8%`** of raw) |
-| **Query latency (`p50`)** | **`18–56 ms`** hybrid (`Semantic + Full-text`) · **`0.5 ms`** `Full-text` only |
-| **Recall accuracy (`Hit@3`)** | **`10 / 10`** across bilingual (EN + 简体中文) conceptual queries and exact error/code identifiers |
-
 ### 2 · Cross‑tool memory for your AI agents (MCP)
 
 ```sh
@@ -132,6 +119,19 @@ Click **Usage Share Card** on **Overview** or **Usage** to export a `1200×675` 
   - **Safe by design**: Sessions modified in the last 30 minutes are skipped. Permanent deletion never appears on main cards or lists — it is isolated behind the transcript detail `⋯` menu with mandatory two‑step confirmation.
 - **1‑step Restore (`hibernut restore <id>`)**: Restores transcripts, tool outputs, sub‑agent rollouts, and Antigravity `brain` directories to the exact path each tool expects (supporting `--map OLD=NEW` if a project moved) and prints the ready `claude --resume <id>` or `codex resume <id>` command.
 - **Multi‑computer memory & archive sync**: Point a second machine at the same backup folder and hibernut adopts the `age` key stored there and syncs encrypted memory packs (`hibernut sync`), enabling full `hibernut recall` across workstations without downloading gigabytes of raw screenshots first.
+
+## Benchmarks
+
+Empirical measurements on **Apple M4 Pro** across a real‑world `11.74 GB` multi‑tool corpus (`280` sessions, `51,136` turns, `27,827` chunks across Claude Code, Codex, and Antigravity) using `ibm-granite/granite-embedding-107m-multilingual` (`384d` `int8`‑quantized, pure‑Rust `candle` CPU inference):
+
+| Metric | Measured on M4 Pro (`11.74 GB` / `27,827` chunks) |
+| :-- | :-- |
+| **App & model footprint** | `5.2 MB` macOS `.dmg` (`~14 MB` CLI binary); `223.1 MB` neural model downloaded once on demand |
+| **Initial full‑text index (`FTS5`)** | **`3.2 s`** cold build (`280` sessions immediately searchable) |
+| **Background neural vector backfill** | **`~9–10 chunks/s`** on `PRIO_DARWIN_BG` efficiency cores (non‑blocking, pausable anytime) |
+| **Vector & total index overhead** | **`12.7 MB`** `int8` vector table (**`0.11%`** of raw) · **`~86 MB`** total SQLite index (**`< 0.8%`** of raw) |
+| **Query latency (`p50`)** | **`18–56 ms`** hybrid (`Semantic + Full-text`) · **`0.5 ms`** `Full-text` only |
+| **Recall accuracy (`Hit@3`)** | **`10 / 10`** across bilingual (EN + 简体中文) conceptual queries and exact error/code identifiers |
 
 ## Supported tools
 

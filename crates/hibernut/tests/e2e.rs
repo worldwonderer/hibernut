@@ -4428,3 +4428,264 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
         .join(format!("{claude_id}.jsonl"));
     assert!(relocated_file.exists(), "restored into relocated project dir");
 }
+
+#[test]
+fn cli_version_reports_0_2_0() {
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+    let out = std::process::Command::new(bin).arg("--version").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hibernut 0.2.0");
+}
+
+#[test]
+fn cli_archive_non_tty_open_pipe_fails_fast_and_yes_succeeds() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let models = tmp.path().join("models");
+    let claude_dir = tmp.path().join("claude/projects");
+    let empty = tmp.path().join("empty");
+    let proj = tmp.path().join("work/app");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+
+    let sid = "c7c7c7c7-1111-4222-8333-555555555555";
+    let cwd = proj.to_string_lossy().to_string();
+    let pdir = claude_dir.join(hibernut::agents::claude::project_dir_name(&cwd));
+    let body = format!(
+        "{}\n{}\n",
+        json!({"type":"user","cwd":cwd,"sessionId":sid,"timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"Check non-TTY archive fail-fast"}}),
+        json!({"type":"assistant","cwd":cwd,"sessionId":sid,"timestamp":"2026-11-01T10:00:05Z","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":" ".repeat(8192)}]}}),
+    );
+    let sfile = write(&pdir.join(format!("{sid}.jsonl")), body.as_bytes());
+    age_file(&sfile, 40);
+
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+    let base_cmd = |lang: &str| {
+        let mut c = Command::new(bin);
+        c.env("HIBERNUT_HOME", &home)
+            .env("HIBERNUT_MODEL_DIR", &models)
+            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+            .env("HIBERNUT_CLAUDE_DIR", &claude_dir)
+            .env("HIBERNUT_CODEX_DIR", &empty)
+            .env("HIBERNUT_AGY_CLI_DIR", &empty)
+            .env("HIBERNUT_AGY_IDE_DIR", &empty)
+            .env("HIBERNUT_LANG", lang);
+        c
+    };
+
+    // Keep ChildStdin open without EOF so a blocking read_line would hang forever.
+    for (lang, expected_hint) in [
+        ("en", "--yes (-y)"),
+        ("zh", "--yes（-y）"),
+    ] {
+        let t0 = Instant::now();
+        let mut child = base_cmd(lang)
+            .arg("archive")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _keep_stdin_open = child.stdin.take().unwrap();
+        let mut exited = None;
+        while t0.elapsed() < Duration::from_secs(1) {
+            if let Some(st) = child.try_wait().unwrap() {
+                exited = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if exited.is_none() {
+            let _ = child.kill();
+            panic!("hibernut archive hung >= 1s on non-TTY open pipe (lang={lang})");
+        }
+        let elapsed = t0.elapsed();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "expected non-zero exit without --yes");
+        let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(combined.contains(expected_hint), "missing --yes hint ({elapsed:?}):\n{combined}");
+        assert!(combined.contains("--dry-run"), "missing --dry-run hint:\n{combined}");
+        assert!(sfile.exists(), "original session file must remain untouched when archive aborts");
+    }
+
+    // Passing --yes over non-TTY piped stdin succeeds cleanly, and restore brings it back.
+    let ok = base_cmd("en").args(["archive", "--yes"]).stdin(Stdio::piped()).output().unwrap();
+    assert!(ok.status.success(), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
+    assert!(!sfile.exists(), "archived original removed after verification");
+
+    let restored = base_cmd("en").args(["restore", "c7c7c7c7"]).output().unwrap();
+    assert!(restored.status.success(), "stderr: {}", String::from_utf8_lossy(&restored.stderr));
+    assert!(sfile.exists(), "restored back to original path");
+}
+
+#[test]
+fn codex_discovery_short_ids_uuidv7_and_dir_layout_symmetry() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let models = tmp.path().join("models");
+    let empty = tmp.path().join("empty");
+    let outer_claude = tmp.path().join(".claude");
+    let claude_projects = outer_claude.join("projects");
+    let codex_root = tmp.path().join(".codex");
+    let codex_sessions = codex_root.join("sessions");
+    let proj = tmp.path().join("work/demo");
+    for d in [&models, &empty, &claude_projects, &codex_sessions, &proj] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // 1) Synthetic short-ID rollout: rollout-2026-11-15-demo.jsonl
+    let short_rollout = [
+        json!({"timestamp":"2026-11-15T09:00:00Z","type":"session_meta","payload":{"id":"demo","cwd":proj,"model_provider":"openai"}}),
+        json!({"type":"turn_context","payload":{"model":"gpt-5.4-codex","cwd":proj}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Short synthetic rollout test"}]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Discovered cleanly."}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    write(&codex_sessions.join("2026/11/15/rollout-2026-11-15-demo.jsonl"), short_rollout.as_bytes());
+
+    // 2) Real UUIDv7 rollout: rollout-2026-11-16T09-30-00-<uuidv7>.jsonl
+    let uuid_v7 = "019d7777-8888-7999-8aaa-bbbbbbbbbbbb";
+    let uuid_rollout = [
+        json!({"timestamp":"2026-11-16T09:30:00Z","type":"session_meta","payload":{"id":uuid_v7,"cwd":proj,"model_provider":"openai"}}),
+        json!({"type":"turn_context","payload":{"model":"gpt-5.4-codex","cwd":proj}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"UUIDv7 rollout test"}]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"UUIDv7 discovered cleanly."}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    write(
+        &codex_sessions.join(format!("2026/11/16/rollout-2026-11-16T09-30-00-{uuid_v7}.jsonl")),
+        uuid_rollout.as_bytes(),
+    );
+
+    // 3) Claude session under outer `.claude/projects/...`
+    let claude_id = "e1e1e1e1-2222-4333-8444-666666666666";
+    let cwd = proj.to_string_lossy().to_string();
+    let pdir = claude_projects.join(hibernut::agents::claude::project_dir_name(&cwd));
+    let claude_body = format!(
+        "{}\n{}\n",
+        json!({"type":"user","cwd":cwd,"sessionId":claude_id,"timestamp":"2026-11-17T10:00:00Z","message":{"role":"user","content":"Outer .claude dir discovery"}}),
+        json!({"type":"assistant","cwd":cwd,"sessionId":claude_id,"timestamp":"2026-11-17T10:00:04Z","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"OK"}]}}),
+    );
+    write(&pdir.join(format!("{claude_id}.jsonl")), claude_body.as_bytes());
+
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+    for (idx, (c_dir, x_dir)) in [
+        (&claude_projects, &codex_root),
+        (&outer_claude, &codex_sessions),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let home = tmp.path().join(format!("home-{idx}"));
+        let out = Command::new(bin)
+            .args(["sessions", "--json"])
+            .env("HIBERNUT_HOME", &home)
+            .env("HIBERNUT_MODEL_DIR", &models)
+            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+            .env("HIBERNUT_CLAUDE_DIR", c_dir)
+            .env("HIBERNUT_CODEX_DIR", x_dir)
+            .env("HIBERNUT_AGY_CLI_DIR", &empty)
+            .env("HIBERNUT_AGY_IDE_DIR", &empty)
+            .env("HIBERNUT_LANG", "en")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut ids: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["session_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec![uuid_v7.to_string(), "demo".to_string(), claude_id.to_string()],
+            "mismatch for claude_dir={c_dir:?}, codex_dir={x_dir:?}: {rows}"
+        );
+    }
+}
+
+#[test]
+fn cli_singular_session_grammar_and_zero_freed_tiny_file_copy() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+
+    for lang in ["en", "zh"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let models = tmp.path().join("models");
+        let claude_dir = tmp.path().join("claude/projects");
+        let empty = tmp.path().join("empty");
+        let proj = tmp.path().join("work/tiny");
+        for d in [&models, &empty, &proj] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Tiny 2-line session (~220 bytes) where compressed+encrypted pack overhead >= raw bytes (freed == 0).
+        let sid = "f9f9f9f9-1111-4222-8333-777777777777";
+        let cwd = proj.to_string_lossy().to_string();
+        let pdir = claude_dir.join(hibernut::agents::claude::project_dir_name(&cwd));
+        let tiny_body = format!(
+            "{}\n{}\n",
+            json!({"type":"user","cwd":cwd,"sessionId":sid,"timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":"hi"}}),
+            json!({"type":"assistant","cwd":cwd,"sessionId":sid,"timestamp":"2026-11-01T10:00:01Z","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}]}}),
+        );
+        let sfile = write(&pdir.join(format!("{sid}.jsonl")), tiny_body.as_bytes());
+        age_file(&sfile, 45);
+
+        let run_cli = |args: &[&str]| -> String {
+            let out = Command::new(bin)
+                .args(args)
+                .env("HIBERNUT_HOME", &home)
+                .env("HIBERNUT_MODEL_DIR", &models)
+                .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+                .env("HIBERNUT_CLAUDE_DIR", &claude_dir)
+                .env("HIBERNUT_CODEX_DIR", &empty)
+                .env("HIBERNUT_AGY_CLI_DIR", &empty)
+                .env("HIBERNUT_AGY_IDE_DIR", &empty)
+                .env("HIBERNUT_LANG", lang)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "args={args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let st_before = run_cli(&["status"]);
+        let dry = run_cli(&["archive", "--dry-run"]);
+        let arch = run_cli(&["archive", "--yes"]);
+        let st_after = run_cli(&["status"]);
+        let all = format!("{st_before}\n---\n{dry}\n---\n{arch}\n---\n{st_after}");
+
+        for forbidden in ["1 sessions", "freeing 0 B", "freeing ~0 B", "0 B freed", "释放 0 B", "已释放 0 B"] {
+            assert!(!all.contains(forbidden), "found forbidden `{forbidden}` in ({lang}):\n{all}");
+        }
+
+        if lang == "en" {
+            assert!(st_before.contains("1 active session"), "expected singular `1 active session`:\n{st_before}");
+            assert!(dry.contains("Will archive 1 session"), "expected singular `Will archive 1 session`:\n{dry}");
+            assert!(
+                arch.contains("✓ Archived 1 session (verified & stored in archive)"),
+                "expected verified archive message without 0 B:\n{arch}"
+            );
+            assert!(st_after.contains("1 archived"), "expected `1 archived` without `(0 B freed)`:\n{st_after}");
+        } else {
+            assert!(dry.contains("将归档 1 个会话"), "expected `将归档 1 个会话`:\n{dry}");
+            assert!(
+                arch.contains("✓ 已归档 1 个会话（已校验并归档）"),
+                "expected `✓ 已归档 1 个会话（已校验并归档）`:\n{arch}"
+            );
+            assert!(st_after.contains("已归档 1 个会话"), "expected `已归档 1 个会话` without `已释放 0 B`:\n{st_after}");
+        }
+    }
+}
