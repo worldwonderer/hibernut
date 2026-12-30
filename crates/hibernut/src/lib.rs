@@ -16,6 +16,7 @@ pub mod i18n;
 pub mod index;
 pub mod lock;
 pub mod mcp;
+pub mod memory;
 pub mod redact;
 pub mod store;
 mod swap;

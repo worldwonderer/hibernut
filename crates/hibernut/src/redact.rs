@@ -10,18 +10,18 @@ fn patterns() -> &'static Vec<Regex> {
             // Private key blocks
             r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
             // Vendor tokens
-            r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}",
-            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
-            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\bsk-(?:(?:ant|proj|live|test)-[A-Za-z0-9_\-]{10,}|[A-Za-z0-9_\-]{16,})",
+            r"\bgh[pousr]_[A-Za-z0-9]{12,}",
+            r"\bgithub_pat_[A-Za-z0-9_]{16,}",
             r"\bxox[abpors]-[A-Za-z0-9-]{10,}",
             r"\bAKIA[0-9A-Z]{16}\b",
-            r"\bAIza[0-9A-Za-z_\-]{30,}",
-            r"\bya29\.[0-9A-Za-z_\-]{20,}",
-            r"\bglpat-[A-Za-z0-9_\-]{16,}",
-            r"\bAGE-SECRET-KEY-1[0-9A-Z]{50,}",
+            r"\bAIza[0-9A-Za-z_\-]{24,}",
+            r"\bya29\.[0-9A-Za-z_\-]{16,}",
+            r"\bglpat-[A-Za-z0-9_\-]{12,}",
+            r"(?i)\bAGE-SECRET-KEY-1[0-9A-Z]{16,}",
             r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
             // Authorization headers
-            r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{16,}",
+            r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{12,}",
             // key = value style secrets
             r#"(?i)\b(api[_-]?key|secret|token|passwd|password|access[_-]?key|private[_-]?key|client[_-]?secret)\b(["']?\s*[:=]\s*["']?)[^\s"',;]{6,}"#,
             // URLs with credentials
@@ -50,9 +50,18 @@ pub fn mask(text: &str) -> String {
 
 /// Remove inline base64 images and other huge blobs.
 pub fn strip_blobs(text: &str) -> String {
+    strip_blobs_with(text, crate::i18n::s("[已省略二进制内容]", "[binary content omitted]"))
+}
+
+/// Locale-independent blob stripping + secret masking for deterministic indexing.
+pub fn sanitize_memory(text: &str) -> String {
+    mask(&strip_blobs_with(text, "[binary content omitted]"))
+}
+
+fn strip_blobs_with(text: &str, placeholder: &str) -> String {
     static B64: OnceLock<Regex> = OnceLock::new();
     let re = B64.get_or_init(|| Regex::new(r"(data:[a-z]+/[a-z0-9.+\-]+;base64,)?[A-Za-z0-9+/=]{800,}").unwrap());
-    re.replace_all(text, crate::i18n::s("[已省略二进制内容]", "[binary content omitted]")).into_owned()
+    re.replace_all(text, placeholder).into_owned()
 }
 
 #[cfg(test)]

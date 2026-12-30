@@ -44,6 +44,14 @@ impl Paths {
     pub fn lock_file(&self) -> PathBuf {
         self.data_dir.join("hibernut.lock")
     }
+    pub fn models_dir(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("HIBERNUT_MODEL_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        self.data_dir.join("models")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

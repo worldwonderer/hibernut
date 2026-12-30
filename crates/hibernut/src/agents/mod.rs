@@ -245,7 +245,11 @@ pub fn primary_file(agent: AgentKind, id: &str, files: &[String]) -> Option<Stri
     match agent {
         AgentKind::Claude => files.iter().find(|f| f.ends_with(&format!("{id}.jsonl"))).cloned(),
         AgentKind::Codex => files.first().cloned(),
-        AgentKind::Agy => files.iter().find(|f| f.ends_with("transcript_full.jsonl")).cloned(),
+        AgentKind::Agy => files
+            .iter()
+            .find(|f| f.ends_with("transcript_full.jsonl"))
+            .or_else(|| files.iter().find(|f| f.ends_with("transcript.jsonl")))
+            .cloned(),
     }
 }
 

@@ -152,6 +152,23 @@ CREATE TABLE IF NOT EXISTS usage_files(root TEXT NOT NULL, rel TEXT NOT NULL, si
   PRIMARY KEY(root, rel)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS deleted(id TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS memory_sources(
+  key TEXT PRIMARY KEY, agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, snapshot TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '',
+  chunk_count INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_chunks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
+  agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
+  title TEXT NOT NULL, project TEXT NOT NULL, ts INTEGER NOT NULL,
+  turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,
+  body TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
+CREATE INDEX IF NOT EXISTS memory_chunks_key ON memory_chunks(key, chunk_idx);
+CREATE INDEX IF NOT EXISTS memory_chunks_filter ON memory_chunks(agent, ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.''');
+CREATE TABLE IF NOT EXISTS memory_vectors(
+  chunk_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+  scale REAL NOT NULL, vec BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS memory_vectors_model ON memory_vectors(model_id);
 "#;
 
 const SESSION_COLS: &str = "key, root, agent, session_id, device, state, title, project, model, account, provider, origin, turns, first_user, last_reply, started, size, mtime, files, fingerprint, snapshot, backed_up, archived_at";
@@ -577,6 +594,7 @@ impl Index {
     pub fn remove_session(&self, key: &str) -> Result<()> {
         self.conn.execute("DELETE FROM sessions WHERE key=?", [key])?;
         self.delete_text(key)?;
+        self.atomically(|| crate::memory::delete_session_memory_inner(self, key))?;
         Ok(())
     }
 

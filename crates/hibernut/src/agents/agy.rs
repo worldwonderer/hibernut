@@ -122,7 +122,12 @@ pub fn summaries(root: &Path) -> HashMap<String, Summary> {
 pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>) -> Result<(Meta, String)> {
     let mut meta = Meta::default();
     let mut text = String::new();
-    if let Some(t) = found.files.iter().find(|f| f.rel.ends_with("transcript_full.jsonl")) {
+    if let Some(t) = found
+        .files
+        .iter()
+        .find(|f| f.rel.ends_with("transcript_full.jsonl"))
+        .or_else(|| found.files.iter().find(|f| f.rel.ends_with("transcript.jsonl")))
+    {
         let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t.rel), crate::transcript::SUMMARY_BUDGET)?;
         text = crate::transcript::search_text(&parsed.turns, 200_000);
         meta = parsed.meta;

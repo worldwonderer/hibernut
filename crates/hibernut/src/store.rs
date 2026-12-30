@@ -338,6 +338,39 @@ impl Store {
         self.local.delete(&format!("snapshots/{device}/{id}"))
     }
 
+    pub fn write_memory_pack(&self, device: &str, pack_id: &str, raw: &[u8]) -> Result<u64> {
+        let compressed = zstd::bulk::compress(raw, self.level)?;
+        let sealed = self.keys.encrypt(&compressed)?;
+        self.local.put(&format!("memory/{device}/{pack_id}"), &sealed)?;
+        Ok(sealed.len() as u64)
+    }
+
+    pub fn open_memory_pack(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+        let compressed = self.keys.decrypt(sealed)?;
+        zstd::decode_all(&compressed[..]).with_context(|| crate::t!("记忆索引包解压失败", "Couldn't decompress the memory pack"))
+    }
+
+    pub fn delete_memory_packs(&self, device: &str, snap_id: &str) -> Result<()> {
+        let prefix = format!("memory/{device}/{snap_id}");
+        for k in self.local.list(&format!("memory/{device}"))? {
+            if k == prefix || k.starts_with(&format!("{prefix}-")) {
+                let _ = self.local.delete(&k);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_other_memory_packs(&self, device: &str, snap_id: &str, keep_pack_id: &str) -> Result<()> {
+        let prefix = format!("memory/{device}/{snap_id}");
+        let keep_key = format!("memory/{device}/{keep_pack_id}");
+        for k in self.local.list(&format!("memory/{device}"))? {
+            if (k == prefix || k.starts_with(&format!("{prefix}-"))) && k != keep_key {
+                let _ = self.local.delete(&k);
+            }
+        }
+        Ok(())
+    }
+
     pub fn write_device(&self, d: &DeviceInfo) -> Result<()> {
         self.put_object(&format!("devices/{}", d.id), &serde_json::to_vec(d)?)
     }

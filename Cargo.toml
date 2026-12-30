@@ -94,3 +94,9 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.crossbeam-utils]
 opt-level = 3
+[profile.release.package.candle-core]
+opt-level = 3
+[profile.release.package.candle-nn]
+opt-level = 3
+[profile.release.package.gemm]
+opt-level = 3
