@@ -561,6 +561,26 @@ fn a_cold_search_covers_everything() {
     assert_eq!(r["mode"], "bm25");
 }
 
+/// Sessions made since the last look count at once; paused, nothing is read and
+/// the answer says how much is missing.
+#[test]
+fn new_sessions_count_and_pausing_holds_everywhere() {
+    let w = World::new(false);
+    let coverage = || serde_json::from_str::<Value>(&w.cli(&["recall", "module", "--json"])).unwrap()["coverage"].clone();
+    let add = |i| w.claude(&numbered(i), "/w/lib", &[user(format!("question about module{i}")), ai("it is fine")]);
+    add(0);
+    assert_eq!((&coverage()["discovered_sessions"], &coverage()["complete"]), (&json!(1), &json!(true)));
+    add(1);
+    assert_eq!((&coverage()["discovered_sessions"], &coverage()["complete"]), (&json!(2), &json!(true)));
+    w.engine(|_| ()).index.kv_set("memory_paused", "1").unwrap();
+    add(2);
+    assert_eq!((&coverage()["discovered_sessions"], &coverage()["pending_sessions"]), (&json!(3), &json!(1)));
+    assert!(w.cli(&["recall", "module0"]).contains("only 2/3 sessions indexed"));
+    assert!(w.mcp(&[("recall_memory", json!({"query": "module0"}))])[0].contains("only 2/3 sessions"));
+    let status: Value = serde_json::from_str(&w.cli(&["memory", "status", "--json"])).unwrap();
+    assert_eq!(status["paused"], true);
+}
+
 #[test]
 fn coverage_says_what_is_left_and_always_completes() {
     let w = World::new(true);

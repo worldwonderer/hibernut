@@ -1529,7 +1529,9 @@ mod tests {
     #[test]
     fn long_text_is_quick() {
         let unit = "fn next_token(&mut self) -> Token { self.key = cache_key(path); } // 读取 token 并写入缓存\nAUTH_SECRET=abcdef0123456789 \"password\": \"hunter2\" max_tokens: 4096\nplain words about nothing in particular, with a link https://example.com/a?b=c\n";
-        let normal = unit.repeat((10 << 20) / unit.len());
+        // A debug build is some thirty times slower.
+        let mb = if cfg!(debug_assertions) { 1 << 18 } else { 1 << 20 };
+        let normal = unit.repeat(10 * mb / unit.len());
         let t0 = std::time::Instant::now();
         let m = mask(&normal);
         let took = t0.elapsed();
@@ -1538,7 +1540,7 @@ mod tests {
         assert!(took < limit, "{took:?}");
         for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "token:a:b:", "cookie:a;", "cookie: a=b; ", "authorization:", "authorization: x ", "key: “a", "key:\n a", "\"KEY\",\"a\""] {
             let t0 = std::time::Instant::now();
-            mask(&bad.repeat((1 << 20) / bad.len()));
+            mask(&bad.repeat(mb / bad.len()));
             assert!(t0.elapsed() < limit, "{bad:?} took {:?}", t0.elapsed());
         }
     }

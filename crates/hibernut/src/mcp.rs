@@ -637,6 +637,8 @@ mod cli_exe_tests {
         assert!(err.to_string().contains("AI"), "expected AI disabled error, got: {err}");
 
         engine.cfg.ai.enabled = true;
+        // `serve` does this before the first call.
+        engine.scan(&crate::engine::no_progress).unwrap();
         let out = call(&mut engine, "recall_memory", &json!({"query": "candle ONNX", "neighbors": 1})).unwrap();
         assert!(out.contains(sid), "expected provenance session_id in output:\n{out}");
         assert!(out.contains("candle"), "expected verbatim hit in output:\n{out}");
