@@ -8,7 +8,7 @@ use crate::crypto::Keys;
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
 pub use crate::lock::FileLock;
 use crate::store::{chunk_reader, pack_key, place_of, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, KEY_FILE};
-use crate::swap::{size_and_time, Stage, Swap};
+use crate::swap::{size_and_time, stamp_matches_stat, Stage, Stamp, Swap};
 use crate::usage::{self, Source};
 use crate::util::now_ms;
 use anyhow::{bail, Context, Result};
@@ -1547,7 +1547,15 @@ impl Engine {
     /// with `commit`, or none.
     fn remove_originals(&self, root: &Root, row: &SessionRow, found: &Found, commit: impl FnOnce() -> Result<()>) -> Result<u64> {
         self.check_finished(&row.key)?;
-        let mut swap = Swap::new(found.files.iter().map(|s| (root.path.join(&s.rel), false, Some((s.size, s.mtime)))));
+        let files = found.files.iter().map(|s| {
+            let p = root.path.join(&s.rel);
+            let was = match size_and_time(&p) {
+                Some(st) if stamp_matches_stat(st, s.size, s.mtime) => Some(st),
+                _ => Some((s.size, i128::MIN, 0)),
+            };
+            (p, false, was)
+        });
+        let mut swap = Swap::new(files);
         swap.stage = Stage::Renaming;
         self.note_unfinished(&row.key, &swap)?;
         let done = swap.run().and_then(|()| {
@@ -2051,7 +2059,7 @@ impl Engine {
                 Ok(())
             }
         };
-        let mut writes: Vec<(PathBuf, &FileEntry, bool, Option<(u64, i64)>)> = vec![];
+        let mut writes: Vec<(PathBuf, &FileEntry, bool, Option<Stamp>)> = vec![];
         let mut same_logs = vec![];
         for e in &m.files {
             let mut rel = e.stat.rel.clone();
@@ -2113,7 +2121,7 @@ impl Engine {
             }
         }
         // Its database would take in a newer log that is still lying there.
-        let mut logs: Vec<(PathBuf, Option<(u64, i64)>)> = vec![];
+        let mut logs: Vec<(PathBuf, Option<Stamp>)> = vec![];
         let db = format!("conversations/{}.db", m.session_id);
         if agent == AgentKind::Agy && m.files.iter().any(|e| e.stat.rel == db) {
             let comes = writes.iter().any(|w| w.0 == root.path.join(&db));

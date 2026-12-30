@@ -14,10 +14,89 @@
 use crate::agents::ASIDE;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-pub fn size_and_time(p: &Path) -> Option<(u64, i64)> {
-    std::fs::metadata(p).ok().map(|m| (m.len(), crate::util::mtime_ms(&m)))
+/// File size, nanosecond modification time since `UNIX_EPOCH`, and 64-bit `blake3` content digest.
+pub type Stamp = (u64, i128, u64);
+
+fn mtime_ns(m: &std::fs::Metadata) -> i128 {
+    m.modified()
+        .ok()
+        .and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_nanos() as i128)
+                .or_else(|| {
+                    std::time::UNIX_EPOCH
+                        .duration_since(t)
+                        .ok()
+                        .map(|d| -(d.as_nanos() as i128))
+                })
+        })
+        .unwrap_or(0)
+}
+
+fn file_digest(f: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    if len == 0 {
+        let out = hasher.finalize();
+        return Ok(u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap()));
+    }
+    const FULL_LIMIT: u64 = 16 << 20;
+    let mut buf = [0u8; 64 * 1024];
+    if len <= FULL_LIMIT {
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        const WIN: u64 = 64 * 1024;
+        for off in [0, (len / 2).saturating_sub(WIN / 2), len.saturating_sub(WIN)] {
+            f.seek(SeekFrom::Start(off))?;
+            let mut rem = (WIN as usize).min((len - off) as usize);
+            while rem > 0 {
+                let n = f.read(&mut buf[..rem])?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                rem -= n;
+            }
+        }
+    }
+    let out = hasher.finalize();
+    Ok(u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap()))
+}
+
+/// Content-and-metadata stamp invariant under `rename` / `hard_link` (never depends on path name).
+pub fn size_and_time(p: &Path) -> Option<Stamp> {
+    match std::fs::File::open(p) {
+        Ok(mut f) => {
+            let m = f.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            let len = m.len();
+            let ns = mtime_ns(&m);
+            let digest = file_digest(&mut f, len).ok()?;
+            Some((len, ns, digest))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            let m = std::fs::metadata(p).ok()?;
+            m.is_file().then(|| (m.len(), mtime_ns(&m), 0))
+        }
+    }
+}
+
+pub fn stamp_matches_stat(st: Stamp, size: u64, mtime_ms: i64) -> bool {
+    let ms = if st.1 >= 0 { (st.1 / 1_000_000) as i64 } else { 0 };
+    st.0 == size && ms == mtime_ms
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,11 +117,11 @@ pub struct Step {
     pub new: Option<PathBuf>,
     /// Where to put what is there now, if anything.
     pub old: Option<PathBuf>,
-    /// Size and time of what is there now. If they change, someone is using it.
-    pub was: Option<(u64, i64)>,
-    /// Size and time of `new`, once it's written.
+    /// Size, nanosecond mtime, and content digest of what is there now. If they change, someone is using it.
+    pub was: Option<Stamp>,
+    /// Size, nanosecond mtime, and content digest of `new`, once it's written.
     #[serde(default)]
-    pub put: Option<(u64, i64)>,
+    pub put: Option<Stamp>,
     /// What was set aside goes here in the end, rather than away.
     #[serde(default)]
     pub keep: Option<PathBuf>,
@@ -84,7 +163,7 @@ impl Step {
 
     /// SQLite takes an empty log for none, and uses it for a new database.
     fn is_empty_log(&self) -> bool {
-        self.path.to_str().is_some_and(|p| p.ends_with(".db-wal")) && self.was.is_some_and(|(size, _)| size == 0)
+        self.path.to_str().is_some_and(|p| p.ends_with(".db-wal")) && self.was.is_some_and(|(size, ..)| size == 0)
     }
 
     /// The index of a log, which SQLite makes again.
@@ -175,7 +254,7 @@ fn database(path: &Path) -> Option<PathBuf> {
 }
 
 fn written(p: &Path) -> bool {
-    size_and_time(p).is_some_and(|(size, _)| size > 0)
+    size_and_time(p).is_some_and(|(size, ..)| size > 0)
 }
 
 /// Another name for a file in the same folder, which its tool finds too: with
@@ -201,9 +280,9 @@ pub struct Swap {
 }
 
 impl Swap {
-    /// `files`: each place, whether something goes there, and the size and
-    /// time of what is there.
-    pub fn new(files: impl IntoIterator<Item = (PathBuf, bool, Option<(u64, i64)>)>) -> Swap {
+    /// `files`: each place, whether something goes there, and the stamp of
+    /// what is there.
+    pub fn new(files: impl IntoIterator<Item = (PathBuf, bool, Option<Stamp>)>) -> Swap {
         let id = &uuid::Uuid::new_v4().simple().to_string()[..12];
         let steps = files
             .into_iter()
@@ -519,8 +598,8 @@ impl Swap {
     fn keep_changed(&self) -> Result<()> {
         let old = |s: &Step| s.old.clone().filter(|_| s.keep.is_none() && s.aside()).map(|p| (p, s.was));
         let new = |s: &Step| s.new.clone().filter(|new| s.put.is_some() && new.exists()).map(|p| (p, s.put));
-        let changed = |(p, then): &(PathBuf, Option<(u64, i64)>)| written(p) && size_and_time(p) != *then;
-        for side in [&old as &dyn Fn(&Step) -> Option<(PathBuf, Option<(u64, i64)>)>, &new] {
+        let changed = |(p, then): &(PathBuf, Option<Stamp>)| written(p) && size_and_time(p) != *then;
+        for side in [&old as &dyn Fn(&Step) -> Option<(PathBuf, Option<Stamp>)>, &new] {
             for db in self.databases() {
                 let (it, logs) = self.steps_of(&db);
                 let content = it.and_then(side);
@@ -1299,6 +1378,56 @@ mod tests {
             assert_eq!(steps(&other).last().unwrap(), "a new start");
             assert_eq!(files_left(dir.path()), 0);
             drop((tool, second));
+        }
+
+        /// Even when a concurrent SQLite WAL checkpoint writes in-place without changing
+        /// file byte length (8192 B) and within the exact same filesystem timestamp tick
+        /// (0 ns delta), `Stamp`'s `blake3` digest detects the write and never loses `"added"`.
+        #[test]
+        fn same_size_same_mtime_checkpoint_write_is_never_lost() {
+            let dir = tempfile::tempdir().unwrap();
+            let away = tempfile::tempdir().unwrap();
+            let (db, _) = databases(dir.path());
+            let (_, older) = databases(away.path());
+
+            let tool = open(&db);
+            add(&tool, "in the log");
+            let list: Vec<(PathBuf, PathBuf, bool, Option<Stamp>)> = ["", "-shm", "-wal"]
+                .into_iter()
+                .map(|end| {
+                    let path = with_end(&db, end);
+                    let from = with_end(&older, end);
+                    let was = size_and_time(&path);
+                    (path, from, end.is_empty(), was)
+                })
+                .collect();
+
+            let mut swap = Swap::new(list.iter().map(|(p, _, comes, was)| (p.clone(), *comes, *was)));
+            std::fs::copy(&older, swap.steps[0].new.as_ref().unwrap()).unwrap();
+            let frozen_mtime = std::fs::metadata(swap.steps[0].new.as_ref().unwrap()).unwrap().modified().unwrap();
+            swap.ready();
+            let put_size = swap.steps[0].put.unwrap().0;
+
+            assert!(!stop_after(5, || swap.run()));
+            add(&tool, "goes on");
+            {
+                let c = open(&db);
+                add(&c, "added");
+                // Dropping `c` checkpoints `db-wal` into `db` (still 8192 bytes) and unlinks `db-wal`.
+            }
+            // Force `db`'s mtime back to `frozen_mtime` to simulate a 0-nanosecond coarse clock tick.
+            std::fs::File::options().write(true).open(&db).unwrap().set_modified(frozen_mtime).unwrap();
+            assert_eq!(std::fs::metadata(&db).unwrap().len(), put_size, "page count unchanged");
+
+            let mut swap: Swap = serde_json::from_str(&serde_json::to_string(&swap).unwrap()).unwrap();
+            let _ = stop_after(1, || swap.recover());
+            swap.recover().unwrap();
+
+            let all = all_steps(dir.path());
+            assert!(all.iter().flatten().any(|r| r == "added"), "lost checkpointed 'added' row: {all:?}");
+            assert!(all.iter().flatten().any(|r| r == "goes on"), "lost 'goes on' row: {all:?}");
+            assert_eq!(files_left(dir.path()), 0);
+            drop(tool);
         }
     }
 }
