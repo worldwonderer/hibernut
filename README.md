@@ -4,10 +4,10 @@
 
 # hibernut
 
-### Recall every past decision. Track every token. Let old AI coding sessions hibernate.
+### The local butler for your AI coding sessions.
 
-**Verbatim cross‑tool memory, a deduplicated token ledger, and `age`‑encrypted backups**<br>
-**for Claude Code, Codex and Antigravity — 100% local, freeing tens of GBs with one click.**
+**Stash every past decision. Audit every token. Let 30‑day‑old sessions put themselves away.**<br>
+**For Claude Code, Codex and Antigravity — 100% local, `age`‑encrypted, freeing tens of GBs effortlessly.**
 
 [![Release](https://img.shields.io/github/v/release/worldwonderer/hibernut?label=release&color=111111)](https://github.com/worldwonderer/hibernut/releases/latest) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) ![Windows](https://img.shields.io/badge/Windows-0078D4?logo=windows&logoColor=white) ![Linux](https://img.shields.io/badge/Linux_(CLI)-FCC624?logo=linux&logoColor=black)
 
@@ -17,24 +17,29 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-en-dark.png">
-  <img src="assets/readme/overview-en-light.png" width="860" alt="hibernut's overview: 721 sessions from Claude Code, Codex and Antigravity using 25.7 GB, backed up to a NAS, with 402 not opened for 7 days and the choice to Hibernate, Move out or Delete them">
+  <img src="assets/readme/overview-en-light.png" width="860" alt="hibernut butler overview: verbatim cross-tool memory, monthly token ledger with share card, and automatic 30-day session put-away across Claude Code, Codex and Antigravity">
 </picture>
 
 </div>
 
 <br>
 
-## Is hibernut for you?
+## Why a session butler?
 
-AI coding sessions pile up quietly. Every conversation, tool output and screenshot stays on disk, and after a few months of daily use across Claude Code, Codex and Antigravity that's tens of gigabytes. Yet buried inside those old sessions are the exact reasons a module was designed a certain way, how an obscure race condition was fixed, and where hundreds of millions of tokens went — so `rm -rf` isn't an option either.
+AI coding sessions pile up quietly. Every transcript, tool output and base64 screenshot stays on disk — after a few months across **Claude Code**, **Codex** and **Antigravity**, that is easily 20–30 GB. Yet buried inside those sessions are the exact reasons a module was designed a certain way, how an obscure race condition was fixed, and where hundreds of millions of tokens went. Deleting folders isn't an option, and babysitting another file manager shouldn't be your job either.
 
-hibernut solves all three problems in one local app and CLI:
+In **hibernut**, every coding session is a **`nut`** — a compact asset worth stashing for winter. Like a quiet butler, hibernut tucks older sessions away automatically while keeping their **verbatim memory** and **token ledger** right on hand. When you wake a session, its full transcript, sub‑agent history and `claude --resume` / `codex resume` state come straight back together.
 
-1. **Recall past decisions verbatim (`hibernut recall` + MCP `recall_memory`)** — Hybrid bilingual (English + Chinese + code identifiers) semantic + BM25 memory across Claude Code, Codex and Antigravity. Deterministic chunking with zero LLM summarization loss, zero API cost, double secret redaction, and exact provenance (`tool · project · date · session · turns`) — **even for sessions you've already hibernated or moved off your disk**.
-2. **Usage & token ledger (`hibernut usage` + Usage tab)** — Accurate, request‑deduplicated token, cache hit rate and model breakdown across local and archived sessions, with offline list‑price cost estimates.
-3. **Hibernate, move out & encrypted backup** — Back up to an external drive, NAS, WebDAV, S3‑compatible storage or Google Drive (`zstd`‑compressed, deduplicated and `age` X25519‑encrypted), free tens of GBs safely, wake any session back so `claude --resume` and `codex resume` just work, and sync encrypted memory packs alongside your backups so a new computer gets your memory immediately too.
+Everything runs on your computer: no server, no account, no cloud LLM API calls.
 
-Everything runs on your computer: no server, no account, no cloud API calls.
+## Three simple actions. Zero storage jargon.
+
+1. **Install & set once** — Use hibernut purely locally out of the box, or optionally point it at a folder on an external drive, NAS, WebDAV, S3‑compatible bucket or Google Drive. Sessions unopened for **30 days** are automatically **put away**, and hibernut simply reports the result:
+   > *"Put away 402 sessions, freeing 18.2 GB. Ready to wake anytime."*
+2. **See** — Open hibernut to two headline numbers at a glance:
+   - **Verbatim Memory** — searchable architectural decisions and bug fixes across Claude Code, Codex and Antigravity (deterministic local indexing, zero LLM summarization loss, zero API cost).
+   - **Monthly Usage Ledger** — request‑deduplicated tokens, cache hit rate and offline API list‑price equivalent, with a 1‑click **Usage Share Card** Retina PNG export (zero folder paths or secrets).
+3. **Find & Wake** — One unified search box mixing **`On hand`** and **`Put away`** sessions seamlessly by relevance. Hybrid local multilingual vector + BM25 recall finds the exact conversation turn in milliseconds, and **1‑step Wake** (`hibernut wake` or clicking **Wake**) puts everything back so `claude --resume` and `codex resume` work immediately.
 
 ## Quick start
 
@@ -48,146 +53,127 @@ Everything runs on your computer: no server, no account, no cloud API calls.
 
 <sub>hibernut isn't notarized by Apple yet. If macOS says it can't verify hibernut, open System Settings → Privacy & Security and click Open Anyway, once. The Windows installer also puts the `hibernut` command on your PATH. All files and checksums are on the [releases page](https://github.com/worldwonderer/hibernut/releases).</sub>
 
-**2 · Add a backup location & enable local memory.** Open hibernut, go to **Settings → Add a backup location** to pick a folder on a drive or NAS (or WebDAV / S3), and open **Memory** to enable the local embedding model (keyword/BM25 recall already works immediately before downloading).
+**2 · Pick an optional backup folder (or skip in one click).** On first launch, choose a folder on a drive/NAS (or skip to run locally out of the box). The 30‑day automatic butler policy is ready immediately — keyword/BM25 recall works right away, and clicking **Enable** downloads the local multilingual semantic model once in the background.
 
-**3 · Recall, inspect usage, and clear old sessions.** Ask questions across all your tools, see where your tokens went, and move old sessions off your SSD without losing a single answer.
+**3 · See your numbers, find any past decision, wake on demand.** Check your monthly token ledger (or export a Share Card), search across every session whether it is `On hand` or `Put away`, and wake old threads in one click whenever you want to keep chatting.
 
 Or from the terminal:
 
 ```sh
-# 1. Verbatim cross-tool memory & MCP for your AI agents
-hibernut memory enable                                  # download local bilingual embedding model once
+# 1. Install & set once (optional backup location + background service)
+hibernut                                                # butler summary: on hand, put away, freed GB & 30d usage
+hibernut dest add folder /Volumes/Backup                # optional: offload & age-encrypt to drive/NAS/webdav/s3/gdrive
+hibernut memory enable                                  # download local bilingual embedding model once (~223 MB)
+hibernut mcp install claude codex                       # give Claude Code & Codex read-only recall_memory (also agy)
+hibernut service install                                # run automatic 30-day put-away & gentle indexing in background
+
+# 2. See: memory index & deduplicated token ledger
+hibernut memory                                         # recallable sessions, verbatim chunks & compact index size
+hibernut usage                                          # 30-day tokens, cache hit rate & list-price equiv. by model
+hibernut usage --by request                             # audit individual requests with model, duration & session
+
+# 3. Find & Wake: unified recall across On hand + Put away sessions
 hibernut recall "Why did we pick SKIP LOCKED over Redis?"
-hibernut recall "SQLITE_BUSY_SNAPSHOT 517" --agent agy  # filter by tool, --project, --since 30d
-hibernut memory                                         # index status, chunk count and size
-hibernut mcp install claude codex                       # give Claude Code & Codex recall_memory (also agy)
-
-# 2. Token & cache ledger
-hibernut usage                                          # tokens used in the last 30 days, by model
-hibernut usage --by request                             # latest requests one by one, with model & time
-
-# 3. Encrypted backup, hibernate, move out & wake
-hibernut                                                # what's here and how much disk you can free
-hibernut dest add folder /Volumes/Backup                # where backups go (also webdav, s3, gdrive)
-hibernut archive                                        # hibernate sessions not opened for 7 days
-hibernut archive --move                                 # …or move them off disk (memory stays searchable!)
-hibernut archive --move --hibernated                    # move out what's already hibernating
-hibernut restore 2c81                                   # wake one up (ids can be shortened)
-hibernut search "payment callback"                      # search session titles & snippets
-hibernut service install                                # back up & index gently in the background
-hibernut update                                         # update to the latest version
+hibernut recall "SQLITE_BUSY_SNAPSHOT 517" --agent agy  # filter by --agent, --project, --since 30d
+hibernut wake 2c81                                      # 1-step wake -> prints ready `claude --resume` / `codex resume`
 ```
 
-`hibernut --help` lists the rest: `export`, `versions`, `delete`, `sync`, `verify`, `tui`.
+Need custom policy control? Toggle or tune automatic put‑away anytime in **Settings → Automatic Butler** (or via `hibernut settings auto-archive off` and `config.toml`). `hibernut --help` lists all commands, including `search`, `show`, `sync`, `export`, `versions`, `verify`, `tui`, and `update`.
 
-## What it does
+## Under the hood
 
-### 1 · Recall past decisions verbatim
+### 1 · Verbatim cross‑tool memory (even after sessions are put away)
 
-LLM‑summarized memory drops exact error codes, flags and trade‑offs, and costs API tokens on every session. hibernut indexes your actual conversation turns deterministically on your own CPU:
+LLM‑summarized memory tools smooth over exact error codes, SQL flags and trade‑offs while burning extra API tokens. hibernut indexes your actual conversation turns deterministically on your own CPU:
 
-- **Hybrid bilingual + code retrieval**: Combines `int8`‑quantized multilingual semantic vectors with CJK‑ and code‑identifier‑aware `FTS5` BM25, fused via Reciprocal Rank Fusion (RRF), exact‑phrase reranking and gentle recency boost. Ask in English, Chinese or paste a stack‑trace code, and find the exact turn across Claude Code, Codex and Antigravity.
-- **Full provenance & surrounding turns**: Every hit tells you `tool · project · date · session id · turn range` and attaches `±1` neighboring chunks so you see both the question and the verified outcome — with one click (or `hibernut show <id>`) to read the whole conversation.
-- **Works after sessions are moved off disk**: Memory chunks, CJK/code `FTS5` tokens and `int8` vectors live in a compact local SQLite index — typically **`<0.8%` of raw screenshot‑heavy session disk usage** (~85 MB index and ~20 MB `age`‑encrypted sync packs for ~12 GB / 28k chunks of raw sessions, with `int8` vectors taking just ~13 MB), querying in **~20–55 ms** on Apple silicon (~0.5 ms in BM25‑only mode). You can move 25 GB of old sessions onto a NAS and still recall every architectural decision offline.
-- **Graceful zero‑bloat startup**: The binary stays **~14 MB** (pure Rust, zero bundled weights or C++ runtime dylibs). Sub‑millisecond keyword and exact‑identifier BM25 recall works immediately; running `hibernut memory enable` (or clicking Enable in the **Memory** tab) downloads `ibm-granite/granite-embedding-107m-multilingual` (~223 MB, Apache‑2.0) once and backfills on low‑priority efficiency cores so fans stay quiet.
+- **Hybrid bilingual + code retrieval**: Combines `int8`‑quantized multilingual semantic vectors with CJK‑ and code‑identifier‑aware SQLite `FTS5` BM25, fused via Reciprocal Rank Fusion (RRF), exact‑phrase reranking and gentle recency boost. Ask in English, Chinese or paste a stack‑trace identifier, and get the exact turn across Claude Code, Codex and Antigravity.
+- **Full provenance & surrounding turns**: Every hit shows `tool · project · date · session id · turn range` plus `±1` neighboring chunks so you see both the original problem and the verified fix — whether the session is **`On hand`** or **`Put away`**.
+- **`<0.8%` disk footprint**: Inline base64 screenshots are stripped before indexing, keeping chunks, `FTS5` tokens and `int8` vectors in a compact SQLite index (~85 MB index and ~20 MB `age`‑encrypted sync packs for ~12 GB / 28k chunks of raw sessions, with `int8` vectors taking ~13 MB). Hybrid queries finish in **~20–55 ms** on Apple silicon (~0.5 ms in BM25‑only mode).
+- **~14 MB binary, quiet fans**: Pure Rust with zero bundled weights or C++ runtime dylibs. Sub‑millisecond BM25 recall works out of the box; `hibernut memory enable` downloads `ibm-granite/granite-embedding-107m-multilingual` (~223 MB, Apache‑2.0) once and backfills on low‑priority efficiency cores.
 
-### 2 · Let your AI remember across tools (MCP)
+### 2 · Cross‑tool memory for your AI agents (MCP)
 
 ```sh
 hibernut mcp install claude codex
 ```
 
-Registers hibernut's local MCP server (`claude`, `codex`, or `agy`). Your AI assistant gets `recall_memory`, `search_sessions`, `read_session` and `session_stats` — all strictly read‑only and double‑redacted — so Codex can check why Claude Code changed a database constraint last month, or Antigravity can look up how Codex fixed a linker error. Anything that touches files on disk (`restore_session`, `archive_sessions`) creates a pending request that waits for your approval in hibernut.
+Registers hibernut's local MCP server (`claude`, `codex`, or `agy`). Your AI assistant gets `recall_memory`, `search_sessions`, `read_session` and `session_stats` — strictly read‑only and double‑redacted — so Codex can verify why Claude Code changed a schema constraint last month, or Antigravity can check how Codex resolved a linker error. Any file‑changing MCP request waits for your explicit approval in hibernut.
 
-### 3 · See where your tokens go
+### 3 · Deduplicated usage ledger & Usage Share Card
 
-The **Usage** page (and `hibernut usage`) adds up tokens by model, tool and day: input, output, cache hit rate and requests, with the cost estimated at API list prices. The **Requests** tab (`hibernut usage --by request`) lists every single request: its model, effort, tokens, time taken, cost and the session it came from.
+The **Usage** tab (and `hibernut usage`) tallies input, output, cache reads, cache hit rate and request counts by model, tool, day or single request (`hibernut usage --by request`), with built‑in offline API list‑price estimates. Every request is deduplicated and counted once — sub‑agents and `codex exec` runs included — and your ledger stays intact even after old sessions are put away.
 
-Numbers come straight from the session files on your computer. Each request is deduplicated and counted once — sub‑agents and `codex exec` runs included. Prices are built in, so nothing goes online. Your ledger stays intact even after sessions are hibernated, moved out or deleted.
+Click **Share Card** (`生成分享卡`) on **Overview** or **Usage** to render a crisp `2×` Retina PNG card (dark or light theme, 7‑day / 30‑day / all‑time range) showing your token total, cache hit rate, tool split, top models and freed disk space — rendered locally on HTML5 `<canvas>` with **zero project paths, hostnames or session titles**.
 
-### 4 · Three choices for old sessions
+### 4 · Automatic 30‑day put‑away, 1‑step wake & multi‑computer sync
 
-| | Where it lives | What it frees | Memory & coming back |
-| :-- | :-- | :-- | :-- |
-| **Hibernate** | Compressed, on this computer + backup | Some (sessions are mostly screenshots, so about 10–30%) | Recall works offline; wake with one click offline |
-| **Move out** | Only in your backup location | **100% of raw session files** | **Recall still works locally**; wake with one click from backup |
-| **Delete** | Nowhere, backups & memory cleared | All of it | Gone for good |
-
-Originals are removed only after the backup copy has been read back and matched hash for hash. Sessions used in the last 30 minutes are skipped. When your disk is nearly full, work runs in small batches and stops before space runs out.
-
-### 5 · Backups, waking and several computers
-
-- **Backups that stay out of your way**: Sessions are split into content‑addressed chunks, deduplicated across every session, packed, compressed with `zstd` and encrypted with `age` before they are written to your backup location. When a tool rewrites or truncates a session, earlier versions are preserved (`hibernut versions <id>`).
-- **Wake and keep going**: Waking puts every file back where the tool expects it — Claude Code's transcript with tool results and sub‑agents, Codex rollouts with spawned threads, Antigravity's conversation and its `brain` folder — and prints the exact resume command. If the project folder moved, hibernut asks where it went (`--map OLD=NEW`).
-- **Several computers, shared memory**: Add the same backup location on another computer and hibernut picks up the `age` key stored there automatically. Encrypted memory packs sync alongside your session backups (`hibernut sync`), so your second computer can immediately run `hibernut recall` across all machines without downloading tens of gigabytes of raw screenshots first. Sign‑ins never leave the computer they belong to.
+- **Smart automatic policy (`30 days` by default)**:
+  - **With a backup location configured**: Sessions unopened for 30 days are split into content‑addressed chunks, deduplicated across sessions, `zstd`‑compressed, `age` (X25519)‑encrypted, verified hash‑for‑hash on readback, and removed locally — **freeing 100% of raw session files** while keeping local verbatim recall and usage stats instant offline.
+  - **Pure local mode (no backup drive required)**: Compresses older sessions locally in place out of the box so automatic put‑away always works safely without failing or nagging.
+  - **Safe by design**: Sessions touched in the last 30 minutes are always skipped. Permanent deletion is never offered on primary cards or rows — it is isolated behind a secondary `⋯` menu with mandatory two‑step confirmation.
+- **1‑step Wake (`hibernut wake <id>`)**: Restores every transcript, tool output, sub‑agent rollout and Antigravity `brain` folder right where the CLI or app expects it (prompting cleanly with `--map OLD=NEW` if a project folder moved) and prints the ready `claude --resume <id>` or `codex resume <id>` command. Calling `wake` on an already‑local session succeeds idempotently.
+- **Multi‑computer memory & backup sync**: Point a second computer at the same backup folder and hibernut automatically adopts the `age` key stored there and syncs encrypted memory packs (`hibernut sync`) — giving your new machine full `hibernut recall` across all devices without downloading tens of gigabytes of raw screenshots first.
 
 ## Supported tools
 
-| Tool | Sessions read from | Continue with |
+| Tool | Sessions read from | Wake & continue with |
 | :-- | :-- | :-- |
 | **Claude Code** | `~/.claude/projects` | `claude --resume <id>` |
 | **Codex** (app, IDE and CLI) | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume <id>` |
-| **Antigravity** (app and `agy`) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` | open it in Antigravity |
+| **Antigravity** (app and `agy`) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` | open in Antigravity |
 
-Only the conversations each tool lists count as sessions: `codex exec` runs and helper threads are left alone on disk (while still counted accurately in **Usage**).
+Only user‑facing conversations count as sessions: `codex exec` runs and helper threads are left untouched on disk while still counted accurately in **Usage**.
 
 ## Privacy and safety
 
-- **Read‑only access to tool folders**: Sessions are only read during scanning, usage counting and memory indexing. Hibernate and Move out remove originals only after a verified backup copy has been read back hash for hash.
-- **Never touches credentials**: hibernut never reads, indexes or copies sign‑ins (`~/.codex/auth.json`, OAuth tokens, `~/.claude.json` account data).
-- **On‑demand local embedding model**: When you enable semantic vector recall (`hibernut memory enable`), hibernut downloads the open `ibm-granite/granite-embedding-107m-multilingual` weights (~223 MB, Apache‑2.0; overridable via `HIBERNUT_MEMORY_MODEL`) once from Hugging Face (respecting `HF_ENDPOINT` and `HIBERNUT_MODEL_DIR`) into your local data folder and runs inference 100% locally on your CPU in pure Rust (`candle`). **Zero session text, embeddings or recall queries ever leave your machine.** Before downloading the model, keyword/BM25 recall works completely offline.
-- **Double secret redaction**: Inline base64 blobs are stripped and secrets (`sk-ant-…`, `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `AGE-SECRET-KEY-…`, `Bearer …`, JWTs, private keys, URL credentials and `api_key`/`password`/`secret` assignments) are masked with `***` **before** any chunk text, FTS token or vector is stored in SQLite or synced — and masked **a second time** before `hibernut recall`, the web UI or MCP `recall_memory` returns any text.
-- **`age` (X25519) encryption everywhere off‑device**: Both raw session packs and cross‑device synced memory packs are encrypted locally with `age` (X25519) before upload. The key is stored on your computer and next to your backups so your other computers can open them. Pick a backup location only you can read: your own drive or NAS, or a private bucket.
-- **No hibernut server**: Nothing is sent anywhere except the backup locations you configure, the optional one‑time model weight download from Hugging Face, and a once‑a‑day GitHub release check (which sends nothing about you or your sessions and can be turned off in Settings). Updates are verified against SHA‑256 checksums before installing.
+- **Read‑only on live tool folders**: Scanning, usage accounting and memory indexing only read session files. Putting sessions away removes originals only after the compressed or backed‑up copy has been read back and verified hash for hash.
+- **Never touches credentials**: hibernut never reads, indexes or copies sign‑ins (`~/.codex/auth.json`, OAuth tokens, `~/.claude.json` account data). Sign‑ins never leave the computer they belong to.
+- **100% local embedding inference**: Enabling semantic recall (`hibernut memory enable`) downloads the open `ibm-granite/granite-embedding-107m-multilingual` weights (~223 MB, Apache‑2.0; overridable via `HIBERNUT_MEMORY_MODEL`, `HF_ENDPOINT` and `HIBERNUT_MODEL_DIR`) once from Hugging Face and runs inference locally on your CPU in pure Rust (`candle`). **Zero session text, embeddings or queries ever leave your machine.**
+- **Double secret redaction**: Inline base64 blobs are stripped and secrets (`sk-ant-…`, `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `AGE-SECRET-KEY-…`, `Bearer …`, JWTs, PEM private keys, URL credentials and `api_key`/`password`/`secret` assignments) are masked with `***` **before** any chunk text, FTS token or vector is written to SQLite or synced — and masked **a second time** before `hibernut recall`, the UI or MCP `recall_memory` returns any text.
+- **`age` (X25519) encryption everywhere off‑device**: Both raw session packs and cross‑device memory packs are encrypted locally with `age` (X25519) before upload. Choose a private backup destination you control (your own drive, NAS or private bucket).
+- **Zero servers & privacy‑safe Share Cards**: Nothing is sent to any hibernut server. Usage Share Cards are rendered locally in `<canvas>` and never include folder paths, hostnames, emails or session titles. Optional once‑a‑day GitHub release checks send no personal data and verify updates against SHA‑256 checksums.
 
 ## FAQ
 
 <details>
-<summary><strong>Can I still recall decisions from sessions I moved off my disk?</strong></summary>
+<summary><strong>Can I still search and recall decisions from sessions that were put away?</strong></summary>
 
-Yes. When hibernut backs up or moves a session out, its double‑redacted text chunks and quantized vectors stay in your compact local memory index (and sync encrypted to your backup location). `hibernut recall`, the **Memory** tab and MCP `recall_memory` search moved‑out sessions in milliseconds; you only need to **Wake** a session when you want to continue chatting in it.
-
-</details>
-
-<details>
-<summary><strong>Does semantic memory slow down my laptop or bloat the installer?</strong></summary>
-
-No. The binary stays ~14 MB and sub‑millisecond BM25 recall works immediately. When you opt into semantic recall (`hibernut memory enable`), the ~223 MB multilingual model is cached locally once, and backfill runs in small batches on a background‑priority thread (efficiency cores, pausable anytime) so the UI stays responsive and fans stay quiet.
+Yes. When hibernut puts a session away, its double‑redacted text chunks and quantized vectors remain in your compact local memory index (and sync encrypted to your backup location). Both the unified **Find** tab, `hibernut recall`, and MCP `recall_memory` search **`On hand`** and **`Put away`** sessions together in milliseconds. You only need to **Wake** a session when you want to resume chatting in it.
 
 </details>
 
 <details>
-<summary><strong>Why does Hibernate save less disk space than Move out?</strong></summary>
+<summary><strong>What happens if I don't add a backup drive or NAS?</strong></summary>
 
-Compression is lossless. Text shrinks 3–5×, but most of a session's size is base64 screenshots, which barely shrink, so a whole session usually gets 1.1–1.5×. Overview estimates the saving from your own sessions before you commit. If you want all the gigabytes back while keeping full verbatim memory recall, use **Move out**.
+hibernut works out of the box in pure local mode: sessions unopened for 30 days are losslessly compressed in place on your computer, and you can wake them offline with one click. Whenever you want to reclaim 100% of those gigabytes (typically 15–30 GB of screenshot‑heavy transcripts) or sync memory across computers, add a backup folder, NAS, WebDAV, S3 bucket or Google Drive in **Settings**, and hibernut will offload `age`‑encrypted packs there automatically.
 
 </details>
 
 <details>
-<summary><strong>Will the first launch fill up my disk?</strong></summary>
+<summary><strong>Can I change the 30‑day automatic policy or turn it off?</strong></summary>
 
-No. hibernut doesn't back up anything until you add a backup location, and backups are written there, not to your computer.
+Yes. Open **Settings → Automatic Butler** to pick `7`, `14`, `30` or `90` unopened days, choose between automatic, local‑only compression or backup offload (`put_away_mode`), or toggle automatic put‑away off (`hibernut settings auto-archive off`).
+
+</details>
+
+<details>
+<summary><strong>Does semantic memory slow down my laptop or bloat the app?</strong></summary>
+
+No. The installer stays ~14 MB and sub‑millisecond keyword/BM25 recall works immediately. When you opt into semantic recall (`hibernut memory enable`), the ~223 MB multilingual model is cached locally once, and backfill runs in small batches on a background‑priority thread (efficiency cores, pausable anytime) so fans stay quiet.
 
 </details>
 
 <details>
 <summary><strong>I got a new computer. How do I get my sessions and memory back?</strong></summary>
 
-Install hibernut and add the same backup location. It picks up the key next to your backups, syncs your encrypted memory packs so `hibernut recall` works across your history right away, and lists every backed‑up session ready to wake on demand.
+Install hibernut and point it at the same backup location. It picks up the `age` key next to your backups, syncs your encrypted memory packs so `hibernut recall` searches your entire history right away, and lists every put‑away session ready to wake on demand.
 
 </details>
 
 <details>
-<summary><strong>How do I use Google Drive?</strong></summary>
+<summary><strong>How do I use Google Drive, and where does hibernut store local data?</strong></summary>
 
-Google requires your own OAuth client: create one ("Desktop app") in the [Google Cloud console](https://console.cloud.google.com/apis/credentials), enable the Drive API, then run `hibernut dest add gdrive --client-id … --client-secret …`. hibernut only asks for the `drive.file` scope.
-
-</details>
-
-<details>
-<summary><strong>Where does hibernut keep its own data and local model?</strong></summary>
-
-`~/Library/Application Support/hibernut` on macOS, `%LOCALAPPDATA%\hibernut` on Windows, `~/.config/hibernut` and `~/.local/share/hibernut` on Linux. Set `HIBERNUT_HOME` to use another data folder, or `HIBERNUT_MODEL_DIR` to share/relocate the downloaded local embedding model.
+For Google Drive, create a "Desktop app" OAuth client in the [Google Cloud console](https://console.cloud.google.com/apis/credentials), enable the Drive API, and run `hibernut dest add gdrive --client-id … --client-secret …` (`drive.file` scope only). Local index data and downloaded model weights live in `~/Library/Application Support/hibernut` (macOS), `%LOCALAPPDATA%\hibernut` (Windows), or `~/.config/hibernut` & `~/.local/share/hibernut` (Linux), overridable via `HIBERNUT_HOME` and `HIBERNUT_MODEL_DIR`.
 
 </details>
 

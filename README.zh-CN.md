@@ -4,10 +4,10 @@
 
 # hibernut
 
-### 原文找回每次决策，算清每笔 Token，让旧的 AI 编程会话安心冬眠。
+### 你的 AI 编程会话本地管家。
 
-**跨 Claude Code、Codex、Antigravity 的本地原文记忆、去重 Token 账本与 `age` 加密备份——**<br>
-**把几十 GB 旧会话从硬盘清走，记忆照样秒查，想接着聊点一下就放回。**
+**替你收好每次决策、算清每笔 Token，30 天没打开的旧会话自动收起腾空间。**<br>
+**跨 Claude Code、Codex、Antigravity —— 100% 本地运行、`age` 加密，随时一键唤醒接着聊。**
 
 [![Release](https://img.shields.io/github/v/release/worldwonderer/hibernut?label=release&color=111111)](https://github.com/worldwonderer/hibernut/releases/latest) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE) ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white) ![Windows](https://img.shields.io/badge/Windows-0078D4?logo=windows&logoColor=white) ![Linux](https://img.shields.io/badge/Linux_(CLI)-FCC624?logo=linux&logoColor=black)
 
@@ -17,24 +17,29 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-zh-dark.png">
-  <img src="assets/readme/overview-zh-light.png" width="860" alt="hibernut 概览：本机 721 个会话来自 Claude Code、Codex 和 Antigravity，占 25.7 GB，已备份到 NAS；其中 402 个超过 7 天没打开，可以收起、移走或删除">
+  <img src="assets/readme/overview-zh-light.png" width="860" alt="hibernut 管家概览：跨 Claude Code、Codex 与 Antigravity 的原文记忆、本月 Token 账本与分享卡，以及 30 天旧会话自动收起报告">
 </picture>
 
 </div>
 
 <br>
 
-## 适合你吗？
+## 为什么是「会话管家」，而不是文件清理器？
 
-AI 编程会话会悄悄堆起来。每一段对话、每一次工具输出、每一张截图都留在硬盘上，每天交替使用 Claude Code、Codex 和 Antigravity，几个月就是几十 GB。可这些旧会话里藏着「这段代码当初为什么这么设计」「上次那个诡异报错是怎么修好的」，以及几亿 Token 到底花在了哪——直接删目录肯定不行。
+AI 编程会话会不知不觉吃掉硬盘。每天交替使用 **Claude Code**、**Codex** 和 **Antigravity**，所有对话、工具输出和 base64 截图都堆在本地目录里，几个月就是二三十 GB。可这些旧会话里藏着「这段代码当初为什么这么设计」「上次那个诡异报错是怎么修好的」，以及几亿 Token 到底花在了哪——直接 `rm -rf` 肯定不行，但也没人想天天伺候一个追问你「该休眠、移走还是删除」的文件管理器。
 
-hibernut 在一个纯本地应用与命令行里同时解决这三件事：
-
-1. **跨工具原文记忆找回（`hibernut recall` + MCP `recall_memory`）** —— 跨 Claude Code、Codex、Antigravity 的中英双语 + 代码标识符混合检索（语义向量 + BM25）。确定性切块，没有大模型摘要丢细节，零 API 费用，双重密钥脱敏，精确给出 `工具 · 项目 · 日期 · 会话 · 轮次` 与前后上下文——**就算原会话已经收起或彻底移出本机，照样毫秒级回忆**。
-2. **去重 Token 与费用账本（`hibernut usage` +「用量」页）** —— 按模型、工具、日期乃至单次请求去重统计输入输出、缓存命中率与离线牌价估算（含子代理与 `codex exec`），会话移走后账本依然保留。
-3. **冬眠、移走与 `age` 加密备份** —— 备份到移动硬盘、NAS、WebDAV、S3 兼容存储或 Google Drive（跨会话去重、`zstd` 压缩、`age` X25519 加密），安全腾出几十 GB 空间；想接着聊时一键放回，`claude --resume`、`codex resume` 照常可用；加密记忆包还会随备份同步，换新电脑也能立刻查到全部历史记忆。
+在 **hibernut** 里，每一段编程会话都是一颗值得攒下来的松果（**`nut`**）：松鼠把过冬口粮和记忆收进树洞，平时不占地方、也不劳你操心。旧会话被自动收起后，它的**原文决策记忆**和 **Token 账本**依然留在手边毫秒级可查；哪天想接着聊，点一下**唤醒**，完整对话、子代理记录和 `claude --resume` / `codex resume` 状态一起原样归位。
 
 全部在本机运行，没有服务器，不用注册，也不调任何云端大模型 API。
+
+## 三步管家流，零存储术语
+
+1. **装上，设一次** —— 开箱即可纯本机运行，也可按需选一个备份位置（移动硬盘、NAS、WebDAV、S3 兼容存储或 Google Drive）。**超过 30 天未打开**的会话会自动收起，hibernut 只用大白话向你汇报结果：
+   > *「已收起 402 个会话，腾出 18.2 GB，随时可唤醒。」*
+2. **看** —— 打开应用直接看清两个核心数字：
+   - **原文记忆**：跨 Claude Code、Codex、Antigravity 可检索的历史决策与排障原话（本机确定性切块，无大模型摘要失真，零 API 费用）。
+   - **本月用量账本**：按单次请求严格去重的 Token、缓存命中率与离线 API 牌价折算，支持一键导出高清 **用量分享卡（PNG）**（绝不含目录路径或密钥）。
+3. **找** —— **一个统一搜索框**，把 **`在手边`** 和 **`收起来了`** 的会话按相关度无缝混排。本地双语语义向量 + BM25 混合检索毫秒级命中原话，点一下 **`唤醒`**（或运行 `hibernut wake`）就能一步还原并给出 `claude --resume` / `codex resume` 继续对话命令。
 
 ## 快速开始
 
@@ -48,146 +53,127 @@ hibernut 在一个纯本地应用与命令行里同时解决这三件事：
 
 <sub>hibernut 还没经过 Apple 公证。如果 macOS 提示无法验证，打开「系统设置 → 隐私与安全性」点「仍要打开」，只需一次。Windows 安装包会顺便把 `hibernut` 命令加进 PATH。全部文件和校验和在 [Releases](https://github.com/worldwonderer/hibernut/releases) 页面。</sub>
 
-**2 · 添加备份位置并开启本地语义记忆。** 打开 hibernut，在「设置 → 添加备份位置」选移动硬盘或 NAS 上的文件夹（也支持 WebDAV、S3），再进「记忆」页一键启用本地向量模型（未下载模型前，关键词/BM25 原文检索开箱即用）。
+**2 · 选一个备份文件夹（或一键跳过，直接只用本机）。** 首次打开只需一步选择（≤ 3 次点击）：挂上移动硬盘/NAS 即可彻底腾空本机旧会话并跨电脑同步，或者点「先只用本机（跳过）」开箱即用。30 天自动管家默认就绪；关键词/BM25 原文检索即刻可用，点一下启用即可按需下载本地双语向量模型。
 
-**3 · 查过去决策、看 Token 账本、腾出磁盘空间。** 随时跨工具提问回忆历史方案，概览页里一键把超过一周没打开的旧会话收起或移走。
+**3 · 看账本、查过往决策、随时一步唤醒。** 在概览和账本页查看本月 Token 去向并生成分享卡；在「查找」里随时搜任意历史方案，不管会话是 `在手边` 还是 `收起来了`，点「唤醒」就能原地接着聊。
 
 也可以直接用命令行：
 
 ```sh
-# 1. 跨工具原文记忆 & 给 AI 接入 MCP 记忆工具
-hibernut memory enable                                  # 按需下载一次本地双语向量模型（纯离线运行）
+# 1. 装上，设一次（可选备份位置 + 后台自动管家）
+hibernut                                                # 管家总览：在手边 / 收起来了、已腾出空间、记忆与本月用量
+hibernut dest add folder /Volumes/备份盘                 # 可选：加密备份并腾空至硬盘/NAS/webdav/s3/gdrive
+hibernut memory enable                                  # 按需下载一次本地双语向量模型（约 223 MB，纯离线运行）
+hibernut mcp install claude codex                       # 给 Claude Code 和 Codex 接入只读 recall_memory（也支持 agy）
+hibernut service install                                # 开机后台自动执行 30 天收起策略与低优增量建索引
+
+# 2. 看：记忆索引状态与去重 Token 账本
+hibernut memory                                         # 查看可回忆会话数、原文切片数与紧凑索引体积
+hibernut usage                                          # 最近 30 天去重 Token、缓存命中率与 API 牌价折算
+hibernut usage --by request                             # 逐笔列出每次请求的模型、耗时、会话与牌价折算
+
+# 3. 找 & 一步唤醒：跨「在手边 + 收起来了」统一找回原话
 hibernut recall "为什么订单队列放弃 Redis 改用 SKIP LOCKED？"
 hibernut recall "SQLITE_BUSY_SNAPSHOT 517" --agent agy  # 支持 --agent、--project、--since 30d 筛选
-hibernut memory                                         # 查看记忆索引状态、切片数与占用体积
-hibernut mcp install claude codex                       # 给 Claude Code 和 Codex 注册 recall_memory（也支持 agy）
-
-# 2. Token 与缓存命中率账本
-hibernut usage                                          # 最近 30 天用了多少 token，按模型分
-hibernut usage --by request                             # 逐笔列出最近的请求、模型、耗时与牌价估算
-
-# 3. 加密备份、收起、移走腾空间与一键放回
-hibernut                                                # 本机有多少会话、能腾出多少空间
-hibernut dest add folder /Volumes/备份盘                 # 备份存到哪（也可以 webdav、s3、gdrive）
-hibernut archive                                        # 收起 7 天没打开的会话
-hibernut archive --move                                 # ……或者彻底移走腾出全部空间（记忆仍可本地秒查！）
-hibernut archive --move --hibernated                    # 把已收起的也移走
-hibernut restore 2c81                                   # 放回一个会话接着聊（id 只输前几位）
-hibernut search "支付回调"                               # 按关键词搜索会话标题与片段
-hibernut service install                                # 开机后台自动备份与低优增量建索引
-hibernut update                                         # 更新到最新版本
+hibernut wake 2c81                                      # 一步唤醒（短 ID 即可）并直接输出 claude --resume / codex resume
 ```
 
-其余命令（`export`、`versions`、`delete`、`sync`、`verify`、`tui`）见 `hibernut --help`。
+想调整自动策略？随时可在「设置 → 自动管家」里切换天数或开关（命令行支持 `hibernut settings auto-archive off` 或编辑 `config.toml`）。更多命令（`search`、`show`、`sync`、`export`、`versions`、`verify`、`tui`、`update`）见 `hibernut --help`。
 
-## 能做什么
+## 核心能力细节
 
-### 1 · 跨工具原文找回过去的每次决策
+### 1 · 跨工具原文找回每次决策（会话收起后照样秒查）
 
-靠大模型做会话摘要既容易弄丢关键报错码、配置开关和取舍细节，每次还要额外烧 API 钱。hibernut 直接在本机 CPU 上对原始对话轮次做确定性切块与混合索引：
+靠大模型做会话摘要既容易弄丢关键报错码、SQL 写法和取舍原因，每次还要额外烧 API 钱。hibernut 直接在本机 CPU 上对原始对话轮次做确定性切块与混合索引：
 
-- **中英双语 + 代码标识符混合检索**：将 `int8` 量化的多语言语义向量与针对中文双字切分及代码/报错标识符优化的 `FTS5` BM25 结合，经 RRF 融合、精确短语重排与时间衰减加权。不管用中文问架构原因、用英文搜方案，还是直接贴报错码，都能跨 Claude Code、Codex、Antigravity 命中当时的原话。
-- **精确出处与前后上下文**：每条命中都标明 `工具 · 项目 · 日期 · 会话 id · 第几轮`，并自动附带前后相邻切片（`±1`），让你一眼看清当时的提问背景和最终验证结果；点「打开原会话」（或 `hibernut show <id>`）就能展开完整对话。
-- **旧会话移出硬盘后照常能查**：脱敏后的原文切片、分词索引与 `int8` 量化向量全部存在紧凑的本地 SQLite 索引里——总占用通常**不到含大量截图原会话体积的 `0.8%`**（实测 ~12 GB / 2.8 万个切片的会话库，完整记忆索引仅约 85 MB，其中 `int8` 向量表仅 ~13 MB，加密同步包仅约 20 MB；Apple 芯片上混合语义检索约 **20–55 ms**，纯 BM25 仅 **~0.5 ms**）。把几十 GB 旧会话全部移到 NAS 后，本机断网照样能秒查所有历史决策。
-- **程序依旧约 14 MB，后台建索引不吵风扇**：纯 Rust 实现，不捆绑臃肿权重或外部 C++ 动态库，毫秒内的关键词/BM25 检索开箱即用；运行 `hibernut memory enable`（或在「记忆」页点击启用）按需下载一次 `ibm-granite/granite-embedding-107m-multilingual`（约 223 MB，Apache‑2.0），回填索引跑在系统后台能效核低优线程上，分批推进、随时可暂停，不卡界面。
+- **中英双语 + 代码标识符混合检索**：将 `int8` 量化的多语言语义向量与针对中文双字切分及代码/报错标识符优化的 SQLite `FTS5` BM25 结合，经 RRF 融合、精确短语重排与时间衰减加权。用中文问架构取舍、用英文搜思路、或直接贴报错码，都能跨 Claude Code、Codex、Antigravity 命中当时的原话。
+- **精确出处与前后上下文**：每条命中都标明 `工具 · 项目 · 日期 · 会话 id · 第几轮` 以及状态标签（`在手边` / `收起来了`），自动附带前后相邻切片（`±1`），一眼看清当时的提问背景和最终验证结果。
+- **不到原会话 `0.8%` 的超小索引**：建索引前自动剥离内联 base64 截图，脱敏文本、分词与 `int8` 向量全在紧凑的本地 SQLite 库中（实测 ~12 GB / 2.8 万个切片的会话库，完整记忆索引仅 ~85 MB，其中 `int8` 向量表仅 ~13 MB，加密同步包仅 ~20 MB；Apple 芯片上混合检索约 **20–55 ms**，纯 BM25 仅 **~0.5 ms**）。哪怕把几十 GB 旧会话全部收起到 NAS，本机断网照样秒查所有历史决策。
+- **安装包依旧约 14 MB，后台建索引不吵风扇**：纯 Rust 实现，无外部 C++ 动态库；按需执行 `hibernut memory enable` 只下载一次 `ibm-granite/granite-embedding-107m-multilingual`（约 223 MB，Apache‑2.0），回填跑在系统能效核后台低优线程，分批推进、随时可暂停。
 
-### 2 · 让 AI 跨工具查你的历史记忆（MCP）
+### 2 · 让 AI 跨工具共享你的历史记忆（MCP）
 
 ```sh
 hibernut mcp install claude codex
 ```
 
-一键把 hibernut 的本地 MCP 服务注册到 `claude`、`codex`（或 `agy`）。AI 助手直接获得 `recall_memory`、`search_sessions`、`read_session` 和 `session_stats` 等只读工具（返回内容经过双重密钥脱敏）——正在跑的 Codex 可以自己查出上个月 Claude Code 为什么改了某张表的约束，Antigravity 也能直接调出 Codex 修通某个交叉编译报错的原话。凡是会改动文件的操作（`restore_session`、`archive_sessions`），都只会生成待确认请求，必须由你在 hibernut 里点同意才会执行。
+一键把 hibernut 的本地 MCP 服务注册到 `claude`、`codex`（或 `agy`）。AI 助手直接获得 `recall_memory`、`search_sessions`、`read_session` 和 `session_stats` 等只读工具（返回内容经双重密钥脱敏）——正在干活的 Codex 能自己查出上个月 Claude Code 为什么改了某张表约束，Antigravity 也能直接调出 Codex 修通交叉编译报错的原话。任何会改动文件的操作都必须由你在 hibernut 里点同意才会执行。
 
-### 3 · 看清 Token 花在哪
+### 3 · 去重 Token 账本与高清「用量分享卡」
 
-「用量」页（以及 `hibernut usage`）按模型、工具和日期汇总输入、输出、缓存读取、缓存命中率与请求数，并按各家 API 牌价估算费用。「请求」一栏（`hibernut usage --by request`）逐笔列出每次请求的模型、思考强度、输入输出、耗时、费用以及所属会话。
+「账本」页（以及 `hibernut usage`）按模型、工具、日期或单次请求（`hibernut usage --by request`）汇总输入、输出、缓存读取、缓存命中率与请求数，并按内置离线 API 牌价折算费用。所有请求严格去重（子代理与 `codex exec` 均准确计入），旧会话收起后历史账本依然完整保留。
 
-所有数字直接从本机会话文件去重统计，同一次请求只算一次，子代理和 `codex exec` 也包含在内。价格表内置于程序，完全不联网。会话收起、移走或删除后，历史用量账本依然完整保留。
+在「概览」或「账本」页点击 **`生成分享卡`**，即可在本地 `<canvas>` 一键生成 `2×` Retina 高清 PNG 卡片（支持深色黑曜 / 浅色纸感主题切换与 7 天 / 30 天 / 全部时间范围，一键复制图片或下载 PNG），直观展示总 Token、牌价折算、缓存命中率、三工具占比、主力模型与已腾出空间——**卡片上绝不绘制任何项目文件夹路径、机器名、邮箱或会话标题**。
 
-### 4 · 旧会话的三种处理
+### 4 · 30 天自动收起、一步唤醒与多电脑记忆同步
 
-| | 存在哪 | 能腾出多少 | 记忆检索与放回 |
-| :-- | :-- | :-- | :-- |
-| **收起** | 压缩后留在本机 + 备份盘 | 一部分（会话里多是截图，约 10–30%） | 本机断网可查记忆，点一下离线放回 |
-| **移走** | 只在备份位置 | **原会话文件 100% 腾空** | **记忆仍留本机可秒查**，点一下从备份位置放回 |
-| **删除** | 哪都没有，备份与记忆一并清除 | 全部 | 彻底抹除，找不回来 |
-
-副本读回来、逐块核对哈希无误后，才会删掉原文件。30 分钟内刚用过的会话自动跳过。磁盘快满时分批处理，空间不够就提前停下。
-
-### 5 · 无感备份、一键放回与多台电脑共享记忆
-
-- **备份不打扰你**：会话按内容切块、跨会话去重，打包后用 `zstd` 压缩、`age` 加密，直接写到你的备份位置，不在本机攒垃圾。工具改写或截短了会话，之前的版本也会保留（`hibernut versions <id>`）。
-- **放回就能接着聊**：放回会把每个文件还原到工具期待的位置——Claude Code 的对话连同工具输出与子代理、Codex 的对话连同派生子线程、Antigravity 的对话和 `brain` 文件夹——并给出复制即用的继续对话命令。如果项目目录换了位置，hibernut 会提示映射（`--map 旧路径=新路径`）。
-- **多台电脑自动同步记忆**：在另一台电脑上添加同一个备份位置，hibernut 会自动读取存在那里的 `age` 密钥，不用手输任何口令。加密记忆包会随备份一起同步（`hibernut sync`），新电脑不用先把几十 GB 含截图的原始包全拉下来，就能立刻用 `hibernut recall` 检索所有电脑上的历史经验。各工具的账号登录凭据永远不出各自本机。
+- **省心的默认 30 天自动管家**：
+  - **已配置备份位置时**：超过 30 天未打开的会话按内容切块、跨会话去重、`zstd` 压缩并用 `age`（X25519）加密写入备份位置，读回逐块核对哈希无误后自动腾空本地原文件——**100% 释放几十 GB 原始占盘**，同时本地记忆检索与账本毫发无损。
+  - **未配备份盘（纯本机模式）时**：开箱自动采用本地无损压缩收起旧会话，绝不报错打扰，断网也能随时唤醒。
+  - **防误删隔离设计**：30 分钟内刚用过的会话自动跳过；危险的「永久删除」从所有主列表和卡片中彻底移除，仅在会话详情二级 `⋯` 菜单内提供，并受**强制二次确认**保护。
+- **一步唤醒（`hibernut wake <id>` / 界面「唤醒」）**：把对话记录、工具输出、子代理线程和 Antigravity `brain` 目录精准还原到工具期待的位置（若项目目录搬迁支持 `--map 旧路径=新路径` 映射），直接给出可复制的 `claude --resume <id>` 或 `codex resume <id>` 命令；对已在手边的会话执行同样幂等成功。
+- **多台电脑自动同步记忆**：另一台电脑挂上同一个备份位置，自动识别 `age` 密钥并同步加密记忆包（`hibernut sync`），不用先把几十 GB 原始截图拉下来，新电脑立刻就能 `hibernut recall` 检索所有电脑上的历史经验。
 
 ## 支持的工具
 
-| 工具 | 会话位置 | 继续对话 |
+| 工具 | 会话位置 | 唤醒后继续对话 |
 | :-- | :-- | :-- |
 | **Claude Code** | `~/.claude/projects` | `claude --resume <id>` |
 | **Codex**（桌面版、IDE、命令行） | `~/.codex/sessions`、`~/.codex/archived_sessions` | `codex resume <id>` |
 | **Antigravity**（桌面版和 `agy`） | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli` | 在 Antigravity 里打开 |
 
-只管理各工具自己列出来的正式对话：磁盘上的 `codex exec` 记录和辅助线程保持不动（但它们的 Token 消耗会准确计入「用量」账本）。
+只管理各工具列出的正式对话：磁盘上的 `codex exec` 记录和辅助线程保持不动（但它们的 Token 消耗会准确计入「账本」）。
 
 ## 隐私和安全
 
-- **对工具目录严格只读**：扫描、统计 Token 和建立记忆索引时只读取文件；收起与移走必须等备份副本读回并逐块校验哈希通过后，才会移除原文件。
-- **绝不触碰登录凭据**：不读取、不索引、不复制任何账号凭据（`~/.codex/auth.json`、OAuth token、`~/.claude.json` 里的账号信息）。
-- **按需下载、纯本地运行的向量模型**：启用语义向量检索（`hibernut memory enable`）时，仅从 Hugging Face 按需下载一次开源多语言向量模型 `ibm-granite/granite-embedding-107m-multilingual` 权重（约 223 MB，Apache‑2.0；支持 `HF_ENDPOINT` 镜像、`HIBERNUT_MODEL_DIR` 自定义目录及 `HIBERNUT_MEMORY_MODEL` 切换模型），缓存在本机数据目录并由纯 Rust（`candle`）100% 在本地 CPU 上推理。**没有任何一句会话文本、向量或查询词会发往外网。** 未下载模型前，关键词/BM25 检索同样纯离线可用。
-- **双重密钥脱敏（落盘前 + 输出前）**：内联 base64 图片等大块二进制数据会先被剥离，各类 API 密钥、Token、私钥与口令（`sk-ant-…`、`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AGE-SECRET-KEY-…`、`Bearer …`、JWT、PEM 私钥、带账密的 URL 以及 `api_key`/`password`/`secret` 赋值）在**写入 SQLite 记忆表、生成分词与计算向量前**就会被替换成 `***`，在 **`hibernut recall`、网页界面或 MCP `recall_memory` 返回结果前**还会再执行第二次脱敏校验。
-- **离机数据全程 `age`（X25519）加密**：无论是原始会话分块包，还是跨设备同步的记忆索引包，上传前都在本机用 `age`（X25519）完成加密。密钥存在本机并随备份存放在你的备份位置，供你自己的其他电脑自动解锁。请选用只有你能访问的备份位置（自己的移动硬盘、NAS 或私有存储桶）。
-- **没有 hibernut 服务器**：除了你配置的备份位置、按需下载一次的本地向量模型权重，以及每天向 GitHub 查一次是否有新版本（不带任何个人或会话信息，可在设置里关闭），不会向任何地方发送请求。所有自动更新在安装前都会核对发布页的 SHA‑256 校验值。
+- **对活跃工具目录严格只读**：扫描、统计 Token 和建立记忆索引时只读取文件；自动或手动收起必须等压缩包或备份副本读回并逐块校验哈希通过后，才会清理原文件。
+- **绝不触碰登录凭据**：不读取、不索引、不复制任何账号凭据（`~/.codex/auth.json`、OAuth token、`~/.claude.json` 里的账号信息），登录态永远不出本机。
+- **按需下载、100% 本地推理的向量模型**：启用语义向量检索（`hibernut memory enable`）时，仅从 Hugging Face 按需下载一次开源多语言模型 `ibm-granite/granite-embedding-107m-multilingual` 权重（约 223 MB，Apache‑2.0；支持 `HF_ENDPOINT` 镜像、`HIBERNUT_MODEL_DIR` 自定义目录及 `HIBERNUT_MEMORY_MODEL`），由纯 Rust（`candle`）在本地 CPU 离线运行。**没有任何一句会话文本、向量或查询词会发往外网。**
+- **双重密钥脱敏（落盘前 + 输出前）**：内联 base64 大块二进制先被剥离，各类 API 密钥、Token、私钥与口令（`sk-ant-…`、`sk-…`、`ghp_…`、`github_pat_…`、`AKIA…`、`AGE-SECRET-KEY-…`、`Bearer …`、JWT、PEM 私钥、带账密的 URL 及 `api_key`/`password`/`secret` 赋值）在**写入 SQLite 记忆表、分词与计算向量前**先遮盖为 `***`，在 **`hibernut recall`、界面或 MCP `recall_memory` 输出前**还会执行第二次脱敏校验。
+- **离机数据全程 `age`（X25519）加密**：原始会话包与跨设备同步记忆包在离开本机前均用 `age`（X25519）完成本地加密。请选用你自己掌控的备份位置（移动硬盘、NAS 或私有存储桶）。
+- **无服务器 & 零路径泄露分享卡**：没有任何 hibernut 服务器；「用量分享卡」在本地 `<canvas>` 绘制，绝不包含项目路径、主机名、邮箱或会话标题。可选的每日一次 GitHub 版本检查不携带任何个人信息，更新安装前严格校验 SHA‑256。
 
 ## 常见问题
 
 <details>
-<summary><strong>把旧会话「移走」腾空磁盘后，还能回忆里面的技术决策吗？</strong></summary>
+<summary><strong>会话被自动「收起」腾空磁盘后，还能搜到里面的技术决策吗？</strong></summary>
 
-能。备份或移走会话时，经过双重脱敏的文本切片和量化向量仍保留在本机紧凑的记忆索引里（并加密同步到备份位置）。`hibernut recall`、「记忆」页和 MCP `recall_memory` 依然能毫秒级搜到已移走会话里的原话；只有当你想在原工具里接着往下聊时，才需要点「放回」。
+能。收起会话时，经过双重脱敏的文本切片和量化向量仍保留在本机紧凑的记忆索引里（并加密同步到备份位置）。统一的「查找」页、`hibernut recall` 和 MCP `recall_memory` 会把 **`在手边`** 与 **`收起来了`** 的会话放在一起毫秒级混排检索；只有当你想在原工具里接着往下聊时，才需要点「唤醒」。
+
+</details>
+
+<details>
+<summary><strong>如果不挂移动硬盘或 NAS，能直接用吗？</strong></summary>
+
+完全可以。跳过备份位置即可开箱纯本机使用：超过 30 天没打开的旧会话会在本机自动无损压缩收起，断网也能一键唤醒。等你哪天想把含大量截图的二三十 GB 空间 100% 腾空、或者在多台电脑间同步记忆时，随时到「设置」添加文件夹、NAS、WebDAV、S3 或 Google Drive，管家就会自动切换为加密腾空模式。
+
+</details>
+
+<details>
+<summary><strong>能修改 30 天自动收起的时间，或者关掉自动收起吗？</strong></summary>
+
+可以。在「设置 → 自动管家」里可以自由选择 `7 / 14 / 30 / 90 天` 未打开自动收起、指定收起存储策略（自动推荐 / 仅本机压缩 / 存至备份盘释放本机空间），也可以随时一键关闭自动收起（或运行 `hibernut settings auto-archive off`）。
 
 </details>
 
 <details>
 <summary><strong>语义记忆会让安装包变大，或者把电脑风扇跑满吗？</strong></summary>
 
-不会。程序本身依然只有约 14 MB，不下载模型也能直接用亚毫秒级的 BM25 检索。按需执行 `hibernut memory enable` 后，约 223 MB 的多语言模型只下载一次并缓存在本地；历史会话回填在系统能效核后台低优先级线程里小批量慢慢跑（随时可暂停），不卡界面也不抢前台编译资源。
-
-</details>
-
-<details>
-<summary><strong>「收起」为什么比「移走」省的空间少？</strong></summary>
-
-压缩是无损的。纯文字能压 3–5 倍，但会话体积的大头往往是 base64 截图，几乎压不动，整段会话压下来通常只有 1.1–1.5 倍。概览页会先按你本机的真实会话估算能省多少。想把几十 GB 彻底腾出来、同时保留完整的本地记忆检索，直接选「移走」。
-
-</details>
-
-<details>
-<summary><strong>第一次打开会把硬盘写满吗？</strong></summary>
-
-不会。没添加备份位置之前，hibernut 什么都不备份；添加之后，备份也是写到你选的存储位置，不堆在本机。
+不会。安装包依然只有约 14 MB，不下载模型也能直接用亚毫秒级 BM25 检索。按需运行 `hibernut memory enable` 后，约 223 MB 的多语言模型只缓存一次；历史回填在系统能效核后台低优线程里小批量慢慢推进（随时可暂停），不卡界面也不抢编译资源。
 
 </details>
 
 <details>
 <summary><strong>换了新电脑，怎么找回会话和历史记忆？</strong></summary>
 
-装好 hibernut，添加原来的备份位置。它会自动识别那里的密钥，先把加密记忆包同步下来，让你立刻就能用 `hibernut recall` 查所有历史会话；同时列出全部已备份会话，想接着用哪个再按需放回哪个。
+装好 hibernut，挂上同一个备份位置。它会自动读取存在那里的 `age` 密钥并同步加密记忆包，让你立刻就能用 `hibernut recall` 检索所有历史经验；全部已收起会话也会一并列出，想接着聊哪个随时点「唤醒」。
 
 </details>
 
 <details>
-<summary><strong>怎么用 Google Drive？</strong></summary>
+<summary><strong>怎么配置 Google Drive？hibernut 的本地数据和模型存在哪？</strong></summary>
 
-Google 要求每个应用使用自己的 OAuth 客户端：在 [Google Cloud 控制台](https://console.cloud.google.com/apis/credentials) 建一个（类型选「桌面应用」），开启 Drive API，然后运行 `hibernut dest add gdrive --client-id … --client-secret …`。hibernut 只申请 `drive.file` 权限。
-
-</details>
-
-<details>
-<summary><strong>hibernut 自己的数据和本地向量模型存在哪？</strong></summary>
-
-macOS 在 `~/Library/Application Support/hibernut`，Windows 在 `%LOCALAPPDATA%\hibernut`，Linux 在 `~/.config/hibernut` 和 `~/.local/share/hibernut`。设置 `HIBERNUT_HOME` 可以更换数据目录，设置 `HIBERNUT_MODEL_DIR` 可以自定义本地向量模型的存放路径。
+Google Drive 需在 [Google Cloud 控制台](https://console.cloud.google.com/apis/credentials) 创建「桌面应用」OAuth 客户端并开启 Drive API，然后运行 `hibernut dest add gdrive --client-id … --client-secret …`（仅申请 `drive.file` 权限）。本地索引与向量模型默认存放在 `~/Library/Application Support/hibernut`（macOS）、`%LOCALAPPDATA%\hibernut`（Windows）或 `~/.config/hibernut` 与 `~/.local/share/hibernut`（Linux），可通过 `HIBERNUT_HOME` 与 `HIBERNUT_MODEL_DIR` 自定义。
 
 </details>
 

@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>hibernut — Interactive 3-in-1 Demo (Memory · Usage · Hibernate)</title>
+<title>hibernut — AI Coding Session Butler &amp; Usage Share Card Demo</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='8' fill='%231D1D1F'/%3E%3Cpath d='M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z' fill='%23F2F2F4'/%3E%3C/svg%3E">
 <style>
-/* hibernut design tokens (matched to crates/hibernut/ui/app.css) */
+/* hibernut Butler UI design tokens (zero external requests, Apple-native light/dark) */
 [hidden] { display: none !important; }
 
 :root, html[data-theme="light"] {
@@ -16,15 +16,15 @@
           "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
           "Noto Sans CJK SC", "Noto Sans SC", Roboto, "Helvetica Neue", Arial, system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  --bar-h: 50px; --side-w: 212px;
-  --h-ctl: 28px; --h-ctl-lg: 34px; --h-nav: 32px; --h-row: 52px;
-  --r-ctl: 6px; --r-nav: 7px; --r-seg: 8px; --r-panel: 10px; --r-group: 12px; --r-dialog: 14px; --r-pill: 999px;
+  --bar-h: 52px; --side-w: 216px;
+  --h-ctl: 28px; --h-ctl-lg: 34px; --h-nav: 34px;
+  --r-ctl: 7px; --r-nav: 8px; --r-seg: 8px; --r-group: 12px; --r-dialog: 16px; --r-pill: 999px;
   --ease: cubic-bezier(.2,.8,.2,1); --ease-out: cubic-bezier(.23,1,.32,1);
-  --t-fast: .12s; --t: .16s; --t-slide: .24s;
+  --t-fast: .12s; --t: .16s;
 
   --bg-page: #EBEBEF;
   --bg-content: #FFFFFF; --bg-side: #F4F4F6; --bg-group: #FFFFFF; --bg-sunken: #F7F7F9;
-  --fill: #F1F1F4; --fill-hover: #E9E9EE; --fill-press: #E1E1E7; --seg-track: #E8E8EC;
+  --fill: #F1F1F4; --fill-hover: #E9E9EE; --seg-track: #E8E8EC;
   --line: #ECECF0; --line-strong: #DCDCE1; --ctl-border: #D1D1D6;
   --fg-1: #1D1D1F; --fg-2: #48484D; --fg-3: #6E6E73; --fg-4: #8E8E93;
   --accent: #3B6FE0; --accent-hover: #2F60CF; --accent-fg: #FFFFFF; --accent-text: #2A5BC8;
@@ -33,12 +33,9 @@
   --orange: #FF9F0A; --orange-text: #A84B00; --orange-soft: #FFF3E0;
   --red: #FF3B30; --red-text: #C8102E; --red-soft: #FDEBEA;
   --blue-text: #2A5BC8; --blue-soft: #EAF0FD;
-  --knob: #FFFFFF; --switch-off: #C7C7CC; --scrim: rgba(9,9,11,.28);
+  --scrim: rgba(9,9,11,.36);
   --sel-bg: #FFFFFF; --sel-edge: 0 1px 2px rgba(0,0,0,.10), 0 0 0 .5px rgba(0,0,0,.08);
-  --shadow-sm: 0 1px 2px rgba(16,24,40,.06);
-  --shadow-md: 0 4px 12px rgba(16,24,40,.08), 0 1px 3px rgba(16,24,40,.06);
   --shadow-lg: 0 24px 56px rgba(16,24,40,.16), 0 4px 14px rgba(16,24,40,.08), 0 0 0 .5px rgba(16,24,40,.12);
-  --mat-pop: rgba(255,255,255,.96);
   --mark-edge: rgba(0,0,0,.12); --seg-sel: #FFFFFF;
   --claude: #D97757; --codex: #3A3A3C; --agy: #3B6FE0;
   --series-2: #EB6834;
@@ -49,7 +46,7 @@
     color-scheme: dark;
     --bg-page: #0F0F12;
     --bg-content: #1C1C1E; --bg-side: #161618; --bg-group: #242427; --bg-sunken: #202023;
-    --fill: #2C2C30; --fill-hover: #34343A; --fill-press: #3C3C42; --seg-track: #2A2A2E;
+    --fill: #2C2C30; --fill-hover: #34343A; --seg-track: #2A2A2E;
     --line: #2E2E33; --line-strong: #38383E; --ctl-border: #46464D;
     --fg-1: #E8E8EC; --fg-2: #BDBDC4; --fg-3: #9C9CA4; --fg-4: #7C7C84;
     --accent: #4A7DEB; --accent-hover: #5C8BF0; --accent-fg: #FFFFFF; --accent-text: #8EAEFF;
@@ -57,13 +54,10 @@
     --green: #30D158; --green-text: #5FD98A; --green-soft: rgba(48,209,88,.14);
     --orange: #FF9F0A; --orange-text: #FFB340; --orange-soft: rgba(255,159,10,.14);
     --red: #FF453A; --red-text: #FF7A70; --red-soft: rgba(255,69,58,.14);
-    --blue-text: #8EAEFF; --blue-soft: rgba(94,140,255,.14);
-    --switch-off: #55555C; --scrim: rgba(0,0,0,.55);
+    --blue-text: #8EAEFF; --blue-soft: rgba(94,140,255,.15);
+    --scrim: rgba(0,0,0,.62);
     --sel-bg: #2E2E33; --sel-edge: inset 0 .5px 0 rgba(255,255,255,.08), 0 1px 2px rgba(0,0,0,.35);
-    --shadow-sm: 0 0 0 1px rgba(255,255,255,.06), 0 1px 2px rgba(0,0,0,.4);
-    --shadow-md: 0 4px 12px rgba(0,0,0,.45), 0 1px 3px rgba(0,0,0,.4);
     --shadow-lg: 0 24px 60px rgba(0,0,0,.58), 0 4px 14px rgba(0,0,0,.45), 0 0 0 .5px rgba(255,255,255,.12);
-    --mat-pop: rgba(38,38,43,.97);
     --mark-edge: rgba(255,255,255,.12);
     --codex: #636366; --series-2: #D95926;
     --seg-sel: #48484E;
@@ -74,7 +68,7 @@ html[data-theme="dark"] {
   color-scheme: dark;
   --bg-page: #0F0F12;
   --bg-content: #1C1C1E; --bg-side: #161618; --bg-group: #242427; --bg-sunken: #202023;
-  --fill: #2C2C30; --fill-hover: #34343A; --fill-press: #3C3C42; --seg-track: #2A2A2E;
+  --fill: #2C2C30; --fill-hover: #34343A; --seg-track: #2A2A2E;
   --line: #2E2E33; --line-strong: #38383E; --ctl-border: #46464D;
   --fg-1: #E8E8EC; --fg-2: #BDBDC4; --fg-3: #9C9CA4; --fg-4: #7C7C84;
   --accent: #4A7DEB; --accent-hover: #5C8BF0; --accent-fg: #FFFFFF; --accent-text: #8EAEFF;
@@ -82,13 +76,10 @@ html[data-theme="dark"] {
   --green: #30D158; --green-text: #5FD98A; --green-soft: rgba(48,209,88,.14);
   --orange: #FF9F0A; --orange-text: #FFB340; --orange-soft: rgba(255,159,10,.14);
   --red: #FF453A; --red-text: #FF7A70; --red-soft: rgba(255,69,58,.14);
-  --blue-text: #8EAEFF; --blue-soft: rgba(94,140,255,.14);
-  --switch-off: #55555C; --scrim: rgba(0,0,0,.55);
+  --blue-text: #8EAEFF; --blue-soft: rgba(94,140,255,.15);
+  --scrim: rgba(0,0,0,.62);
   --sel-bg: #2E2E33; --sel-edge: inset 0 .5px 0 rgba(255,255,255,.08), 0 1px 2px rgba(0,0,0,.35);
-  --shadow-sm: 0 0 0 1px rgba(255,255,255,.06), 0 1px 2px rgba(0,0,0,.4);
-  --shadow-md: 0 4px 12px rgba(0,0,0,.45), 0 1px 3px rgba(0,0,0,.4);
   --shadow-lg: 0 24px 60px rgba(0,0,0,.58), 0 4px 14px rgba(0,0,0,.45), 0 0 0 .5px rgba(255,255,255,.12);
-  --mat-pop: rgba(38,38,43,.97);
   --mark-edge: rgba(255,255,255,.12);
   --codex: #636366; --series-2: #D95926;
   --seg-sel: #48484E;
@@ -105,8 +96,8 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 18px 16px 32px;
-  gap: 14px;
+  padding: 16px 16px 28px;
+  gap: 12px;
 }
 
 button { appearance: none; -webkit-appearance: none; font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
@@ -115,9 +106,9 @@ a { color: inherit; text-decoration: none; }
 code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
 .num { font-variant-numeric: tabular-nums; }
 
-/* Demo top header outside the window */
+/* Demo top header outside app shell */
 .demo-head {
-  width: min(1120px, 100%);
+  width: min(1140px, 100%);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -134,9 +125,9 @@ code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
 
 /* App window shell */
 .window {
-  width: min(1120px, 100%);
-  height: min(770px, calc(100vh - 96px));
-  min-height: 580px;
+  width: min(1140px, 100%);
+  height: min(790px, calc(100vh - 88px));
+  min-height: 600px;
   background: var(--bg-content);
   border-radius: 14px;
   box-shadow: var(--shadow-lg);
@@ -154,7 +145,7 @@ code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
   border-right: .5px solid var(--line-strong);
   user-select: none;
 }
-.traffic { display: flex; gap: 7px; padding: 14px 16px 6px; }
+.traffic { display: flex; gap: 7px; padding: 15px 16px 6px; }
 .traffic i { width: 11px; height: 11px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
 .traffic i:nth-child(1) { background: #FF5F57; }
 .traffic i:nth-child(2) { background: #FEBC2E; }
@@ -164,9 +155,9 @@ code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
 .brand { display: flex; align-items: center; gap: 8px; font: 600 13.5px/1 var(--font); letter-spacing: -.01em; }
 .logo-bg { fill: var(--fg-1); }
 .logo-fg { fill: var(--bg-side); }
-.ver-pill { font: 500 10.5px/16px var(--mono); padding: 0 6px; border-radius: var(--r-pill); background: var(--fill); color: var(--fg-3); }
+.ver-pill { font: 500 10.5px/16px var(--mono); padding: 0 7px; border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent-text); }
 
-.nav { position: relative; display: flex; flex-direction: column; gap: 2px; padding: 4px 10px; }
+.nav { position: relative; display: flex; flex-direction: column; gap: 3px; padding: 4px 10px; }
 .nav button {
   position: relative; z-index: 1; height: var(--h-nav); display: flex; align-items: center; gap: 9px;
   padding: 0 10px; border-radius: var(--r-nav); color: var(--fg-2); font-size: 13px; text-align: left;
@@ -178,20 +169,21 @@ code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
 .nav button.on svg { color: var(--accent); }
 .nav .pill-badge {
   margin-left: auto; font: 500 10.5px/16px var(--font); padding: 0 6px; border-radius: var(--r-pill);
-  background: var(--accent-soft); color: var(--accent-text); font-variant-numeric: tabular-nums;
+  background: var(--fill); color: var(--fg-3); font-variant-numeric: tabular-nums;
 }
+.nav button.on .pill-badge { background: var(--accent-soft); color: var(--accent-text); }
 
 .side-pillars {
   margin: 14px 12px 0;
-  padding: 10px 11px;
+  padding: 11px 12px;
   border-radius: 10px;
   background: var(--bg-group);
   box-shadow: 0 0 0 .5px var(--line-strong);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   font-size: 11.5px;
-  line-height: 16px;
+  line-height: 16.5px;
   color: var(--fg-3);
 }
 .side-pillars strong { color: var(--fg-1); font-weight: 600; font-size: 11.5px; }
@@ -211,26 +203,29 @@ code, .mono { font-family: var(--mono); font-size: 12px; line-height: 18px; }
 .toolbar h1 { margin: 0; font: 600 15px/22px var(--font); letter-spacing: -.01em; }
 .toolbar .sub-h { font-size: 12px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .toolbar .sp { flex: 1; }
+.toolbar-right { display: flex; align-items: center; gap: 8px; }
 
 .pane { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
-main { max-width: 900px; padding: 18px 22px 36px; display: flex; flex-direction: column; gap: 14px; }
+main { max-width: 910px; padding: 18px 22px 36px; display: flex; flex-direction: column; gap: 14px; }
 
-/* Controls */
+/* Buttons & segmented controls */
 .btn {
-  height: var(--h-ctl); padding: 0 11px; border-radius: var(--r-ctl); display: inline-flex; align-items: center;
+  height: var(--h-ctl); padding: 0 12px; border-radius: var(--r-ctl); display: inline-flex; align-items: center;
   justify-content: center; gap: 6px; font: 500 12.5px/1 var(--font); white-space: nowrap;
   background: var(--accent); color: var(--accent-fg);
   box-shadow: 0 1px 1px rgba(0,0,0,.08), inset 0 .5px 0 rgba(255,255,255,.18);
-  transition: background-color var(--t) var(--ease), filter var(--t) var(--ease);
+  transition: background-color var(--t) var(--ease), transform var(--t-fast) var(--ease);
 }
 .btn:hover { background: var(--accent-hover); }
+.btn.lg { height: var(--h-ctl-lg); padding: 0 14px; font-size: 13px; }
 .btn.ghost { background: var(--bg-group); color: var(--fg-1); box-shadow: 0 0 0 .5px var(--ctl-border), 0 1px 1px rgba(0,0,0,.04); }
 .btn.ghost:hover { background: var(--fill); }
 .btn.quiet { background: transparent; box-shadow: none; color: var(--accent-text); padding: 0 8px; }
 .btn.quiet:hover { background: var(--fill); }
-.btn.sm { height: 25px; padding: 0 9px; font-size: 12px; }
+.btn.danger { background: var(--red); color: #fff; }
+.btn.sm { height: 26px; padding: 0 10px; font-size: 12px; }
 
-.seg { display: inline-flex; padding: 2px; border-radius: var(--r-seg); background: var(--seg-track); gap: 2px; user-select: none; }
+.seg { display: inline-flex; padding: 2px; border-radius: var(--r-seg); background: var(--seg-track); gap: 2px; user-select: none; flex-wrap: wrap; }
 .seg button {
   height: 24px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 500;
   color: var(--fg-3); white-space: nowrap; transition: color var(--t) var(--ease), background-color var(--t) var(--ease);
@@ -238,18 +233,65 @@ main { max-width: 900px; padding: 18px 22px 36px; display: flex; flex-direction:
 .seg button:hover { color: var(--fg-1); }
 .seg button.on { color: var(--fg-1); background: var(--seg-sel); box-shadow: var(--sel-edge); }
 
-select.pick {
-  height: var(--h-ctl); padding: 0 24px 0 9px; border-radius: var(--r-ctl); border: 0;
-  background: var(--bg-group) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='5' viewBox='0 0 9 5'%3E%3Cpath d='M.75.75 4.5 4.25 8.25.75' fill='none' stroke='%238E8E93' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 8px center / 9px 5px;
-  box-shadow: 0 0 0 .5px var(--ctl-border); font-size: 12.5px; appearance: none; -webkit-appearance: none;
-}
-
 .card {
   background: var(--bg-group); border-radius: var(--r-group); overflow: hidden;
   box-shadow: 0 0 0 .5px var(--line-strong), 0 1px 2px rgba(0,0,0,.03);
 }
 
-/* Memory recall search & preset chips */
+/* Overview: Butler Result Banner & Two Hero Cards */
+.butler-banner {
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-soft) 55%, var(--bg-group)), var(--bg-group));
+}
+.butler-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.butler-headline { display: flex; flex-direction: column; gap: 4px; }
+.butler-headline strong { font-size: 15px; font-weight: 600; letter-spacing: -.01em; color: var(--fg-1); }
+.butler-headline span { font-size: 12.5px; color: var(--fg-2); }
+.policy-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px;
+  border-radius: var(--r-pill); background: var(--green-soft); color: var(--green-text);
+  font: 500 11.5px/1 var(--font); white-space: nowrap;
+}
+.policy-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.butler-action-strip {
+  padding-top: 10px; border-top: .5px solid var(--line);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.butler-action-strip .sub { font-size: 12.5px; color: var(--fg-2); }
+
+.hero-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.hero-card { padding: 16px; display: flex; flex-direction: column; gap: 12px; justify-content: space-between; }
+.hero-top { display: flex; flex-direction: column; gap: 6px; }
+.eyebrow {
+  font: 600 11px/15px var(--font); letter-spacing: .04em; text-transform: uppercase;
+  color: var(--fg-3); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.hero-num-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.hero-big { font: 700 30px/34px var(--font); letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
+.hero-unit { font: 500 13.5px/20px var(--font); color: var(--fg-2); }
+.hero-price-pill {
+  padding: 2px 9px; border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent-text);
+  font: 600 12.5px/18px var(--font); font-variant-numeric: tabular-nums;
+}
+.hero-desc { font-size: 12px; line-height: 17.5px; color: var(--fg-3); }
+.hero-search-row { display: flex; gap: 7px; align-items: center; }
+.hero-input {
+  flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 7px; border: 0;
+  background: var(--bg-sunken); box-shadow: inset 0 0 0 1px var(--ctl-border); font-size: 12.5px;
+}
+.hero-input:focus { outline: none; background: var(--bg-group); box-shadow: 0 0 0 1.5px var(--ring); }
+.hero-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.mini-chip {
+  padding: 3px 8px; border-radius: var(--r-pill); background: var(--bg-sunken);
+  box-shadow: inset 0 0 0 .5px var(--line-strong); font-size: 11.5px; color: var(--fg-2);
+}
+.mini-chip:hover { background: var(--fill-hover); color: var(--fg-1); }
+.hero-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* Unified Find search & preset chips */
 .recall-box { padding: 14px; display: flex; flex-direction: column; gap: 11px; }
 .recall-input-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .recall-search-wrap { position: relative; flex: 1; min-width: 230px; display: flex; align-items: center; }
@@ -262,9 +304,12 @@ select.pick {
 .recall-input:focus { outline: none; background: var(--bg-group); box-shadow: 0 0 0 1.5px var(--ring), 0 0 0 4px color-mix(in srgb, var(--ring) 18%, transparent); }
 .clear-btn {
   position: absolute; right: 7px; width: 20px; height: 20px; border-radius: 50%;
-  display: grid; place-items: center; color: var(--fg-3); font-size: 12px;
+  display: grid; place-items: center; color: var(--fg-3); font-size: 13px;
 }
 .clear-btn:hover { background: var(--fill); color: var(--fg-1); }
+
+.filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.filter-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .chips-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .chips-label { font-size: 11.5px; font-weight: 500; color: var(--fg-3); }
@@ -283,7 +328,6 @@ select.pick {
 }
 .q-chip .q-num { font: 600 10.5px/1 var(--mono); opacity: .75; }
 
-/* Index status strip */
 .mem-strip {
   padding: 9px 14px; background: var(--bg-sunken); border-top: .5px solid var(--line);
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px;
@@ -300,7 +344,7 @@ select.pick {
   background: var(--orange-soft); color: var(--orange-text); font-weight: 500; font-size: 11px;
 }
 
-/* Verbatim Hit Cards */
+/* Verbatim Hit Cards & Simplified 2-State Pills (On hand / Put away) */
 .hit-card { display: flex; flex-direction: column; }
 .hit-head {
   padding: 12px 14px 10px; display: flex; align-items: flex-start; gap: 11px;
@@ -329,14 +373,12 @@ select.pick {
 }
 
 .status {
-  height: 18px; padding: 0 7px; border-radius: var(--r-pill); font: 500 11px/18px var(--font);
-  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+  height: 19px; padding: 0 8px; border-radius: var(--r-pill); font: 500 11px/19px var(--font);
+  display: inline-flex; align-items: center; gap: 4.5px; white-space: nowrap;
 }
 .status::before { content: ""; width: 5.5px; height: 5.5px; border-radius: 50%; background: currentColor; }
-.st-local { background: var(--green-soft); color: var(--green-text); }
-.st-archived { background: var(--fill); color: var(--fg-2); }
-.st-moved { background: var(--blue-soft); color: var(--blue-text); }
-.st-remote { background: var(--orange-soft); color: var(--orange-text); }
+.st-onhand { background: var(--green-soft); color: var(--green-text); }
+.st-putaway { background: var(--blue-soft); color: var(--blue-text); }
 
 .hit-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
 .turn { font-size: 12.8px; line-height: 19.5px; display: flex; flex-direction: column; gap: 4px; }
@@ -363,6 +405,16 @@ select.pick {
 }
 .neighbor-tag { font: 600 10.5px/14px var(--mono); color: var(--fg-3); text-transform: uppercase; letter-spacing: .03em; }
 
+/* 1-Click Wake Ready Banner */
+.wake-ready {
+  margin: 0 14px 10px; padding: 10px 12px; border-radius: 9px;
+  background: var(--green-soft); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--green) 35%, transparent);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.wake-ready-left { display: flex; flex-direction: column; gap: 2px; }
+.wake-ready-left strong { font-size: 12px; font-weight: 600; color: var(--green-text); }
+.wake-ready-left code { font-size: 12.5px; font-weight: 600; color: var(--fg-1); }
+
 .hit-foot {
   padding: 9px 14px; background: var(--bg-sunken); border-top: .5px solid var(--line);
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
@@ -374,33 +426,28 @@ select.pick {
   box-shadow: inset 0 0 0 .5px rgba(255,255,255,.12);
 }
 
-/* Tiles (Overview & Usage) */
-.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+/* Tiles & Rows */
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .tile { padding: 14px; display: flex; flex-direction: column; gap: 2px; min-width: 0; position: relative; }
 .tile + .tile::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: .5px; background: var(--line-strong); }
 .tile .l { font: 500 11.5px/16px var(--font); color: var(--fg-3); }
 .tile .v { font: 600 22px/28px var(--font); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.tile .v.good { color: var(--green-text); }
 .tile .s { font-size: 11.5px; line-height: 16px; color: var(--fg-3); }
 
-/* Rows & Overview choices */
 .label { margin: 4px 0 -6px 12px; font: 500 11px/16px var(--font); color: var(--fg-3); }
-.row, .choice { position: relative; display: flex; align-items: center; gap: 12px; min-height: 50px; padding: 9px 14px; }
-.row + .row::before, .choice + .choice::before {
-  content: ""; position: absolute; top: 0; left: 14px; right: 0; height: .5px; background: var(--line);
-}
+.row { position: relative; display: flex; align-items: center; gap: 12px; min-height: 50px; padding: 9px 14px; }
+.row + .row::before { content: ""; position: absolute; top: 0; left: 14px; right: 0; height: .5px; background: var(--line); }
 .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.row .t, .choice .t { font-size: 13px; font-weight: 500; }
-.row .sub, .choice .sub { font-size: 11.5px; line-height: 16px; color: var(--fg-3); }
+.row .t { font-size: 13px; font-weight: 500; }
+.row .sub { font-size: 11.5px; line-height: 16px; color: var(--fg-3); }
 .bar { height: 5px; border-radius: 999px; background: var(--fill); overflow: hidden; margin-top: 6px; }
 .bar > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .28s var(--ease-out); }
 
 /* Usage chart & table */
 .chart { padding: 14px; }
-.chart-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.chart-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; flex-wrap: wrap; gap: 8px; }
 .chart-head .t { font-weight: 500; }
-.legend { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--fg-3); }
+.legend { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--fg-3); flex-wrap: wrap; }
 .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 .legend i.in, .col .in { background: var(--accent); }
 .legend i.out, .col .out { background: var(--series-2); margin-left: 6px; }
@@ -439,7 +486,7 @@ select.pick {
   background: var(--scrim); animation: fade .18s var(--ease);
 }
 .drawer-panel {
-  width: min(620px, calc(100% - 56px)); height: 100%; background: var(--bg-content);
+  width: min(620px, calc(100% - 48px)); height: 100%; background: var(--bg-content);
   box-shadow: var(--shadow-lg); border-left: .5px solid var(--line-strong);
   display: flex; flex-direction: column; animation: sheet-in .24s var(--ease-out);
 }
@@ -450,23 +497,61 @@ select.pick {
 .drawer-head strong { flex: 1; min-width: 0; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px 28px; display: flex; flex-direction: column; gap: 13px; }
 .cmd-bar {
-  padding: 9px 12px; border-radius: 8px; background: var(--bg-sunken); box-shadow: inset 0 0 0 .5px var(--line-strong);
+  padding: 10px 12px; border-radius: 8px; background: var(--bg-sunken); box-shadow: inset 0 0 0 .5px var(--line-strong);
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px;
 }
+.detail-quiet {
+  padding: 8px 12px; border-radius: 8px; background: var(--bg-sunken);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 11.5px; color: var(--fg-3);
+}
+
+/* Usage Share Card Modal */
+.modal-overlay {
+  position: absolute; inset: 0; z-index: 45; display: grid; place-items: center;
+  padding: 18px; background: var(--scrim); animation: fade .16s var(--ease);
+}
+.modal-card {
+  width: min(680px, 100%); max-height: 100%; overflow-y: auto;
+  background: var(--bg-content); border-radius: var(--r-dialog);
+  box-shadow: var(--shadow-lg); border: .5px solid var(--line-strong);
+  display: flex; flex-direction: column;
+}
+.modal-head {
+  padding: 12px 16px; border-bottom: .5px solid var(--line-strong);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.modal-head strong { font-size: 14px; font-weight: 600; }
+.modal-ctls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.modal-body {
+  padding: 16px; background: var(--bg-sunken);
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+}
+.share-canvas {
+  width: 100%; max-width: 636px; height: auto; aspect-ratio: 16 / 9;
+  border-radius: 12px; display: block;
+  box-shadow: 0 12px 32px rgba(0,0,0,.22), 0 0 0 .5px var(--line-strong);
+}
+.modal-foot {
+  padding: 12px 16px; border-top: .5px solid var(--line-strong);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.privacy-note { font-size: 11.5px; color: var(--fg-3); display: flex; align-items: center; gap: 6px; }
+.modal-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .empty { padding: 36px 20px; text-align: center; color: var(--fg-3); font-size: 13px; }
 
 @keyframes fade { from { opacity: 0; } }
 @keyframes sheet-in { from { transform: translateX(22px); opacity: 0; } }
 
-@media (max-width: 820px) {
+@media (max-width: 840px) {
   body { padding: 10px 8px 20px; }
-  .window { flex-direction: column; height: auto; min-height: 82vh; }
+  .window { flex-direction: column; height: auto; min-height: 84vh; }
   .side { width: 100%; border-right: 0; border-bottom: .5px solid var(--line-strong); }
-  .traffic, .side-pillars { display: none; }
+  .traffic, .side-pillars, .side-foot { display: none; }
   .nav { flex-direction: row; overflow-x: auto; padding: 4px 10px 8px; }
-  .side-foot { display: none; }
-  .tiles, .tiles.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .hero-grid { grid-template-columns: 1fr; }
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tile:nth-child(3)::before { display: none; }
 }
 </style>
@@ -480,8 +565,8 @@ select.pick {
       <path d="M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z" fill="#F2F2F4"/>
     </svg>
     <div class="demo-title">
-      <strong id="hdr-title">hibernut — Local Memory, Usage &amp; Hibernate Demo</strong>
-      <span id="hdr-sub">100% synthetic sessions · Try cross-tool bilingual recall, token ledger &amp; disk-freeing archive</span>
+      <strong id="hdr-title">hibernut — AI Coding Session Butler Demo</strong>
+      <span id="hdr-sub">100% synthetic sessions · Install &amp; set once · See memory &amp; ledger · Find &amp; 1-click Wake</span>
     </div>
   </div>
   <div class="demo-ctls">
@@ -509,7 +594,7 @@ select.pick {
         </svg>
         <span>hibernut</span>
       </span>
-      <span class="ver-pill">3-in-1</span>
+      <span class="ver-pill" id="ver-pill">Butler</span>
     </div>
     <nav class="nav" id="nav-tabs" role="tablist"></nav>
     <div class="side-pillars" id="side-pillars"></div>
@@ -524,7 +609,7 @@ select.pick {
       <h1 id="page-title"></h1>
       <span class="sub-h" id="page-sub"></span>
       <span class="sp"></span>
-      <div id="toolbar-right"></div>
+      <div class="toolbar-right" id="toolbar-right"></div>
     </header>
     <div class="pane">
       <main id="main"></main>
@@ -541,51 +626,82 @@ select.pick {
       <div class="drawer-body" id="dr-body"></div>
     </div>
   </div>
+
+  <div class="modal-overlay" id="share-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+      <div class="modal-head">
+        <strong id="share-modal-title"></strong>
+        <div class="modal-ctls">
+          <div class="seg" id="share-range-seg" role="group"></div>
+          <div class="seg" id="share-style-seg" role="group"></div>
+          <button type="button" class="btn ghost sm" id="share-close-btn"></button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <canvas class="share-canvas" id="share-canvas" width="1200" height="675"></canvas>
+      </div>
+      <div class="modal-foot">
+        <span class="privacy-note" id="share-privacy-note"></span>
+        <div class="modal-actions">
+          <button type="button" class="btn ghost" id="share-copy-btn"></button>
+          <button type="button" class="btn" id="share-dl-btn"></button>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
 "use strict";
 
-/* Ballpark benchmark metrics (from local M4 Pro empirical validation; zero cloud calls) */
+/* Empirical M4 Pro local benchmark metrics (100% synthetic session examples) */
 const BENCH = {
   sessionsIndexed: 748,
   chunksIndexed: 27820,
   rawCorpusGB: 28.4,
   indexSizeMB: 86.4,
-  syncPackMB: 20.2,
-  latencyMs: 22,
   modelName: "granite-embedding-107m-multilingual (384d int8 · candle)",
 };
 
 const S = {
   lang: (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en",
   theme: "auto",
-  page: "memory", // memory | usage | home
+  page: "home", // home (Overview) | find (Unified Find) | usage (Ledger + Share Card)
   selectedQueryId: "q1",
   customQuery: "",
+  browseAll: false,
+  imeComposing: false,
   agentFilter: "",
+  stateFilter: "", // "" | "on_hand" | "put_away"
   mode: "hybrid", // hybrid | bm25
   openNeighbors: { q1: true },
   openCli: {},
+  wokenIds: {}, // id -> true once woken via 1-click Wake
+  expandedWakeBar: {}, // id -> true to show ready CLI resume bar
   drawerHit: null,
+  deleteStep: 0, // 0 = hidden, 1 = step1 warning, 2 = final confirm
+  deletedIds: {},
   usageBy: "model",
   hoverDay: 11,
-  archiveSim: "idle", // idle | running | done
+  putAwaySim: "idle", // idle | running | done
+  shareOpen: false,
+  shareStyle: "dark", // dark | light
+  shareRange: "30d", // 30d | 7d | all
+  shareFeedback: "",
 };
 
 const L = (zh, en) => (S.lang === "zh" ? zh : en);
 
 const AG = {
-  claude: { name: "Claude Code", mark: "C", resume: (id) => `claude --resume ${id}` },
-  codex:  { name: "Codex",       mark: ">", resume: (id) => `codex resume ${id}` },
-  agy:    { name: "Antigravity", mark: "A", resume: (id) => `agy open ${id}` },
+  claude: { name: "Claude Code", mark: "C", color: "#D97757", resume: (id) => `claude --resume ${id}` },
+  codex:  { name: "Codex",       mark: ">", color: "#8E8E93", resume: (id) => `codex resume ${id}` },
+  agy:    { name: "Antigravity", mark: "A", color: "#4A7DEB", resume: (id) => `agy open ${id}` },
 };
 
-/* 10 synthetic realistic bilingual (EN + CN + code) developer memory recall queries */
+/* 10 synthetic bilingual (EN + CN + code) sessions mixing On hand & Put away */
 const QUERIES = [
   {
     id: "q1",
-    cat: "arch",
     chipEn: "Why Postgres SKIP LOCKED over Redis Streams?",
     chipZh: "为什么放弃 Redis Streams 改用 Postgres SKIP LOCKED？",
     queryEn: "Why did we drop Redis Streams in favor of Postgres SKIP LOCKED for the job queue?",
@@ -598,7 +714,9 @@ const QUERIES = [
     project: "~/code/checkout-api",
     date: "2026-10-14",
     turns: "18–21",
-    state: "moved",
+    initiallyPutAway: true,
+    storageNoteZh: "加密存放于 NAS-Backup（age X25519 · 本机原文件占 0 B）",
+    storageNoteEn: "Encrypted on NAS-Backup (age X25519 · 0 B raw files on this Mac)",
     score: 0.94,
     latencyMs: 19,
     prevNeighbor: {
@@ -623,7 +741,6 @@ const QUERIES = [
   },
   {
     id: "q2",
-    cat: "race",
     chipEn: "WebSocket reconnect duplicate seq rollback",
     chipZh: "WebSocket 重连 duplicate seq 状态回滚原因",
     queryEn: "Why did WebSocket reconnect trigger duplicate seq and state rollback?",
@@ -636,7 +753,9 @@ const QUERIES = [
     project: "~/code/realtime-collab",
     date: "2026-11-03",
     turns: "41–44",
-    state: "archived",
+    initiallyPutAway: true,
+    storageNoteZh: "已自动压缩收起（离线可一步唤醒）",
+    storageNoteEn: "Put away locally with zstd compression (wakes offline)",
     score: 0.93,
     latencyMs: 24,
     prevNeighbor: {
@@ -661,7 +780,6 @@ const QUERIES = [
   },
   {
     id: "q3",
-    cat: "error",
     chipEn: "SQLITE_BUSY_SNAPSHOT (code 517) WAL fix",
     chipZh: "SQLITE_BUSY_SNAPSHOT (517) 并发写冲突解法",
     queryEn: "SQLITE_BUSY_SNAPSHOT code 517 during concurrent WAL checkpoint",
@@ -674,7 +792,9 @@ const QUERIES = [
     project: "~/code/search-indexer",
     date: "2026-12-19",
     turns: "11–14",
-    state: "local",
+    initiallyPutAway: false,
+    storageNoteZh: "活跃会话，原文件在手边",
+    storageNoteEn: "Active session on hand locally",
     score: 0.97,
     latencyMs: 18,
     prevNeighbor: {
@@ -699,7 +819,6 @@ const QUERIES = [
   },
   {
     id: "q4",
-    cat: "arch",
     chipEn: "Why streaming CSV instead of in-memory Parquet?",
     chipZh: "为什么导出账单选流式 CSV 而不是内存拼 Parquet？",
     queryEn: "Why did our monthly reconciliation export pick streaming CSV over in-memory Arrow/Parquet?",
@@ -712,7 +831,9 @@ const QUERIES = [
     project: "~/code/billing-ledger",
     date: "2026-09-27",
     turns: "26–28",
-    state: "moved",
+    initiallyPutAway: true,
+    storageNoteZh: "加密存放于 NAS-Backup（本机占 0 B）",
+    storageNoteEn: "Encrypted on NAS-Backup (0 B on this Mac)",
     score: 0.91,
     latencyMs: 28,
     prevNeighbor: {
@@ -731,12 +852,11 @@ const QUERIES = [
     ],
     nextNeighbor: {
       turns: "29",
-      text: "User: 实测 28 MiB 稳如老狗，就把 Parquet 依赖从 export worker 里删掉了。"
+      text: "User: 实测 28 MiB 很稳，就把 Parquet 依赖从 export worker 里删掉了。"
     }
   },
   {
     id: "q5",
-    cat: "race",
     chipEn: "Tokio RwLock read guard held across .await",
     chipZh: "Tokio RwLock 跨 .await 持读锁导致写饥饿死锁",
     queryEn: "tokio RwLock read guard held across .await deadlocking route table reload",
@@ -749,7 +869,9 @@ const QUERIES = [
     project: "~/code/edge-gateway",
     date: "2026-11-21",
     turns: "33–36",
-    state: "archived",
+    initiallyPutAway: true,
+    storageNoteZh: "已超过 30 天自动收起至 NAS-Backup",
+    storageNoteEn: "Auto put away after 30 days to NAS-Backup",
     score: 0.92,
     latencyMs: 21,
     prevNeighbor: {
@@ -770,7 +892,6 @@ const QUERIES = [
   },
   {
     id: "q6",
-    cat: "error",
     chipEn: "macOS WKWebView titlebar drag swallowing clicks",
     chipZh: "macOS WKWebView 自定义标题栏拖拽吞掉按钮点击",
     queryEn: "macOS WKWebView custom titlebar mousedown drag_window swallows toolbar button click",
@@ -783,7 +904,9 @@ const QUERIES = [
     project: "~/code/desktop-shell",
     date: "2026-12-11",
     turns: "9–12",
-    state: "local",
+    initiallyPutAway: false,
+    storageNoteZh: "活跃会话，原文件在手边",
+    storageNoteEn: "Active session on hand locally",
     score: 0.90,
     latencyMs: 24,
     prevNeighbor: {
@@ -793,7 +916,7 @@ const QUERIES = [
     hitTurns: [
       {
         role: "assistant",
-        text: "在 WKWebView 里，一旦 `mousedown` 触发了原生 `window.drag_window()`，AppKit 会接管整个鼠标事件序列，子元素的 `mouseup` 和 `click` 就不会再派发回 DOM。不能只靠父容器判断，要在 `mousedown` 里排除所有可交互元素，并且只在主按键 `e.button === 0` 且 `e.detail === 1`（非双击最大化）时发起拖拽：",
+        text: "在 WKWebView 里，一旦 `mousedown` 触发了原生 `window.drag_window()`，AppKit 会接管整个鼠标事件序列，子元素的 `mouseup` 和 `click` 就不会再派发回 DOM。要在 `mousedown` 里排除所有可交互元素，并且只在主按键 `e.button === 0` 且 `e.detail === 1`（非双击缩放）时发起拖拽：",
         code: "document.addEventListener('mousedown', (e) => {\n  if (e.button !== 0 || e.detail > 1) return;\n  if (e.target.closest('button, a, input, select, textarea, label')) return;\n  if (e.target.closest('[data-drag]')) ipc.postMessage('drag_window');\n});"
       }
     ],
@@ -804,9 +927,8 @@ const QUERIES = [
   },
   {
     id: "q7",
-    cat: "error",
     chipEn: "Stripe webhook signature mismatch (secrets masked)",
-    chipZh: "Stripe Webhook 签名校验失败（演示双重密钥脱敏）",
+    chipZh: "Stripe Webhook 签名校验失败（双重密钥脱敏 ***）",
     queryEn: "No signatures found matching the expected signature for payload",
     queryZh: "Stripe 回调报错 No signatures found matching the expected signature 怎么修的？",
     keywords: ["stripe", "signature", "webhook", "payload", "raw", "constructevent", "签名", "回调"],
@@ -818,7 +940,9 @@ const QUERIES = [
     project: "~/code/checkout-api",
     date: "2026-08-19",
     turns: "15–17",
-    state: "moved",
+    initiallyPutAway: true,
+    storageNoteZh: "加密存放于 NAS-Backup（本机占 0 B）",
+    storageNoteEn: "Encrypted on NAS-Backup (0 B on this Mac)",
     score: 0.96,
     latencyMs: 19,
     prevNeighbor: {
@@ -843,7 +967,6 @@ const QUERIES = [
   },
   {
     id: "q8",
-    cat: "arch",
     chipEn: "Windows Hello Passkey residentKey compatibility",
     chipZh: "Windows Hello Passkey ResidentKey 静默失败兼容坑",
     queryEn: "Why did WebAuthn Passkey registration fail on Windows 10 Hello TPM with residentKey required?",
@@ -856,8 +979,9 @@ const QUERIES = [
     project: "~/code/auth-passkey",
     date: "2026-10-29",
     turns: "22–25",
-    state: "remote",
-    device: "Studio-PC",
+    initiallyPutAway: true,
+    storageNoteZh: "同步自另一台电脑备份（age 加密记忆包）",
+    storageNoteEn: "Synced from second workstation via age-encrypted backup",
     score: 0.89,
     latencyMs: 31,
     prevNeighbor: {
@@ -867,18 +991,17 @@ const QUERIES = [
     hitTurns: [
       {
         role: "assistant",
-        text: "Older Windows 10 TPM 2.0 chips cap discoverable (resident) credentials at ~25–32 hardware slots. Passing `residentKey: 'required'` aborts registration when slots are full. Switch to `residentKey: 'preferred'` and store the credential ID cookie/hint so returning users fall back seamlessly to server-supplied `allowCredentials`:",
+        text: "Older Windows 10 TPM 2.0 chips cap discoverable (resident) credentials at ~25–32 hardware slots. Passing `residentKey: 'required'` aborts registration when slots are full. Switch to `residentKey: 'preferred'` and store the credential ID hint so returning users fall back seamlessly to server-supplied `allowCredentials`:",
         code: "authenticatorSelection: {\n  residentKey: 'preferred',\n  userVerification: 'preferred'\n}"
       }
     ],
     nextNeighbor: {
       turns: "26",
-      text: "User: Confirmed on our Windows 10 test laptop (synced from Studio-PC) — registration succeeds every time now."
+      text: "User: Confirmed on our Windows 10 test laptop — registration succeeds every time now."
     }
   },
   {
     id: "q9",
-    cat: "error",
     chipEn: "macOS universal binary x86_64 ring linker error",
     chipZh: "macOS Universal Binary 交叉编译 ring x86_64 链接报错",
     queryEn: "ld: symbol(s) not found for architecture x86_64 ring_core_0_17",
@@ -891,7 +1014,9 @@ const QUERIES = [
     project: "~/code/media-pipeline",
     date: "2026-12-04",
     turns: "7–10",
-    state: "local",
+    initiallyPutAway: false,
+    storageNoteZh: "活跃会话，原文件在手边",
+    storageNoteEn: "Active session on hand locally",
     score: 0.95,
     latencyMs: 19,
     prevNeighbor: {
@@ -901,7 +1026,7 @@ const QUERIES = [
     hitTurns: [
       {
         role: "assistant",
-        text: "On the `macos-14` (arm64) runner, your wrapper script exported `CC=clang` without target flags, overriding `cc-rs`'s automatic `--target=x86_64-apple-darwin` so `ring` assembled arm64 objects during the `x86_64-apple-darwin` build! Unset global `CC` (or scope `CC_x86_64_apple_darwin`) and merge the two release binaries with `lipo -create`:",
+        text: "On the `macos-14` (arm64) runner, your wrapper script exported `CC=clang` without target flags, overriding `cc-rs`'s automatic `--target=x86_64-apple-darwin` so `ring` assembled arm64 objects during the `x86_64-apple-darwin` build! Unset global `CC` and merge the two release binaries with `lipo -create`:",
         code: "unset CC CFLAGS\ncargo build --release --target aarch64-apple-darwin\ncargo build --release --target x86_64-apple-darwin\nlipo -create -output target/universal/media-cli \\\n  target/aarch64-apple-darwin/release/media-cli \\\n  target/x86_64-apple-darwin/release/media-cli"
       }
     ],
@@ -912,7 +1037,6 @@ const QUERIES = [
   },
   {
     id: "q10",
-    cat: "arch",
     chipEn: "Zero-downtime Postgres NOT NULL on 80M-row table",
     chipZh: "Postgres 大表零停机加 NOT NULL 约束的三步写法",
     queryEn: "How did we add a NOT NULL constraint to the 80M-row events table without locking reads/writes?",
@@ -925,7 +1049,9 @@ const QUERIES = [
     project: "~/code/schema-migrator",
     date: "2026-11-15",
     turns: "30–33",
-    state: "archived",
+    initiallyPutAway: true,
+    storageNoteZh: "已超过 30 天自动收起至 NAS-Backup",
+    storageNoteEn: "Auto put away after 30 days to NAS-Backup",
     score: 0.92,
     latencyMs: 24,
     prevNeighbor: {
@@ -946,7 +1072,70 @@ const QUERIES = [
   }
 ];
 
-/* Synthetic Usage Data (30 days) */
+/* Synthetic Usage Data & Share Card presets (7d / 30d / all) */
+const SHARE_RANGES = {
+  "7d": {
+    badgeEn: "LAST 7 DAYS",
+    badgeZh: "近 7 天账本",
+    tokens: "51.6M",
+    inOutEn: "7.8M in · 2.1M out · 41.7M cache",
+    inOutZh: "输入 7.8M · 输出 2.1M · 缓存 41.7M",
+    cost: "$118.40",
+    hitRate: "84.2%",
+    calls: "1,194",
+    tools: [
+      { name: "Claude Code", pct: 57, color: "#D97757" },
+      { name: "Codex",       pct: 29, color: "#6E94FF" },
+      { name: "Antigravity", pct: 14, color: "#30D158" },
+    ],
+    models: [
+      { name: "claude-opus-4-6",   tok: "24.8M", pct: 48 },
+      { name: "gpt-5.3-codex",     tok: "15.0M", pct: 29 },
+      { name: "claude-sonnet-4-6", tok: "7.4M",  pct: 14 },
+    ]
+  },
+  "30d": {
+    badgeEn: "LAST 30 DAYS",
+    badgeZh: "本月用量账本 · 30 天",
+    tokens: "184.6M",
+    inOutEn: "26.0M in · 7.0M out · 151.2M cache",
+    inOutZh: "输入 26.0M · 输出 7.0M · 缓存 151.2M",
+    cost: "$412.80",
+    hitRate: "85.3%",
+    calls: "4,218",
+    tools: [
+      { name: "Claude Code", pct: 55, color: "#D97757" },
+      { name: "Codex",       pct: 31, color: "#6E94FF" },
+      { name: "Antigravity", pct: 14, color: "#30D158" },
+    ],
+    models: [
+      { name: "claude-opus-4-6",   tok: "88.9M", pct: 48 },
+      { name: "gpt-5.3-codex",     tok: "57.4M", pct: 31 },
+      { name: "claude-sonnet-4-6", tok: "26.5M", pct: 14 },
+    ]
+  },
+  "all": {
+    badgeEn: "ALL-TIME LEDGER",
+    badgeZh: "全部历史账本",
+    tokens: "842.0M",
+    inOutEn: "114.5M in · 31.2M out · 696.3M cache",
+    inOutZh: "输入 114.5M · 输出 31.2M · 缓存 696.3M",
+    cost: "$1,894.50",
+    hitRate: "85.8%",
+    calls: "19,640",
+    tools: [
+      { name: "Claude Code", pct: 53, color: "#D97757" },
+      { name: "Codex",       pct: 33, color: "#6E94FF" },
+      { name: "Antigravity", pct: 14, color: "#30D158" },
+    ],
+    models: [
+      { name: "claude-opus-4-6",   tok: "396.4M", pct: 47 },
+      { name: "gpt-5.3-codex",     tok: "277.9M", pct: 33 },
+      { name: "claude-sonnet-4-6", tok: "118.0M", pct: 14 },
+    ]
+  }
+};
+
 const USAGE_DAYS = [
   { d: "12-17", inM: 4.2, outM: 0.9, cacheM: 28.4, cost: 22.10 },
   { d: "12-18", inM: 5.8, outM: 1.3, cacheM: 36.1, cost: 31.40 },
@@ -971,9 +1160,9 @@ const USAGE_MODELS = [
 ];
 
 const USAGE_TOOLS = [
-  { name: "Claude Code", tools: "~/.claude/projects", share: 55, inTok: "13.8M", outTok: "3.8M", cache: "88.4M", hit: "86%", reqs: "2,044", cost: "$254.10" },
-  { name: "Codex", tools: "~/.codex/sessions", share: 31, inTok: "8.4M", outTok: "2.2M", cache: "46.8M", hit: "85%", reqs: "1,382", cost: "$109.60" },
-  { name: "Antigravity", tools: "~/.gemini/antigravity", share: 14, inTok: "3.8M", outTok: "1.0M", cache: "16.0M", hit: "81%", reqs: "792", cost: "$49.10" },
+  { name: "Claude Code", tools: "claude", share: 55, inTok: "13.8M", outTok: "3.8M", cache: "88.4M", hit: "86%", reqs: "2,044", cost: "$254.10" },
+  { name: "Codex", tools: "codex", share: 31, inTok: "8.4M", outTok: "2.2M", cache: "46.8M", hit: "85%", reqs: "1,382", cost: "$109.60" },
+  { name: "Antigravity", tools: "agy", share: 14, inTok: "3.8M", outTok: "1.0M", cache: "16.0M", hit: "81%", reqs: "792", cost: "$49.10" },
 ];
 
 const USAGE_REQS = [
@@ -983,7 +1172,7 @@ const USAGE_REQS = [
   { when: "12-29 16:18", model: "claude-sonnet-4-6", tool: "Claude Code", session: "Fix native window drag (a15c)", inTok: "6.4K", outTok: "0.9K", cache: "38.2K", took: "3.7s", cost: "$0.05" },
 ];
 
-/* Safe DOM helper — textContent only, never innerHTML on data */
+/* Safe DOM helper — strict textNode / element construction only */
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -991,6 +1180,7 @@ function h(tag, attrs, ...kids) {
     if (k === "class") el.className = v;
     else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
     else if (k === "style") el.style.cssText = v;
+    else if (k === "value") el.value = String(v);
     else el.setAttribute(k, v === true ? "" : String(v));
   }
   for (const c of kids.flat()) {
@@ -1018,15 +1208,30 @@ function svg(size, paths, vb) {
 
 const $ = (id) => document.getElementById(id);
 
-function stateBadge(st, device) {
-  const map = {
-    local:    ["st-local",    L("在本机", "Here")],
-    archived: ["st-archived", L("已收起", "Hibernating")],
-    moved:    ["st-moved",    L("已移走 · 0 B 占盘", "Moved out · 0 B on disk")],
-    remote:   ["st-remote",   device ? L(`同步自 ${device}`, `Synced · ${device}`) : L("在另一台", "Elsewhere")],
+function isHitPutAway(q) {
+  if (S.wokenIds[q.id]) return false;
+  return !!q.initiallyPutAway;
+}
+
+function butlerMetrics() {
+  const wokeCount = Object.keys(S.wokenIds).length;
+  const basePutAway = S.putAwaySim === "done" ? 488 : 402;
+  const baseOnHand = S.putAwaySim === "done" ? 260 : 346;
+  const freedGB = S.putAwaySim === "done" ? "23.0 GB" : "18.2 GB";
+  return {
+    putAway: Math.max(0, basePutAway - wokeCount),
+    onHand: baseOnHand + wokeCount,
+    freedGB,
+    readyCount: S.putAwaySim === "done" ? 0 : 86,
+    readyGB: "4.8 GB",
   };
-  const [cls, txt] = map[st] || ["st-archived", st];
-  return h("span", { class: "status " + cls }, txt);
+}
+
+function stateBadge(q) {
+  const putAway = isHitPutAway(q);
+  return h("span", { class: "status " + (putAway ? "st-putaway" : "st-onhand") },
+    putAway ? L("收起来了", "Put away") : L("在手边", "On hand")
+  );
 }
 
 function applyTheme() {
@@ -1041,19 +1246,228 @@ function applyTheme() {
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
 }
 
+function openShareCardModal() {
+  S.shareOpen = true;
+  S.shareFeedback = "";
+  const isDarkDoc = document.documentElement.getAttribute("data-theme") === "dark" ||
+    (S.theme === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  S.shareStyle = isDarkDoc ? "dark" : "dark";
+  paintShareModal();
+}
+
+function runPutAwaySimulation() {
+  if (S.putAwaySim !== "idle") return;
+  S.putAwaySim = "running";
+  paint();
+  setTimeout(() => {
+    S.putAwaySim = "done";
+    paint();
+  }, 750);
+}
+
+function wakeHitNow(hit) {
+  S.wokenIds[hit.id] = true;
+  S.expandedWakeBar[hit.id] = true;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(AG[hit.agent].resume(hit.sessionId)).catch(() => {});
+  }
+  paint();
+}
+
+/* ---------------- Page 1: Overview (概览 / Overview) ---------------- */
+function renderOverviewPage() {
+  const m = butlerMetrics();
+
+  const banner = h("section", { class: "card butler-banner" },
+    h("div", { class: "butler-top" },
+      h("div", { class: "butler-headline" },
+        h("strong", { id: "butler-report-headline" }, L(
+          `已自动收起 ${m.putAway} 个会话，腾出 ${m.freedGB}，随时可唤醒。`,
+          `Put away ${m.putAway} sessions, freeing ${m.freedGB}. Ready to wake anytime.`
+        )),
+        h("span", {}, L(
+          `当前在手边 ${m.onHand} 个会话 · 已加密同步至 NAS-Backup（age X25519 + zstd），收起后原文记忆与账本照常秒查。`,
+          `${m.onHand} sessions on hand · Encrypted to NAS-Backup (age X25519 + zstd) with instant offline memory & usage ledger.`
+        ))
+      ),
+      h("span", { class: "policy-pill" }, L("自动管家已开启 · 30 天未打开自动收起", "Auto Butler ON · puts away after 30d"))
+    ),
+    S.putAwaySim === "idle" ? h("div", { class: "butler-action-strip" },
+      h("span", { class: "sub" }, L(
+        `检测到 ${m.readyCount} 个会话已超过 30 天未打开（预计再腾出 ${m.readyGB}），无需选择存储方式，一键交给管家收起：`,
+        `${m.readyCount} sessions haven't been opened for 30 days (~${m.readyGB} to free) — one click, zero storage jargon:`
+      )),
+      h("button", {
+        type: "button",
+        class: "btn",
+        id: "btn-put-away-now",
+        onclick: runPutAwaySimulation
+      }, L(`立即收起旧会话（腾出 ${m.readyGB}）`, `Put away older sessions (free ${m.readyGB})`))
+    ) : S.putAwaySim === "running" ? h("div", { class: "butler-action-strip" },
+      h("div", { class: "grow" },
+        h("span", { class: "sub" }, L(
+          "正在按策略自动加密分块、逐块校验 SHA-256 哈希并更新本地原文记忆索引…",
+          "Encrypting chunks with age, verifying SHA-256 hashes & updating local verbatim memory…"
+        )),
+        h("div", { class: "bar" }, h("span", { style: "width:82%" }))
+      )
+    ) : h("div", { class: "butler-action-strip" },
+      h("span", { class: "sub", style: "color:var(--green-text);font-weight:500;" }, L(
+        "✓ 已把 86 个超过 30 天未打开的旧会话全部收好，累计腾出 23.0 GB，原文记忆毫秒级可查。",
+        "✓ All 86 older sessions put away — 23.0 GB freed total, every decision still searchable offline."
+      )),
+      h("button", {
+        type: "button",
+        class: "btn ghost sm",
+        onclick: () => { S.page = "find"; S.selectedQueryId = "q1"; S.customQuery = ""; S.browseAll = false; paint(); }
+      }, L("去「查找」体验一步唤醒 →", "Try 1-click Wake in Find →"))
+    )
+  );
+
+  let quickInput;
+  const jumpToFind = (qStr, presetId) => {
+    S.page = "find";
+    S.browseAll = false;
+    if (presetId) {
+      S.selectedQueryId = presetId;
+      S.customQuery = "";
+    } else {
+      S.customQuery = (qStr || "").trim();
+    }
+    paint();
+  };
+
+  quickInput = h("input", {
+    type: "text",
+    class: "hero-input",
+    placeholder: L("搜架构原因、中文关键词或报错码…", "Ask why code was written or paste an error…"),
+    onkeydown: (e) => {
+      if (e.key === "Enter" && !e.isComposing) jumpToFind(quickInput.value, "");
+    }
+  });
+
+  const memoryHero = h("section", { class: "card hero-card" },
+    h("div", { class: "hero-top" },
+      h("div", { class: "eyebrow" },
+        h("span", {}, L("看 · 原文记忆", "SEE · VERBATIM MEMORY")),
+        h("span", { class: "badge-ok" }, L("纯本地混合索引", "100% Local Index"))
+      ),
+      h("div", { class: "hero-num-row" },
+        h("span", { class: "hero-big" }, String(BENCH.sessionsIndexed)),
+        h("span", { class: "hero-unit" }, L("个会话可回忆", "sessions remembered")),
+        h("span", { class: "hero-price-pill" }, L(`${BENCH.chunksIndexed.toLocaleString()} 段原话`, `${BENCH.chunksIndexed.toLocaleString()} passages`))
+      ),
+      h("span", { class: "hero-desc" }, L(
+        `跨 Claude Code、Codex、Antigravity 确定性原文切块（索引仅 ${BENCH.indexSizeMB} MB，占 ${BENCH.rawCorpusGB} GB 原会话 <0.8%），无论会话在手边还是收起来了都能秒查。`,
+        `Deterministic bilingual + code recall across Claude Code, Codex & Antigravity (${BENCH.indexSizeMB} MB index, <0.8% of ${BENCH.rawCorpusGB} GB raw) across both On hand & Put away sessions.`
+      ))
+    ),
+    h("div", { style: "display:flex;flex-direction:column;gap:8px;" },
+      h("div", { class: "hero-search-row" },
+        quickInput,
+        h("button", {
+          type: "button",
+          class: "btn",
+          onclick: () => jumpToFind(quickInput.value, quickInput.value.trim() ? "" : "q1")
+        }, L("去查找", "Find"))
+      ),
+      h("div", { class: "hero-chips" },
+        [
+          ["q1", L("SKIP LOCKED 取舍", "Postgres SKIP LOCKED")],
+          ["q3", "SQLITE_BUSY_SNAPSHOT 517"],
+          ["q2", L("WebSocket 重连回滚", "WebSocket seq rollback")]
+        ].map(([qid, label]) => h("button", {
+          type: "button",
+          class: "mini-chip",
+          onclick: () => jumpToFind("", qid)
+        }, label))
+      )
+    )
+  );
+
+  const ledgerHero = h("section", { class: "card hero-card" },
+    h("div", { class: "hero-top" },
+      h("div", { class: "eyebrow" },
+        h("span", {}, L("看 · 本月用量账本 (30 天)", "SEE · THIS MONTH'S LEDGER (30D)")),
+        h("span", { class: "mono" }, L("85% 缓存命中", "85% cache hit"))
+      ),
+      h("div", { class: "hero-num-row" },
+        h("span", { class: "hero-big" }, "184.6M"),
+        h("span", { class: "hero-unit" }, "Tokens"),
+        h("span", { class: "hero-price-pill" }, L("≈ $412.80 API 牌价折算", "≈ $412.80 list-price equiv."))
+      ),
+      h("span", { class: "hero-desc" }, L(
+        "输入 26.0M · 输出 7.0M · 缓存读取 151.2M · 共 4,218 次去重请求（含子代理与 codex exec），旧会话收起后账本完整保留。",
+        "26.0M input · 7.0M output · 151.2M cache read across 4,218 deduplicated requests (sub-agents & codex exec included). Preserved even after put-away."
+      ))
+    ),
+    h("div", { class: "hero-btns" },
+      h("button", {
+        type: "button",
+        class: "btn",
+        id: "hero-share-btn",
+        onclick: openShareCardModal
+      }, L("生成分享卡 (PNG)", "Usage Share Card")),
+      h("button", {
+        type: "button",
+        class: "btn ghost",
+        onclick: () => { S.page = "usage"; paint(); }
+      }, L("查看完整账本 →", "Open Ledger →"))
+    )
+  );
+
+  const done = S.putAwaySim === "done";
+  const toolRows = [
+    { k: "claude", onHand: done ? 118 : 162, putAway: done ? 232 : 188, totalGB: "14.6 GB" },
+    { k: "codex",  onHand: done ? 92 : 120,  putAway: done ? 170 : 142, totalGB: "9.2 GB" },
+    { k: "agy",    onHand: done ? 50 : 64,   putAway: done ? 86 : 72,   totalGB: "4.6 GB" },
+  ];
+
+  return [
+    banner,
+    h("div", { class: "hero-grid" }, memoryHero, ledgerHero),
+    h("span", { class: "label" }, L("各工具会话状态（仅分「在手边」与「收起来了」）", "Sessions by tool (On hand & Put away)")),
+    h("section", { class: "card" },
+      toolRows.map((a) => h("div", { class: "row" },
+        h("span", { class: "mark " + a.k }, AG[a.k].mark),
+        h("div", { class: "grow" },
+          h("span", { class: "t" }, AG[a.k].name),
+          h("span", { class: "sub" }, L(
+            `在手边 ${a.onHand} 个 · 收起来了 ${a.putAway} 个（历史总量 ${a.totalGB}）`,
+            `${a.onHand} on hand · ${a.putAway} put away (${a.totalGB} total history)`
+          ))
+        ),
+        h("button", {
+          type: "button",
+          class: "btn quiet sm",
+          onclick: () => { S.page = "find"; S.agentFilter = a.k; S.browseAll = false; paint(); }
+        }, L("查找会话 →", "Find →"))
+      ))
+    )
+  ];
+}
+
+/* ---------------- Page 2: Unified Find (查找 / Find) ---------------- */
 function activeQueryText() {
+  if (S.browseAll) return "";
   if (S.customQuery.trim()) return S.customQuery.trim();
   const q = QUERIES.find((x) => x.id === S.selectedQueryId) || QUERIES[0];
   return S.lang === "zh" ? q.queryZh : q.queryEn;
 }
 
 function matchQueries() {
+  let list = QUERIES.filter((q) => !S.deletedIds[q.id]);
+  if (S.agentFilter) list = list.filter((q) => q.agent === S.agentFilter);
+  if (S.stateFilter === "on_hand") list = list.filter((q) => !isHitPutAway(q));
+  if (S.stateFilter === "put_away") list = list.filter((q) => isHitPutAway(q));
+
+  if (S.browseAll) return list;
+
   const raw = S.customQuery.trim().toLowerCase();
-  let list = QUERIES.filter((q) => !S.agentFilter || q.agent === S.agentFilter);
   if (!raw) {
     const picked = list.find((q) => q.id === S.selectedQueryId);
     const rest = list.filter((q) => q.id !== S.selectedQueryId);
-    list = picked ? [picked, ...rest.slice(0, 2)] : list.slice(0, 3);
+    list = picked ? [picked, ...rest.slice(0, 3)] : list.slice(0, 4);
   } else {
     const terms = raw.split(/\s+/).filter(Boolean);
     list = list
@@ -1073,18 +1487,30 @@ function matchQueries() {
   return list;
 }
 
-function renderMemoryPage() {
+function renderFindPage() {
   const out = [];
   const qText = activeQueryText();
+  const m = butlerMetrics();
 
   const input = h("input", {
     type: "text",
     class: "recall-input",
+    id: "unified-find-input",
     value: qText,
-    placeholder: L("用中文、英文或报错代码回忆过去的架构决策与 Bug 解法…", "Ask in English, Chinese, or paste an exact error code…"),
-    oninput: (e) => {
+    placeholder: L("一个搜索框同时找「在手边」和「收起来了」的会话（支持中英文与报错码）…", "One box searches On hand + Put away sessions together (EN, 中文, or error codes)…"),
+    oncompositionstart: () => { S.imeComposing = true; },
+    oncompositionend: (e) => {
+      S.imeComposing = false;
+      S.browseAll = false;
       S.customQuery = e.target.value;
       if (!S.customQuery.trim()) S.selectedQueryId = "q1";
+      paintResultsOnly();
+    },
+    oninput: (e) => {
+      if (S.imeComposing) return;
+      S.browseAll = false;
+      S.customQuery = e.target.value;
+      if (!S.customQuery.trim()) S.browseAll = true;
       paintResultsOnly();
     }
   });
@@ -1092,23 +1518,37 @@ function renderMemoryPage() {
   const clearBtn = h("button", {
     type: "button",
     class: "clear-btn",
-    title: L("清空", "Clear"),
+    title: L("清空并浏览全部会话", "Clear to browse all sessions"),
     onclick: () => {
       S.customQuery = "";
-      S.selectedQueryId = "q1";
+      S.browseAll = true;
       paint();
     }
   }, "×");
 
-  const agentSelect = h("select", {
-    class: "pick",
-    "aria-label": L("按工具筛选", "Filter by tool"),
-    onchange: (e) => { S.agentFilter = e.target.value; paint(); }
-  },
-    h("option", { value: "", selected: S.agentFilter === "" }, L("全部工具 (Claude / Codex / Agy)", "All tools (Claude / Codex / Agy)")),
-    h("option", { value: "claude", selected: S.agentFilter === "claude" }, "Claude Code"),
-    h("option", { value: "codex", selected: S.agentFilter === "codex" }, "Codex"),
-    h("option", { value: "agy", selected: S.agentFilter === "agy" }, "Antigravity")
+  const toolSeg = h("div", { class: "seg", role: "group" },
+    [
+      ["", L("全部工具", "All tools")],
+      ["claude", "Claude Code"],
+      ["codex", "Codex"],
+      ["agy", "Antigravity"]
+    ].map(([val, lbl]) => h("button", {
+      type: "button",
+      class: S.agentFilter === val ? "on" : "",
+      onclick: () => { S.agentFilter = val; paint(); }
+    }, lbl))
+  );
+
+  const stateSeg = h("div", { class: "seg", role: "group" },
+    [
+      ["", L("全部状态", "All states")],
+      ["on_hand", L("在手边", "On hand")],
+      ["put_away", L("收起来了", "Put away")]
+    ].map(([val, lbl]) => h("button", {
+      type: "button",
+      class: S.stateFilter === val ? "on" : "",
+      onclick: () => { S.stateFilter = val; paint(); }
+    }, lbl))
   );
 
   const modeSeg = h("div", { class: "seg", role: "group" },
@@ -1116,15 +1556,13 @@ function renderMemoryPage() {
       type: "button",
       class: S.mode === "hybrid" ? "on" : "",
       onclick: () => { S.mode = "hybrid"; paint(); }
-    }, L("混合语义 + BM25", "Hybrid Semantic + BM25")),
+    }, L("混合语义 + BM25", "Hybrid + BM25")),
     h("button", {
       type: "button",
       class: S.mode === "bm25" ? "on" : "",
       onclick: () => { S.mode = "bm25"; paint(); }
-    }, L("仅关键词 BM25", "BM25 Keyword-only"))
+    }, L("仅 BM25", "BM25 only"))
   );
-
-  const movedCount = S.archiveSim === "done" ? 522 : 436;
 
   out.push(h("section", { class: "card" },
     h("div", { class: "recall-box" },
@@ -1133,21 +1571,25 @@ function renderMemoryPage() {
           svg(15, [["circle", { cx: 6.5, cy: 6.5, r: 4.8 }], ["path", { d: "m10.2 10.2 3.3 3.3" }]], "0 0 15 15"),
           input,
           clearBtn
-        ),
-        agentSelect
+        )
       ),
-      h("div", { class: "chips-head" },
-        h("span", { class: "chips-label" }, L("点选 10 个真实开发回忆场景（含已移走 0 占盘会话、跨中英检索、精确报错码）：", "Click any of 10 realistic recall scenarios (moved-out sessions, bilingual rationale, exact errors):")),
+      h("div", { class: "filter-bar" },
+        h("div", { class: "filter-left" }, toolSeg, stateSeg),
         modeSeg
       ),
+      h("div", { class: "chips-head" },
+        h("span", { class: "chips-label" }, L("点选 10 个跨工具回忆场景（「在手边」与「收起来了」按相关度无缝混排，点一下即可一步唤醒）：", "Click any scenario — On hand & Put away sessions mix seamlessly with 1-click Wake & resume:"))
+      ),
       h("div", { class: "chips-grid" },
-        QUERIES.map((q, idx) => h("button", {
+        QUERIES.filter((q) => !S.deletedIds[q.id]).map((q, idx) => h("button", {
           type: "button",
-          class: "q-chip" + (!S.customQuery.trim() && S.selectedQueryId === q.id ? " on" : ""),
+          class: "q-chip" + (!S.browseAll && !S.customQuery.trim() && S.selectedQueryId === q.id ? " on" : ""),
           onclick: () => {
+            S.browseAll = false;
             S.selectedQueryId = q.id;
             S.customQuery = "";
             S.agentFilter = "";
+            S.stateFilter = "";
             S.openNeighbors[q.id] = true;
             paint();
           }
@@ -1159,10 +1601,10 @@ function renderMemoryPage() {
     ),
     h("div", { class: "mem-strip" },
       h("div", { class: "mem-strip-left" },
-        h("span", { class: "badge-ok" }, L("纯本地模型就绪 · 零外网请求", "Local model ready · Zero cloud calls")),
+        h("span", { class: "badge-ok" }, L("本地模型就绪 · 零外网请求", "Local model ready · Zero cloud calls")),
         h("span", {}, L(
-          `已索引 ${BENCH.sessionsIndexed} 个会话（含 ${movedCount} 个已移走）· ${BENCH.chunksIndexed.toLocaleString()} 个原文切片 · 索引仅 ${BENCH.indexSizeMB} MB（原会话 ${BENCH.rawCorpusGB} GB）`,
-          `${BENCH.sessionsIndexed} sessions indexed (${movedCount} moved off disk) · ${BENCH.chunksIndexed.toLocaleString()} verbatim chunks · ${BENCH.indexSizeMB} MB index (${BENCH.rawCorpusGB} GB raw)`
+          `在手边 ${m.onHand} 个 + 收起来了 ${m.putAway} 个统一检索 · ${BENCH.chunksIndexed.toLocaleString()} 个切片 · 索引 ${BENCH.indexSizeMB} MB`,
+          `Unified search across ${m.onHand} on hand + ${m.putAway} put away · ${BENCH.chunksIndexed.toLocaleString()} chunks · ${BENCH.indexSizeMB} MB index`
         ))
       ),
       h("span", { class: "mono" }, BENCH.modelName)
@@ -1186,8 +1628,8 @@ function fillResults(host) {
   if (!hits.length) {
     host.append(h("section", { class: "card empty" },
       S.mode === "bm25"
-        ? L("纯关键词 BM25 没命中该跨语言/语义提问 —— 切回「混合语义 + BM25」即可命中原文决策！", "BM25 keyword-only missed this semantic/bilingual phrasing — switch back to Hybrid Semantic + BM25 to recall the verbatim decision!")
-        : L("没有匹配的记忆切片。试试上方 10 个预置场景或搜索关键词（如 SQLite、Redis、WebSocket、Stripe）。", "No matching verbatim chunks. Try one of the 10 preset chips above or search terms like SQLite, Redis, WebSocket, or Stripe.")
+        ? L("纯关键词 BM25 未命中该语义提问 —— 切回「混合语义 + BM25」即可找回当时的原话！", "BM25 keyword-only missed this semantic phrasing — switch back to Hybrid + BM25 to recall the verbatim turn!")
+        : L("当前筛选条件下没有匹配的会话。可重置状态/工具筛选或点选上方预置场景。", "No matching sessions under current filters. Reset tool/state filters or pick a preset scenario above.")
     ));
     return;
   }
@@ -1195,24 +1637,38 @@ function fillResults(host) {
   hits.forEach((hit, idx) => {
     const showNb = !!S.openNeighbors[hit.id];
     const showCli = !!S.openCli[hit.id];
+    const putAway = isHitPutAway(hit);
+    const wakeShown = !!S.expandedWakeBar[hit.id];
     const ag = AG[hit.agent];
+    const resumeCmd = ag.resume(hit.sessionId);
 
     const cliText =
-`$ hibernut recall ${JSON.stringify(activeQueryText())} --limit 3
-[${idx + 1}] ${ag.name} · ${hit.project} · ${hit.date} · session ${hit.sessionId} · turns ${hit.turns}  (${S.mode === "hybrid" ? "hybrid " + hit.score.toFixed(2) : "bm25"} · ${hit.latencyMs}ms)
-    "${hit.title}" [${hit.state}]
+`$ hibernut recall ${JSON.stringify(activeQueryText() || hit.title)} --limit 3
+[${idx + 1}] ${ag.name} · ${hit.project} · ${hit.date} · session ${hit.sessionId} · turns ${hit.turns}  (${putAway ? "put_away" : "on_hand"} · ${hit.latencyMs}ms)
+    "${hit.title}"
     ${hit.hitTurns.map((t) => `${t.role.toUpperCase()}: ${t.text}`).join("\n    ")}
 
-# Or inside Claude Code / Codex / Antigravity via MCP tool:
-mcp__hibernut__recall_memory({ "query": ${JSON.stringify(activeQueryText())}, "neighbors": 1 })`;
+$ hibernut wake ${hit.sessionId.slice(0, 4)}
+Ready -> ${resumeCmd}`;
 
-    host.append(h("section", { class: "card hit-card" },
+    let copyCmdBtn;
+    copyCmdBtn = h("button", {
+      type: "button",
+      class: "btn sm",
+      onclick: () => {
+        if (navigator.clipboard) navigator.clipboard.writeText(resumeCmd).catch(() => {});
+        copyCmdBtn.textContent = L("✓ 已复制", "✓ Copied");
+        setTimeout(() => { copyCmdBtn.textContent = L("复制命令", "Copy command"); }, 1400);
+      }
+    }, L("复制命令", "Copy command"));
+
+    host.append(h("section", { class: "card hit-card", "data-session-id": hit.sessionId },
       h("div", { class: "hit-head" },
         h("span", { class: "mark " + hit.agent }, ag.mark),
         h("div", { class: "hit-meta" },
           h("div", { class: "hit-title-row" },
             h("span", { class: "hit-title" }, hit.title),
-            stateBadge(hit.state, hit.device),
+            stateBadge(hit),
             hit.redactedDemo ? h("span", { class: "badge-redacted" }, L("双重密钥脱敏 ***", "Double-masked secrets ***")) : null
           ),
           h("div", { class: "hit-prov" },
@@ -1223,12 +1679,12 @@ mcp__hibernut__recall_memory({ "query": ${JSON.stringify(activeQueryText())}, "n
             h("span", {}, L(`第 ${hit.turns} 轮`, `turns ${hit.turns}`))
           )
         ),
-        h("div", { class: "hit-score" },
+        !S.browseAll ? h("div", { class: "hit-score" },
           h("span", { class: "score-pill" }, S.mode === "hybrid" ? `RRF ${hit.score.toFixed(2)}` : "BM25"),
           h("span", {}, `${hit.latencyMs} ms`)
-        )
+        ) : null
       ),
-      h("div", { class: "hit-body" },
+      !S.browseAll ? h("div", { class: "hit-body" },
         showNb && hit.prevNeighbor ? h("div", { class: "neighbor-block" },
           h("span", { class: "neighbor-tag" }, L(`前文切片 · 第 ${hit.prevNeighbor.turns} 轮`, `Neighbor -1 · Turn ${hit.prevNeighbor.turns}`)),
           h("span", {}, hit.prevNeighbor.text)
@@ -1244,47 +1700,65 @@ mcp__hibernut__recall_memory({ "query": ${JSON.stringify(activeQueryText())}, "n
           h("span", { class: "neighbor-tag" }, L(`后文切片 · 第 ${hit.nextNeighbor.turns} 轮`, `Neighbor +1 · Turn ${hit.nextNeighbor.turns}`)),
           h("span", {}, hit.nextNeighbor.text)
         ) : null
-      ),
+      ) : null,
+      wakeShown ? h("div", { class: "wake-ready" },
+        h("div", { class: "wake-ready-left" },
+          h("strong", {}, S.wokenIds[hit.id]
+            ? L("✓ 已一步唤醒至工具原目录（含完整上下文与子代理），现在在手边：", "✓ Woken to original path in 1 step (transcript + sub-agents ready):")
+            : L("✓ 会话就在手边，直接运行命令继续对话：", "✓ Session is on hand — run to continue:")),
+          h("code", {}, resumeCmd)
+        ),
+        copyCmdBtn
+      ) : null,
       showCli ? h("pre", { class: "cli-preview" }, cliText) : null,
       h("div", { class: "hit-foot" },
         h("div", { class: "hit-actions" },
-          h("button", {
+          !S.browseAll ? h("button", {
             type: "button",
             class: "btn ghost sm",
             onclick: () => { S.openNeighbors[hit.id] = !showNb; paintResultsOnly(); }
-          }, showNb ? L("收起上下文 (±1)", "Hide ±1 neighbor turns") : L("展开前后轮次 (±1)", "Show ±1 neighbor turns")),
+          }, showNb ? L("收起前后轮次 (±1)", "Hide ±1 turns") : L("展开前后轮次 (±1)", "Show ±1 turns")) : null,
           h("button", {
             type: "button",
             class: "btn ghost sm",
             onclick: () => { S.openCli[hit.id] = !showCli; paintResultsOnly(); }
-          }, showCli ? L("隐藏 CLI / MCP 输出", "Hide CLI / MCP") : L("查看 CLI / MCP 调用", "CLI / MCP output"))
+          }, showCli ? L("隐藏 CLI", "Hide CLI") : L("CLI / wake 预览", "CLI / wake")),
+          h("button", {
+            type: "button",
+            class: "btn ghost sm",
+            onclick: () => { S.drawerHit = hit; S.deleteStep = 0; paintDrawer(); }
+          }, L("查看对话", "Open transcript"))
         ),
-        h("button", {
+        putAway ? h("button", {
           type: "button",
           class: "btn sm",
-          onclick: () => { S.drawerHit = hit; paintDrawer(); }
-        }, L("打开原会话", "Open session"))
+          "data-wake-btn": hit.sessionId,
+          onclick: () => wakeHitNow(hit)
+        }, L("唤醒并继续", "Wake & resume")) : h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => { S.expandedWakeBar[hit.id] = !S.expandedWakeBar[hit.id]; paintResultsOnly(); }
+        }, wakeShown ? L("收起命令", "Hide command") : L("继续对话", "Resume"))
       )
     ));
   });
 }
 
+/* ---------------- Page 3: Usage Ledger + Share Card (账本 / Usage) ---------------- */
 function renderUsagePage() {
-  const maxDay = Math.max(...USAGE_DAYS.map((x) => x.inM + x.outM));
   const hd = USAGE_DAYS[S.hoverDay] || USAGE_DAYS[USAGE_DAYS.length - 1];
-
   const rows = S.usageBy === "tool" ? USAGE_TOOLS : USAGE_MODELS;
 
   return [
-    h("section", { class: "card tiles four" },
+    h("section", { class: "card tiles" },
       tileEl("184.6M", L("Token（30 天）", "Tokens (30d)"), L("输入 26.0M · 输出 7.0M", "26.0M in · 7.0M out")),
-      tileEl("151.2M", L("缓存读取", "Cache read"), L("命中率 85%（已去重）", "85% hit rate (deduplicated)")),
+      tileEl("151.2M", L("缓存读取", "Cache read"), L("命中率 85%（请求级去重）", "85% hit rate (deduplicated)")),
       tileEl("4,218", L("请求数", "Requests"), L("含子代理与 codex exec", "Includes sub-agents & codex exec")),
-      tileEl("$412.80", L("API 牌价估算", "At API list price"), L("订阅用户非实际账单 · 移走后仍保留", "Estimate, not a bill · kept after move-out"))
+      tileEl("$412.80", L("API 牌价折算", "API list-price equiv."), L("收起旧会话后账本完整保留", "Preserved after sessions are put away"))
     ),
     h("section", { class: "card chart" },
       h("div", { class: "chart-head" },
-        h("span", { class: "t" }, L("每天 Token（点选柱子查看明细）", "Tokens by day (hover or click a bar)")),
+        h("span", { class: "t" }, L("每日 Token 趋势（悬停或点选查看当日明细）", "Daily tokens (hover or click a bar)")),
         h("span", { class: "legend" },
           h("span", { class: "mono", style: "margin-right:10px;color:var(--fg-1);" },
             `${hd.d}: ${hd.inM.toFixed(1)}M in · ${hd.outM.toFixed(1)}M out · ${hd.cacheM.toFixed(1)}M cache · $${hd.cost.toFixed(2)}`),
@@ -1323,7 +1797,12 @@ function renderUsagePage() {
               onclick: () => { S.usageBy = id; paint(); }
             }, lbl))
         ),
-        h("span", { class: "mono", style: "font-size:11.5px;color:var(--fg-3);" }, "hibernut usage --by " + S.usageBy)
+        h("button", {
+          type: "button",
+          class: "btn sm",
+          id: "table-share-btn",
+          onclick: openShareCardModal
+        }, L("生成用量分享卡 (PNG)", "Generate Usage Share Card"))
       ),
       S.usageBy === "request"
         ? h("div", { class: "table-wrap" }, h("table", { class: "utable" },
@@ -1357,8 +1836,8 @@ function renderUsagePage() {
           ))
     ),
     h("p", { class: "note" }, L(
-      "直接从本机 Claude Code、Codex、Antigravity 会话文件去重统计（内置离线价格表，零联网）。会话收起、移走或删除后，历史用量账本依然完整保留。",
-      "Counted directly from local Claude Code, Codex, and Antigravity files with request-level deduplication and built-in offline pricing. Numbers stay intact even after sessions are hibernated or moved off disk."
+      "所有数据直接从本机 Claude Code、Codex、Antigravity 会话文件去重统计（内置离线价格表，零联网）。点击「生成分享卡」在本地 Canvas 渲染高清 PNG，绝不包含任何文件夹路径、账号或会话标题。",
+      "Counted offline from local Claude Code, Codex, and Antigravity files with request-level deduplication. Usage Share Cards render locally on HTML5 Canvas with zero folder paths, accounts, or session titles."
     ))
   ];
 }
@@ -1367,102 +1846,15 @@ function maxShare(rows) {
   return Math.max(...rows.map((r) => r.share), 1);
 }
 
-function tileEl(v, l, s, good) {
+function tileEl(v, l, s) {
   return h("div", { class: "tile" },
     h("span", { class: "l" }, l),
-    h("span", { class: "v" + (good ? " good" : "") }, v),
+    h("span", { class: "v" }, v),
     h("span", { class: "s" }, s)
   );
 }
 
-function runArchiveSimulation() {
-  if (S.archiveSim !== "idle") return;
-  S.archiveSim = "running";
-  paint();
-  setTimeout(() => {
-    S.archiveSim = "done";
-    paint();
-  }, 950);
-}
-
-function renderOverviewPage() {
-  const done = S.archiveSim === "done";
-  const localSessions = done ? 226 : 312;
-  const movedSessions = done ? 522 : 436;
-  const localGB = done ? "1.7 GB" : "6.5 GB";
-  const freedTotalGB = done ? "26.7 GB" : "21.9 GB";
-
-  return [
-    h("section", { class: "card tiles four" },
-      tileEl(String(localSessions), L("会话在本机", "Sessions here"), L(`另有 ${movedSessions} 个已收起或移走`, `+ ${movedSessions} hibernating or moved out`)),
-      tileEl(localGB, L("本机占用", "Local disk used"), L(`已累计腾出 ${freedTotalGB}`, `${freedTotalGB} already freed`), done),
-      tileEl(`${BENCH.indexSizeMB} MB`, L("本地记忆索引", "Verbatim memory"), L(`全部 ${BENCH.sessionsIndexed} 个会话可毫秒级回忆`, `All ${BENCH.sessionsIndexed} sessions recallable offline`)),
-      tileEl(L("刚刚", "Just now"), L("加密备份", "Encrypted backup"), L("NAS-Backup · age X25519 + zstd", "NAS-Backup · age X25519 + zstd"))
-    ),
-    h("section", { class: "card" },
-      S.archiveSim === "idle" ? [
-        h("div", { class: "row" },
-          h("div", { class: "grow" },
-            h("span", { class: "t" }, L("86 个会话超过 7 天没打开（占 4.8 GB）", "86 sessions haven't been opened for 7 days (4.8 GB)")),
-            h("span", { class: "sub" }, L("移走前会先完成备份、哈希逐块校验，并把脱敏原文写入本地记忆索引——释放全部磁盘空间后，依然能在「记忆」里搜到每一轮对话。", "Backed up, verified hash-for-hash, and indexed into local Memory before removal — free 100% of the disk space without losing a single past decision."))
-          )
-        ),
-        h("div", { class: "choice" },
-          h("div", { class: "grow" },
-            h("span", { class: "t" }, L("移走（推荐）", "Move out (Recommended)")),
-            h("span", { class: "sub" }, L("只留在加密备份位置 · 本机立刻腾出 4.8 GB · 记忆检索与一键唤醒照常可用", "Kept encrypted on NAS-Backup · Frees all 4.8 GB on this Mac · Memory recall & 1-click Wake stay ready"))
-          ),
-          h("button", { type: "button", class: "btn", onclick: runArchiveSimulation }, L("移走并腾出 4.8 GB", "Move out & free 4.8 GB"))
-        ),
-        h("div", { class: "choice" },
-          h("div", { class: "grow" },
-            h("span", { class: "t" }, L("收起（离线压缩）", "Hibernate locally")),
-            h("span", { class: "sub" }, L("压缩后留在本机与备份盘 · 约省 1.1 GB · 断网也能一键放回", "Compressed on this computer + backup · Saves ~1.1 GB · Wake offline anytime"))
-          ),
-          h("button", { type: "button", class: "btn ghost", onclick: runArchiveSimulation }, L("收起", "Hibernate"))
-        )
-      ] : S.archiveSim === "running" ? [
-        h("div", { class: "row" },
-          h("div", { class: "grow" },
-            h("span", { class: "t" }, L("正在加密打包、逐块校验 SHA-256 并增量更新记忆索引…", "Encrypting zstd chunks with age, verifying SHA-256 hashes & indexing memory…")),
-            h("div", { class: "bar" }, h("span", { style: "width:78%" }))
-          )
-        )
-      ] : [
-        h("div", { class: "row" },
-          h("div", { class: "grow" },
-            h("span", { class: "t", style: "color:var(--green-text);" }, L("✓ 已安全移走 86 个旧会话，本机腾出 4.8 GB（累计释放 26.7 GB）", "✓ Safely moved out 86 old sessions — freed 4.8 GB locally (26.7 GB freed total)")),
-            h("span", { class: "sub" }, L("加密记忆包已同步至 NAS-Backup，另一台电脑接入同一备份盘即可直接共享全部记忆与会话。", "Encrypted memory pack synced to NAS-Backup. Any second computer pointing to NAS-Backup gets instant recall too."))
-          ),
-          h("button", { type: "button", class: "btn ghost sm", onclick: () => { S.page = "memory"; S.selectedQueryId = "q1"; paint(); } }, L("去「记忆」试试回忆已移走会话 →", "Recall a moved-out session →"))
-        )
-      ]
-    ),
-    h("span", { class: "label" }, L("各工具会话与空间分布", "By AI coding tool")),
-    h("section", { class: "card" },
-      [
-        { k: "claude", here: done ? "104" : "148", total: "14.6 GB", hereSize: done ? "0.8 GB" : "3.1 GB", moved: done ? "246" : "202" },
-        { k: "codex",  here: done ? "78" : "106",  total: "9.2 GB",  hereSize: done ? "0.6 GB" : "2.2 GB", moved: done ? "184" : "156" },
-        { k: "agy",    here: done ? "44" : "58",   total: "4.6 GB",  hereSize: done ? "0.3 GB" : "1.2 GB", moved: done ? "92" : "78" },
-      ].map((a) => h("div", { class: "row" },
-        h("span", { class: "mark " + a.k }, AG[a.k].mark),
-        h("div", { class: "grow" },
-          h("span", { class: "t" }, AG[a.k].name),
-          h("span", { class: "sub" }, L(
-            `本机 ${a.here} 个（占 ${a.hereSize}）· 已移走/收起 ${a.moved} 个（原始共 ${a.total}）`,
-            `${a.here} here (${a.hereSize}) · ${a.moved} moved out / hibernating (${a.total} total history)`
-          ))
-        ),
-        h("button", {
-          type: "button",
-          class: "btn quiet sm",
-          onclick: () => { S.page = "memory"; S.agentFilter = a.k; paint(); }
-        }, L("搜记忆 →", "Recall →"))
-      ))
-    )
-  ];
-}
-
+/* ---------------- Transcript Drawer (with quiet storage metadata & isolated 2-step delete) ---------------- */
 function paintDrawer() {
   const dr = $("drawer");
   const hit = S.drawerHit;
@@ -1472,6 +1864,7 @@ function paintDrawer() {
   }
   dr.hidden = false;
   const ag = AG[hit.agent];
+  const putAway = isHitPutAway(hit);
   $("dr-mark").className = "mark sm " + hit.agent;
   $("dr-mark").textContent = ag.mark;
   $("dr-title").textContent = `${hit.title} · ${ag.name}`;
@@ -1479,23 +1872,61 @@ function paintDrawer() {
 
   const body = $("dr-body");
   const resumeCmd = ag.resume(hit.sessionId);
-  const copyBtn = h("button", {
+
+  const wakeOrCopyBtn = h("button", {
     type: "button",
     class: "btn sm",
     onclick: () => {
+      S.wokenIds[hit.id] = true;
+      S.expandedWakeBar[hit.id] = true;
       if (navigator.clipboard) navigator.clipboard.writeText(resumeCmd).catch(() => {});
-      copyBtn.textContent = L("✓ 已复制命令", "✓ Copied");
-      setTimeout(() => { copyBtn.textContent = hit.state === "local" ? L("复制继续对话命令", "Copy resume command") : L("一键放回并复制命令", "Wake & copy resume command"); }, 1500);
+      paintDrawer();
+      paint();
     }
-  }, hit.state === "local" ? L("复制继续对话命令", "Copy resume command") : L("一键放回并复制命令", "Wake & copy resume command"));
+  }, putAway ? L("唤醒并复制命令", "Wake & copy command") : L("复制继续对话命令", "Copy resume command"));
+
+  const storageDetail = S.wokenIds[hit.id]
+    ? L("状态：在手边（刚刚一步唤醒还原至工具原目录）", "State: On hand (woken in 1 step to original directory)")
+    : (S.lang === "zh" ? hit.storageNoteZh : hit.storageNoteEn);
+
+  const moreBlock = S.deleteStep === 0
+    ? h("button", {
+        type: "button",
+        class: "btn ghost sm",
+        title: L("更多操作", "More actions"),
+        onclick: () => { S.deleteStep = 1; paintDrawer(); }
+      }, "⋯")
+    : S.deleteStep === 1
+    ? h("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" },
+        h("span", { style: "color:var(--red-text);font-weight:500;" }, L("第 1/2 步：永久删除将同时抹除备份与记忆索引", "Step 1/2: Permanent delete erases backup & memory")),
+        h("button", { type: "button", class: "btn ghost sm", onclick: () => { S.deleteStep = 0; paintDrawer(); } }, L("取消", "Cancel")),
+        h("button", { type: "button", class: "btn danger sm", onclick: () => { S.deleteStep = 2; paintDrawer(); } }, L("继续二次确认…", "Proceed to step 2…"))
+      )
+    : h("div", { style: "display:flex;align-items:center;gap:6px;flex-wrap:wrap;" },
+        h("span", { style: "color:var(--red-text);font-weight:600;" }, L("第 2/2 步：确认彻底删除且不可恢复？", "Step 2/2: Confirm irreversible deletion?")),
+        h("button", { type: "button", class: "btn ghost sm", onclick: () => { S.deleteStep = 0; paintDrawer(); } }, L("保留会话", "Keep session")),
+        h("button", {
+          type: "button",
+          class: "btn danger sm",
+          onclick: () => {
+            S.deletedIds[hit.id] = true;
+            S.drawerHit = null;
+            S.deleteStep = 0;
+            paint();
+          }
+        }, L("确认永久删除", "Delete permanently"))
+      );
 
   body.replaceChildren(
     h("div", { class: "cmd-bar" },
-      h("div", { style: "display:flex;flex-direction:column;gap:2px;" },
-        h("span", { style: "font-weight:500;" }, `${hit.project} · ${hit.date} · ${L(`第 ${hit.turns} 轮`, `turns ${hit.turns}`)}`),
+      h("div", { style: "display:flex;flex-direction:column;gap:3px;" },
+        h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" },
+          stateBadge(hit),
+          h("span", { style: "font-weight:500;" }, `${hit.project} · ${hit.date} · ${L(`第 ${hit.turns} 轮`, `turns ${hit.turns}`)}`)
+        ),
         h("code", {}, resumeCmd)
       ),
-      copyBtn
+      wakeOrCopyBtn
     ),
     hit.prevNeighbor ? h("div", { class: "neighbor-block" },
       h("span", { class: "neighbor-tag" }, L(`前文 · 第 ${hit.prevNeighbor.turns} 轮`, `Turn ${hit.prevNeighbor.turns}`)),
@@ -1511,40 +1942,403 @@ function paintDrawer() {
     hit.nextNeighbor ? h("div", { class: "neighbor-block" },
       h("span", { class: "neighbor-tag" }, L(`后文 · 第 ${hit.nextNeighbor.turns} 轮`, `Turn ${hit.nextNeighbor.turns}`)),
       h("span", {}, hit.nextNeighbor.text)
-    ) : null
+    ) : null,
+    h("div", { class: "detail-quiet" },
+      h("span", {}, storageDetail),
+      moreBlock
+    )
   );
 }
 
+/* ---------------- Retina <canvas> Usage Share Card Renderer ---------------- */
+function roundRectPath(ctx, x, y, w, hgt, r) {
+  const rad = Math.min(r, w / 2, hgt / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + hgt, rad);
+  ctx.arcTo(x + w, y + hgt, x, y + hgt, rad);
+  ctx.arcTo(x, y + hgt, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function drawShareCardCanvas() {
+  const cv = $("share-canvas");
+  if (!cv) return;
+  const ctx = cv.getContext("2d");
+  if (!ctx) return;
+
+  const W = 1200;
+  const H = 675;
+  cv.width = W;
+  cv.height = H;
+
+  const dark = S.shareStyle === "dark";
+  const d = SHARE_RANGES[S.shareRange] || SHARE_RANGES["30d"];
+  const m = butlerMetrics();
+
+  const pal = dark ? {
+    bg0: "#121318",
+    bg1: "#191C26",
+    card: "rgba(255,255,255,0.045)",
+    cardBorder: "rgba(255,255,255,0.10)",
+    fg1: "#F4F5F8",
+    fg2: "#C2C5D0",
+    fg3: "#8C90A0",
+    accentBg: "rgba(74,125,235,0.20)",
+    accentFg: "#99B7FF",
+    greenBg: "rgba(48,209,88,0.16)",
+    greenFg: "#6CE092",
+    track: "rgba(255,255,255,0.09)",
+    logoBox: "#F4F5F8",
+    logoNut: "#14151A"
+  } : {
+    bg0: "#F7F6F2",
+    bg1: "#ECEAE3",
+    card: "rgba(255,255,255,0.82)",
+    cardBorder: "rgba(24,24,28,0.10)",
+    fg1: "#1B1C20",
+    fg2: "#484A52",
+    fg3: "#727580",
+    accentBg: "rgba(59,111,224,0.12)",
+    accentFg: "#2554C7",
+    greenBg: "rgba(30,127,56,0.11)",
+    greenFg: "#1B7A34",
+    track: "rgba(24,24,28,0.08)",
+    logoBox: "#1D1D1F",
+    logoNut: "#F7F6F2"
+  };
+
+  const sans = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Segoe UI", sans-serif';
+  const mono = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+
+  // Background gradient + subtle ambient glow
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, pal.bg0);
+  grad.addColorStop(1, pal.bg1);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  const glow = ctx.createRadialGradient(W * 0.84, H * 0.16, 20, W * 0.84, H * 0.16, 440);
+  glow.addColorStop(0, dark ? "rgba(74,125,235,0.22)" : "rgba(59,111,224,0.11)");
+  glow.addColorStop(1, "rgba(74,125,235,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  const warmGlow = ctx.createRadialGradient(W * 0.15, H * 0.88, 20, W * 0.15, H * 0.88, 380);
+  warmGlow.addColorStop(0, dark ? "rgba(217,119,87,0.15)" : "rgba(217,119,87,0.09)");
+  warmGlow.addColorStop(1, "rgba(217,119,87,0)");
+  ctx.fillStyle = warmGlow;
+  ctx.fillRect(0, 0, W, H);
+
+  // Outer border frame
+  roundRectPath(ctx, 28, 28, W - 56, H - 56, 24);
+  ctx.strokeStyle = pal.cardBorder;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Brand mark (top-left)
+  const lx = 64, ly = 58;
+  roundRectPath(ctx, lx, ly, 46, 46, 13);
+  ctx.fillStyle = pal.logoBox;
+  ctx.fill();
+
+  ctx.save();
+  ctx.translate(lx, ly);
+  ctx.scale(46 / 28, 46 / 28);
+  ctx.fillStyle = pal.logoNut;
+  if (typeof Path2D === "function") {
+    ctx.fill(new Path2D("M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z"));
+  } else {
+    ctx.beginPath();
+    ctx.arc(14, 15, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  ctx.fillStyle = pal.fg1;
+  ctx.font = `700 25px ${sans}`;
+  ctx.textBaseline = "top";
+  ctx.fillText("hibernut", lx + 60, ly + 2);
+
+  ctx.fillStyle = pal.fg3;
+  ctx.font = `500 15px ${sans}`;
+  ctx.fillText(L("AI 编程原文记忆与用量账本", "AI Coding Memory & Usage Ledger"), lx + 60, ly + 30);
+
+  // Period pill (top-right)
+  const badgeTxt = S.lang === "zh" ? d.badgeZh : d.badgeEn;
+  ctx.font = `600 14px ${mono}`;
+  const bw = Math.ceil(ctx.measureText(badgeTxt).width) + 32;
+  const bx = W - 64 - bw;
+  roundRectPath(ctx, bx, ly + 6, bw, 34, 17);
+  ctx.fillStyle = pal.accentBg;
+  ctx.fill();
+  ctx.fillStyle = pal.accentFg;
+  ctx.fillText(badgeTxt, bx + 16, ly + 15);
+
+  // Headline Total Tokens + API list-price equivalent
+  const hy = 138;
+  ctx.fillStyle = pal.fg3;
+  ctx.font = `600 15px ${sans}`;
+  ctx.fillText(L("去重总 TOKEN 消耗", "DEDUPLICATED TOTAL TOKENS"), 64, hy);
+
+  ctx.fillStyle = pal.fg1;
+  ctx.font = `800 76px ${sans}`;
+  ctx.fillText(d.tokens, 64, hy + 24);
+  const tokW = ctx.measureText(d.tokens).width;
+
+  const priceTxt = S.lang === "zh" ? `≈ ${d.cost} API 牌价折算` : `≈ ${d.cost} API list-price equiv.`;
+  ctx.font = `600 20px ${sans}`;
+  const pw = Math.ceil(ctx.measureText(priceTxt).width) + 32;
+  roundRectPath(ctx, 64 + tokW + 22, hy + 46, pw, 42, 21);
+  ctx.fillStyle = pal.greenBg;
+  ctx.fill();
+  ctx.fillStyle = pal.greenFg;
+  ctx.fillText(priceTxt, 64 + tokW + 38, hy + 56);
+
+  ctx.fillStyle = pal.fg2;
+  ctx.font = `500 18px ${sans}`;
+  ctx.fillText(S.lang === "zh" ? d.inOutZh : d.inOutEn, 64, hy + 114);
+
+  // Right-hand KPI summary cards (Cache Hit Rate & Requests)
+  const statBoxes = [
+    [L("缓存命中率", "CACHE HIT RATE"), d.hitRate],
+    [L("去重请求数", "DEDUPED REQUESTS"), d.calls]
+  ];
+  statBoxes.forEach(([lbl, val], idx) => {
+    const sx = W - 64 - (2 - idx) * 184 - (1 - idx) * 14;
+    roundRectPath(ctx, sx, hy + 16, 184, 114, 16);
+    ctx.fillStyle = pal.card;
+    ctx.fill();
+    ctx.strokeStyle = pal.cardBorder;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = pal.fg3;
+    ctx.font = `600 13px ${sans}`;
+    ctx.fillText(lbl, sx + 18, hy + 34);
+
+    ctx.fillStyle = pal.fg1;
+    ctx.font = `700 34px ${sans}`;
+    ctx.fillText(val, sx + 18, hy + 64);
+  });
+
+  // Bottom two panels: Tool Share (left) & Top 3 Models (right)
+  const py = 304, ph = 252;
+  const pwLeft = 516, pwRight = 532;
+
+  // Left Panel: Tool Share
+  roundRectPath(ctx, 64, py, pwLeft, ph, 18);
+  ctx.fillStyle = pal.card;
+  ctx.fill();
+  ctx.strokeStyle = pal.cardBorder;
+  ctx.stroke();
+
+  ctx.fillStyle = pal.fg3;
+  ctx.font = `600 14px ${sans}`;
+  ctx.fillText(L("多工具占比 (CLAUDE CODE · CODEX · ANTIGRAVITY)", "TOOL SPLIT (CLAUDE CODE · CODEX · ANTIGRAVITY)"), 88, py + 24);
+
+  // Stacked horizontal bar
+  const barX = 88, barY = py + 62, barW = pwLeft - 48, barH = 22;
+  roundRectPath(ctx, barX, barY, barW, barH, 11);
+  ctx.save();
+  ctx.clip();
+  let curX = barX;
+  d.tools.forEach((t, i) => {
+    const segW = i === d.tools.length - 1 ? (barX + barW - curX) : Math.round((t.pct / 100) * barW);
+    ctx.fillStyle = t.color;
+    ctx.fillRect(curX, barY, Math.max(0, segW - 2), barH);
+    curX += segW;
+  });
+  ctx.restore();
+
+  // Tool legend rows
+  d.tools.forEach((t, idx) => {
+    const ry = py + 110 + idx * 42;
+    ctx.beginPath();
+    ctx.arc(barX + 7, ry + 10, 6, 0, Math.PI * 2);
+    ctx.fillStyle = t.color;
+    ctx.fill();
+
+    ctx.fillStyle = pal.fg1;
+    ctx.font = `600 18px ${sans}`;
+    ctx.fillText(t.name, barX + 24, ry);
+
+    const pctStr = `${t.pct}%`;
+    ctx.fillStyle = pal.fg2;
+    ctx.font = `600 17px ${mono}`;
+    const pWidth = ctx.measureText(pctStr).width;
+    ctx.fillText(pctStr, barX + barW - pWidth, ry + 1);
+  });
+
+  // Right Panel: Top 3 Models
+  const rx = 64 + pwLeft + 24;
+  roundRectPath(ctx, rx, py, pwRight, ph, 18);
+  ctx.fillStyle = pal.card;
+  ctx.fill();
+  ctx.strokeStyle = pal.cardBorder;
+  ctx.stroke();
+
+  ctx.fillStyle = pal.fg3;
+  ctx.font = `600 14px ${sans}`;
+  ctx.fillText(L("主力模型 TOP 3", "TOP 3 MODELS"), rx + 24, py + 24);
+
+  d.models.forEach((md, idx) => {
+    const my = py + 64 + idx * 60;
+    const innerW = pwRight - 48;
+
+    ctx.fillStyle = pal.fg1;
+    ctx.font = `600 17px ${mono}`;
+    ctx.fillText(md.name, rx + 24, my);
+
+    const rightLbl = `${md.tok} (${md.pct}%)`;
+    ctx.fillStyle = pal.fg2;
+    ctx.font = `500 16px ${mono}`;
+    const rw = ctx.measureText(rightLbl).width;
+    ctx.fillText(rightLbl, rx + 24 + innerW - rw, my + 1);
+
+    roundRectPath(ctx, rx + 24, my + 28, innerW, 10, 5);
+    ctx.fillStyle = pal.track;
+    ctx.fill();
+
+    roundRectPath(ctx, rx + 24, my + 28, Math.max(16, Math.round((md.pct / 60) * innerW)), 10, 5);
+    ctx.fillStyle = idx === 0 ? "#D97757" : idx === 1 ? "#6E94FF" : "#30D158";
+    ctx.fill();
+  });
+
+  // Butler Footer (zero paths, zero hostnames, zero secrets)
+  const fy = 588;
+  ctx.fillStyle = pal.fg2;
+  ctx.font = `600 17px ${sans}`;
+  ctx.fillText(
+    L(
+      `管家已记住 ${BENCH.sessionsIndexed} 个会话 (${BENCH.chunksIndexed.toLocaleString()} 段原话) · 已腾出 ${m.freedGB} 硬盘空间`,
+      `${BENCH.sessionsIndexed} sessions remembered (${BENCH.chunksIndexed.toLocaleString()} passages) · ${m.freedGB} SSD freed`
+    ),
+    64,
+    fy
+  );
+
+  const wm = "100% local · hibernut.com";
+  ctx.fillStyle = pal.fg3;
+  ctx.font = `500 16px ${mono}`;
+  const wmw = ctx.measureText(wm).width;
+  ctx.fillText(wm, W - 64 - wmw, fy + 1);
+}
+
+function paintShareModal() {
+  const modal = $("share-modal");
+  if (!S.shareOpen) {
+    modal.hidden = true;
+    return;
+  }
+  modal.hidden = false;
+  $("share-modal-title").textContent = L("用量分享卡（2× Retina 高清 PNG）", "Usage Share Card (2× Retina PNG)");
+  $("share-close-btn").textContent = L("关闭", "Close");
+
+  $("share-range-seg").replaceChildren(
+    ...[
+      ["7d", L("近 7 天", "7d")],
+      ["30d", L("近 30 天", "30d")],
+      ["all", L("全部", "All")]
+    ].map(([id, lbl]) => h("button", {
+      type: "button",
+      class: S.shareRange === id ? "on" : "",
+      onclick: () => { S.shareRange = id; S.shareFeedback = ""; paintShareModal(); }
+    }, lbl))
+  );
+
+  $("share-style-seg").replaceChildren(
+    ...[
+      ["dark", L("深色黑曜", "Dark")],
+      ["light", L("浅色纸感", "Light")]
+    ].map(([id, lbl]) => h("button", {
+      type: "button",
+      class: S.shareStyle === id ? "on" : "",
+      onclick: () => { S.shareStyle = id; S.shareFeedback = ""; paintShareModal(); }
+    }, lbl))
+  );
+
+  $("share-privacy-note").textContent = S.shareFeedback || L(
+    "纯本地 Canvas 生成 · 零项目路径、零机器名、零密钥或会话标题",
+    "Rendered locally on <canvas> · Zero folder paths, hostnames, or session titles"
+  );
+  $("share-copy-btn").textContent = L("复制图片", "Copy PNG");
+  $("share-dl-btn").textContent = L("下载 PNG", "Download PNG");
+
+  drawShareCardCanvas();
+}
+
+function copyShareCardPng() {
+  const cv = $("share-canvas");
+  if (!cv || !cv.toBlob) return;
+  cv.toBlob((blob) => {
+    if (!blob) return;
+    if (navigator.clipboard && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+      navigator.clipboard.write([new ClipboardItem({ "image/png": blob })])
+        .then(() => {
+          S.shareFeedback = L("✓ 已复制 1200×675 高清 PNG 到剪贴板", "✓ Copied 1200×675 Retina PNG to clipboard");
+          paintShareModal();
+        })
+        .catch(() => {
+          S.shareFeedback = L("当前浏览器限制剪贴板写图片，请点右侧「下载 PNG」保存", "Clipboard image restricted here — click Download PNG to save");
+          paintShareModal();
+        });
+    } else {
+      S.shareFeedback = L("当前环境不支持直接写图片剪贴板，请点「下载 PNG」", "Direct image clipboard unavailable — click Download PNG");
+      paintShareModal();
+    }
+  }, "image/png");
+}
+
+function downloadShareCardPng() {
+  const cv = $("share-canvas");
+  if (!cv) return;
+  const dataUrl = cv.toDataURL("image/png");
+  const link = h("a", {
+    href: dataUrl,
+    download: `hibernut-usage-${S.shareRange}-${S.shareStyle}.png`
+  });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  S.shareFeedback = L(`✓ 已导出 hibernut-usage-${S.shareRange}-${S.shareStyle}.png (1200×675)`, `✓ Downloaded hibernut-usage-${S.shareRange}-${S.shareStyle}.png (1200×675)`);
+  paintShareModal();
+}
+
+/* ---------------- Main App Chrome & Navigation ---------------- */
 function paint() {
   applyTheme();
+  const m = butlerMetrics();
 
   $("hdr-title").textContent = L(
-    "hibernut — 三合一交互演示（跨工具原文记忆 · Token 账本 · 加密冬眠腾空间）",
-    "hibernut — Interactive 3-in-1 Demo (Verbatim Memory · Token Ledger · Encrypted Hibernate)"
+    "hibernut — AI 编程会话管家演示（装上设一次 · 看记忆与账本 · 统一查找一步唤醒）",
+    "hibernut — AI Coding Session Butler Demo (Set Once · See Memory & Ledger · Unified Find & Wake)"
   );
   $("hdr-sub").textContent = L(
-    "100% 合成示例数据 · 10 秒体验跨 Claude Code / Codex / Antigravity 的原文决策回忆与 20+ GB 磁盘释放",
-    "100% synthetic sessions · Experience cross-tool bilingual verbatim recall, usage ledger & 20+ GB disk savings"
+    "100% 合成示例数据 · 体验 30 天自动收起报告、跨三工具中英原文找回、一步唤醒与本地高清用量分享卡",
+    "100% synthetic sessions · Try 30-day automatic put-away, unified bilingual recall, 1-click Wake & Retina Usage Share Card"
   );
+  $("ver-pill").textContent = L("管家版", "Butler");
 
   const tabs = [
     {
-      id: "memory",
-      label: L("记忆", "Memory"),
-      badge: "10",
-      icon: svg(16, [["circle", { cx: 7, cy: 7, r: 4.5 }], ["path", { d: "m10.5 10.5 3 3" }], ["path", { d: "M5.5 7h3M7 5.5v3" }]])
+      id: "home",
+      label: L("概览", "Overview"),
+      badge: `-${m.freedGB.replace(" ", "")}`,
+      icon: svg(16, [["rect", { x: 2, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 2, y: 9, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 9, width: 5, height: 5, rx: 1.5 }]])
+    },
+    {
+      id: "find",
+      label: L("查找", "Find"),
+      badge: String(BENCH.sessionsIndexed),
+      icon: svg(16, [["circle", { cx: 7, cy: 7, r: 4.5 }], ["path", { d: "m10.5 10.5 3 3" }]])
     },
     {
       id: "usage",
-      label: L("用量", "Usage"),
+      label: L("账本", "Usage"),
       badge: "185M",
       icon: svg(16, [["path", { d: "M2.5 13.5h11M4.5 10.5v-3M8 10.5v-7M11.5 10.5v-5" }]])
-    },
-    {
-      id: "home",
-      label: L("概览与冬眠", "Overview & Free"),
-      badge: S.archiveSim === "done" ? "-26.7G" : "-21.9G",
-      icon: svg(16, [["rect", { x: 2, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 2, y: 9, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 9, width: 5, height: 5, rx: 1.5 }]])
     }
   ];
 
@@ -1552,6 +2346,7 @@ function paint() {
     ...tabs.map((t) => h("button", {
       type: "button",
       role: "tab",
+      "data-tab": t.id,
       "aria-selected": String(S.page === t.id),
       class: S.page === t.id ? "on" : "",
       onclick: () => { S.page = t.id; paint(); }
@@ -1559,51 +2354,93 @@ function paint() {
   );
 
   $("side-pillars").replaceChildren(
-    h("strong", {}, L("为什么三合一？", "Why 3-in-1?")),
-    h("span", {}, L("1. 跨工具中英原文回忆（无 LLM 摘要失真，零 API 费）", "1. Verbatim bilingual recall across 3 tools (zero LLM loss)")),
-    h("span", {}, L("2. 去重 Token 与缓存命中率账本", "2. Deduplicated token & cache ledger")),
-    h("span", {}, L("3. age 加密移走省几十 GB，记忆随备份同步", "3. Free 20+ GB with age backups; memory stays & syncs"))
+    h("strong", {}, L("三步管家流 · 零存储术语", "3-Step Session Butler")),
+    h("span", {}, L("1. 装上设一次：30 天未打开自动收起，省出几十 GB", "1. Set once: 30d unopened sessions put away automatically")),
+    h("span", {}, L("2. 看：原文记忆 + 本月 Token 账本与分享卡", "2. See: Verbatim memory + monthly ledger & Share Card")),
+    h("span", {}, L("3. 找：在手边与收起来了混排，点一下一步唤醒", "3. Find: On hand + Put away unified, 1-click Wake"))
   );
 
-  $("foot-dot").className = S.archiveSim === "running" ? "dot orange" : "dot";
-  $("foot-text").textContent = S.archiveSim === "running"
-    ? L("正在加密校验并同步…", "Encrypting & verifying…")
-    : L("已加密备份至 NAS · 纯本地运行", "Backed up (age) · 100% local");
+  $("foot-dot").className = S.putAwaySim === "running" ? "dot orange" : "dot";
+  $("foot-text").textContent = S.putAwaySim === "running"
+    ? L("管家正在收起旧会话…", "Putting away older sessions…")
+    : L("自动管家就绪 · 100% 本地运行", "Auto Butler ON · 100% local");
 
   const titles = {
-    memory: [L("记忆", "Memory"), L("跨 Claude Code、Codex、Antigravity 毫秒级找回原文决策（含已移走会话）", "Verbatim hybrid semantic + BM25 recall across local, hibernating & moved-out sessions")],
-    usage:  [L("用量", "Usage"), L("按模型、工具与单次请求统计去重 Token、缓存命中率与牌价估算", "Deduplicated tokens, cache hit rate & list-price estimate across local and archived history")],
-    home:   [L("概览", "Overview"), L("加密备份到你自己的存储，清走几十 GB 旧会话，随时一键唤醒", "Encrypted deduplicated backups to your own storage — clear tens of GBs, wake anytime")],
+    home:  [L("概览", "Overview"), L("自动替你收好旧会话、记住每次决策、算清本月每笔 Token", "Automatic 30-day put-away, verbatim memory & monthly token ledger at a glance")],
+    find:  [L("查找", "Find"), L("跨 Claude Code、Codex、Antigravity 统一找回「在手边」与「收起来了」的会话，一步唤醒", "Unified bilingual recall across On hand & Put away sessions with 1-step Wake")],
+    usage: [L("账本", "Usage"), L("请求级去重的 Token、缓存命中率与离线牌价估算，一键导出分享卡", "Request-deduplicated tokens, cache hit rate & list-price ledger with Retina Share Card")],
   };
   $("page-title").textContent = titles[S.page][0];
   $("page-sub").textContent = titles[S.page][1];
 
-  $("toolbar-right").replaceChildren(
-    h("span", { class: "mono", style: "font-size:11.5px;color:var(--fg-3);" },
-      S.page === "memory" ? "hibernut recall · MCP recall_memory"
-        : S.page === "usage" ? "hibernut usage"
-        : "hibernut archive --move")
-  );
+  const tbRight = $("toolbar-right");
+  if (S.page === "usage") {
+    tbRight.replaceChildren(
+      h("span", { class: "mono", style: "font-size:11.5px;color:var(--fg-3);" }, "hibernut usage"),
+      h("button", {
+        type: "button",
+        class: "btn sm",
+        id: "toolbar-share-btn",
+        onclick: openShareCardModal
+      }, L("生成分享卡", "Share card"))
+    );
+  } else if (S.page === "find") {
+    tbRight.replaceChildren(
+      h("span", { class: "mono", style: "font-size:11.5px;color:var(--fg-3);" }, "hibernut recall · hibernut wake")
+    );
+  } else {
+    tbRight.replaceChildren(
+      h("button", {
+        type: "button",
+        class: "btn ghost sm",
+        id: "overview-toolbar-share-btn",
+        onclick: openShareCardModal
+      }, L("生成分享卡", "Share card"))
+    );
+  }
 
   const main = $("main");
-  if (S.page === "memory") main.replaceChildren(...renderMemoryPage());
+  if (S.page === "find") main.replaceChildren(...renderFindPage());
   else if (S.page === "usage") main.replaceChildren(...renderUsagePage());
   else main.replaceChildren(...renderOverviewPage());
 
   paintDrawer();
+  paintShareModal();
 }
 
-$("dr-close").addEventListener("click", () => { S.drawerHit = null; paintDrawer(); });
-$("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") { S.drawerHit = null; paintDrawer(); } });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.drawerHit) { S.drawerHit = null; paintDrawer(); } });
+function syncRouteFromHash() {
+  const hash = (location.hash || "").replace(/^#/, "").toLowerCase();
+  if (hash === "find" || hash === "memory" || hash === "sessions") S.page = "find";
+  else if (hash === "usage" || hash === "ledger") S.page = "usage";
+  else if (hash === "share") { S.page = "usage"; S.shareOpen = true; }
+  else if (hash === "home" || hash === "overview") S.page = "home";
+}
+
+$("dr-close").addEventListener("click", () => { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); });
+$("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); } });
+
+$("share-close-btn").addEventListener("click", () => { S.shareOpen = false; paintShareModal(); });
+$("share-modal").addEventListener("click", (e) => { if (e.target.id === "share-modal") { S.shareOpen = false; paintShareModal(); } });
+$("share-copy-btn").addEventListener("click", copyShareCardPng);
+$("share-dl-btn").addEventListener("click", downloadShareCardPng);
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (S.shareOpen) { S.shareOpen = false; paintShareModal(); }
+    else if (S.drawerHit) { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); }
+  }
+});
+
+window.addEventListener("hashchange", () => { syncRouteFromHash(); paint(); });
 
 for (const b of $("lang-seg").querySelectorAll("button")) {
   b.addEventListener("click", () => { S.lang = b.dataset.lang; paint(); });
 }
 for (const b of $("theme-seg").querySelectorAll("button")) {
-  b.addEventListener("click", () => { S.theme = b.dataset.theme; applyTheme(); });
+  b.addEventListener("click", () => { S.theme = b.dataset.theme; applyTheme(); if (S.shareOpen) drawShareCardCanvas(); });
 }
 
+syncRouteFromHash();
 paint();
 </script>
 </body>
