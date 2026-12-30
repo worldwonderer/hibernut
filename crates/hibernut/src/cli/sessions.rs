@@ -252,6 +252,7 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
         e.mark_protected(&mut rows)?;
         (rows, total)
     };
+    let rows: Vec<_> = rows.into_iter().map(|r| r.masked()).collect();
     if as_json {
         let mut v = json!({"total": total, "items": rows});
         if let Some((in_use, grace)) = held {
@@ -290,6 +291,7 @@ pub fn search(words: &[String], limit: usize, as_json: bool) -> Result<()> {
     e.scan(&progress)?;
     let f = Filter { query: Some(q.clone()), limit: Some(limit), ..Default::default() };
     let (mut rows, total) = e.index.list_sessions(&f)?;
+    rows = rows.into_iter().map(|r| r.masked()).collect();
     if as_json {
         e.mark_protected(&mut rows)?;
         let mut items = vec![];

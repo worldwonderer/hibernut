@@ -138,7 +138,7 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
             meta.title_derived = false;
         }
         if meta.first_user.is_empty() {
-            meta.first_user = crate::util::one_line(&s.preview, 200);
+            meta.first_user = crate::redact::headline(&s.preview, 200);
         }
         if !s.workspace.is_empty() {
             meta.project = workspace_path(&s.workspace);

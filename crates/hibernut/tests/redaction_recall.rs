@@ -1,0 +1,950 @@
+//! Secrets never get into the index nor out of any surface, and recall finds
+//! the right session, says how much it covers and where a passage is.
+
+use hibernut::config::{Config, Paths};
+use hibernut::engine::{no_progress, ArchiveMode, Engine};
+use hibernut::index::{Filter, State};
+use hibernut::memory::{self, RecallMode, RecallQuery, RecallResult, ScopedTestMemory};
+use hibernut::transcript::Role;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_hibernut");
+
+struct World {
+    tmp: tempfile::TempDir,
+    mem: ScopedTestMemory,
+    embedder: bool,
+}
+
+/// Who said what in a synthetic session.
+#[derive(Clone)]
+enum Say {
+    User(String),
+    Ai(String),
+    /// A tool call's input and output.
+    Tool(String, String),
+}
+fn user(t: impl Into<String>) -> Say {
+    Say::User(t.into())
+}
+fn ai(t: impl Into<String>) -> Say {
+    Say::Ai(t.into())
+}
+fn tool(call: impl Into<String>, out: impl Into<String>) -> Say {
+    Say::Tool(call.into(), out.into())
+}
+
+impl World {
+    fn new(embedder: bool) -> World {
+        std::env::set_var("HIBERNUT_LANG", "en");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("models")).unwrap();
+        let mem = ScopedTestMemory::new(tmp.path(), embedder, tmp.path().join("models"));
+        World { tmp, mem, embedder }
+    }
+
+    fn base(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn paths(&self) -> Paths {
+        let home = self.base().join("home");
+        Paths { config_file: home.join("config.toml"), data_dir: home.join("data") }
+    }
+
+    fn engine(&self, change: impl FnOnce(&mut Config)) -> Engine {
+        let paths = self.paths();
+        let mut cfg = Config::load_or_init(&paths).unwrap();
+        cfg.agents.claude_dir = Some(self.base().join("claude"));
+        cfg.agents.codex_dir = Some(self.base().join("codex"));
+        cfg.agents.agy_cli_dir = Some(self.base().join("agy-cli"));
+        cfg.agents.agy_ide_dir = Some(self.base().join("agy-ide"));
+        cfg.in_use_minutes = 0;
+        cfg.compression_level = 3;
+        cfg.check_updates = false;
+        change(&mut cfg);
+        cfg.save(&paths).unwrap();
+        let mut e = Engine::open_at(paths).unwrap();
+        e.confirm_recovery_key().unwrap();
+        e
+    }
+
+    /// The program itself, unable to see anything outside this folder.
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(BIN);
+        c.args(args)
+            .env("HIBERNUT_HOME", self.base().join("home"))
+            .env("HIBERNUT_CLAUDE_DIR", self.base().join("claude"))
+            .env("HIBERNUT_CODEX_DIR", self.base().join("codex"))
+            .env("HIBERNUT_AGY_CLI_DIR", self.base().join("agy-cli"))
+            .env("HIBERNUT_AGY_IDE_DIR", self.base().join("agy-ide"))
+            .env("HIBERNUT_MODEL_DIR", self.base().join("models"))
+            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", if self.embedder { "1" } else { "0" })
+            .env("HIBERNUT_LANG", "en");
+        c
+    }
+
+    fn cli(&self, args: &[&str]) -> String {
+        let o = self.cmd(args).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    /// One MCP conversation: the text each call returns.
+    fn mcp(&self, calls: &[(&str, Value)]) -> Vec<String> {
+        let mut child = self.cmd(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        {
+            let mut i = child.stdin.take().unwrap();
+            for (n, (name, args)) in calls.iter().enumerate() {
+                writeln!(i, "{}", json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+            }
+        }
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn web(&self) -> Web {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        self.engine(|c| c.web.port = port);
+        let child = self.cmd(&["web", "--no-open"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let web = Web { child, port, token: hibernut::web::load_token(&self.paths()).unwrap() };
+        for _ in 0..400 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return web;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the web server didn't start");
+    }
+
+    fn claude(&self, id: &str, project: &str, says: &[Say]) -> PathBuf {
+        let mut lines = String::new();
+        let mut at = 0;
+        let mut add = |ty: &str, content: Value| {
+            at += 1;
+            let ts = format!("2026-12-{:02}T{:02}:{:02}:00Z", 1 + at / 1440, at / 60 % 24, at % 60);
+            let mut message = json!({"role": ty, "content": content});
+            if ty == "assistant" {
+                message["model"] = json!("claude-opus-5-5");
+            }
+            lines += &format!("{}\n", json!({"type": ty, "cwd": project, "sessionId": id, "timestamp": ts, "message": message}));
+        };
+        for s in says {
+            match s {
+                Say::User(t) => add("user", json!(t)),
+                Say::Ai(t) => add("assistant", json!([{"type": "text", "text": t}])),
+                Say::Tool(call, out) => {
+                    add("assistant", json!([{"type": "tool_use", "name": "Bash", "input": {"command": call}}]));
+                    add("user", json!([{"type": "tool_result", "content": out}]));
+                }
+            }
+        }
+        let dir = self.base().join("claude").join(hibernut::agents::claude::project_dir_name(project));
+        write(&dir.join(format!("{id}.jsonl")), &lines)
+    }
+
+    fn codex(&self, id: &str, project: &str, says: &[Say]) -> PathBuf {
+        let mut lines = format!("{}\n", json!({"timestamp": "2026-12-05T09:00:00Z", "type": "session_meta", "payload": {"id": id, "cwd": project, "model_provider": "openai"}}));
+        let mut add = |payload: Value| lines += &format!("{}\n", json!({"timestamp": "2026-12-05T09:00:01Z", "type": "response_item", "payload": payload}));
+        for s in says {
+            match s {
+                Say::User(t) => add(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]})),
+                Say::Ai(t) => add(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": t}]})),
+                Say::Tool(call, out) => {
+                    add(json!({"type": "function_call", "name": "shell", "arguments": json!({"command": ["bash", "-lc", call]}).to_string()}));
+                    // As text, and as the list newer versions write.
+                    add(json!({"type": "function_call_output", "output": out}));
+                    add(json!({"type": "function_call_output", "output": [{"type": "input_text", "text": out}]}));
+                }
+            }
+        }
+        write(&self.base().join(format!("codex/sessions/2026/12/05/rollout-2026-12-05T09-00-00-{id}.jsonl")), &lines)
+    }
+
+    fn agy(&self, id: &str, says: &[Say]) -> PathBuf {
+        let mut lines = String::new();
+        for s in says {
+            let (ty, text) = match s {
+                Say::User(t) => ("USER_INPUT", t),
+                Say::Ai(t) => ("PLANNER_RESPONSE", t),
+                Say::Tool(_, out) => ("RUN_COMMAND", out),
+            };
+            lines += &format!("{}\n", json!({"type": ty, "content": text, "created_at": "2026-12-06T09:00:00Z"}));
+        }
+        write(&self.base().join(format!("agy-ide/brain/{id}/.system_generated/logs/transcript_full.jsonl")), &lines)
+    }
+}
+
+fn write(p: &Path, text: &str) -> PathBuf {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+    p.to_path_buf()
+}
+
+struct Web {
+    child: std::process::Child,
+    port: u16,
+    token: String,
+}
+impl Drop for Web {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Web {
+    fn text(&self, path: &str) -> String {
+        let port = self.port;
+        let req = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nCookie: hibernut={}\r\n\r\n", self.token);
+        // macOS sometimes resets a loopback connection under load.
+        for _ in 0..5 {
+            let mut resp = vec![];
+            let sent = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut s| {
+                s.write_all(req.as_bytes())?;
+                s.read_to_end(&mut resp)
+            });
+            if sent.is_ok() && !resp.is_empty() {
+                let resp = String::from_utf8(resp).unwrap();
+                let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+                assert!(head.contains(" 200 "), "{path}: {resp}");
+                return body.to_string();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("no answer for {path}");
+    }
+    fn get(&self, path: &str) -> Value {
+        serde_json::from_str(&self.text(path)).unwrap()
+    }
+    /// Until every session can be searched, without asking for it.
+    fn wait_covered(&self, sessions: u64) -> Value {
+        let t0 = Instant::now();
+        loop {
+            let o = self.get("/api/overview?scan=0");
+            if o["coverage"]["discovered_sessions"] == sessions && o["coverage"]["complete"] == true && o["scanning"]["running"] == false {
+                return o;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(60), "still {}", o["coverage"]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn enc(q: &str) -> String {
+    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn ask(e: &Engine, q: &str) -> RecallResult {
+    e.recall(&RecallQuery { query: q.into(), ..Default::default() }).unwrap()
+}
+
+/// 64 hex digits, different for every name.
+fn hex(name: &str) -> String {
+    blake3::hash(name.as_bytes()).to_hex().to_string()
+}
+
+// ------------------------------------------------------------------ Secrets
+
+/// Everything written, cut or shown somewhere at some length.
+const CUTS: [usize; 13] = [40, 160, 200, 600, 1350, 2000, 2068, 2100, 4000, 6000, 20_000, 60_000, 200_000];
+
+/// Three sessions full of secrets. Returns pieces of them that must be nowhere.
+fn seed_secrets(w: &World) -> Vec<String> {
+    let mut gone: Vec<String> = vec![];
+    let mut s = |name: &str| {
+        let v = hex(name);
+        // What is left of one that is cut, whichever end.
+        gone.extend([v[..9].to_string(), v[28..38].to_string(), v[55..].to_string()]);
+        v
+    };
+    let forms = vec![
+        format!("export AUTH_SECRET={}", s("env")),
+        format!("SESSION_SECRET=\"{} with spaces {}\"", s("quoted 1"), s("quoted 2")),
+        format!("DB_PASSWORD='{},{};{}'", s("comma 1"), s("comma 2"), s("comma 3")),
+        format!("JWT_SECRET = {}", s("spaced")),
+        format!("  stripe_secret_key: {}", s("yaml")),
+        format!("{{\"clientSecret\": \"{}\"}}", s("json")),
+        format!("{{\\\"refresh_token\\\":\\\"{}\\\"}}", s("json in json")),
+        format!("deploy --token {} --yes", s("flag")),
+        format!("deploy --password={}", s("flag=")),
+        format!("curl 'https://api.example.com/v1?access_token={}&page=2'", s("query")),
+        format!("curl -H 'Authorization: Bearer {}' https://api.example.com", s("bearer")),
+        format!("curl -H 'x-api-key: {}' https://api.example.com", s("header")),
+        format!("postgres://app:{}@db.internal:5432/main", s("url")),
+        format!("sk-ant-api03-{}", s("anthropic")),
+        format!("ghp_{}", &s("github")[..60]),
+        format!("数据库密码：{}，记得轮换", s("zh")),
+        format!("| ENCRYPTION_KEY | {} |", s("table")),
+    ];
+    let plain = "MAIL_PASSWORD=hunter2horse\nadmin_password: \"correct horse battery\"\n";
+    let long: Vec<Say> = CUTS
+        .iter()
+        .flat_map(|&n| {
+            // A secret on both sides of the cut, in every kind of message.
+            let mut at = |who: &str, name: &str| format!("{} {name}={}", "lorem ipsum ".repeat(n / 12 + 1).chars().take(n.saturating_sub(30)).collect::<String>().trim(), s(&format!("{who} {n}")));
+            let (u, a, t1, t2) = (at("user", "AUTH_SECRET"), at("ai", "API_TOKEN"), at("call", "DB_PASSWORD"), at("out", "SIGNING_KEY"));
+            [user(u), ai(a), tool(t1, t2)]
+        })
+        .collect();
+    let mut first = vec![user(format!("AUTH_SECRET={} breaks the login page", s("title"))), ai(format!("Noted.\n{plain}"))];
+    first.extend(forms.iter().map(user));
+    first.extend(forms.iter().map(|f| tool(f, format!("ran it\n{f}\ndone"))));
+    first.push(ai(forms.join("\n")));
+    gone.extend(["hunter2horse", "correct horse battery"].map(String::from));
+    w.claude("aaaaaaaa-1111-4222-8333-444444444444", "/w/secrets", &first);
+    w.codex("019c0000-1111-7222-8333-444444444444", "/w/secrets", &long);
+    w.agy("bbbbbbbb-1111-4222-8333-444444444444", &[&first[..], &long[..]].concat());
+    gone
+}
+
+#[track_caller]
+fn clean(what: &str, text: &str, gone: &[String]) {
+    for g in gone {
+        if let Some(i) = text.find(g.as_str()) {
+            let from = text[..i].char_indices().rev().nth(80).map(|c| c.0).unwrap_or(0);
+            panic!("part of a secret ({g}) in {what}: …{}", &text[from..i + g.len()]);
+        }
+    }
+}
+
+#[test]
+fn no_part_of_a_secret_is_kept_or_shown() {
+    let w = World::new(true);
+    let gone = seed_secrets(&w);
+    let keys = ["claude:aaaaaaaa-1111-4222-8333-444444444444", "codex:019c0000-1111-7222-8333-444444444444", "agy-ide:bbbbbbbb-1111-4222-8333-444444444444"];
+    {
+        let mut e = w.engine(|_| ());
+        e.backup(None, "manual", &no_progress).unwrap();
+        assert!(memory::engine_coverage(&e).unwrap().complete);
+    }
+    // The program's own index, both ways to list, search and read it.
+    for args in [
+        &["sessions", "--json"][..],
+        &["sessions"],
+        &["search", "AUTH_SECRET"],
+        &["search", "MAIL_PASSWORD"],
+        &["show", "aaaaaaaa", "--tools"],
+        &["show", "019c0000", "--tools"],
+        &["show", "bbbbbbbb", "--tools"],
+        &["export", "bbbbbbbb", "--tools"],
+        &["recall", "AUTH_SECRET", "--limit", "50", "--neighbors", "3"],
+        &["recall", "password lorem", "--limit", "50", "--json"],
+    ] {
+        let out = w.cli(args);
+        clean(&args.join(" "), &out, &gone);
+        assert!(out.contains("***"), "{args:?}: {out}");
+    }
+    // The name is still there to be found.
+    assert!(w.cli(&["search", "AUTH_SECRET"]).contains("AUTH_SECRET=***"));
+    let r: Value = serde_json::from_str(&w.cli(&["recall", "MAIL_PASSWORD", "--json"])).unwrap();
+    assert!(r["hits"][0]["text"].as_str().unwrap().contains("MAIL_PASSWORD=***"));
+
+    let calls = [
+        ("recall_memory", json!({"query": "AUTH_SECRET", "limit": 30, "neighbors": 3})),
+        ("search_sessions", json!({"query": "AUTH_SECRET"})),
+        ("search_sessions", json!({})),
+        ("read_session", json!({"id": "aaaaaaaa", "include_tools": true, "limit": 400})),
+        ("read_session", json!({"id": "019c0000", "include_tools": true, "limit": 400})),
+        ("read_session", json!({"id": "bbbbbbbb", "include_tools": true, "limit": 400})),
+    ];
+    for ((name, args), out) in calls.iter().zip(w.mcp(&calls)) {
+        clean(&format!("MCP {name} {args}"), &out, &gone);
+        assert!(out.contains("***"), "{name}: {out}");
+    }
+
+    let web = w.web();
+    web.wait_covered(3);
+    let mut pages = vec!["/api/overview".to_string(), "/api/sessions".into(), "/api/memory/suggestions".into(), "/api/projects".into(), "/api/usage/requests".into()];
+    pages.extend(["AUTH_SECRET", "MAIL_PASSWORD", "密码", "Authorization"].iter().flat_map(|q| [format!("/api/sessions?q={}", enc(q)), format!("/api/memory/recall?query={}&limit=50&neighbors=3", enc(q))]));
+    pages.extend(keys.iter().flat_map(|k| [format!("/api/session/{k}"), format!("/api/session/{k}/transcript"), format!("/api/session/{k}/transcript?tools=true"), format!("/api/session/{k}/export")]));
+    for p in &pages {
+        clean(p, &web.text(p), &gone);
+    }
+    assert!(web.text("/api/sessions?q=AUTH_SECRET").contains("AUTH_SECRET=***"));
+    drop(web);
+
+    // Nor anywhere in the files, used pages or not.
+    for f in ["index.db", "index.db-wal"] {
+        let raw = std::fs::read(w.paths().data_dir.join(f)).unwrap_or_default();
+        clean(f, &String::from_utf8_lossy(&raw), &gone);
+    }
+    // What another computer gets.
+    let e = w.engine(|_| ());
+    let packs = e.store.local.list("memory").unwrap();
+    assert_eq!(packs.len(), 3);
+    for k in packs {
+        let sealed = e.store.local.get(&k).unwrap();
+        assert!(sealed.starts_with(b"age-encryption.org/v1"));
+        clean(&k, &String::from_utf8_lossy(&e.store.open_memory_pack(&sealed).unwrap()), &gone);
+    }
+}
+
+/// Titles and folders come from other places than the messages.
+#[test]
+fn titles_and_folders_are_masked_too() {
+    let w = World::new(false);
+    let secrets: Vec<String> = ["custom", "codex", "folder"].iter().map(|n| hex(n)).collect();
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    let p = w.claude(id, &format!("/w/token={}/app", secrets[2]), &[user("a question"), ai("an answer")]);
+    let mut lines = std::fs::read_to_string(&p).unwrap();
+    lines += &format!("{}\n", json!({"type": "custom-title", "customTitle": format!("Rotate AUTH_SECRET={}", secrets[0]), "sessionId": id}));
+    write(&p, &lines);
+    let codex = "019c0000-1111-7222-8333-444444444444";
+    w.codex(codex, "/w/x", &[user("another question"), ai("another answer")]);
+    write(&w.base().join("codex/session_index.jsonl"), &format!("{}\n", json!({"id": codex, "thread_name": format!("DB_PASSWORD={}", secrets[1])})));
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    assert!(e.index.session(&format!("claude:{id}")).unwrap().unwrap().meta.title.contains("AUTH_SECRET=***"));
+    // From the backup's own list, too, as after losing the index. (The folder is
+    // part of the paths files are put back to, so there it has to stay.)
+    drop(e);
+    let gone: Vec<String> = secrets.iter().map(|s| s[..9].to_string()).collect();
+    for round in ["backup", "reindex"] {
+        for f in ["index.db", "index.db-wal"] {
+            clean(&format!("{f} after {round}"), &String::from_utf8_lossy(&std::fs::read(w.paths().data_dir.join(f)).unwrap_or_default()), &gone[..2]);
+        }
+        for f in ["index.db", "index.db-wal", "index.db-shm"] {
+            let _ = std::fs::remove_file(w.paths().data_dir.join(f));
+        }
+        w.engine(|_| ()).reindex(&no_progress).unwrap();
+    }
+    let shown = [w.cli(&["show", "aaaaaaaa"]), w.cli(&["sessions", "--json"]), w.cli(&["recall", "question"])].join("\n");
+    clean("the command line", &shown, &gone);
+}
+
+/// Another computer gets every version's text; only the latest counts, in
+/// whatever order they arrive.
+#[test]
+fn an_older_versions_text_never_stands_in_for_the_latest() {
+    let w = World::new(false);
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    let mut e = w.engine(|_| ());
+    let mut packs = vec![];
+    for (i, word) in ["aardvark", "buffalo"].iter().enumerate() {
+        w.claude(id, "/w/x", &[user("which animal"), ai(format!("the {word} {}", "x".repeat(i)))]);
+        e.backup(None, "manual", &no_progress).unwrap();
+        for k in e.store.local.list("memory").unwrap() {
+            if !packs.iter().any(|(p, _)| *p == k) {
+                packs.push((k.clone(), e.store.local.get(&k).unwrap()));
+            }
+        }
+    }
+    assert_eq!(packs.len(), 2);
+    let latest = e.index.session(&format!("claude:{id}")).unwrap().unwrap().snapshot;
+    packs.sort_by_key(|(k, _)| memory::pack_snapshot_id(k) == latest);
+    e.index.conn.execute_batch("DELETE FROM memory_sources; DELETE FROM memory_fts; DELETE FROM memory_chunks; DELETE FROM kv WHERE k LIKE 'mem-imported:%'").unwrap();
+    for (k, sealed) in &packs {
+        memory::import_encrypted_pack(&e, k, sealed).unwrap();
+    }
+    assert!(ask(&e, "animal").hits[0].text.contains("buffalo"));
+}
+
+/// `search` reads the full text of a session that is only in the backup, also
+/// after the index was lost.
+#[test]
+fn a_lost_index_finds_put_away_sessions_again() {
+    let w = World::new(false);
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    w.claude(id, "/w/x", &[user("first question"), ai("the wombat did it"), user("thanks"), ai("welcome")]);
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    e.archive(&[format!("claude:{id}")], ArchiveMode::Keep, false, &no_progress).unwrap();
+    drop(e);
+    for f in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(w.paths().data_dir.join(f));
+    }
+    let mut e = w.engine(|_| ());
+    e.reindex(&no_progress).unwrap();
+    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    assert_eq!(ask(&e, "wombat").hits.len(), 1);
+    assert_eq!(e.index.list_sessions(&Filter { query: Some("wombat".into()), ..Default::default() }).unwrap().1, 1);
+}
+
+/// With masking off the person sees their own conversation as it is; what is
+/// kept for search stays masked.
+#[test]
+fn masking_can_be_off_for_reading_only() {
+    let w = World::new(false);
+    let secret = hex("mine");
+    w.claude("aaaaaaaa-1111-4222-8333-444444444444", "/w/x", &[user("why does it fail"), ai(format!("Because of AUTH_SECRET={secret}"))]);
+    w.engine(|c| c.ai.mask_secrets = false).scan(&no_progress).unwrap();
+    assert!(w.cli(&["show", "aaaaaaaa"]).contains(&secret));
+    assert!(w.mcp(&[("read_session", json!({"id": "aaaaaaaa"}))])[0].contains(&secret));
+    assert!(!w.cli(&["export", "aaaaaaaa"]).contains(&secret));
+    assert!(w.cli(&["export", "aaaaaaaa", "--no-mask"]).contains(&secret));
+    let web = w.web();
+    web.wait_covered(1);
+    let page = "/api/session/claude:aaaaaaaa-1111-4222-8333-444444444444/transcript";
+    assert!(web.text(page).contains(&secret));
+    assert!(!web.text("/api/memory/recall?query=AUTH_SECRET").contains(&secret));
+    assert!(!web.text("/api/sessions?q=AUTH_SECRET").contains(&secret));
+    drop(web);
+    for f in ["index.db", "index.db-wal"] {
+        clean(f, &String::from_utf8_lossy(&std::fs::read(w.paths().data_dir.join(f)).unwrap_or_default()), std::slice::from_ref(&secret));
+    }
+    w.engine(|c| c.ai.mask_secrets = true);
+    let web = w.web();
+    assert!(!web.text(page).contains(&secret[..8]));
+}
+
+#[test]
+fn a_memory_pack_of_another_format_is_ignored() {
+    let w = World::new(false);
+    w.claude("aaaaaaaa-1111-4222-8333-444444444444", "/w/x", &[user("what is this about"), ai("Only a test.")]);
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    let me = e.cfg.device_id.clone();
+    for (n, plain) in [&br#"{"format":99,"chunks":"not a list"}"#[..], br#"{"key":"x"}"#, b"[1,2]", b"not json"].iter().enumerate() {
+        let id = format!("{n}snapshot-other");
+        e.store.write_memory_pack(&me, &id, plain).unwrap();
+        let key = format!("memory/{me}/{id}");
+        let sealed = e.store.local.get(&key).unwrap();
+        assert!(!memory::import_encrypted_pack(&e, &key, &sealed).unwrap());
+    }
+    e.reindex(&no_progress).unwrap();
+    e.memory_rebuild(&no_progress).unwrap();
+    assert_eq!(ask(&e, "only a test").hits.len(), 1);
+}
+
+// ------------------------------------------------------------------ Coverage
+
+fn numbered(n: usize) -> String {
+    format!("cccccccc-1111-4222-8333-{n:012}")
+}
+
+/// Opening the window is enough for all 30 sessions to become searchable, and
+/// every place says the same about it.
+#[test]
+fn thirty_sessions_are_covered_without_asking() {
+    let w = World::new(true);
+    for i in 0..29 {
+        w.claude(&numbered(i), "/w/lib", &[user(format!("question about module{i}")), ai(format!("module{i} is fine")), tool("ls", "a\nb")]);
+    }
+    // Nothing in it to read: done, too.
+    w.claude(&numbered(29), "/w/lib", &[]);
+    let web = w.web();
+    let o = web.wait_covered(30);
+    let c = &o["coverage"];
+    assert_eq!((c["fts_indexed_sessions"].as_u64(), c["pending_sessions"].as_u64()), (Some(30), Some(0)));
+    let r = web.get("/api/memory/recall?query=module17");
+    assert_eq!(r["hits"][0]["session_id"], numbered(17));
+    for (what, v) in [("overview", web.get("/api/overview?scan=0")), ("status", web.get("/api/memory/status")), ("recall", r)] {
+        // Vectors are still being added.
+        for k in ["discovered_sessions", "fts_indexed_sessions", "pending_sessions", "unreadable_sessions", "complete"] {
+            assert_eq!(v["coverage"][k], c[k], "{what} {k}");
+        }
+    }
+    drop(web);
+    let status: Value = serde_json::from_str(&w.cli(&["memory", "status", "--json"])).unwrap();
+    let recall: Value = serde_json::from_str(&w.cli(&["recall", "module3", "--json"])).unwrap();
+    assert_eq!(status["coverage"], recall["coverage"]);
+    assert_eq!(status["coverage"]["fts_indexed_sessions"], 30);
+    assert_eq!(status["indexed_sessions"], 30);
+}
+
+/// The first search from a terminal covers a small library in full.
+#[test]
+fn a_cold_search_covers_everything() {
+    let w = World::new(false);
+    for i in 0..40 {
+        w.claude(&numbered(i), "/w/lib", &[user(format!("question about module{i}")), ai(format!("module{i} is fine"))]);
+    }
+    let r: Value = serde_json::from_str(&w.cli(&["recall", "module39", "--json"])).unwrap();
+    assert_eq!(r["coverage"], json!({"discovered_sessions": 40, "fts_indexed_sessions": 40, "pending_sessions": 0, "embedded_sessions": 0, "unreadable_sessions": 0, "complete": true}));
+    assert_eq!(r["hits"][0]["session_id"], numbered(39));
+    assert_eq!(r["mode"], "bm25");
+}
+
+/// Sessions made since the last look count at once; paused, nothing is read and
+/// the answer says how much is missing.
+#[test]
+fn new_sessions_count_and_pausing_holds_everywhere() {
+    let w = World::new(false);
+    let coverage = || serde_json::from_str::<Value>(&w.cli(&["recall", "module", "--json"])).unwrap()["coverage"].clone();
+    let add = |i| w.claude(&numbered(i), "/w/lib", &[user(format!("question about module{i}")), ai("it is fine")]);
+    add(0);
+    assert_eq!((&coverage()["discovered_sessions"], &coverage()["complete"]), (&json!(1), &json!(true)));
+    add(1);
+    assert_eq!((&coverage()["discovered_sessions"], &coverage()["complete"]), (&json!(2), &json!(true)));
+    w.engine(|_| ()).index.kv_set("memory_paused", "1").unwrap();
+    add(2);
+    assert_eq!((&coverage()["discovered_sessions"], &coverage()["pending_sessions"]), (&json!(3), &json!(1)));
+    assert!(w.cli(&["recall", "module0"]).contains("only 2/3 sessions indexed"));
+    assert!(w.mcp(&[("recall_memory", json!({"query": "module0"}))])[0].contains("only 2/3 sessions"));
+    let status: Value = serde_json::from_str(&w.cli(&["memory", "status", "--json"])).unwrap();
+    assert_eq!(status["paused"], true);
+}
+
+#[test]
+fn coverage_says_what_is_left_and_always_completes() {
+    let w = World::new(true);
+    let files: Vec<_> = (0..4).map(|i| w.claude(&numbered(i), "/w/lib", &[user(format!("question about module{i}")), ai(format!("module{i} is fine"))])).collect();
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    let c = |e: &Engine| memory::engine_coverage(e).unwrap();
+    assert_eq!((c(&e).discovered_sessions, c(&e).pending_sessions, c(&e).complete), (4, 4, false));
+    assert_eq!(memory::suggestions(&e).unwrap(), []);
+    // One is gone before it was read, and there is no backup of it.
+    std::fs::remove_file(&files[0]).unwrap();
+    let mut left = 3;
+    memory::catch_up(&e, Duration::from_secs(60), || {
+        left -= 1;
+        left >= 0
+    })
+    .unwrap();
+    assert_eq!((c(&e).fts_indexed_sessions, c(&e).pending_sessions), (3, 1));
+    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    assert_eq!((c(&e).fts_indexed_sessions, c(&e).unreadable_sessions, c(&e).embedded_sessions, c(&e).complete), (4, 1, 0, true));
+    assert_eq!(memory::catch_up(&e, Duration::from_secs(60), || true).unwrap(), 0, "it isn't tried again at once");
+
+    // No vectors yet: this is a search by text, and says so.
+    let r = ask(&e, "module2");
+    assert_eq!((r.mode, r.searched_sessions, r.searched_embedded_sessions), (RecallMode::Bm25, 4, 0));
+    assert!(r.hits[0].semantic_score.is_none());
+    e.memory_backfill(Some(1), &no_progress).unwrap();
+    let r = ask(&e, "module2");
+    assert_eq!((r.mode, r.searched_embedded_sessions, r.coverage.embedded_sessions), (RecallMode::Hybrid, 1, 1));
+    // Filtered down to sessions without vectors, it is by text again.
+    let embedded: String = e.index.conn.query_row("SELECT key FROM memory_sources WHERE model_id<>''", [], |r| r.get(0)).unwrap();
+    let other = (1..4).map(|i| format!("claude:{}", numbered(i))).find(|k| *k != embedded).unwrap();
+    e.index.conn.execute("UPDATE sessions SET project='/w/other' WHERE key=?", [&other]).unwrap();
+    let r = e.recall(&RecallQuery { query: "module".into(), project_exact: Some("/w/other".into()), ..Default::default() }).unwrap();
+    assert_eq!((r.mode, r.searched_sessions, r.searched_embedded_sessions), (RecallMode::Bm25, 1, 0));
+    e.memory_backfill(None, &no_progress).unwrap();
+    assert_eq!(e.memory_status().unwrap().unembedded_sessions, 0);
+
+    // A changed session is pending until it is read again.
+    w.claude(&numbered(1), "/w/lib", &[user("something else entirely"), ai("now about gardening")]);
+    e.scan(&no_progress).unwrap();
+    assert_eq!((c(&e).pending_sessions, c(&e).complete), (1, false));
+    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    assert_eq!(ask(&e, "gardening").hits[0].session_id, numbered(1));
+    // Without the model there is nothing to add vectors to.
+    w.mem.set_test_embedder(false, w.base().join("models"));
+    assert_eq!(e.memory_status().unwrap().unembedded_sessions, 0);
+}
+
+// ------------------------------------------------------------------ Where a passage is
+
+#[test]
+fn messages_keep_their_place_whatever_is_shown() {
+    let w = World::new(false);
+    let id = "dddddddd-1111-4222-8333-444444444444";
+    let filler = "background noise about nothing much ".repeat(45);
+    let says = [
+        user("first question"),
+        ai(filler.clone()),
+        tool("cargo test", "test result: ok"),
+        ai("tests pass"),
+        user("second question"),
+        user("with a second part"),
+        ai(filler.clone()),
+        tool("git log", "commit 1234 refactor"),
+        ai("The flux capacitor needs 1.21 gigawatts."),
+    ];
+    w.claude(id, "/w/place", &says);
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    let key = format!("claude:{id}");
+    let version = e.index.latest_snapshot("claude", id).unwrap().unwrap().id;
+    let check = |page: &str| {
+        let web = w.web();
+        web.wait_covered(1);
+        let all = web.get(&format!("{page}{}tools=true", if page.contains('?') { "&" } else { "?" }));
+        // The two user messages in a row are one; calls and outputs each their own.
+        let roles: Vec<&str> = all["turns"].as_array().unwrap().iter().map(|t| t["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "assistant", "user", "assistant", "tool", "tool", "assistant"]);
+        assert_eq!((&all["messages_total"], &all["turns_total"]), (&json!(10), &json!(2)));
+        for (i, t) in all["turns"].as_array().unwrap().iter().enumerate() {
+            assert_eq!((&t["index"], &t["turn"]), (&json!(i), &json!(if i < 5 { 1 } else { 2 })));
+        }
+        let some = web.get(page);
+        assert_eq!((&some["messages_total"], &some["turns_total"]), (&json!(10), &json!(2)));
+        let shown: Vec<_> = all["turns"].as_array().unwrap().iter().filter(|t| t["role"] != "tool").collect();
+        assert_eq!(some["turns"].as_array().unwrap().iter().collect::<Vec<_>>(), shown);
+        // A hit points at the message that says it.
+        let r = web.get("/api/memory/recall?query=flux%20capacitor%20gigawatts");
+        let h = &r["hits"][0];
+        assert_eq!((&h["message_index"], &h["message_end"], &h["turn_end"], &h["kind"]), (&json!(9), &json!(9), &json!(2), &json!("assistant")));
+        let i = h["message_index"].as_u64().unwrap() as usize;
+        assert!(all["turns"][i]["text"].as_str().unwrap().contains("gigawatts"));
+        for s in h["segments"].as_array().unwrap() {
+            let m = &all["turns"][s["message_index"].as_u64().unwrap() as usize];
+            assert_eq!((&m["role"], s["tool"] == true), (&s["role"], s["role"] == "tool"));
+            assert!(m["text"].as_str().unwrap().contains(s["text"].as_str().unwrap().trim()));
+        }
+        assert_eq!(h["match"], json!({"exact": ["flux", "capacitor", "gigawatts"], "partial": []}));
+    };
+    check(&format!("/api/session/{key}/transcript"));
+    check(&format!("/api/session/{key}/transcript?version={version}"));
+    e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(e.index.session(&key).unwrap().unwrap().state, State::Archived);
+    check(&format!("/api/session/{key}/transcript"));
+
+    // The same numbers (from 1) in the terminal and for an AI, also from the middle.
+    let shown = w.cli(&["show", "dddddddd"]);
+    assert!(shown.contains("**AI** · #10\n\nThe flux") && !shown.contains("#9\n"), "{shown}");
+    assert!(w.cli(&["recall", "flux capacitor"]).contains("-10 ·"));
+    let read = &w.mcp(&[("read_session", json!({"id": "dddddddd", "offset": 9}))])[0];
+    assert!(read.contains("messages 10-10 of 10") && read.contains("#10\n\nThe flux") && !read.contains("tests pass"), "{read}");
+    let read = &w.mcp(&[("read_session", json!({"id": "dddddddd", "limit": 3}))])[0];
+    assert!(read.contains("messages 1-5 of 10") && read.contains("tests pass") && !read.contains("second"), "{read}");
+}
+
+#[test]
+fn projects_can_be_listed_and_filtered_exactly() {
+    let w = World::new(false);
+    let secret = hex("project");
+    let odd = format!("/w/token={secret}/app");
+    for (i, p) in ["/w/shop", "/w/shop", "/w/shop-admin", odd.as_str()].iter().enumerate() {
+        w.claude(&numbered(i), p, &[user(format!("checkout question {i}")), ai("the checkout works")]);
+    }
+    w.codex("019c0000-1111-7222-8333-444444444444", "/w/shop", &[user("checkout from another tool"), ai("same project")]);
+    let web = w.web();
+    web.wait_covered(5);
+    let all = web.get("/api/projects");
+    let mut all: Vec<(String, String, u64)> = all["projects"].as_array().unwrap().iter().map(|p| (p["project"].as_str().unwrap().into(), p["name"].as_str().unwrap().into(), p["sessions"].as_u64().unwrap())).collect();
+    all.sort();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0], ("/w/shop".into(), "shop".into(), 3));
+    assert_eq!(all[1], ("/w/shop-admin".into(), "shop-admin".into(), 1));
+    assert!(!all[2].0.contains(&secret[..8]));
+    for (project, _, n) in &all {
+        let s = web.get(&format!("/api/sessions?project={}", enc(project)));
+        assert_eq!(s["total"], *n, "{project}");
+        let r = web.get(&format!("/api/memory/recall?query=checkout&limit=50&project={}", enc(project)));
+        assert_eq!(r["searched_sessions"], *n);
+        assert!(r["hits"].as_array().unwrap().iter().all(|h| h["project"] == **project) && !r["hits"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(web.get("/api/memory/recall?query=checkout&project=shop")["hits"], json!([]));
+    drop(web);
+    // On the command line part of the name is enough.
+    let r: Value = serde_json::from_str(&w.cli(&["recall", "checkout", "--project", "shop", "--json"])).unwrap();
+    assert_eq!(r["searched_sessions"], 4);
+}
+
+// ------------------------------------------------------------------ Ranking
+
+const DOCKER: &str = "e0000001-1111-4222-8333-444444444444";
+const COOKIE: &str = "019c0002-1111-7222-8333-444444444444";
+const LOCKED: &str = "e0000003-1111-4222-8333-444444444444";
+const SECRET: &str = "e0000004-1111-4222-8333-444444444444";
+const MIGRATE: &str = "e0000005-1111-4222-8333-444444444444";
+
+/// What a person's library looks like: a handful of sessions with the answers,
+/// and many more full of the same common words.
+fn seed_library(w: &World) {
+    let log = |words: &str, n: usize| (0..n).map(|i| format!("{i:04} {words}")).collect::<Vec<_>>().join("\n");
+    w.claude(
+        DOCKER,
+        "/w/api",
+        &[
+            user("Deploys take forever because the Docker image of the API is 1.8 GB. Can we make it smaller?"),
+            tool("docker image ls", "REPOSITORY TAG IMAGE ID SIZE\napi latest 3f2a 1.82GB"),
+            ai("Most of it is the toolchain and dev dependencies that stay in the final layer."),
+            user("ok, do it"),
+            tool("docker build -t api .", log("=> exporting layers", 12)),
+            ai("Done. I switched the Dockerfile to a multi-stage build: compile in node:20, then copy only dist and the production dependencies into a distroless base. The container image went from 1.8 GB down to 140 MB."),
+        ],
+    );
+    w.codex(
+        COOKIE,
+        "/w/portal",
+        &[
+            user("把后台嵌到客户网站的 iframe 里之后，登录状态总是丢失，刷新一下又要重新登录"),
+            tool("rg -n cookie src", "src/session.ts:12: res.cookie('sid', id, { sameSite: 'lax' })"),
+            ai("原因是浏览器在跨站 iframe 里不会带上 SameSite=Lax 的 cookie。会话 cookie 改成 SameSite=None; Secure 之后，嵌入页面里的登录状态就能保持了。"),
+        ],
+    );
+    w.claude(
+        LOCKED,
+        "/w/worker",
+        &[
+            user("两个进程同时写的时候一直报 database is locked，数据库被锁住了，任务全部失败"),
+            tool("rg -n busy_timeout", "no matches"),
+            ai("根因是 SQLite 默认遇到写锁立即返回错误。现在打开连接时设置 PRAGMA busy_timeout=5000，并把写事务改成 BEGIN IMMEDIATE，锁冲突会等待而不是失败。"),
+        ],
+    );
+    w.agy(
+        SECRET,
+        &[
+            user("Login works locally but every request is rejected in production."),
+            ai("Production has no AUTH_SECRET, so tokens are signed with a random key on every start. Set AUTH_SECRET once in the deployment environment and restart; old sessions become invalid."),
+        ],
+    );
+    w.claude(
+        MIGRATE,
+        "/w/orders",
+        &[
+            user("The orders backfill died halfway last night. How do we avoid starting over?"),
+            ai("Run the migration in batches of 500 rows and store a checkpoint after each batch, so a crash resumes from the last one instead of holding one long transaction."),
+        ],
+    );
+    // Go tables, picture sizes, logs with every common word: many of each.
+    for i in 0..6 {
+        w.claude(
+            &format!("f000000{i}-1111-4222-8333-444444444444"),
+            "/w/gotable",
+            &[
+                user(format!("How do I set the column size in the Go table component, case {i}?")),
+                tool("go test ./...", log("table_test.go: size of image column, container width, how wide", 40)),
+                ai(format!("The table measures the size of each column first; pass a fixed size for column {i} and the container keeps its width.")),
+                user("and how did the image size end up in the table?"),
+                ai("Each row has an image cell; its size is read from the header, so the table shows the image size next to the name."),
+            ],
+        );
+        w.codex(
+            &format!("019c100{i}-1111-7222-8333-444444444444"),
+            "/w/gallery",
+            &[
+                user(format!("the gallery shows WebP images at the wrong size on page {i}, how can we resize them")),
+                tool("ls -la public/images", log("image container size 2048 how.webp login.webp session.webp", 60)),
+                ai("Thumbnails are generated at a fixed size now; each image keeps its aspect ratio inside the container."),
+                tool("cat .env.example && rg SameSite", "AUTH_SECRET=\nDB_URL=\nbusy_timeout\nSameSite\nNone\nmigration checkpoint batch"),
+            ],
+        );
+        w.claude(
+            &format!("f100000{i}-1111-4222-8333-444444444444"),
+            "/w/notes",
+            &[user(format!("帮我整理第 {i} 周的会议记录，数据库组和前端组分开写")), ai("已经整理好了，数据库组讨论了索引，前端组讨论了登录页面的样式和状态管理，怎么排期下周再定。")],
+        );
+    }
+}
+
+/// Questions in two languages, each about one session of the library. The last
+/// is asked in Chinese about an English session, which only search by meaning
+/// can answer.
+const QUESTIONS: [(&str, &str, bool); 9] = [
+    ("how did we shrink the container image size", DOCKER, true),
+    ("SameSite=None", COOKIE, true),
+    ("busy_timeout", LOCKED, true),
+    ("AUTH_SECRET", SECRET, true),
+    ("iframe 里登录状态丢失是怎么修的", COOKIE, true),
+    ("数据库被锁住的问题当时怎么解决的", LOCKED, true),
+    ("resume the orders migration after a crash", MIGRATE, true),
+    ("smaller docker images", DOCKER, true),
+    ("迁移为什么要分批次加检查点", MIGRATE, false),
+];
+
+/// Written to check the ranking, not to make it: how much meaning weighs against
+/// words was set with the questions above, and these come out the same for any
+/// weight from 0.4 to 0.8. The last two share no word with their session and are
+/// missed; the real model finds the second of them.
+const UNSEEN: [(&str, &str); 14] = [
+    ("why was our docker build so big", DOCKER),
+    ("multi-stage dockerfile distroless", DOCKER),
+    ("image went from 1.8 GB to 140 MB", DOCKER),
+    ("users get logged out inside an iframe", COOKIE),
+    ("cross-site cookie not sent", COOKIE),
+    ("嵌入页面 cookie 丢失", COOKIE),
+    ("database is locked error with two writers", LOCKED),
+    ("SQLite 写锁冲突 等待", LOCKED),
+    ("production login fails but local works", SECRET),
+    ("where do we set the signing secret for tokens", SECRET),
+    ("backfill stopped halfway, continue where it left off", MIGRATE),
+    ("批量迁移中断后如何继续", MIGRATE),
+    ("镜像太大怎么减小体积", DOCKER),
+    ("生产环境登录被拒绝", SECRET),
+];
+
+fn unseen_missed(e: &Engine) -> Vec<&'static str> {
+    UNSEEN.iter().filter(|(q, id)| ask(e, q).hits.first().is_none_or(|h| h.session_id != *id)).map(|u| u.0).collect()
+}
+
+fn ask_all(e: &Engine, mode: RecallMode, by_meaning: bool) {
+    let mut wrong = vec![];
+    for (q, id, by_text) in QUESTIONS {
+        if !by_text && !by_meaning {
+            continue;
+        }
+        let r = ask(e, q);
+        assert_eq!(r.mode, mode);
+        if r.hits.first().map(|h| h.session_id.as_str()) != Some(id) {
+            wrong.push(format!(
+                "{q}: {:#?}",
+                r.hits.iter().take(4).map(|h| (h.score, h.lexical_score, h.semantic_score, &h.title, h.kind, &h.matched)).collect::<Vec<_>>()
+            ));
+        } else {
+            assert_ne!(r.hits[0].kind, Role::Tool, "{q}");
+        }
+    }
+    assert!(wrong.is_empty(), "not first:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn questions_find_their_session() {
+    let w = World::new(false);
+    seed_library(&w);
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    ask_all(&e, RecallMode::Bm25, false);
+    w.mem.set_test_embedder(true, w.base().join("models"));
+    e.memory_backfill(None, &no_progress).unwrap();
+    ask_all(&e, RecallMode::Hybrid, true);
+    assert_eq!(unseen_missed(&e), ["镜像太大怎么减小体积", "生产环境登录被拒绝"]);
+    // Half the vectors missing changes nothing.
+    e.index.conn.execute_batch("DELETE FROM memory_vectors WHERE chunk_id%2=0").unwrap();
+    ask_all(&e, RecallMode::Hybrid, false);
+    // The stand-in only knows a few translations. With the real model in a
+    // folder, too large to come with the tests, the same is asked of that.
+    if let Some(dir) = std::env::var_os("HIBERNUT_TEST_MODEL_DIR") {
+        w.mem.set_test_embedder(false, PathBuf::from(dir));
+        assert!(e.memory_status().unwrap().model_ready);
+        e.memory_rebuild(&no_progress).unwrap();
+        ask_all(&e, RecallMode::Hybrid, true);
+        assert_eq!(unseen_missed(&e), ["镜像太大怎么减小体积"]);
+    }
+}
+
+#[test]
+fn a_part_of_a_word_is_not_the_word() {
+    let w = World::new(false);
+    w.claude(&numbered(1), "/w/a", &[user("convert the photos"), ai("Converted all of them to WebP.")]);
+    w.claude(&numbered(2), "/w/b", &[user("which framework"), ai("A small web framework is enough.")]);
+    w.claude(&numbered(3), "/w/c", &[user("slow requests"), ai("The timeout was too long; images are cached now.")]);
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    let r = ask(&e, "web");
+    let list = |v: &[String]| v.join(",");
+    assert_eq!(r.hits[0].session_id, numbered(2));
+    assert_eq!((list(&r.hits[0].matched.exact), list(&r.hits[0].matched.partial)), ("web".into(), "".into()));
+    assert_eq!(r.hits[1].session_id, numbered(1));
+    assert_eq!((list(&r.hits[1].matched.exact), list(&r.hits[1].matched.partial)), ("".into(), "web".into()));
+    let m = &ask(&e, "busy_timeout image").hits[0].matched;
+    assert_eq!((list(&m.exact), list(&m.partial)), ("".into(), "busy_timeout,image".into()));
+}
+
+#[test]
+fn suggestions_work_when_typed() {
+    let w = World::new(false);
+    let secret = hex("suggest");
+    w.claude(&numbered(1), "/w/a", &[user("Fix the flaky checkout tests"), ai("They depended on the clock.")]);
+    w.claude(&numbered(2), "/w/b", &[user("修复支付回调重复扣款，今天之内"), ai("加了幂等键。")]);
+    w.claude(&numbered(3), "/w/c", &[user(format!("AUTH_SECRET={secret} rejected again")), ai("It had a newline in it.")]);
+    w.claude(&numbered(4), "/w/d", &[user("/Users/someone/private/report.md summarize"), ai("Done.")]);
+    w.claude(&numbered(5), "/w/e", &[user("write to someone@example.com about invoices"), ai("Sent.")]);
+    w.claude(&numbered(6), "/w/f", &[user("ok"), ai("What next?")]);
+    let web = w.web();
+    web.wait_covered(6);
+    let s = web.get("/api/memory/suggestions");
+    let mut got: Vec<(&str, &str)> = s["suggestions"].as_array().unwrap().iter().map(|s| (s["query"].as_str().unwrap(), s["key"].as_str().unwrap())).collect();
+    got.sort();
+    let (k1, k2) = (format!("claude:{}", numbered(1)), format!("claude:{}", numbered(2)));
+    assert_eq!(got, [("Fix the flaky checkout tests", k1.as_str()), ("修复支付回调重复扣款", k2.as_str())]);
+    for (q, key) in got {
+        assert_eq!(web.get(&format!("/api/memory/recall?query={}", enc(q)))["hits"][0]["key"], key);
+    }
+    drop(web);
+    let e = w.engine(|_| ());
+    assert_eq!(e.index.list_sessions(&Filter { project: Some("/w/a".into()), ..Default::default() }).unwrap().1, 1);
+}
