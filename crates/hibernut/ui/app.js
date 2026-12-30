@@ -53,16 +53,23 @@ const S = {
     q: "",
     agent: "",
     state: "all", // "all" | "on_hand" | "put_away"
+    project: "", // a folder from /api/projects
     neighbors: 1,
     limit: 24,
     res: null,
     loading: false,
     error: "",
-    ctxOpen: {},
+    ctxOpen: {}, // what is unfolded on the result cards
+    asked: "", // the query `res` is for, or will be
+    examples: [], // searches to try, see loadExamples()
   },
   mem: {
-    status: null,
+    status: null, // see fetchMemory()
+    seen: null,
   },
+  projects: [],
+  projectLabels: null,
+  mcp: null,
   use: {
     range: "30d",
     agent: "",
@@ -412,11 +419,10 @@ async function pollJob(onDone) {
     if (S.page === "home" || S.page === "settings") {
       if (S.page === "home") paintFreeProgress();
       if (typeof j.kind === "string" && j.kind.startsWith("memory-")) {
-        await api("/api/memory/status").then((st) => { S.mem.status = st; }).catch(() => {});
-        paint();
+        await loadMemoryStatus();
       }
     }
-    if (S.page === "find") loadMemoryStatus(true);
+    if (S.page === "find") loadMemoryStatus();
     await new Promise((r) => setTimeout(r, 550));
   }
   await refresh();
@@ -431,56 +437,184 @@ function jobError(j) {
   return { msg: j.error };
 }
 
-// ------------------------------------------------------------------ Unified 4-State Memory Status Derivation
-function deriveMemoryViewState(st, j, fallbackSessions) {
-  const totalSess = (st && st.total_sessions) || fallbackSessions || 0;
-  const idxSess = st ? Math.min(totalSess || st.indexed_sessions || 0, st.indexed_sessions || 0) : totalSess;
-  const chunks = st ? (st.total_chunks ?? st.indexed_chunks ?? 0) : 0;
-  const embChunks = st ? (st.embedded_chunks ?? 0) : 0;
-  const modelReady = Boolean(st && st.model_ready);
-  const busy = Boolean(j && j.running);
-  const memJob = busy && (
-    (typeof j.kind === "string" && j.kind.startsWith("memory-")) ||
-    ["download", "model", "embed", "memory", "backfill"].includes(j.stage)
-  );
-  const downloading = busy && (
-    j.stage === "download" ||
-    j.stage === "model" ||
-    (j.kind === "memory-enable" && !modelReady && j.stage !== "embed")
-  );
-  const rawPending = st && st.pending_sessions != null ? st.pending_sessions : Math.max(0, totalSess - idxSess);
-  let embeddedSess = 0;
-  if (modelReady) {
-    if (st && st.embedded_sessions != null) {
-      embeddedSess = Math.min(totalSess, st.embedded_sessions);
-    } else {
-      embeddedSess = Math.max(0, totalSess - rawPending);
-    }
-    if (busy && j.stage === "embed" && j.total > 0 && j.total <= totalSess) {
-      const batchStart = Math.max(0, totalSess - j.total);
-      embeddedSess = Math.min(totalSess, Math.max(embeddedSess, batchStart + (j.done || 0)));
-    }
-  }
-  const vectorPending = modelReady ? Math.max(rawPending, Math.max(0, totalSess - embeddedSess)) : 0;
-  const embedding = modelReady && !downloading && (Boolean(st && st.backfill_running) || memJob);
-  const fullTextIndexing = !modelReady && !downloading && idxSess < totalSess && (Boolean(st && st.backfill_running) || (busy && j.stage === "index"));
+// ------------------------------------------------------------------ What can be searched
+// Every number about indexing, on any page, comes from the `coverage` the server
+// sent last (S.mem.status), and every page says it with the words of memParts().
 
+/** Ask how much is searchable. Answers may overtake each other: an older one never replaces a newer one. */
+async function fetchMemory() {
+  const seq = (fetchMemory.seq = (fetchMemory.seq || 0) + 1);
+  const st = await api("/api/memory/status");
+  if (seq > (fetchMemory.shown || 0)) {
+    fetchMemory.shown = seq;
+    S.mem.status = st;
+    coverageChanged(st.coverage);
+  }
+  return S.mem.status;
+}
+
+/** What was worked out from a library that wasn't completely read yet is asked for again once it is. */
+function coverageChanged(c) {
+  const now = c.complete ? `${c.discovered_sessions}/${c.fts_indexed_sessions}` : "";
+  const before = S.mem.seen;
+  S.mem.seen = now;
+  if (!now || now === before) return;
+  loadExamples();
+  if (before !== null) loadProjects();
+  if (S.page === "find" && S.find.q.trim() && S.find.res && !S.find.res.coverage.complete) runRecall();
+}
+
+/** One of: empty, download, text-running, text-paused, text-waiting, no-model, vectors-running, vectors-paused, vectors-waiting, done. */
+function memView() {
+  const st = S.mem.status;
+  if (!st) return null;
+  const c = st.coverage;
+  const j = S.job;
+  const mine = Boolean(j && String(j.kind || "").startsWith("memory-"));
+  const jobOn = mine && j.running;
+  const working = jobOn || st.backfill_running;
+  const how = st.paused && !jobOn ? "paused" : working ? "running" : "waiting";
+  const downloading = jobOn && j.kind === "memory-enable" && !st.model_ready;
+  const kind = downloading
+    ? "download"
+    : c.discovered_sessions === 0
+      ? "empty"
+      : !c.complete
+        ? "text-" + how
+        : !st.model_ready
+          ? "no-model"
+          : st.unembedded_sessions > 0
+            ? "vectors-" + how
+            : "done";
   return {
-    st,
-    busy,
-    modelReady,
-    downloading,
-    fullTextIndexing,
-    embedding,
-    totalSess,
-    idxSess,
-    embeddedSess,
-    vectorPending,
-    chunks,
-    embChunks,
-    dlDone: downloading ? (j.done || 0) : 0,
-    dlTotal: downloading ? (j.total || 0) : 0,
+    kind,
+    working,
+    total: c.discovered_sessions,
+    // One that couldn't be read counts as indexed, but there is nothing of it to find.
+    searchable: c.fts_indexed_sessions - c.unreadable_sessions,
+    pending: c.pending_sessions,
+    embedded: c.embedded_sessions,
+    unreadable: c.unreadable_sessions,
+    chunks: st.total_chunks,
+    modelReady: st.model_ready,
+    modelSize: st.model_bytes > 0 ? bytes(st.model_bytes) : "",
+    done: downloading && j.stage === "download" ? j.done || 0 : 0,
+    goal: downloading && j.stage === "download" ? j.total || 0 : 0,
+    // The last thing tried didn't work, and there still is something to do.
+    failed: mine && !j.running && j.error && kind !== "done" ? j.error : "",
+    failedDownload: mine && !j.running && j.kind === "memory-enable" && !st.model_ready,
   };
+}
+
+const modeName = (hybrid) => (hybrid ? L("全文 + 语义", "Full-text + semantic") : L("全文搜索", "Full-text"));
+
+/** The state in words: {text, note, warn, pct (null: no telling how far), button: [label, action]}. */
+function memParts(v) {
+  const of = `${n(v.searchable)} / ${n(v.total)}`;
+  const all = v.searchable === v.total;
+  const vec = `${n(v.embedded)} / ${n(v.total)}`;
+  const p = {};
+  const pct = (a, b) => (b > 0 ? Math.min(100, (a / b) * 100) : null);
+  const resume = [L("继续", "Resume"), resumeMemory];
+  if (v.kind === "empty") {
+    p.text = L("还没有会话。用过 Claude Code、Codex 或 Antigravity 后，这里就能搜索。", "No sessions yet. Use Claude Code, Codex or Antigravity, then search here.");
+  } else if (v.kind === "download") {
+    p.text = v.goal > 0
+      ? L(`正在下载语义模型：${bytes(v.done)} / ${bytes(v.goal)}`, `Downloading the semantic model: ${bytes(v.done)} of ${bytes(v.goal)}`)
+      : L("正在准备下载语义模型…", "Getting ready to download the semantic model…");
+    p.note = L("下载期间全文搜索照常可用。", "Full-text search keeps working meanwhile.");
+    p.pct = v.goal > 0 ? pct(v.done, v.goal) : null;
+  } else if (v.kind === "text-running") {
+    p.text = L(`正在读取会话内容，已有 ${of} 个会话可以搜索`, `Reading your sessions: ${of} can be searched so far`);
+    p.pct = pct(v.searchable, v.total);
+  } else if (v.kind === "text-paused") {
+    p.text = L(`索引已暂停，${of} 个会话可以搜索，还有 ${n(v.pending)} 个没读取`, `Indexing is paused: ${of} sessions can be searched, ${n(v.pending)} not read yet`);
+    p.button = resume;
+  } else if (v.kind === "text-waiting") {
+    p.text = L(`${of} 个会话可以搜索，还有 ${n(v.pending)} 个没读取`, `${of} sessions can be searched, ${n(v.pending)} not read yet`);
+    p.button = [L("立即读取", "Read them now"), startMemoryBackfill];
+  } else if (v.kind === "no-model") {
+    p.text = all
+      ? L(`${n(v.total)} 个会话都可以全文搜索`, `Full-text search covers ${v.total === 1 ? "your session" : `all ${n(v.total)} sessions`}`)
+      : L(`${of} 个会话可以全文搜索`, `Full-text search covers ${of} sessions`);
+    p.note = L(
+      "启用语义搜索后，换个说法或中英文混着问也能找到。模型只下载一次，连不上 Hugging Face 时自动改用镜像 hf-mirror.com，之后搜索无需联网。",
+      "Semantic search also finds things you describe in other words or another language. The model is downloaded once, from Hugging Face or its mirror hf-mirror.com. After that, searching works offline.",
+    );
+    p.button = [enableLabel(v), enableMemoryModel];
+  } else if (v.kind === "vectors-running") {
+    p.text = L(`正在建立语义索引，已完成 ${vec} 个会话`, `Building the semantic index: ${vec} sessions done`);
+    p.note = L("其余会话目前按全文搜索。", "The rest are searched by full text for now.");
+    p.pct = pct(v.embedded, v.total);
+  } else if (v.kind === "vectors-paused") {
+    p.text = L(`语义索引已暂停，已完成 ${vec} 个会话`, `The semantic index is paused: ${vec} sessions done`);
+    p.note = L("其余会话目前按全文搜索。", "The rest are searched by full text for now.");
+    p.button = resume;
+  } else if (v.kind === "vectors-waiting") {
+    p.text = L(`语义索引已完成 ${vec} 个会话`, `The semantic index covers ${vec} sessions`);
+    p.note = L("其余会话目前按全文搜索，稍后会自动补上。", "The rest are searched by full text for now and will be added later.");
+    p.button = [L("现在补上", "Add them now"), startMemoryBackfill];
+  } else {
+    p.text = all
+      ? L(`${n(v.total)} 个会话都可以全文搜索和语义搜索`, `Full-text and semantic search cover ${v.total === 1 ? "your session" : `all ${n(v.total)} sessions`}`)
+      : L(`${of} 个会话可以全文搜索和语义搜索`, `Full-text and semantic search cover ${of} sessions`);
+  }
+  if (v.unreadable > 0) {
+    p.warn = L(
+      `有 ${n(v.unreadable)} 个会话的内容读不出来，暂时搜不到，几小时后会自动再试。`,
+      `${enPl(v.unreadable, "session")} couldn't be read and can't be searched. hibernut tries again in a few hours.`,
+    );
+  }
+  if (v.failed) {
+    p.warn = (v.failedDownload ? L("语义模型没有下载成功：", "The semantic model wasn't downloaded: ") : L("上次建立索引没有完成：", "Indexing didn't finish last time: ")) + v.failed;
+    p.bad = true;
+    if (p.button) p.button = [v.failedDownload ? L("重新下载", "Try the download again") : L("重试", "Try again"), p.button[1]];
+  }
+  return p;
+}
+
+const enableLabel = (v) => (v.modelSize ? L(`下载约 ${v.modelSize} 并启用`, `Download ~${v.modelSize} & enable`) : L("下载并启用", "Download & enable"));
+
+function memProgress(p) {
+  if (p.pct === undefined) return null;
+  const known = p.pct !== null;
+  return h("div", {
+    class: "bar" + (known ? "" : " indet"),
+    role: "progressbar",
+    "aria-label": p.text,
+    "aria-valuemin": known ? "0" : null,
+    "aria-valuemax": known ? "100" : null,
+    "aria-valuenow": known ? String(Math.round(p.pct)) : null,
+  }, h("span", { style: known ? `width:${Math.max(2, p.pct)}%` : "" }));
+}
+
+const memButton = (p, cls) => (p.button ? h("button", { type: "button", class: cls, "data-f": "mem-act", onclick: () => p.button[1]() }, p.button[0]) : null);
+
+/** The same block on Overview and Find. */
+function memBlock(p) {
+  return [
+    h("div", { class: "mem-status-row" },
+      h("span", { class: "mem-status-stats" }, p.text),
+      memButton(p, "btn ghost sm")),
+    memProgress(p),
+    p.note ? h("p", { class: "mem-note" }, p.note) : null,
+    p.warn ? h("p", { class: "mem-note" + (p.bad ? " bad" : "") }, p.warn) : null,
+  ];
+}
+
+/** Bring what the page shows about indexing up to date, and nothing else of it: typing goes on undisturbed. */
+function paintMem() {
+  const v = memView();
+  const sig = JSON.stringify([S.lang, v, Boolean(S.find.q.trim())]);
+  for (const [id, make] of [["mem-status-host", findMemory], ["hero-mem-live", heroMemory], ["settings-search", searchRows]]) {
+    const host = $(id);
+    if (!host || host.dataset.sig === sig) continue;
+    const f = host.contains(document.activeElement) ? document.activeElement.dataset.f : null;
+    host.dataset.sig = sig;
+    host.replaceChildren(...make().flat(Infinity).filter(Boolean));
+    const again = f && host.querySelector(`[data-f="${f}"]`);
+    if (again) again.focus({ preventScroll: true });
+  }
 }
 
 // ------------------------------------------------------------------ chrome
@@ -586,13 +720,12 @@ function paintRun() {
         ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`)
         : L("正在扫描会话…", "Scanning sessions…");
     }
-  } else if (S.mem.status && S.mem.status.backfill_running) {
+  } else if (memView() && /-running$/.test(memView().kind)) {
+    const v = memView();
     dot.className = "dot orange";
-    const mv = deriveMemoryViewState(S.mem.status, S.job, o && o.sessions);
-    const done = mv.modelReady ? mv.embeddedSess : mv.idxSess;
-    txt.textContent = mv.totalSess > 0
-      ? L(`建立语义索引 ${done} / ${mv.totalSess}`, `Indexing ${done} / ${mv.totalSess}`)
-      : L("正在建立索引…", "Indexing…");
+    txt.textContent = v.kind === "text-running"
+      ? L(`正在读取会话 ${v.searchable} / ${v.total}`, `Reading sessions ${v.searchable} / ${v.total}`)
+      : L(`正在建立语义索引 ${v.embedded} / ${v.total}`, `Building semantic index ${v.embedded} / ${v.total}`);
   } else if (o && o.paused) {
     dot.className = "dot gray";
     txt.textContent = L("自动归档已暂停", "Auto-archive paused");
@@ -848,98 +981,65 @@ function paintFreeProgress() {
 
 function jumpToFindWithQuery(raw) {
   const q = String(raw || "").trim();
+  // Asked from Overview it is about everything, whatever was filtered before.
+  resetFilters();
   S.find.q = q;
   S.heroQ = "";
   if (findSearchInput.el) findSearchInput.el.value = q;
   go("find");
 }
 
-function heroMemoryCard(o) {
-  const rawMem = o.memory || S.mem.status;
-  const mv = deriveMemoryViewState(rawMem, S.job, o.sessions || 0);
-
-  const badgeText = mv.downloading
-    ? L("模型下载中", "Downloading model")
-    : mv.modelReady
-      ? L("语义 + 全文", "Semantic + Full-text")
-      : L("全文检索", "Full-text");
-  const badge = h("span", { class: "mem-pill" }, badgeText);
-
-  let strip = null;
-  if (mv.downloading) {
-    const pct = mv.dlTotal > 0 ? Math.max(3, Math.round((mv.dlDone / mv.dlTotal) * 100)) : 0;
-    const dlInfo = mv.dlTotal > 10000
-      ? L(`正在下载本地语义模型（${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)}）…`, `Downloading local semantic model (${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)})…`)
-      : L("正在下载本地语义模型…", "Downloading local semantic model…");
-    strip = h("div", { class: "hero-strip" },
-      h("div", { class: "hero-strip-row" }, h("span", {}, dlInfo)),
-      h("div", { class: "bar" + (pct ? "" : " indet"), style: "margin-top:0" }, h("span", { style: pct ? `width:${pct}%` : "" })));
-  } else if (rawMem && !mv.modelReady) {
-    strip = h("div", { class: "hero-strip" },
-      h("div", { class: "hero-strip-row" },
-        h("span", {}, L("启用本地语义理解，按意思跨会话检索", "Enable local semantic search across sessions")),
-        h("button", { type: "button", class: "btn ghost sm", disabled: mv.busy, onclick: enableMemoryModel },
-          L("启用语义理解", "Enable"))));
-  } else if (rawMem && (mv.embedding || mv.vectorPending > 0)) {
-    const pct = mv.totalSess > 0 ? Math.max(3, Math.round((mv.embeddedSess / mv.totalSess) * 100)) : 0;
-    const chunkPart = mv.chunks > 0 && mv.embChunks > 0
-      ? L(` · ${n(mv.embChunks)} / ${n(mv.chunks)} 段`, ` · ${n(mv.embChunks)} / ${enPl(mv.chunks, "passage")}`)
-      : "";
-    const sessTotalEn = enPl(mv.totalSess, "session");
-    strip = h("div", { class: "hero-strip" },
-      h("div", { class: "hero-strip-row" },
-        h("span", {}, mv.embedding
-          ? L(`正在建立语义索引（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话${chunkPart}）…`, `Building semantic index (${n(mv.embeddedSess)} / ${sessTotalEn}${chunkPart})…`)
-          : L(`语义索引待补齐（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话）`, `Semantic index pending (${n(mv.embeddedSess)} / ${sessTotalEn})`)),
-        !mv.embedding ? h("button", { type: "button", class: "btn ghost sm", disabled: mv.busy, onclick: startMemoryBackfill }, L("立即索引", "Index now")) : null),
-      h("div", { class: "bar" + (mv.embedding && !pct ? " indet" : ""), style: "margin-top:0" }, h("span", { style: pct ? `width:${pct}%` : "" })));
-  }
-
-  let composing = false;
-  const fieldWrap = h("div", { class: "search-field" + (S.heroQ.trim() ? " has-val" : "") });
-  const qInp = h("input", {
-    type: "search",
-    id: "hero-mem-q",
-    value: S.heroQ,
-    autocomplete: "off",
-    spellcheck: "false",
-    placeholder: SEARCH_PLACEHOLDER(),
-    "aria-label": L("搜索历史对话", "Search session memory"),
-    oncompositionstart: () => { composing = true; },
-    oncompositionend: (e) => {
-      composing = false;
-      S.heroQ = e.target.value;
-      fieldWrap.classList.toggle("has-val", Boolean(S.heroQ.trim()));
-    },
-    oninput: (e) => {
-      S.heroQ = e.target.value;
-      fieldWrap.classList.toggle("has-val", Boolean(S.heroQ.trim()));
-    },
-    onkeydown: (e) => {
-      if (e.key === "Enter" && !composing && !e.isComposing && e.keyCode !== 229) {
-        e.preventDefault();
-        jumpToFindWithQuery(qInp.value);
-      }
-    },
-  });
-  fieldWrap.append(qInp, kbdHint());
-
-  const shownSessions = mv.totalSess || mv.idxSess;
-
-  return h("section", { class: "card hero-card", id: "hero-memory" },
-    h("div", { class: "hero-head" },
-      h("span", { class: "hero-label" }, IC.memory(), L("会话记忆", "Session Memory")),
-      badge),
+function heroMemory() {
+  const v = memView();
+  const head = (badge) => h("div", { class: "hero-head" },
+    h("span", { class: "hero-label" }, IC.memory(), L("会话记忆", "Session memory")),
+    badge ? h("span", { class: "mem-pill" }, badge) : null);
+  if (!v) return [head(""), h("div", { class: "hero-metric" }, h("div", { class: "hero-sub" }, L("正在读取…", "Loading…")))];
+  const sub = v.searchable === v.total
+    ? passagesN(v.chunks)
+    : L(`共 ${n(v.total)} 个会话 · ${passagesN(v.chunks)}`, `of ${enPl(v.total, "session")} · ${passagesN(v.chunks)}`);
+  return [
+    head(modeName(v.modelReady && v.embedded > 0)),
     h("div", { class: "hero-metric" },
       h("div", { class: "hero-figure" },
-        h("span", { class: "hero-num" }, n(shownSessions)),
-        h("span", { class: "hero-unit" }, L("个可检索会话", Number(shownSessions) === 1 ? "searchable session" : "searchable sessions"))),
-      h("div", { class: "hero-sub" }, passagesN(mv.chunks)),
-      h("div", { class: "hero-meta" }, L("跨 Claude Code、Codex、Antigravity，活跃与已归档混排直出", "Searches active and archived sessions together"))),
-    strip,
+        h("span", { class: "hero-num" }, n(v.searchable)),
+        h("span", { class: "hero-unit" }, L("个可搜索的会话", v.searchable === 1 ? "searchable session" : "searchable sessions"))),
+      h("div", { class: "hero-sub" }, sub),
+      h("div", { class: "hero-meta" }, L("Claude Code、Codex、Antigravity 一起搜，活跃和已归档的都在内", "Claude Code, Codex and Antigravity together, active and archived"))),
+    v.kind === "done" && !v.unreadable ? null : h("div", { class: "hero-strip" }, memBlock(memParts(v))),
+  ];
+}
+
+/** Kept between repaints, so that a repaint doesn't interrupt typing. */
+function heroSearchInput() {
+  if (!heroSearchInput.el) {
+    const inp = h("input", { type: "search", id: "hero-mem-q", autocomplete: "off", spellcheck: "false" });
+    const wrap = h("div", { class: "search-field" }, inp, kbdHint());
+    const keep = () => { S.heroQ = inp.value; wrap.classList.toggle("has-val", Boolean(inp.value.trim())); };
+    inp.addEventListener("input", keep);
+    inp.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      jumpToFindWithQuery(inp.value);
+    });
+    heroSearchInput.el = inp;
+    heroSearchInput.wrap = wrap;
+  }
+  const inp = heroSearchInput.el;
+  if (inp.value !== S.heroQ && document.activeElement !== inp) inp.value = S.heroQ;
+  inp.placeholder = SEARCH_PLACEHOLDER();
+  inp.setAttribute("aria-label", L("搜索历史对话", "Search past conversations"));
+  heroSearchInput.wrap.classList.toggle("has-val", Boolean(inp.value.trim()));
+  return heroSearchInput.wrap;
+}
+
+function heroMemoryCard() {
+  const field = heroSearchInput();
+  return h("section", { class: "card hero-card", id: "hero-memory" },
+    h("div", { id: "hero-mem-live", class: "hero-live" }, heroMemory()),
     h("div", { class: "hero-search" },
-      fieldWrap,
-      h("button", { type: "button", class: "btn ghost", onclick: () => jumpToFindWithQuery(qInp.value) }, L("查找", "Find"))));
+      field,
+      h("button", { type: "button", class: "btn ghost", onclick: () => jumpToFindWithQuery(heroSearchInput.el.value) }, L("查找", "Find"))));
 }
 
 function heroLedgerCard(o) {
@@ -989,7 +1089,7 @@ function home() {
   if (ob) out.push(ob);
 
   out.push(butlerReportCard(o));
-  out.push(h("div", { class: "hero-grid" }, heroMemoryCard(o), heroLedgerCard(o)));
+  out.push(h("div", { class: "hero-grid" }, heroMemoryCard(), heroLedgerCard(o)));
 
   if (Array.isArray(o.agents) && o.agents.length) {
     out.push(h("span", { class: "label" }, L("各工具会话", "Tools")));
@@ -1005,11 +1105,12 @@ function home() {
           class: "row click",
           role: "button",
           tabindex: "0",
-          onclick: () => { S.find.agent = a.agent; S.find.state = "all"; S.find.q = ""; if (findSearchInput.el) findSearchInput.el.value = ""; go("find"); },
+          onclick: () => { resetFilters(); S.find.agent = a.agent; S.find.q = ""; if (findSearchInput.el) findSearchInput.el.value = ""; go("find"); },
           onkeydown: (e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              S.find.agent = a.agent; S.find.state = "all"; S.find.q = "";
+              resetFilters();
+              S.find.agent = a.agent; S.find.q = "";
               if (findSearchInput.el) findSearchInput.el.value = "";
               go("find");
             }
@@ -1048,7 +1149,7 @@ async function decide(id, action) {
 }
 
 // --------------------------------------------------------------- Unified Find (Recall + Sessions + 1-Step Restore + Isolated Delete)
-let rowsCache = { items: [], total: 0, loading: true };
+let rowsCache = { items: [], total: 0, loading: true, error: "" };
 
 function findSearchInput() {
   if (findSearchInput.el) {
@@ -1118,11 +1219,116 @@ function triggerFindSearch() {
   }
 }
 
+/** Which filters are on, as shown on screen. They all count for searching and for the list. */
+function filterWords() {
+  const f = S.find;
+  const dev = S.device && (S.devices.find((d) => d.id === S.device) || { name: S.device });
+  return [
+    f.agent ? (AG[f.agent] || {}).name || f.agent : null,
+    f.state === "on_hand" ? L("活跃", "Active") : f.state === "put_away" ? L("已归档", "Archived") : null,
+    f.project ? projLabel(f.project) : null,
+    dev ? (dev.me ? L("本机", "This computer") : dev.name) : null,
+  ].filter(Boolean);
+}
+const filterText = () => L(`筛选条件：${filterWords().join("、")}`, `Filters: ${filterWords().join(", ")}`);
+
+function resetFilters() {
+  S.find.agent = "";
+  S.find.state = "all";
+  S.find.project = "";
+  S.device = "";
+  S.open = "";
+}
+
+/** A filter changed: show it, then the results for it. */
+function applyFilters() {
+  S.open = "";
+  S.limit = 80;
+  paint();
+  if (S.find.q.trim()) runRecall();
+  else loadRows();
+}
+
+const clearFiltersButton = (cls) => h("button", {
+  type: "button",
+  class: cls,
+  "data-f": "clear-filters",
+  onclick: () => { resetFilters(); applyFilters(); findSearchInput().focus({ preventScroll: true }); },
+}, L("清除筛选", "Clear filters"));
+
+async function loadProjects() {
+  try {
+    const r = await api("/api/projects");
+    S.projects = r.projects;
+    S.projectLabels = projectLabels(r.projects);
+  } catch (e) {
+    toast(L("项目列表没有加载出来：", "Couldn't load the list of projects: ") + e.message, "err");
+    return;
+  }
+  const sel = $("find-project");
+  if (sel && document.activeElement !== sel) sel.replaceWith(projectSelect());
+}
+
+/** Short names; where two folders have the same one, with as much of the path in front as tells them apart. */
+function projectLabels(list) {
+  const out = new Map();
+  const same = new Map();
+  for (const p of list) {
+    const parts = p.project.split(/[\\/]/).filter(Boolean);
+    const name = p.name || parts[parts.length - 1] || p.project;
+    if (!same.has(name)) same.set(name, []);
+    same.get(name).push({ path: p.project, parts });
+  }
+  for (const [name, group] of same) {
+    for (const g of group) {
+      let label = name;
+      if (group.length > 1) {
+        const tail = (x, k) => x.parts.slice(-1 - k, -1).join("/");
+        let k = 1;
+        while (k < g.parts.length - 1 && group.some((o) => o !== g && tail(o, k) === tail(g, k))) k++;
+        const unique = !group.some((o) => o !== g && tail(o, k) === tail(g, k));
+        const where = unique && tail(g, k) ? tail(g, k) : tilde(g.path);
+        label = L(`${name}（${where}）`, `${name} (${where})`);
+      }
+      out.set(g.path, label);
+    }
+  }
+  return out;
+}
+const projLabel = (p) => (S.projectLabels && S.projectLabels.get(p)) || projName(p);
+
+function projectSelect() {
+  const f = S.find;
+  const list = S.projects.some((p) => p.project === f.project) || !f.project ? S.projects : [{ project: f.project, sessions: 0 }, ...S.projects];
+  return h("select", {
+    class: "pick project-pick",
+    id: "find-project",
+    "aria-label": L("按项目筛选", "Filter by project"),
+    title: f.project ? tilde(f.project) : null,
+    onchange: (e) => { f.project = e.target.value; applyFilters(); },
+  },
+  h("option", { value: "" }, L("所有项目", "All projects")),
+  list.map((p) => h("option", { value: p.project, selected: f.project === p.project, title: tilde(p.project) },
+    p.sessions ? L(`${projLabel(p.project)} · ${n(p.sessions)} 个会话`, `${projLabel(p.project)} · ${enPl(p.sessions, "session")}`) : projLabel(p.project))));
+}
+
+/** Searches that are known to find something here. None until everything is read. */
+async function loadExamples() {
+  const seq = (loadExamples.seq = (loadExamples.seq || 0) + 1);
+  let r;
+  // They are only an extra: without them the page is complete.
+  try { r = await api("/api/memory/suggestions"); } catch { return; }
+  if (seq !== loadExamples.seq || !r.coverage.complete) return;
+  S.find.examples = r.suggestions.map((s) => s.query);
+  if (S.page === "find" && !S.find.q.trim()) paintFindResults();
+}
+
 async function loadRows() {
   const f = S.find;
   const p = new URLSearchParams();
   if (f.agent) p.set("agent", f.agent);
   if (S.device) p.set("device", S.device);
+  if (f.project) p.set("project", f.project);
   if (f.state === "on_hand") p.set("state", "on_hand");
   else if (f.state === "put_away") p.set("state", "put_away");
   p.set("limit", String(S.limit));
@@ -1131,11 +1337,10 @@ async function loadRows() {
   try {
     const res = await api("/api/sessions?" + p);
     if (seq !== loadRows.seq) return;
-    rowsCache = { items: Array.isArray(res.items) ? res.items : [], total: res.total || 0, loading: false };
+    rowsCache = { items: Array.isArray(res.items) ? res.items : [], total: res.total || 0, loading: false, error: "" };
   } catch (e) {
     if (seq !== loadRows.seq) return;
-    toast(e.message, "err");
-    if (rowsCache.loading) rowsCache = { items: [], total: 0, loading: false };
+    rowsCache = { items: [], total: 0, loading: false, error: e.message };
   }
   if (S.open && !S.detail) {
     api("/api/session/" + encodeURIComponent(S.open))
@@ -1145,21 +1350,14 @@ async function loadRows() {
   if (S.page === "find" && !S.find.q.trim()) paintFindResults();
 }
 
-async function loadMemoryStatus(inPlace) {
-  try {
-    S.mem.status = await api("/api/memory/status");
-  } catch {}
+/** A failure to ask leaves the last answer on screen; the footer says when hibernut can't be reached at all. */
+async function loadMemoryStatus() {
+  try { await fetchMemory(); } catch { return; }
   paintRun();
-  if (S.page === "find") {
-    if (inPlace && $("mem-status-host")) {
-      $("mem-status-host").replaceChildren(...compactMemoryBars());
-    } else if (!inPlace) {
-      paint();
-    }
-  }
+  paintMem();
 }
 
-async function runRecall() {
+async function runRecall(more) {
   const f = S.find;
   const q = f.q.trim();
   if (!q) {
@@ -1169,6 +1367,10 @@ async function runRecall() {
     paintFindResults();
     return;
   }
+  if (more) f.limit = 50;
+  else if (q !== f.asked) f.limit = 24;
+  if (q !== f.asked) f.ctxOpen = {};
+  f.asked = q;
   const seq = (runRecall.seq = (runRecall.seq || 0) + 1);
   f.loading = true;
   f.error = "";
@@ -1180,114 +1382,90 @@ async function runRecall() {
     neighbors: String(f.neighbors),
   });
   if (f.agent) p.set("agent", f.agent);
+  if (f.project) p.set("project", f.project);
+  if (S.device) p.set("device", S.device);
   if (f.state === "on_hand" || f.state === "put_away") p.set("state", f.state);
 
   try {
     const res = await api("/api/memory/recall?" + p);
     if (seq !== runRecall.seq) return;
     f.res = res;
-    f.error = "";
+    // The library moved on since the page last asked.
+    if (S.mem.status && JSON.stringify(res.coverage) !== JSON.stringify(S.mem.status.coverage)) loadMemoryStatus();
   } catch (e) {
     if (seq !== runRecall.seq) return;
     f.error = e.message;
   }
   f.loading = false;
-  if (S.page === "find") paintFindResults();
+  if (S.page === "find") {
+    paintFindResults();
+    announce(f.error ? L("搜索出错", "The search failed") : f.res.hits.length ? foundText(f.res.hits) : L("没有找到", "Nothing found"));
+  }
+}
+
+/** For screen readers: what changed on the page without the focus moving there. */
+function announce(text) {
+  announce.el ||= document.body.appendChild(h("div", { class: "sr-only", role: "status", "aria-live": "polite" }));
+  announce.el.textContent = text;
 }
 
 function enableMemoryModel() {
   runJob("/api/memory/enable", {}, (j) => {
     const err = jobError(j);
-    if (err) { toast(err.msg || L("启用语义模型失败", "Could not enable semantic model"), "err"); return; }
-    toast(L("本地语义理解已就绪", "Local semantic search is ready"), "ok");
-    loadMemoryStatus();
-    if (S.find.q.trim()) runRecall();
+    if (err) {
+      toast(j.stage && j.stage !== "download" ? L("语义模型已下载，但索引没有完成", "The model is there, but indexing didn't finish") : L("语义模型没有下载成功", "The semantic model wasn't downloaded"), "err");
+      return;
+    }
+    indexingDone(j.result && j.result.backfill, L("语义搜索已启用", "Semantic search is on"));
   });
-  loadMemoryStatus(true);
 }
 
 function startMemoryBackfill() {
-  runJob("/api/memory/backfill", {}, (j) => {
+  runJob("/api/memory/backfill", { limit: 1000000 }, (j) => {
     const err = jobError(j);
-    if (err) { toast(err.msg || L("索引未完成", "Indexing failed"), "err"); return; }
-    const nIdx = (j.result && (j.result.indexed_sessions ?? j.result.sessions)) || 0;
-    toast(nIdx ? L(`已索引 ${n(nIdx)} 个会话`, `Indexed ${sessionsN(nIdx)}`) : L("记忆索引已是最新", "Memory index is up to date"), "ok");
-    loadMemoryStatus();
-    if (S.find.q.trim()) runRecall();
+    if (err) { toast(L("索引没有完成：", "Indexing didn't finish: ") + (err.msg || ""), "err"); return; }
+    indexingDone(j.result, L("索引已是最新", "The index is up to date"));
   });
-  loadMemoryStatus(true);
 }
 
-function compactMemoryBars() {
-  const rawSt = S.mem.status || (S.ov && S.ov.memory);
-  if (!rawSt) return [];
-  const mv = deriveMemoryViewState(rawSt, S.job, S.ov && S.ov.sessions);
+/** What an indexing job really got done. */
+function indexingDone(r, ok) {
+  if (r && r.paused) toast(L("hibernut 已暂停，索引没有继续。点「继续」可以取消暂停。", "hibernut is paused, so indexing stopped. Press Resume to go on."), "info");
+  else if (r && r.failed && r.failed.length) toast(L(`${ok}，但有 ${n(r.failed.length)} 个会话没能处理`, `${ok}, but ${enPl(r.failed.length, "session")} couldn't be processed`), "info");
+  else toast(ok, "ok");
+  if (S.find.q.trim()) runRecall();
+}
 
-  // State D: All sessions semantically indexed and idle — keep Find completely quiet.
-  if (mv.modelReady && !mv.downloading && !mv.embedding && mv.vectorPending === 0) {
-    return [];
+/** Indexing can be paused by itself or together with everything else. */
+async function resumeMemory() {
+  const everything = Boolean(S.ov && S.ov.paused);
+  if (everything) {
+    const yes = await ask({
+      title: L("取消 hibernut 的暂停？", "Resume hibernut?"),
+      body: L("hibernut 现在整体处于暂停状态。取消后，索引会继续，自动备份和自动归档也会按你的设置恢复运行。", "hibernut is paused as a whole. If you resume it, indexing goes on, and so do automatic backup and archiving as you have set them."),
+      ok: L("取消暂停", "Resume"),
+      cancel: L("保持暂停", "Stay paused"),
+    });
+    if (!yes) return;
   }
-
-  // State B: Downloading local semantic model — show byte progress, NEVER show "35 / 35"!
-  if (mv.downloading) {
-    const pct = mv.dlTotal > 0 ? Math.max(3, Math.round((mv.dlDone / mv.dlTotal) * 100)) : 0;
-    const dlText = mv.dlTotal > 10000
-      ? L(`正在下载本地语义模型（${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)}）…`, `Downloading local semantic model (${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)})…`)
-      : L("正在下载本地语义模型…", "Downloading local semantic model…");
-    return [h("section", { class: "card mem-status" },
-      h("div", { class: "mem-status-row" },
-        h("span", { class: "mem-pill" }, L("模型下载中", "Downloading")),
-        h("span", { class: "mem-status-stats" }, dlText)),
-      h("div", { class: "bar" + (pct ? "" : " indet") }, h("span", { style: pct ? `width:${pct}%` : "" })))];
+  try {
+    if (everything) await api("/api/settings", { body: { key: "paused", value: false } });
+    await api("/api/memory/pause", { body: { paused: false } });
+  } catch (e) {
+    toast(L("没能继续：", "Couldn't resume: ") + e.message, "err");
+    return;
   }
+  startMemoryBackfill();
+}
 
-  // State A0: Initial full-text indexing still running before all sessions are chunked
-  if (mv.fullTextIndexing) {
-    const pct = mv.totalSess > 0 ? Math.max(3, Math.round((mv.idxSess / mv.totalSess) * 100)) : 0;
-    return [h("section", { class: "card mem-status" },
-      h("div", { class: "mem-status-row" },
-        h("span", { class: "mem-pill" }, L("全文检索", "Full-text")),
-        h("span", { class: "mem-status-stats" }, L(`正在建立全文索引（${n(mv.idxSess)} / ${n(mv.totalSess)} 个会话）…`, `Indexing full-text (${n(mv.idxSess)} / ${enPl(mv.totalSess, "session")})…`))),
-      h("div", { class: "bar" + (pct ? "" : " indet") }, h("span", { style: pct ? `width:${pct}%` : "" })))];
-  }
-
-  // State A: Full-text ready, semantic model not yet enabled — NO progress bar!
-  if (!mv.modelReady) {
-    const stats = L(
-      `全文检索已就绪（${n(mv.idxSess)} 个会话 · ${n(mv.chunks)} 段对话）`,
-      `Full-text ready (${sessionsN(mv.idxSess)} · ${passagesN(mv.chunks)})`,
-    );
-    return [h("section", { class: "card mem-status" },
-      h("div", { class: "mem-status-row" },
-        h("span", { class: "mem-pill" }, L("全文检索", "Full-text")),
-        h("span", { class: "mem-status-stats" }, stats),
-        h("span", { class: "actions" },
-          h("button", { type: "button", class: "btn ghost sm", id: "mem-enable-btn", disabled: mv.busy, onclick: enableMemoryModel },
-            L("启用语义理解", "Enable semantic search")))))];
-  }
-
-  // State C: Computing semantic vectors (or pending vector backfill)
-  const pct = mv.totalSess > 0 ? Math.max(3, Math.round((mv.embeddedSess / mv.totalSess) * 100)) : 0;
-  const sessTotalEn = enPl(mv.totalSess, "session");
-  const chunkPart = mv.chunks > 0 && mv.embChunks > 0
-    ? L(` · ${n(mv.embChunks)} / ${n(mv.chunks)} 段`, ` · ${n(mv.embChunks)} / ${enPl(mv.chunks, "passage")}`)
-    : (mv.chunks > 0 ? L(` · ${n(mv.chunks)} 段`, ` · ${enPl(mv.chunks, "passage")}`) : "");
-  const stats = mv.embedding
-    ? L(`正在建立语义索引（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话${chunkPart}）…`,
-        `Building semantic index (${n(mv.embeddedSess)} / ${sessTotalEn}${chunkPart})…`)
-    : L(`语义索引待补齐（${n(mv.embeddedSess)} / ${n(mv.totalSess)} 个会话）`,
-        `Semantic index pending (${n(mv.embeddedSess)} / ${sessTotalEn})`);
-
-  return [h("section", { class: "card mem-status" },
-    h("div", { class: "mem-status-row" },
-      h("span", { class: "mem-pill" }, L("语义 + 全文", "Semantic + Full-text")),
-      h("span", { class: "mem-status-stats" }, stats),
-      !mv.embedding
-        ? h("span", { class: "actions" },
-            h("button", { type: "button", class: "btn ghost sm", disabled: mv.busy, onclick: startMemoryBackfill },
-              L("立即索引", "Index now")))
-        : null),
-    h("div", { class: "bar" + (mv.embedding && !pct ? " indet" : "") }, h("span", { style: pct ? `width:${pct}%` : "" })))];
+/** On Find, only while there is something to say. */
+function findMemory() {
+  const v = memView();
+  if (!v || v.kind === "empty" || (v.kind === "done" && !v.unreadable)) return [];
+  const p = memParts(v);
+  // With results below, they matter more than what could be had in addition.
+  if (v.kind === "no-model" && S.find.q.trim()) p.note = "";
+  return [h("section", { class: "card mem-status", "aria-label": L("搜索范围", "What can be searched") }, memBlock(p))];
 }
 
 // 1-Step Restore with seamless path_gone folder recovery
@@ -1513,7 +1691,7 @@ function wakeBannerCard() {
         ? h("div", { class: "wake-cmd-row" },
             h("code", { class: "cmd", id: "wake-cmd-text" }, w.cmd),
             h("button", { type: "button", class: "btn sm", onclick: () => copy(w.cmd) }, L("复制命令", "Copy command")),
-            h("button", { type: "button", class: "btn ghost sm", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open transcript")))
+            h("button", { type: "button", class: "btn ghost sm", "data-f": "wake-transcript", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open transcript")))
         : h("span", { class: "sub" }, L(`已恢复至 ${agName} 本地会话目录，打开应用即可继续对话。`, `Restored to ${agName} — open the app to continue.`))),
     h("button", {
       type: "button",
@@ -1561,7 +1739,7 @@ function sessionRow(r) {
   brandMark(r.agent, true, true),
   h("span", { class: "grow" },
     h("span", { class: "t" }, (r.meta && r.meta.title) || L("(无标题)", "(untitled)")),
-    h("span", { class: "sub" }, [projName(r.meta && r.meta.project) || L("无项目", "no project"), r.here === false ? r.device_label : null, ago(r.mtime)].filter(Boolean).join(" · "))),
+    h("span", { class: "sub" }, [(r.meta && r.meta.project && projLabel(r.meta.project)) || L("无项目", "no project"), r.here === false ? r.device_label : null, ago(r.mtime)].filter(Boolean).join(" · "))),
   archivedPill(r.state, r),
   h("span", { class: "right size" }, bytes(r.size)),
   primaryBtn);
@@ -1647,8 +1825,8 @@ function detail(r) {
 
   if (r.meta && (r.meta.first_user || r.meta.last_reply)) {
     box.append(h("div", { class: "quote" },
-      r.meta.first_user ? h("span", {}, h("span", { class: "who" }, L("你", "You")), plainMd(r.meta.first_user)) : null,
-      r.meta.last_reply ? h("span", {}, h("span", { class: "who" }, "AI"), plainMd(r.meta.last_reply)) : null));
+      r.meta.first_user ? h("span", {}, h("span", { class: "who" }, roleName("user")), plainMd(r.meta.first_user)) : null,
+      r.meta.last_reply ? h("span", {}, h("span", { class: "who" }, roleName("assistant")), plainMd(r.meta.last_reply)) : null));
   }
 
   const busy = !!(S.job && S.job.running);
@@ -1678,6 +1856,10 @@ function detail(r) {
     box.append(h("div", { class: "actions" },
       h("button", { type: "button", class: "btn", disabled: busy || !S.ver, onclick: stop(() => doVersion(r, asNew)) },
         asNew ? L("另存此版本", "Save version as new") : L("恢复此版本", "Restore version")),
+      h("button", { type: "button", class: "btn ghost", "data-f": `version:${r.key}`, disabled: !S.ver, onclick: stop(() => {
+        const v = vs.find((x) => x.id === S.ver);
+        openTranscript(r, { version: S.ver, note: v ? L(`这是 ${when(v.created)} 的版本。`, `This is the version of ${when(v.created)}.`) : "" });
+      }) }, L("查看此版本", "View this version")),
       h("button", { type: "button", class: "btn ghost", onclick: stop(() => { S.mode = "idle"; paintFindResults(); }) }, L("取消", "Cancel"))));
     return box;
   }
@@ -1692,7 +1874,7 @@ function detail(r) {
           resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd)) }, L("继续对话", "Resume")) : null,
           r.here !== false ? h("button", { type: "button", class: "btn ghost", disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
         ],
-    h("button", { type: "button", class: "btn ghost", onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open transcript")),
+    h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open transcript")),
     h("a", {
       class: "btn ghost",
       href: "/api/session/" + encodeURIComponent(r.key) + "/export",
@@ -1750,59 +1932,264 @@ function fmtDay(ms) {
   return d.toLocaleDateString(lang, { year: "numeric", month: "short", day: "numeric" });
 }
 
-function turnBadgeText(start, end) {
-  if (!start && !end) return "";
-  const a = start || end;
-  const b = end || start;
-  return a === b ? L(`第 ${a} 轮`, `Turn ${a}`) : L(`第 ${a}–${b} 轮`, `Turns ${a}–${b}`);
+const roleName = (role) => (role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
+const roleBadge = (role) => h("span", { class: "role " + role }, roleName(role));
+
+/** Messages are counted from 0 in the API and from 1 on screen. Turns (轮) are something else: a question and all that follows it. */
+function messageText(first, last) {
+  const a = first + 1;
+  const b = (last ?? first) + 1;
+  return a === b ? L(`第 ${n(a)} 条消息`, `Message ${n(a)}`) : L(`第 ${n(a)}–${n(b)} 条消息`, `Messages ${n(a)}–${n(b)}`);
 }
 
-function splitNeighbors(hit) {
-  return {
-    before: Array.isArray(hit.before) ? hit.before : [],
-    after: Array.isArray(hit.after) ? hit.after : [],
+// ---- Marking what matched
+// `match.exact` are words of the query the text has as such, `match.partial`
+// those it only has in another form or as part of a longer word.
+
+/** `image`, `images` and `imaging` come to the same (as in memory.rs). */
+function wordStem(w) {
+  if (w.length < 4 || !/^[a-z]+$/.test(w)) return w;
+  const cut = (end, min) => (w.endsWith(end) && w.length - end.length >= min ? w.slice(0, -end.length) : "");
+  const t = (!w.endsWith("ss") && (cut("ing", 4) || cut("ed", 4) || cut("s", 3))) || w;
+  return t.endsWith("e") && t.length > 3 ? t.slice(0, -1) : t;
+}
+
+/** `readPackIndex` → read, Pack, Index. */
+const camelParts = (w) => w.match(/\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{N}+/gu) || [w];
+
+/** A function that says where a text has the words of a query: [{a, b, strong}], in order. */
+function matcher(match) {
+  const exact = (match && match.exact) || [];
+  const partial = (match && match.partial) || [];
+  if (!exact.length && !partial.length) return () => [];
+  const esc = (t) => t.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+  const spaced = (t) => /[\p{Lu}\p{Ll}\p{N}]/u.test(t);
+  // Chinese has no word boundaries; elsewhere `web` isn't in `WebP`.
+  const whole = (t) => (spaced(t) ? `(?<![\\p{Lu}\\p{Ll}\\p{N}_])${esc(t)}(?![\\p{Lu}\\p{Ll}\\p{N}_])` : esc(t));
+  const any = (list) => (list.length ? new RegExp(list.sort((x, y) => y.length - x.length).join("|"), "giu") : null);
+  const strongRe = any(exact.map(whole));
+  const weakRe = any(partial.filter((t) => !spaced(t) || !/^\p{L}+$/u.test(t)).map(esc));
+  const stems = new Set([...exact, ...partial].map((t) => wordStem(t.toLowerCase())));
+  for (const t of partial) for (const w of t.split(/[^\p{L}\p{N}]+/u)) for (const p of camelParts(w)) if (p.length > 2) stems.add(wordStem(p.toLowerCase()));
+
+  return (text) => {
+    const found = [];
+    const add = (a, b, strong) => { if (b > a) found.push({ a, b, strong }); };
+    if (strongRe) for (const m of text.matchAll(strongRe)) add(m.index, m.index + m[0].length, true);
+    if (weakRe) for (const m of text.matchAll(weakRe)) add(m.index, m.index + m[0].length, false);
+    for (const m of text.matchAll(/[\p{Lu}\p{Ll}\p{N}]+/gu)) {
+      if (stems.has(wordStem(m[0].toLowerCase()))) { add(m.index, m.index + m[0].length, false); continue; }
+      const parts = camelParts(m[0]);
+      if (parts.length < 2) continue;
+      let at = m.index;
+      for (const p of parts) {
+        at = text.indexOf(p, at);
+        if (stems.has(wordStem(p.toLowerCase()))) add(at, at + p.length, false);
+        at += p.length;
+      }
+    }
+    // Where two overlap, the whole word wins.
+    found.sort((x, y) => y.strong - x.strong || x.a - y.a);
+    const out = [];
+    for (const r of found) if (!out.some((o) => r.a < o.b && o.a < r.b)) out.push(r);
+    return out.sort((x, y) => x.a - y.a);
   };
 }
 
-function neighborBlock(nb, dir, id) {
-  if (!nb || !nb.text) return null;
+/** Mark the matches in text that is on the page already. Only text nodes are split, so nothing is ever parsed as HTML. */
+function markIn(root, find) {
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walk.nextNode()) nodes.push(walk.currentNode);
+  for (const node of nodes) {
+    const text = node.data;
+    const at = find(text);
+    if (!at.length) continue;
+    const out = [];
+    let from = 0;
+    for (const { a, b, strong } of at) {
+      if (a > from) out.push(text.slice(from, a));
+      out.push(h("mark", { class: strong ? "hit" : "hit part" }, text.slice(a, b)));
+      from = b;
+    }
+    if (from < text.length) out.push(text.slice(from));
+    node.replaceWith(...out);
+  }
+  return root;
+}
+
+/** Where to look first: the spot with the most different words of the query close together, whole words before others. */
+function bestSpot(text, find, span) {
+  const all = find(text);
+  const at = all.some((r) => r.strong) ? all.filter((r) => r.strong) : all;
+  let best = null;
+  let most = 0;
+  for (let i = 0; i < at.length; i++) {
+    const seen = new Set();
+    for (let k = i; k < at.length && at[k].a < at[i].a + span; k++) seen.add(text.slice(at[k].a, at[k].b).toLowerCase());
+    if (seen.size > most) { most = seen.size; best = at[i]; }
+  }
+  return best;
+}
+
+/** A part of a long text around its best spot: {text, before, after} (whether something was left out there). */
+function excerpt(text, find) {
+  const MAX = 460;
+  const LINES = 11;
+  if (text.length <= MAX * 1.25 && text.split("\n").length <= LINES + 3) return { text, before: false, after: false };
+  const spot = bestSpot(text, find, 300);
+  let from = 0;
+  if (spot && spot.a > 160) {
+    const line = text.lastIndexOf("\n", spot.a - 1) + 1;
+    // From the start of the line if that is near, else from a word or clause.
+    from = spot.a - line <= 160 ? line : spot.a - 120 + Math.max(0, text.slice(spot.a - 120, spot.a).search(/[\s，。；：！？、]/) + 1);
+  }
+  let to = Math.min(text.length, from + MAX);
+  for (let i = from, k = 0; (i = text.indexOf("\n", i)) >= 0 && i < to; i++) if (++k === LINES) { to = i; break; }
+  if (spot) to = Math.max(to, spot.b);
+  if (to < text.length && text[to] !== "\n") {
+    const more = text.slice(to, to + 60).search(/[\s，。；：！？、]/);
+    to += more < 0 ? 0 : more;
+  }
+  // Not in the middle of a character.
+  if (/[\uDC00-\uDFFF]/.test(text[from] || "")) from--;
+  if (/[\uDC00-\uDFFF]/.test(text[to] || "")) to++;
+  const inCode = text.slice(0, from).split("```").length % 2 === 0;
+  return { text: (inCode ? "```\n" : "") + text.slice(from, to).replace(/^\n+|\s+$/g, ""), before: from > 0, after: to < text.length };
+}
+
+const toolLine = (t) => t.replace(/^(?:调用|call) (\S+)/, "$1").replace(/^→ /, "");
+
+/** One line of a text, beginning near what matched. */
+function oneLine(text, find) {
+  const flat = plainMd(text);
+  const spot = bestSpot(flat, find, 120);
+  // A phone shows some 20 characters of the line.
+  const lead = innerWidth > 720 ? 24 : 6;
+  const from = spot && spot.a > lead * 2 ? spot.a - lead + Math.max(0, flat.slice(spot.a - lead, spot.a).search(/[\s，。；：！？、]/) + 1) : 0;
+  return markIn(h("span", { class: "msg-text" }, (from ? "…" : "") + flat.slice(from, from + 320)), find);
+}
+
+const segBody = (seg, find, text) => markIn(seg.tool
+  ? h("div", { class: "mem-rich msg-body" }, h("pre", {}, text ?? toolLine(seg.text)))
+  : h("div", { class: "mem-rich msg-body" }, richText(text ?? seg.text)), find);
+
+/** A line that opens and closes what is below it. */
+function foldLine(id, open, ...kids) {
+  return h("button", {
+    type: "button",
+    class: "msg-line" + (open ? " open" : ""),
+    "aria-expanded": String(open),
+    "data-f": id,
+    onclick: () => { S.find.ctxOpen[id] = !open; paintFindResults(); },
+  }, ...kids, chev());
+}
+
+/** For `segmentRows`: no message stands out, show each of them. */
+const ALL = -1;
+
+/**
+ * The messages of a passage. The one that matched best is shown at once, around
+ * the match; tool output and the others take one line each until opened.
+ */
+function segmentRows(segs, id, find, mainIndex) {
+  const out = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const key = `${id}:${seg.message_index}:${i}`;
+    const open = !!S.find.ctxOpen[key];
+    if (seg.tool) {
+      const run = [seg];
+      while (segs[i + 1] && segs[i + 1].tool) run.push(segs[++i]);
+      const main = run.find((s) => s.message_index === mainIndex) || run.find((s) => find(toolLine(s.text)).length) || run[0];
+      const many = run.length > 1;
+      out.push(h("div", { class: "msg tool" },
+        foldLine(key, open,
+          roleBadge("tool"),
+          h("span", { class: "msg-no" }, messageText(run[0].message_index, run[run.length - 1].message_index)),
+          open ? h("span", { class: "msg-text" }) : oneLine(toolLine(main.text), find)),
+        open
+          ? run.map((s) => [many ? h("div", { class: "msg-no" }, messageText(s.message_index)) : null, segBody(s, find)])
+          : null));
+      continue;
+    }
+    if (seg.message_index !== mainIndex && mainIndex !== ALL) {
+      out.push(h("div", { class: "msg" },
+        foldLine(key, open,
+          roleBadge(seg.role),
+          h("span", { class: "msg-no" }, messageText(seg.message_index)),
+          open ? h("span", { class: "msg-text" }) : oneLine(seg.text, find)),
+        open ? segBody(seg, find) : null));
+      continue;
+    }
+    const cut = excerpt(seg.text, find);
+    const more = cut.before || cut.after;
+    out.push(h("div", { class: "msg main" },
+      h("div", { class: "msg-head" }, roleBadge(seg.role), h("span", { class: "msg-no" }, messageText(seg.message_index))),
+      !open && cut.before ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
+      segBody(seg, find, open ? seg.text : cut.text),
+      !open && cut.after ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
+      more
+        ? h("button", {
+            type: "button",
+            class: "btn quiet sm msg-more",
+            "aria-expanded": String(open),
+            "data-f": key,
+            onclick: () => { S.find.ctxOpen[key] = !open; paintFindResults(); },
+          }, open ? L("收起", "Show less") : L("展开这一段", "Show the whole passage"))
+        : null));
+  }
+  return out;
+}
+
+/** What comes before or after the passage. */
+function neighborRow(nb, dir, id, find) {
   const open = !!S.find.ctxOpen[id];
-  const turns = turnBadgeText(nb.turn_start, nb.turn_end);
-  const label = [dir === "before" ? L("上文 (-1)", "Context before (-1)") : L("下文 (+1)", "Context after (+1)"), turns].filter(Boolean).join(" · ");
-  const toggle = () => {
-    S.find.ctxOpen[id] = !open;
-    paintFindResults();
-  };
-  return h("div", { class: "mem-neighbor" },
-    h("div", { class: "mem-nb-head" },
-      h("span", {}, label),
-      h("button", { type: "button", class: "btn quiet sm muted", onclick: toggle }, open ? L("折叠", "Collapse") : L("展开上下文", "Expand"))),
+  const said = nb.segments.find((s) => !s.tool) || nb.segments[0];
+  return h("div", { class: "msg near" },
+    foldLine(id, open,
+      h("span", { class: "msg-dir" }, dir === "before" ? L("上文", "Before") : L("下文", "After")),
+      h("span", { class: "msg-no" }, messageText(nb.message_start, nb.message_end)),
+      open || !said ? h("span", { class: "msg-text" }) : oneLine(said.tool ? toolLine(said.text) : said.text, () => [])),
     open
-      ? h("div", { class: "mem-rich mem-nb-full" }, richText(nb.text))
-      : h("div", { class: "mem-nb-preview", onclick: toggle }, plainMd(nb.text)));
+      ? h("div", { class: "msg-inner" }, segmentRows(nb.segments, id, find, ALL))
+      : null);
+}
+
+/** Why this was found, where the text itself doesn't show it. */
+function hitReason(hit, find) {
+  const at = hit.segments.flatMap((s) => find(s.text));
+  if (at.some((r) => r.strong)) return "";
+  if (at.length) return L("没有完全相同的词，浅色标出的是相近的写法。", "Your exact words aren't here. Similar ones are marked lightly.");
+  if (find(hit.title || "").length) return L("你输入的词出现在标题里，下面是最相关的一段。", "Your words are in the title. This is the most relevant part.");
+  if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) {
+    return L("你输入的词出现在前后的消息里，下面是最相关的一段。", "Your words are in the messages around it. This is the most relevant part.");
+  }
+  return L("按意思找到：这里没有你输入的词，但内容相近。", "Found by meaning: your words aren't here, but it is about something similar.");
 }
 
 function memoryHitCard(hit, idx) {
   const agentKey = AG[hit.agent] ? hit.agent : "claude";
   const ag = AG[agentKey];
-  const turns = turnBadgeText(hit.turn_start, hit.turn_end);
   const shortId = hit.short_id || String(hit.session_id || "").slice(0, 8);
-  const { before, after } = splitNeighbors(hit);
-  const hitKey = hit.key || `${agentKey}:${hit.session_id || idx}`;
+  const hitKey = `${hit.key}:${hit.chunk_idx}`;
   const putAway = isPutAway(hit.state, hit);
   const busy = !!(S.job && S.job.running);
+  const find = matcher(hit.match);
+  const reason = hitReason(hit, find);
+  const main = hit.segments.find((s) => s.message_index === hit.message_index);
+  const title = hit.title || L("(无标题)", "(untitled)");
 
-  return h("article", { class: "card mem-hit", "data-key": hitKey },
+  return h("article", { class: "card mem-hit", "data-key": hit.key, "aria-labelledby": `hit-${idx}` },
     h("div", { class: "mem-hit-head" },
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
         h("div", { class: "mem-hit-title-row" },
-          h("span", { class: "t" }, hit.title || L("(无标题)", "(untitled)")),
-          archivedPill(hit.state, hit),
-          turns ? h("span", { class: "mem-pill turns" }, turns) : null),
+          markIn(h("span", { class: "t", id: `hit-${idx}` }, title), find),
+          archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
           h("span", {}, ag.name),
-          hit.project ? ["·", h("span", { "data-tip": hit.project }, projName(hit.project))] : null,
+          hit.project ? ["·", h("span", { "data-tip": tilde(hit.project) }, projLabel(hit.project))] : null,
           hit.ts ? ["·", h("span", { "data-tip": new Date(hit.ts).toLocaleString() }, fmtDay(hit.ts))] : null,
           shortId ? ["·", h("span", { class: "mono" }, shortId)] : null)),
       h("div", { class: "mem-hit-acts" },
@@ -1825,141 +2212,146 @@ function memoryHitCard(hit, idx) {
           ? h("button", {
               type: "button",
               class: "btn ghost sm",
-              onclick: () => openTranscript({ key: hit.key, meta: { title: hit.title || shortId } }, { turnStart: hit.turn_start || 0 }),
+              "data-f": `open:${hitKey}`,
+              onclick: () => openTranscript(
+                { key: hit.key, meta: { title } },
+                { at: hit.message_index, tools: hit.kind === "tool", match: hit.match, passage: main && main.text },
+              ),
             }, L("查看对话", "Open transcript"))
           : null)),
     h("div", { class: "mem-hit-body" },
-      before.map((nb, i) => neighborBlock(nb, "before", `${hitKey}:b:${i}`)),
-      h("div", { class: "mem-rich mem-passage" }, richText(hit.text || "")),
-      after.map((nb, i) => neighborBlock(nb, "after", `${hitKey}:a:${i}`))));
+      reason ? h("p", { class: "mem-note" }, reason) : null,
+      hit.before.map((nb, i) => neighborRow(nb, "before", `${hitKey}:b${i}`, find)),
+      segmentRows(hit.segments, hitKey, find, hit.message_index),
+      hit.after.map((nb, i) => neighborRow(nb, "after", `${hitKey}:a${i}`, find))));
 }
 
+const foundText = (hits) => {
+  const in_ = new Set(hits.map((x) => x.key)).size;
+  return L(`找到 ${n(hits.length)} 段对话，来自 ${n(in_)} 个会话`, `${enPl(hits.length, "passage")} in ${enPl(in_, "session")}`);
+};
+
+/** Paint the results again, with the focus where it was. */
 function paintFindResults(hostEl) {
   const host = hostEl || $("find-results");
   if (!host) return;
+  const ae = document.activeElement;
+  const f = ae && host.contains(ae) ? ae.dataset.f : null;
+  const row = ae && host.contains(ae) ? ae.dataset.key : null;
+  host.replaceChildren(...[wakeBannerCard(), ...(S.find.q.trim() ? recallResults() : sessionList())].flat(Infinity).filter(Boolean));
+  paintMem();
+  host.setAttribute("aria-busy", String(Boolean(S.find.q.trim() && S.find.loading)));
+  const again = f
+    ? [...host.querySelectorAll("[data-f]")].find((x) => x.dataset.f === f)
+    : row
+      ? [...host.querySelectorAll(".row[data-key]")].find((x) => x.dataset.key === row)
+      : null;
+  if (again) again.focus({ preventScroll: true });
+}
+
+const emptyCard = (icon, title, ...rest) => h("section", { class: "card" }, h("div", { class: "empty" }, icon, h("span", { class: "h selectable" }, title), ...rest));
+
+/** What was found for the words in the search field. */
+function recallResults() {
   const f = S.find;
-  const q = f.q.trim();
-  host.replaceChildren();
+  if (f.error) {
+    return [emptyCard(h("span", { class: "ic bad" }, IC.warn()), L("搜索出错：", "The search failed: ") + f.error,
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "retry", onclick: () => runRecall() }, L("重试", "Try again")))];
+  }
+  const res = f.res;
+  if (!res) return [h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在搜索…", "Searching…")))];
+  const c = res.coverage;
+  const filtered = filterWords().length > 0;
+  const paused = Boolean(S.mem.status && S.mem.status.paused);
+  // Said wherever there may be more than is shown.
+  const missing = c.complete ? "" : paused
+    ? L(`还有 ${n(c.pending_sessions)} 个会话没读取（索引已暂停），结果可能不全。`, `${enPl(c.pending_sessions, "session")} not read yet (indexing is paused), so there may be more.`)
+    : L(`还有 ${n(c.pending_sessions)} 个会话没读取，读完会自动再搜一次。`, `${enPl(c.pending_sessions, "session")} not read yet. The search runs again when they are.`);
 
-  const wb = wakeBannerCard();
-  if (wb) host.append(wb);
-
-  // Mode A: Query entered -> Hybrid Session Memory Recall across Active + Archived
-  if (q) {
-    if (f.loading && !f.res) {
-      host.append(h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在跨全部会话搜索历史对话…", "Searching conversations across all sessions…"))));
-      return;
-    }
-    if (f.error) {
-      host.append(h("section", { class: "card" }, h("div", { class: "empty" },
-        h("span", { class: "ic bad" }, IC.warn()),
-        h("span", { class: "h selectable" }, L("检索出错：", "Search failed: ") + f.error),
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => runRecall() }, L("重试", "Try again")))));
-      return;
-    }
-    const res = f.res;
-    if (!res) return;
-    let hits = Array.isArray(res.hits) ? res.hits : [];
-    if (f.state === "on_hand") hits = hits.filter((x) => !isPutAway(x.state, x));
-    else if (f.state === "put_away") hits = hits.filter((x) => isPutAway(x.state, x));
-
-    if (!hits.length) {
-      const st = S.mem.status || (S.ov && S.ov.memory);
-      const pending = st ? Math.max(0, (st.total_sessions || 0) - (st.indexed_sessions || 0)) : 0;
-      host.append(h("section", { class: "card" }, h("div", { class: "empty" },
-        h("span", { class: "ic" }, IC.search()),
-        h("span", { class: "h" }, L("没有找到匹配的对话片段", "No matching conversation passages")),
-        pending > 0 ? h("span", {}, L(`还有 ${n(pending)} 个会话尚未建立检索索引`, `${sessionsN(pending)} ${pending === 1 ? "has" : "have"} not been indexed yet`)) : null,
-        pending > 0
-          ? h("button", { type: "button", class: "btn sm", onclick: startMemoryBackfill }, L("立即索引", "Index now"))
-          : (f.agent || f.state !== "all"
-              ? h("button", {
-                  type: "button",
-                  class: "btn ghost sm",
-                  onclick: () => { f.agent = ""; f.state = "all"; paint(); runRecall(); },
-                }, L("清除筛选条件", "Clear filters"))
-              : null))));
-      return;
-    }
-
-    const modeText = res.mode === "hybrid" || res.model_ready
-      ? L("语义 + 全文", "Semantic + Full-text")
-      : L("全文检索", "Full-text");
-    const elapsed = res.elapsed_ms ?? res.took_ms;
-    const metaParts = [
-      L(`找到 ${n(hits.length)} 段匹配对话`, enPl(hits.length, "matching passage")),
-      modeText,
-      elapsed != null ? `${elapsed} ms` : null,
-    ].filter(Boolean);
-
-    host.append(
-      h("div", { class: "mem-meta-bar" }, h("span", {}, metaParts.join(" · ")), f.loading ? h("span", { class: "spin" }) : null),
-      ...hits.map((hit, idx) => memoryHitCard(hit, idx)),
-    );
-    return;
+  if (!res.hits.length) {
+    return [emptyCard(h("span", { class: "ic" }, IC.search()),
+      res.searched_sessions === 0 && filtered && c.discovered_sessions > 0
+        ? L("没有符合筛选条件的会话", "No sessions match these filters")
+        : filtered ? L("在筛选出的会话里没有找到", "Nothing found in the sessions these filters leave") : L("没有找到相关的对话", "Nothing found"),
+      filtered ? h("span", {}, filterText()) : null,
+      missing
+        ? h("span", {}, missing)
+        : res.mode === "bm25" && res.searched_sessions > 0
+          ? h("span", {}, L("这次只按全文搜索，换个更具体的词试试，比如报错信息、文件名或命令。", "This was a full-text search. Try a more specific word, such as an error message, a file name or a command."))
+          : res.searched_sessions > 0 ? h("span", {}, L("换个说法，或者用报错信息、文件名、命令试试。", "Try other words, an error message, a file name or a command.")) : null,
+      filtered ? clearFiltersButton("btn ghost sm") : null)];
   }
 
-  // Mode B: Empty query -> 3 concise single-row quick-try chips + Unified session list
-  const examples = [
-    L("打包后页面白屏怎么修的", "Blank screen after production build"),
-    L("本地登录加了哪些环境变量", "Env vars for local OAuth login"),
-    L("为什么放弃 WebSocket 改用 SSE", "Why we dropped WebSockets for SSE"),
+  const partly = res.mode === "hybrid" && res.searched_embedded_sessions < res.searched_sessions;
+  const more = res.hits.length >= f.limit;
+  return [
+    h("div", { class: "mem-meta-bar" },
+      h("span", {}, [
+        (more ? L("最相关的结果：", "Best results: ") : "") + foundText(res.hits),
+        modeName(res.mode === "hybrid"),
+        partly ? L(`其中 ${n(res.searched_embedded_sessions)} / ${n(res.searched_sessions)} 个会话按语义搜索`, `semantic for ${n(res.searched_embedded_sessions)} of ${n(res.searched_sessions)} sessions`) : null,
+        filtered ? filterText() : null,
+      ].filter(Boolean).join(" · ")),
+      f.loading ? h("span", { class: "spin" }) : null,
+      missing ? h("span", { class: "mem-missing" }, missing) : null),
+    ...res.hits.map((hit, idx) => memoryHitCard(hit, idx)),
+    more && f.limit < 50 ? h("div", { class: "mem-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", disabled: f.loading, onclick: () => runRecall(true) }, L("显示更多", "Show more"))) : null,
   ];
-  host.append(h("div", { class: "mem-chips-bar" },
-    h("span", {}, L("试着搜：", "Try:")),
-    ...examples.map((ex) => h("button", {
-      type: "button",
-      class: "mem-chip",
-      onclick: () => {
-        f.q = ex;
-        if (findSearchInput.el) {
-          findSearchInput.el.value = ex;
-          if (findSearchInput.el.parentElement) findSearchInput.el.parentElement.classList.add("has-val");
-        }
-        runRecall();
-      },
-    }, ex))));
+}
+
+/** Nothing typed: things to search for, and all sessions. */
+function sessionList() {
+  const f = S.find;
+  const filtered = filterWords().length > 0;
+  // They were tried without filters.
+  const chips = f.examples.length && !filtered
+    ? h("div", { class: "mem-chips-bar" },
+        h("span", {}, L("试着搜：", "Try:")),
+        f.examples.map((ex) => h("button", {
+          type: "button",
+          class: "mem-chip",
+          onclick: () => {
+            f.q = ex;
+            findSearchInput().value = ex;
+            paint();
+            runRecall();
+          },
+        }, ex)))
+    : null;
 
   const card = h("section", { class: "card", id: "rows" });
-  const fk = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
   const items = rowsCache.items || [];
   const scanning = S.ov && S.ov.scanning && S.ov.scanning.running;
-
-  if (rowsCache.loading || (!items.length && scanning && !f.agent && f.state === "all")) {
+  if (rowsCache.error) {
+    card.append(h("div", { class: "empty" },
+      h("span", { class: "ic bad" }, IC.warn()),
+      h("span", { class: "h selectable" }, L("会话列表没有加载出来：", "Couldn't load the sessions: ") + rowsCache.error),
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "retry", onclick: () => loadRows() }, L("重试", "Try again"))));
+  } else if (rowsCache.loading || (!items.length && scanning && !filtered)) {
     card.append(h("div", { class: "loading" }, h("span", { class: "spin" }), rowsCache.loading ? L("加载中…", "Loading…") : L("正在扫描会话…", "Scanning sessions…")));
   } else if (!items.length) {
-    const filtered = Boolean(f.agent || f.state !== "all" || S.device);
     card.append(h("div", { class: "empty" }, filtered
       ? [
           h("span", { class: "ic" }, IC.search()),
-          h("span", { class: "h" }, L("当前筛选下没有会话", "No sessions match these filters")),
-          h("button", {
-            type: "button",
-            class: "btn ghost sm",
-            onclick: () => { f.agent = ""; f.state = "all"; S.device = ""; paint(); loadRows(); },
-          }, L("清除筛选", "Clear filters")),
+          h("span", { class: "h" }, L("没有符合筛选条件的会话", "No sessions match these filters")),
+          h("span", {}, filterText()),
+          clearFiltersButton("btn ghost sm"),
         ]
       : [
           h("span", { class: "ic" }, IC.list()),
-          h("span", { class: "h" }, L("暂无会话记录", "No sessions yet")),
-          h("span", {}, L("使用 Claude Code、Codex 或 Antigravity 后，对话记录会自动同步至此。", "Use Claude Code, Codex, or Antigravity and your sessions will appear here automatically.")),
+          h("span", { class: "h" }, L("还没有会话", "No sessions yet")),
+          h("span", {}, L("用过 Claude Code、Codex 或 Antigravity 后，会话会自动出现在这里。", "Use Claude Code, Codex or Antigravity and your sessions will appear here.")),
         ]));
   } else {
+    if (filtered) card.append(h("div", { class: "rows-count" }, `${sessionsN(rowsCache.total)} · ${filterText()}`));
     for (const r of items) card.append(...sessionRow(r));
     if (rowsCache.total > items.length) {
       card.append(h("div", { class: "more" },
         L(`已显示 ${n(items.length)} / ${n(rowsCache.total)}`, `Showing ${n(items.length)} of ${n(rowsCache.total)}`),
-        h("button", { type: "button", class: "btn quiet sm", onclick: () => { S.limit += 100; loadRows(); } }, L("加载更多", "Show more"))));
+        h("button", { type: "button", class: "btn quiet sm", "data-f": "more", onclick: () => { S.limit += 100; loadRows(); } }, L("加载更多", "Show more"))));
     }
   }
-
-  host.append(card);
-  if (fk) {
-    queueMicrotask(() => {
-      const r = [...card.querySelectorAll(".row[data-key]")].find((x) => x.dataset.key === fk);
-      if (r) r.focus({ preventScroll: true });
-    });
-  }
+  return [chips, card];
 }
 
 function findPage() {
@@ -1980,11 +2372,12 @@ function findPage() {
   const devSel = S.devices.length > 1
     ? h("select", {
         class: "pick",
-        "aria-label": L("设备", "Computer"),
-        onchange: (e) => { S.device = e.target.value; S.open = ""; loadRows(); },
+        id: "find-device",
+        "aria-label": L("按电脑筛选", "Filter by computer"),
+        onchange: (e) => { S.device = e.target.value; applyFilters(); },
       },
-      h("option", { value: "" }, L("全部设备", "All Macs")),
-      S.devices.map((d) => h("option", { value: d.id, selected: S.device === d.id }, d.me ? L(`本机 ${d.name}`, `This ${d.name}`) : d.name)))
+      h("option", { value: "" }, L("所有电脑", "All computers")),
+      S.devices.map((d) => h("option", { value: d.id, selected: S.device === d.id }, d.me ? L(`本机（${d.name}）`, `This computer (${d.name})`) : d.name)))
     : null;
 
   const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint());
@@ -1992,53 +2385,48 @@ function findPage() {
   const searchCard = h("section", { class: "card mem-bar", id: "find-bar" },
     h("div", { class: "mem-search-row" },
       qWrap,
-      f.q.trim()
-        ? h("button", {
-            type: "button",
-            class: "btn ghost",
-            onclick: () => {
-              f.q = "";
-              qEl.value = "";
-              qWrap.classList.remove("has-val");
-              f.res = null;
-              f.error = "";
-              paint();
-              loadRows();
-            },
-          }, L("清除", "Clear"))
-        : null,
+      h("button", {
+        type: "button",
+        class: "btn ghost find-clear",
+        onclick: () => {
+          f.q = "";
+          qEl.value = "";
+          f.res = null;
+          f.error = "";
+          f.loading = false;
+          runRecall.seq = (runRecall.seq || 0) + 1;
+          paint();
+          loadRows();
+          qEl.focus({ preventScroll: true });
+        },
+      }, L("清除", "Clear")),
       h("button", {
         type: "button",
         class: "btn",
         onclick: () => { f.q = qEl.value; triggerFindSearch(); },
       }, L("查找", "Find"))),
     h("div", { class: "mem-filter-row" },
-      h("div", { class: "seg segs", "data-seg": "find-agent", role: "group", "aria-label": L("工具筛选", "Filter by tool") },
+      h("div", { class: "seg segs", "data-seg": "find-agent", role: "group", "aria-label": L("按工具筛选", "Filter by tool") },
         agentTabs.map(([id, iconKey, label]) => h("button", {
           type: "button",
+          id: `find-agent-${id || "all"}`,
           class: f.agent === id ? "on" : "",
-          onclick: () => {
-            f.agent = id;
-            S.open = "";
-            paint();
-            if (f.q.trim()) runRecall(); else loadRows();
-          },
+          "aria-pressed": String(f.agent === id),
+          onclick: () => { f.agent = id; applyFilters(); },
         }, iconKey ? brandSvg(iconKey, 13) : null, label))),
-      h("span", { class: "sp" }),
-      h("div", { class: "seg segs", "data-seg": "find-state", role: "group", "aria-label": L("状态筛选", "Filter by state") },
+      h("div", { class: "seg segs", "data-seg": "find-state", role: "group", "aria-label": L("按状态筛选", "Filter by state") },
         stateTabs.map(([id, label]) => h("button", {
           type: "button",
+          id: `find-state-${id}`,
           class: f.state === id ? "on" : "",
-          onclick: () => {
-            f.state = id;
-            S.open = "";
-            paint();
-            if (f.q.trim()) runRecall(); else loadRows();
-          },
+          "aria-pressed": String(f.state === id),
+          onclick: () => { f.state = id; applyFilters(); },
         }, label))),
-      devSel));
+      projectSelect(),
+      devSel,
+      filterWords().length ? clearFiltersButton("btn quiet sm") : null));
 
-  const statusHost = h("div", { id: "mem-status-host", style: "display:contents" }, ...compactMemoryBars());
+  const statusHost = h("div", { id: "mem-status-host", style: "display:contents" }, findMemory());
   const resultsHost = h("div", { id: "find-results", class: "mem-results" });
   paintFindResults(resultsHost);
 
@@ -2065,12 +2453,16 @@ function plainMd(text) {
 /** Light Markdown rendered strictly via DOM nodes and textContent. */
 function richText(text) {
   const out = [];
-  String(text || "").split(/```/).forEach((part, i) => {
+  const parts = String(text || "").split(/```/);
+  parts.forEach((part, i) => {
     if (i % 2) {
       const code = part.replace(/^[\w+-]*\n/, "").replace(/\n$/, "");
       out.push(h("pre", { class: "mono" }, code));
       return;
     }
+    // The margins of a code block stand in for the blank lines around it.
+    if (i > 0) part = part.replace(/^\n+/, "");
+    if (i < parts.length - 1) part = part.replace(/\n+$/, "");
     part.split(/(^[ \t]*[-*] [^\n]*\n?)/m).forEach((chunk, j) => {
       if (!chunk) return;
       if (j % 2) {
@@ -2099,48 +2491,318 @@ function inlineMd(part) {
   return out;
 }
 
+// ---- The transcript drawer
+// Long conversations have thousands of messages, so only a stretch of them is
+// on the page; more are added as one scrolls, and dropped at the other end.
+const TR_STEP = 60; // messages added at a time…
+const TR_STEP_CHARS = 120000; // …or this much text
+const TR_KEEP = 200; // at most this many on the page
+
+/**
+ * Show a conversation. Options:
+ * at: message to go to, counted from 0 as in the API's `message_index`;
+ * tools: start with tool messages shown (needed if that message is one);
+ * note: a line to show at the top;
+ * match, passage: from a search hit, to mark the words in that message;
+ * version: a snapshot's id.
+ */
 function openTranscript(r, opts = {}) {
   const dr = $("drawer");
+  const body = $("drawer-body");
   clearTimeout(closeDrawer.timer);
+  if (dr.hidden) openTranscript.back = document.activeElement;
   dr.classList.remove("closing");
   dr.hidden = false;
-  $("drawer-title").textContent = (r.meta && r.meta.title) || r.title || r.session_id || "";
-  const load = async () => {
-    const seq = (openTranscript.seq = (openTranscript.seq || 0) + 1);
-    const body = $("drawer-body");
-    body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
-    try {
-      const t = await api(`/api/session/${encodeURIComponent(r.key)}/transcript?tools=${$("drawer-tools").checked}`);
-      if (seq !== openTranscript.seq) return;
-      const nodes = t.turns.map((x, i) => h("div", { class: "turn " + x.role + (i && t.turns[i - 1].role === x.role ? " cont" : "") },
-        i && t.turns[i - 1].role === x.role ? null : h("div", { class: "who" }, x.role === "user" ? L("你", "You") : x.role === "assistant" ? "AI" : L("工具", "Tool")),
-        h("div", { class: "body" }, x.role === "tool" ? x.text : richText(x.text))));
-      body.replaceChildren(...nodes);
-      if (opts.turnStart > 0 && nodes.length) {
-        const idx = Math.min(nodes.length - 1, Math.max(0, opts.turnStart - 1));
-        const target = nodes[idx];
-        target.classList.add("flash");
-        requestAnimationFrame(() => target.scrollIntoView({ block: "center" }));
-        setTimeout(() => target.classList.remove("flash"), 2000);
-      } else {
-        body.scrollTop = 0;
-      }
-      if (!t.turns.length) body.append(h("div", { class: "empty" }, h("span", { class: "ic" }, IC.list()), h("span", { class: "h" }, L("没有对话内容", "Nothing to show"))));
-    } catch (e) {
-      if (seq !== openTranscript.seq) return;
-      body.replaceChildren(h("p", { class: "warn" }, e.message));
-    }
+  const title = (r.meta && r.meta.title) || r.title || r.session_id || L("(无标题)", "(untitled)");
+  $("drawer-title").textContent = title;
+  $("drawer-title").title = title;
+  $("drawer-panel").setAttribute("role", "dialog");
+  $("drawer-panel").setAttribute("aria-modal", "true");
+  $("drawer-panel").setAttribute("aria-labelledby", "drawer-title");
+  body.tabIndex = 0;
+  body.setAttribute("aria-label", L("对话内容", "Conversation"));
+  $("drawer-tools").checked = Boolean(opts.tools);
+  $("drawer-info").replaceChildren();
+  const t = {
+    key: r.key,
+    version: opts.version || "",
+    at: Number.isInteger(opts.at) && opts.at >= 0 ? opts.at : null,
+    notes: [opts.note].filter(Boolean),
+    find: matcher(opts.match),
+    passage: opts.passage || "",
+    data: null,
+    lo: 0,
+    hi: 0,
   };
-  $("drawer-tools").onchange = load;
-  load();
+  openTranscript.now = t;
+  body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+  body.onscroll = () => trScroll(t);
+  $("drawer-tools").onchange = () => trLoad(t, $("drawer-tools").checked, trPlace(t));
+  trLoad(t, Boolean(opts.tools), null);
   setTimeout(() => $("drawer-close").focus({ preventScroll: true }), 0);
+}
+
+const trUrl = (t, more) => `/api/session/${encodeURIComponent(t.key)}/transcript?${new URLSearchParams({ ...(t.version ? { version: t.version } : {}), ...more })}`;
+
+/** Get the messages and show them: at `place` if there is one, else at the message asked for, else from the start. */
+async function trLoad(t, tools, place) {
+  const seq = (t.seq = (t.seq || 0) + 1);
+  const body = $("drawer-body");
+  body.setAttribute("aria-busy", "true");
+  let data;
+  let switched = false;
+  try {
+    data = await api(trUrl(t, { tools }));
+    // The message asked for is a tool message: then they have to be shown.
+    if (!place && t.at !== null && !tools && t.at < data.messages_total && !data.turns.some((x) => x.index === t.at)) {
+      tools = switched = true;
+      data = await api(trUrl(t, { tools }));
+    }
+  } catch (e) {
+    if (seq !== t.seq || openTranscript.now !== t) return;
+    body.removeAttribute("aria-busy");
+    if (t.data) {
+      $("drawer-tools").checked = t.tools;
+      toast(L("没能切换工具调用的显示：", "Couldn't switch tool calls: ") + e.message, "err");
+      return;
+    }
+    body.replaceChildren(h("div", { class: "empty" },
+      h("span", { class: "ic bad" }, IC.warn()),
+      h("span", { class: "h selectable" }, L("对话没有加载出来：", "Couldn't load the conversation: ") + e.message),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => trLoad(t, $("drawer-tools").checked, null) }, L("重试", "Try again"))));
+    return;
+  }
+  if (seq !== t.seq || openTranscript.now !== t) return;
+  // What was opened in full stays so.
+  const full = new Map(t.data ? t.data.turns.filter((x) => x.full).map((x) => [x.index, x]) : []);
+  data.turns = data.turns.map((x) => full.get(x.index) || x);
+  t.data = data;
+  t.tools = tools;
+  $("drawer-tools").checked = tools;
+  if (switched) t.notes.push(L("定位到的是一条工具消息，已打开「显示工具调用」。", "This is a tool message, so “Show tool calls” was turned on."));
+  if (t.at !== null && t.at >= data.messages_total && !t.missing) {
+    t.missing = true;
+    t.notes.push(L(`会话里没有第 ${n(t.at + 1)} 条消息，它可能已经变了。`, `There is no message ${n(t.at + 1)}. The conversation may have changed.`));
+  }
+  if (!place && t.at !== null) await trWholeTarget(t);
+  if (seq !== t.seq || openTranscript.now !== t) return;
+  body.removeAttribute("aria-busy");
+  if (!data.turns.length) {
+    trInfo(t);
+    body.replaceChildren(h("div", { class: "empty" }, h("span", { class: "ic" }, IC.list()),
+      h("span", { class: "h" }, data.messages_total ? L("这个会话只有工具消息", "This conversation only has tool messages") : L("没有对话内容", "Nothing to show"))));
+    return;
+  }
+  if (place) trShow(t, place.index, place.top);
+  else if (t.at !== null && !t.missing) trShow(t, t.at, null);
+  else trShow(t, 0, 0);
+}
+
+/** The words found may be further into the message than what comes with the conversation. */
+async function trWholeTarget(t) {
+  const x = t.data.turns.find((m) => m.index === t.at);
+  const line = trNeedle(t);
+  if (!x || !x.clipped || !line || x.text.includes(line)) return;
+  try { await trWhole(t, x); } catch {
+    t.notes.push(L("匹配的内容在这条长消息的后面，完整内容没有加载出来。可以在消息末尾点「显示全部」重试。", "The match is further down in this long message, which couldn't be loaded in full. Use “Show all of it” at its end to try again."));
+  }
+}
+
+async function trWhole(t, x) {
+  const r = await api(trUrl(t, { message: x.index }));
+  if (r.turns[0]) Object.assign(x, r.turns[0], { full: true });
+}
+
+/** The line of the passage that has the match, to find the passage again in the message. */
+function trNeedle(t) {
+  const spot = bestSpot(t.passage, t.find, 300);
+  const at = spot ? spot.a : 0;
+  const line = t.passage.slice(t.passage.lastIndexOf("\n", at - 1) + 1).split("\n")[0].trim();
+  return line.length > 200 ? line.slice(0, 200) : line;
+}
+
+/** Where in the list message `index` is; if it isn't shown, the one before it. */
+function trPos(t, index) {
+  const all = t.data.turns;
+  let lo = 0;
+  let hi = all.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (all[mid].index <= index) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+/** How far a step from `i` goes: so many messages, or so much text. */
+function trStep(t, i, dir) {
+  const all = t.data.turns;
+  let chars = 0;
+  let k = i;
+  for (let c = 0; c < TR_STEP && k >= 0 && k < all.length && chars < TR_STEP_CHARS; c++, k += dir) chars += all[k].text.length;
+  return k;
+}
+
+function trNode(t, i) {
+  const all = t.data.turns;
+  const x = all[i];
+  const target = x.index === t.at;
+  const starts = x.role === "user" || i === 0 || all[i - 1].turn !== x.turn;
+  const body = h("div", { class: "body" }, x.role === "tool" ? toolLine(x.text) : richText(x.text));
+  if (target) markIn(body, t.find);
+  const node = h("div", { class: "turn " + x.role + (target ? " at" : ""), "data-i": String(x.index) },
+    h("div", { class: "who" }, roleBadge(x.role),
+      h("span", { class: "msg-no" }, messageText(x.index)),
+      starts ? h("span", { class: "msg-no" }, L(`第 ${n(x.turn)} 轮`, `Turn ${n(x.turn)}`)) : null),
+    body,
+    x.clipped
+      ? h("div", { class: "turn-cut" },
+          h("span", {}, x.full ? L("这条消息太长，后面的内容没有显示。", "This message is too long to show all of it.") : L("这条消息很长，这里只有开头。", "This message is long. This is only its beginning.")),
+          x.full ? null : h("button", {
+            type: "button",
+            class: "btn quiet sm",
+            onclick: async (e) => {
+              const b = e.currentTarget;
+              b.disabled = true;
+              try {
+                await trWhole(t, x);
+                if (node.isConnected) node.replaceWith(trNode(t, trPos(t, x.index)));
+              } catch (err) {
+                b.disabled = false;
+                toast(L("完整内容没有加载出来：", "Couldn't load all of it: ") + err.message, "err");
+              }
+            },
+          }, L("显示全部", "Show all of it")))
+      : null);
+  return node;
+}
+
+/** Show the stretch around a message, with its top `top` px below the edge, or (null) where it is easy to read. */
+function trShow(t, index, top) {
+  const body = $("drawer-body");
+  const i = trPos(t, index);
+  t.lo = Math.max(0, trStep(t, i - 1, -1) + 1);
+  t.hi = trStep(t, i, 1);
+  const nodes = [];
+  for (let k = t.lo; k < t.hi; k++) nodes.push(trNode(t, k));
+  body.replaceChildren(...nodes);
+  const node = nodes[i - t.lo];
+  const y = (el) => el.getBoundingClientRect().top - body.getBoundingClientRect().top;
+  if (top !== null) {
+    body.scrollTop += y(node) - top;
+  } else {
+    const marks = [...node.querySelectorAll("mark")];
+    let first = null;
+    if (marks.length) {
+      const text = t.data.turns[i].text;
+      const pos = Math.max(0, text.indexOf(trNeedle(t)));
+      const spot = bestSpot(t.passage, t.find, 300);
+      const line = spot ? spot.a - (t.passage.lastIndexOf("\n", spot.a - 1) + 1) : 0;
+      first = marks[Math.min(marks.length - 1, t.find(text.slice(0, pos + line)).length)];
+    }
+    // The start of the message, unless the match would then be out of sight.
+    const room = body.clientHeight;
+    const lead = first && y(first) - y(node) > room * 0.6 ? y(first) - room * 0.35 : y(node) - 16;
+    body.scrollTop += lead;
+  }
+  trScroll(t);
+  trInfo(t);
+}
+
+/** What is at the top now, to come back to after a change: the message asked for if it is in view. */
+function trPlace(t) {
+  if (!t.data) return null;
+  const body = $("drawer-body");
+  const edge = body.getBoundingClientRect();
+  const nodes = [...body.querySelectorAll(".turn")];
+  const inView = (x) => { const b = x.getBoundingClientRect(); return b.bottom > edge.top + 8 && b.top < edge.bottom - 8; };
+  const node = nodes.find((x) => Number(x.dataset.i) === t.at && inView(x)) || nodes.find(inView);
+  return node ? { index: Number(node.dataset.i), top: node.getBoundingClientRect().top - edge.top } : null;
+}
+
+/** Near an end of the stretch: add more there. What is in view doesn't move. */
+function trScroll(t) {
+  if (openTranscript.now !== t || !t.data) return;
+  const body = $("drawer-body");
+  const NEAR = 800;
+  const change = (keep, f) => {
+    const y = keep.getBoundingClientRect().top;
+    f();
+    body.scrollTop += keep.getBoundingClientRect().top - y;
+  };
+  for (let guard = 0; guard < 20; guard++) {
+    if (t.lo > 0 && body.scrollTop < NEAR) {
+      const lo = Math.max(0, trStep(t, t.lo - 1, -1) + 1);
+      const nodes = [];
+      for (let k = lo; k < t.lo; k++) nodes.push(trNode(t, k));
+      change(body.firstElementChild, () => body.prepend(...nodes));
+      t.lo = lo;
+      while (t.hi - t.lo > TR_KEEP && body.lastElementChild.getBoundingClientRect().top > body.getBoundingClientRect().bottom + 2 * NEAR) { body.lastElementChild.remove(); t.hi--; }
+    } else if (t.hi < t.data.turns.length && body.scrollHeight - body.scrollTop - body.clientHeight < NEAR) {
+      const hi = trStep(t, t.hi, 1);
+      const nodes = [];
+      for (let k = t.hi; k < hi; k++) nodes.push(trNode(t, k));
+      body.append(...nodes);
+      t.hi = hi;
+      const top = body.getBoundingClientRect().top;
+      const drop = [];
+      for (const x of body.children) if (t.hi - t.lo - drop.length > TR_KEEP && x.getBoundingClientRect().bottom < top - 2 * NEAR) drop.push(x); else break;
+      if (drop.length) change(body.children[drop.length], () => drop.forEach((x) => x.remove()));
+      t.lo += drop.length;
+    } else break;
+  }
+}
+
+/** The lines above the conversation: how long it is, what isn't shown, where to go. */
+function trInfo(t) {
+  const d = t.data;
+  const hidden = t.tools ? 0 : d.messages_total - d.turns.length;
+  const jump = (label, f) => h("button", { type: "button", class: "btn quiet sm", onclick: () => { f(); $("drawer-body").focus({ preventScroll: true }); } }, label);
+  const last = d.turns.length ? d.turns[d.turns.length - 1].index : 0;
+  const long = d.turns.length > TR_STEP;
+  const toEnd = () => { trShow(t, last, 0); const b = $("drawer-body"); b.scrollTop = b.scrollHeight; };
+  const goto = t.at !== null && !t.missing;
+  const targetHidden = goto && !d.turns.some((x) => x.index === t.at);
+  $("drawer-info").replaceChildren(...[
+    h("div", { class: "drawer-facts" },
+      h("span", {}, [
+        L(`${n(d.messages_total)} 条消息`, enPl(d.messages_total, "message")),
+        L(`${n(d.turns_total)} 轮`, enPl(d.turns_total, "turn")),
+        hidden ? L(`${n(hidden)} 条工具消息未显示`, `${enPl(hidden, "tool message")} hidden`) : null,
+      ].filter(Boolean).join(" · ")),
+      h("span", { class: "sp" }),
+      goto && !targetHidden ? jump(L(`回到第 ${n(t.at + 1)} 条`, `Back to message ${n(t.at + 1)}`), () => trShow(t, t.at, null)) : null,
+      long ? jump(L("开头", "Start"), () => trShow(t, 0, 0)) : null,
+      long ? jump(L("末尾", "End"), toEnd) : null),
+    ...t.notes.map((x) => h("p", { class: "drawer-note" }, x)),
+    targetHidden
+      ? h("p", { class: "drawer-note" }, L(`定位的第 ${n(t.at + 1)} 条是工具消息，现在没有显示。`, `Message ${n(t.at + 1)} is a tool message and hidden now.`),
+          jump(L("显示它", "Show it"), () => trLoad(t, true, null)))
+      : null,
+    d.masked && d.turns.some((x) => x.text.includes("***")) ? h("p", { class: "drawer-note quiet" }, L("密码和密钥已用 *** 遮盖。", "Passwords and keys are shown as ***.")) : null,
+  ].filter(Boolean));
 }
 
 function closeDrawer() {
   const dr = $("drawer");
   if (dr.hidden || dr.classList.contains("closing")) return;
   dr.classList.add("closing");
-  closeDrawer.timer = setTimeout(() => { dr.hidden = true; dr.classList.remove("closing"); }, 150);
+  openTranscript.now = null;
+  closeDrawer.timer = setTimeout(() => { dr.hidden = true; dr.classList.remove("closing"); $("drawer-body").replaceChildren(); }, 150);
+  // Back to the button it was opened with, which may have been painted anew.
+  const back = openTranscript.back;
+  const f = back && back.dataset && back.dataset.f;
+  const again = back && document.contains(back) ? back : f && [...document.querySelectorAll("[data-f]")].find((x) => x.dataset.f === f);
+  if (again) again.focus({ preventScroll: true });
+}
+
+/** Tab stays in the drawer while it is open. */
+function drawerTab(e) {
+  if (e.key !== "Tab" || S.dlg) return;
+  const all = [...$("drawer-panel").querySelectorAll("button:not([disabled]), input:not([disabled]), a[href], [tabindex='0']")].filter((x) => x.offsetParent);
+  const i = all.indexOf(document.activeElement);
+  if (!all.length || (i > 0 && i < all.length - 1) || (i === 0 && !e.shiftKey) || (i === all.length - 1 && e.shiftKey && i > 0)) return;
+  e.preventDefault();
+  all[e.shiftKey ? all.length - 1 : 0].focus();
 }
 
 // --------------------------------------------------------------- Settings
@@ -2291,38 +2953,8 @@ function settings() {
         h("button", { type: "button", class: "btn ghost sm", onclick: showKey }, L("查看", "Show")),
       );
 
-  const rawMem = S.mem.status || (S.ov && S.ov.memory);
-  const mv = deriveMemoryViewState(rawMem, S.job, S.ov && S.ov.sessions);
-  const semModelShort = (() => {
-    const id = String((rawMem && rawMem.model_id) || "");
-    if (rawMem && rawMem.test_embedder) return L("离线测试向量器", "Offline test embedder");
-    if (!id || id.includes("granite-embedding-107m")) return L("Granite 107M 多语言", "Granite 107M Multilingual");
-    if (id.includes("bge-small-zh")) return "BGE Small ZH";
-    if (id.includes("multilingual-e5-small")) return "Multilingual E5 Small";
-    return (rawMem && rawMem.model_name) || id;
-  })();
-  const semModelSize = rawMem && rawMem.model_bytes > 0 ? bytes(rawMem.model_bytes) : "223 MB";
-  const semModelRow = mv.downloading
-    ? row(
-        L("本地语义模型", "Local semantic model"),
-        mv.dlTotal > 10000
-          ? L(`正在下载（${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)}）…`, `Downloading (${bytes(mv.dlDone)} / ${bytes(mv.dlTotal)})…`)
-          : L("正在下载本地语义模型…", "Downloading local semantic model…"),
-        h("span", { class: "value", id: "adv-semantic-status" }, L("下载中…", "Downloading…")),
-      )
-    : mv.modelReady
-      ? row(
-          L("本地语义模型", "Local semantic model"),
-          rawMem && rawMem.test_embedder
-            ? L("已就绪（离线测试向量器）", "Ready (offline test embedder)")
-            : L(`已就绪（${semModelShort} · ${semModelSize}）`, `Ready (${semModelShort} · ${semModelSize})`),
-          h("span", { class: "value good", id: "adv-semantic-status" }, L("已启用", "Active")),
-        )
-      : row(
-          L("本地语义模型", "Local semantic model"),
-          L(`未下载（${semModelShort} · ${semModelSize}，按需下载一次后纯本地运行）`, `Not downloaded (${semModelShort} · ${semModelSize}, runs 100% locally)`),
-          h("button", { type: "button", class: "btn ghost sm", id: "adv-semantic-enable", disabled: mv.busy, onclick: enableMemoryModel }, L("启用", "Enable")),
-        );
+  out.push(...searchSection());
+  out.push(...mcpSection());
 
   const advDetails = h("details", {
     class: "card adv-details",
@@ -2333,7 +2965,7 @@ function settings() {
   h("summary", { class: "row click adv-summary" },
     h("span", { class: "grow" },
       h("span", { class: "t" }, L("高级设置与维护", "Advanced & maintenance")),
-      h("span", { class: "sub" }, L("语言、本地语义模型、MCP 接入、恢复密钥、手动批量归档与完整性校验", "Language, local semantic model, MCP integration, recovery key, manual batch archive & verify"))),
+      h("span", { class: "sub" }, L("语言、恢复密钥、手动批量归档与完整性校验", "Language, recovery key, manual batch archive & verify"))),
     h("span", { class: "chev" }, IC.chev())),
   h("div", { class: "adv-body" }, [
     row(
@@ -2345,36 +2977,13 @@ function settings() {
         ["en", "English"],
       ]),
     ),
-    semModelRow,
     keyRow,
-    row(
-      L("接入 AI 工具（MCP）", "Connect AI tools (MCP)"),
-      L("配置到 Claude Code 或 Codex，让 AI 调用 recall_memory 搜索历史对话中的技术决策与排障记录", "Configure hibernut MCP in Claude Code or Codex for recall_memory"),
-      h("span", { class: "actions" },
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => mcpInstall(["claude"]) }, brandSvg("claude", 13), "Claude Code"),
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => mcpInstall(["codex"]) }, brandSvg("codex", 13), "Codex")),
-    ),
-    row(
-      L("允许 AI 只读查询会话", "Allow AI read-only recall"),
-      L("开启后 MCP 可检索对话片段，发给 AI 前默认自动脱敏密钥", "Lets MCP read redacted passages; secrets are masked automatically"),
-      toggle("ai", c.ai && c.ai.enabled),
-    ),
-    row(
-      L("发给 AI 前遮盖密钥", "Mask secrets for AI"),
-      L("自动将 API Key、Token 和私钥替换为脱敏标记", "Automatically redacts API keys, tokens, and private keys"),
-      toggle("ai-mask", c.ai && c.ai.mask_secrets),
-    ),
     row(
       L("手动批量归档", "Manual batch archive"),
       readyCount > 0
         ? L(`立即按当前存储策略归档 ${n(readyCount)} 个到期旧会话`, `Archive ${enPl(readyCount, "inactive session")} using your active policy`)
         : L("按当前存储策略立即检查并归档到期旧会话", "Run archive pass immediately using your active storage policy"),
       h("button", { type: "button", class: "btn ghost sm", disabled: !!(S.job && S.job.running), onclick: putAwayOldNow }, L("立即归档", "Archive now")),
-    ),
-    row(
-      L("重建检索索引", "Rebuild search index"),
-      L("重新切分所有会话并刷新双语检索索引，不影响原始会话文件", "Re-chunks and re-indexes all sessions without altering originals"),
-      h("button", { type: "button", class: "btn ghost sm", disabled: !!(S.job && S.job.running), onclick: confirmMemoryRebuild }, L("重建索引", "Rebuild")),
     ),
     row(
       L("历史版本保留策略", "Version retention"),
@@ -2447,19 +3056,151 @@ function settings() {
   return out;
 }
 
+// ---- Settings: search, and AI tools (MCP)
+const settingsRow = (title, sub, right) => h("div", { class: "row" },
+  h("span", { class: "grow" },
+    h("span", { class: "t" }, title),
+    sub ? (sub instanceof Node ? sub : h("span", { class: "sub wrap" }, sub)) : null),
+  right);
+
+/** The rows of "Search"; painted again by paintMem() while something goes on. */
+function searchRows() {
+  const v = memView();
+  if (!v) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
+  const p = memParts(v);
+  const st = S.mem.status;
+  // Getting the model has a row of its own.
+  const model = v.kind === "download" || v.kind === "no-model";
+  const id = String(st.model_id || "");
+  const name = st.test_embedder ? L("测试用模型", "Test model")
+    : !id || id.includes("granite-embedding-107m") ? L("Granite 107M 多语言", "Granite 107M multilingual")
+      : id.includes("bge-small-zh") ? "BGE Small ZH"
+        : id.includes("multilingual-e5-small") ? "Multilingual E5 Small"
+          : st.model_name || id;
+  const stack = (title, parts, right) => h("div", { class: "row" },
+    h("span", { class: "grow" },
+      h("span", { class: "t" }, title),
+      h("span", { class: "sub wrap" }, parts.text),
+      memProgress(parts),
+      parts.note ? h("span", { class: "sub wrap" }, parts.note) : null,
+      parts.warn ? h("span", { class: "sub wrap" + (parts.bad ? " bad" : "") }, parts.warn) : null),
+    right);
+  const textOnly = v.kind === "download"
+    ? { text: memParts({ ...v, kind: "no-model" }).text }
+    : { text: p.text, warn: v.failedDownload ? "" : p.warn, bad: p.bad };
+  return [
+    stack(L("可以搜索的会话", "What can be searched"), model ? textOnly : p, model ? null : memButton(p, "btn ghost sm")),
+    model
+      ? stack(L("语义搜索", "Semantic search"),
+          v.kind === "download" ? p : { text: L("还没启用，全文搜索不需要它就能用。", "Not enabled. Full-text search works without it."), note: p.note, warn: v.failedDownload ? p.warn : "", bad: p.bad },
+          memButton(p, "btn sm"))
+      : settingsRow(L("语义搜索", "Semantic search"),
+          v.modelReady
+            ? L(`模型已在这台电脑上（${[name, v.modelSize].filter(Boolean).join("，")}），搜索时不联网`, `The model is on this computer (${[name, v.modelSize].filter(Boolean).join(", ")}). Searching works offline`)
+            : L("所有会话读取完后可以启用", "Can be enabled once all sessions are read"),
+          v.modelReady ? h("span", { class: "value good" }, L("已启用", "On")) : null),
+    settingsRow(
+      L("重建搜索索引", "Rebuild the search index"),
+      L("重新读取所有会话。会话和备份不受影响，但完成之前会搜不全", "Reads every conversation again. Sessions and backups stay as they are, but searches are incomplete until it is done"),
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.working, onclick: confirmMemoryRebuild }, L("重建", "Rebuild")),
+    ),
+  ];
+}
+
+function searchSection() {
+  return [h("span", { class: "label" }, L("搜索", "Search")), h("section", { class: "card", id: "settings-search" }, searchRows())];
+}
+
+async function loadMcpInfo() {
+  S.mcp = { loading: true };
+  try { S.mcp = await api("/api/mcp/info"); } catch (e) { S.mcp = { error: e.message }; }
+  if ($("settings-mcp")) $("settings-mcp").replaceWith(mcpCard());
+}
+
+/** What each MCP tool does, in the order the server lists them. One it doesn't know is shown by name. */
+const MCP_TOOLS = () => ({
+  recall_memory: L("按问题或关键词找出对话片段", "Finds passages by question or keyword"),
+  search_sessions: L("按关键词列出会话", "Lists sessions by keyword"),
+  read_session: L("读一个会话的对话", "Reads one conversation"),
+  session_stats: L("看会话数量、占用空间和备份情况", "Shows session counts, disk use and backups"),
+  restore_session: L("恢复一个会话", "Restores a session"),
+  archive_sessions: L("归档旧会话或指定的会话", "Archives old or chosen sessions"),
+  check_request: L("看你是否同意了请求", "Checks whether you approved a request"),
+});
+
+function mcpCard() {
+  if (!S.mcp) loadMcpInfo();
+  const i = S.mcp;
+  const c = S.settings;
+  const ai = c.ai || {};
+  const add = (id) => h("button", {
+    type: "button",
+    class: "btn ghost sm",
+    onclick: async (e) => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      await mcpInstall([id]);
+      b.disabled = false;
+    },
+  }, brandSvg(id, 13), AG[id].name);
+  const onOff = (key, on, label) => h("button", {
+    type: "button",
+    role: "switch",
+    "aria-checked": String(Boolean(on)),
+    "aria-label": label,
+    class: "switch" + (on ? " on" : ""),
+    onclick: () => setKey(key, on ? "off" : "on"),
+  }, h("span"));
+  const list = (asks) => h("dl", { class: "mcp-tools" }, i.tools.filter((t) => t.asks_first === asks).map((t) => [h("dt", { class: "mono" }, t.name), h("dd", {}, MCP_TOOLS()[t.name] || "")]));
+  const more = i.loading
+    ? [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))]
+    : i.error
+      ? [settingsRow("Antigravity", L("配置内容没有加载出来：", "Couldn't load the configuration: ") + i.error, h("button", { type: "button", class: "btn ghost sm", onclick: loadMcpInfo }, L("重试", "Try again")))]
+      : [
+          h("div", { class: "row stack" },
+            h("div", { class: "mcp-head" },
+              h("span", { class: "t" }, "Antigravity"),
+              h("button", { type: "button", class: "btn ghost sm", onclick: () => copy(i.antigravity.json, L("已复制配置", "Configuration copied")) }, L("复制配置", "Copy configuration"))),
+            h("span", { class: "sub wrap" }, L("把这段内容放进 ", "Put this in "), h("code", { class: "selectable" }, tilde(i.antigravity.file)),
+              L("。如果文件里已经有别的服务，只把 hibernut 这一项加到 mcpServers 里。", ". If the file already lists other servers, only add the hibernut entry to mcpServers.")),
+            h("pre", { class: "mcp-json mono selectable", tabindex: "0", "aria-label": L("Antigravity 的 MCP 配置", "MCP configuration for Antigravity") }, i.antigravity.json),
+            h("span", { class: "sub wrap" }, L("也可以在 Antigravity 的智能体面板顶部点「…」，依次选 MCP Servers、Manage MCP Servers、View raw config 打开这个文件。", "Or open the file from Antigravity: click … at the top of the agent side panel, then MCP Servers, Manage MCP Servers, View raw config."))),
+          h("div", { class: "row stack" },
+            h("span", { class: "t" }, L("AI 可以做什么", "What the AI can do")),
+            h("span", { class: "sub wrap" }, L("只读，直接可用：", "Only read, always allowed:")),
+            list(false),
+            h("span", { class: "sub wrap" }, L("会改动会话，只能提交请求，你在 hibernut 里同意后才执行：", "Change sessions, so they only file a request. Nothing happens until you allow it in hibernut:")),
+            list(true)),
+        ];
+  return h("section", { class: "card", id: "settings-mcp" },
+    settingsRow(
+      L("添加到 Claude Code 或 Codex", "Add to Claude Code or Codex"),
+      L("自动写入配置，之后新开的会话就能让 AI 搜索你以前的对话", "Writes the configuration for you. In new sessions the AI can then search your past conversations"),
+      h("span", { class: "actions" }, add("claude"), add("codex"))),
+    more,
+    settingsRow(
+      L("允许 AI 使用 hibernut", "Let AI tools use hibernut"),
+      L("关闭后，上面这些功能都会拒绝 AI 的调用", "When off, all of the tools above refuse to answer"),
+      onOff("ai", ai.enabled, L("允许 AI 使用 hibernut", "Let AI tools use hibernut"))),
+    settingsRow(
+      L("遮盖密码和密钥", "Mask passwords and keys"),
+      L("在这里查看对话，或 AI 读取整个会话时，用 *** 代替密码、API Key 和私钥。搜索结果始终会遮盖", "Shows *** for passwords, API keys and private keys when you open a conversation here or an AI reads one. Search results are always masked"),
+      onOff("ai-mask", ai.mask_secrets, L("遮盖密码和密钥", "Mask passwords and keys"))));
+}
+
+const mcpSection = () => [h("span", { class: "label" }, L("连接 AI 工具（MCP）", "Connect AI tools (MCP)")), mcpCard()];
+
 async function confirmMemoryRebuild() {
   const yes = await ask({
-    title: L("重建检索索引？", "Rebuild search index?"),
-    body: L("将重新切分所有会话并建立双语检索索引，原始会话与加密备份不受影响。", "Re-chunks and re-indexes all sessions for verbatim recall. Originals and backups stay untouched."),
+    title: L("重建搜索索引？", "Rebuild the search index?"),
+    body: L("所有会话会重新读取一遍，完成之前会搜不全。会话和备份不受影响。", "Every conversation is read again, and searches are incomplete until that is done. Sessions and backups stay as they are."),
     ok: L("重建", "Rebuild"),
   });
   if (!yes) return;
   runJob("/api/memory/rebuild", {}, (j) => {
     const err = jobError(j);
-    if (err) { toast(err.msg || L("重建失败", "Rebuild failed"), "err"); return; }
-    toast(L("检索索引已重建", "Search index rebuilt"), "ok");
-    loadMemoryStatus();
-    if (S.find.q.trim()) runRecall();
+    if (err) { toast(L("重建没有完成：", "Rebuilding didn't finish: ") + (err.msg || ""), "err"); return; }
+    indexingDone(j.result, L("搜索索引已重建", "The search index has been rebuilt"));
   });
 }
 
@@ -2559,10 +3300,26 @@ async function removeDest(name) {
 }
 
 async function mcpInstall(targets) {
+  let r;
   try {
-    const r = await api("/api/mcp/install", { body: { targets } });
-    toast(r.lines.join(L("；", "; ")));
-  } catch (e) { toast(e.message, "err"); }
+    r = await api("/api/mcp/install", { body: { targets } });
+  } catch (e) {
+    toast(L("没有添加成功：", "Couldn't add it: ") + e.message, "err");
+    return;
+  }
+  const bad = r.results.find((x) => !x.ok);
+  if (!bad) {
+    toast(r.results.map((x) => x.text).join(L("；", "; ")), "ok");
+    return;
+  }
+  const yes = await ask({
+    title: L("没能自动添加", "Couldn't add it automatically"),
+    body: bad.text,
+    extra: bad.command ? h("pre", { class: "mcp-json mono selectable" }, bad.command) : null,
+    ok: bad.command ? L("复制命令", "Copy command") : L("好", "OK"),
+    cancel: L("关闭", "Close"),
+  });
+  if (yes && bad.command) copy(bad.command);
 }
 
 function folderField(f) {
@@ -3389,10 +4146,10 @@ function drawShareCard(canvas, report, theme, range) {
 
   // Editorial Footer (zero private paths, hostnames, emails, titles, or "0 B freed")
   const o = S.ov || {};
-  const mem = o.memory || S.mem.status || {};
-  const remembered = Math.max(Number(o.sessions || 0), Number(mem.indexed_sessions || 0));
+  const mv = memView();
+  const remembered = mv ? mv.searchable : 0;
   const freedBytes = overviewMetrics(o).freed;
-  const chunkCount = Number(mem.total_chunks ?? mem.indexed_chunks ?? 0);
+  const chunkCount = mv ? mv.chunks : 0;
 
   const footLeft = freedBytes > 0
     ? L(`已索引 ${n(remembered)} 个会话  ·  已释放 ${bytes(freedBytes)}`, `${sessionsN(remembered)} indexed  ·  ${bytes(freedBytes)} freed`)
@@ -3530,13 +4287,17 @@ function go(page, patch) {
   S.moreOpen = "";
   if (!patch || patch.open === undefined) S.open = "";
   paint();
-  if (S.page === "find") {
-    loadMemoryStatus(true);
-    if (S.find.q.trim()) runRecall();
-    else loadRows();
-  }
+  if (S.page === "find") openedFind();
   if (S.page === "settings") loadSettings();
   if (S.page === "usage") loadUsage();
+}
+
+function openedFind() {
+  loadMemoryStatus();
+  loadProjects();
+  loadExamples();
+  if (S.find.q.trim()) runRecall();
+  else loadRows();
 }
 
 function focusFindInput() {
@@ -3611,7 +4372,7 @@ async function loadSettings() {
     [S.settings, S.devices, S.mem.status] = await Promise.all([
       api("/api/settings"),
       api("/api/devices"),
-      api("/api/memory/status").catch(() => S.mem.status),
+      fetchMemory().catch(() => S.mem.status),
     ]);
   } catch (e) { toast(e.message, "err"); }
   if (S.page === "settings") paint();
@@ -3627,7 +4388,7 @@ async function refresh(auto) {
         ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; })
         : S.settings,
       api("/api/update").catch(() => S.update),
-      api("/api/memory/status").catch(() => S.mem.status),
+      fetchMemory().catch(() => S.mem.status),
     ]);
   } catch (e) {
     if (S.restarting) return waitForRestart();
@@ -3643,14 +4404,14 @@ async function refresh(auto) {
   if (S.ov.lang) S.lang = S.ov.lang;
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 1500);
-  } else if (S.mem.status && S.mem.status.backfill_running && !S.scanTimer) {
+  } else if (memView() && (/-running$/.test(memView().kind) || memView().kind === "text-waiting") && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 2500);
   }
 
   if (S.page === "find") {
     paintChrome();
     paintRun();
-    if ($("mem-status-host")) $("mem-status-host").replaceChildren(...compactMemoryBars());
+    paintMem();
     if (!S.find.q.trim()) await loadRows();
     else if (!auto) paint();
     return;
@@ -3669,6 +4430,7 @@ async function refresh(auto) {
   if (auto && S.page === "home" && document.activeElement && document.activeElement.tagName === "INPUT") {
     paintChrome();
     paintRun();
+    paintMem();
     return;
   }
   paint();
@@ -3697,6 +4459,7 @@ window.addEventListener("resize", () => {
   if (S.dlg && S.dlg.el) placeSegs(S.dlg.el);
 }, { passive: true });
 $("drawer-close").addEventListener("click", closeDrawer);
+$("drawer").addEventListener("keydown", drawerTab);
 $("pane").addEventListener("scroll", () => {
   const f = $("main").querySelector(".filters");
   if (f) {
@@ -3775,8 +4538,8 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "Escape") {
-    if (S.moreOpen) { S.moreOpen = ""; if (S.page === "find") paintFindResults(); return; }
     if (!$("drawer").hidden) { closeDrawer(); return; }
+    if (S.moreOpen) { S.moreOpen = ""; if (S.page === "find") paintFindResults(); return; }
     const a = document.activeElement;
     if (a && a.tagName === "INPUT") a.blur();
   }
@@ -3815,8 +4578,7 @@ document.addEventListener("scroll", hideTip, true);
   paint();
   await refresh();
   if (S.page === "find") {
-    if (S.find.q.trim()) runRecall();
-    else loadRows();
+    openedFind();
   } else if (S.page === "usage") {
     loadUsage();
   } else if (S.page === "settings") {
@@ -3824,6 +4586,8 @@ document.addEventListener("scroll", hideTip, true);
   }
   const j = await api("/api/job").catch(() => null);
   if (j && j.running) pollJob();
+  // One that failed before this page was opened: say so and offer it again.
+  else if (j && j.error && !S.job) { S.job = j; paintMem(); }
   setInterval(() => {
     if (!(S.job && S.job.running) && document.visibilityState === "visible") refresh(true);
   }, 60000);
