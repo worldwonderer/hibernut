@@ -418,10 +418,11 @@ fn basic_pair(v: &str) -> bool {
     colon
 }
 
-/// Passwords commands take without a name: `curl -u me:pw`, `sshpass -p pw`, `mysql -ppw`.
+/// Passwords commands take without a name: `curl -u me:pw`, `sshpass -p pw`,
+/// `mysql -ppw`, `docker login -p pw`, `redis-cli -a pw`.
 fn command_passwords(text: &str, out: &mut Vec<(usize, usize)>) {
     static P: OnceLock<Regex> = OnceLock::new();
-    let p = re(&P, r"[ \t](?:-u|--user|--proxy-user)(?:[ \t]+|=)|sshpass[ \t]+-p[ \t]*|(?:mysql|mariadb|mysqldump|mysqladmin)[ \t][^\n|;&]{0,160}?[ \t]-p");
+    let p = re(&P, r"[ \t](?:-u[ \t]*|(?:--user|--proxy-user)(?:[ \t]+|=))|sshpass[ \t]+-p[ \t]*|(?:mysql|mariadb|mysqldump|mysqladmin)[ \t][^\n|;&]{0,160}?[ \t]-p|(?:docker|podman)[ \t]+login[ \t][^\n|;&]{0,160}?-p[ \t]+|redis-cli[ \t](?:[^\n|;&]{0,160}?[ \t])?-a[ \t]+");
     let b = text.as_bytes();
     for m in p.find_iter(text) {
         let mut start = m.end();
@@ -439,7 +440,7 @@ fn command_passwords(text: &str, out: &mut Vec<(usize, usize)>) {
             let line = b[from..m.start()].iter().rposition(|&c| c == b'\n').map(|p| from + p + 1).unwrap_or(from);
             let is_curl = b[line..m.start()].windows(4).any(|w| w == b"curl") || b[line..m.start()].windows(4).any(|w| w == b"wget");
             match b[start..end].iter().position(|&c| c == b':') {
-                Some(c) if is_curl => start += c + 1,
+                Some(c) if is_curl && !b[start + c + 1..end].starts_with(b"//") => start += c + 1,
                 _ => continue,
             }
         }
@@ -468,8 +469,16 @@ enum Name {
 enum Sep {
     Eq,
     Colon,
-    /// "the password is …", 密码是…
+    /// "the password is …", 密码是…, 密码改成…
     Is,
+    /// "set the token to …", `TOKEN → …`, `TOKEN (…)`
+    To,
+    /// `"--token", "…"`, `setenv("TOKEN", "…")`
+    Next,
+    /// `token:` with the value on the next line
+    Below,
+    /// `secret set TOKEN --body VALUE`
+    Body,
     /// A table cell.
     Cell,
     /// `--token VALUE`, `ENV TOKEN VALUE`, `password "…"`
@@ -493,6 +502,8 @@ struct Named<'a> {
     query: bool,
     /// An argument: `f(name=…`, `f(a, name=…`
     arg: bool,
+    /// Up to where cookies have been looked at: one header may name many.
+    cookies_to: &'a std::cell::Cell<usize>,
 }
 
 fn named_values(text: &str, out: &mut Vec<(usize, usize)>) {
@@ -502,6 +513,7 @@ fn named_values(text: &str, out: &mut Vec<(usize, usize)>) {
         r"(?i-u:secret|token|passw|pwd|passphrase|passcode|_pass|\.pass|credential|creds|key|auth|cookie|signature|sig)|[a-z]Pass|密码|口令|密钥|私钥|令牌|凭证",
     );
     let b = text.as_bytes();
+    let cookies_to = &std::cell::Cell::new(0);
     let mut done = 0;
     let mut at = 0;
     while let Some(m) = p.find_at(text, at) {
@@ -540,10 +552,11 @@ fn named_values(text: &str, out: &mut Vec<(usize, usize)>) {
                 flag: raw.starts_with("--") || (raw.starts_with('-') && raw.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')),
                 query: matches!(before, Some(b'?' | b'&')) || text[..start].ends_with("&amp;"),
                 arg: matches!(before, Some(b'(' | b',')),
+                cookies_to,
             }
         } else {
             let name = if matches!(m.as_str(), "密码" | "口令") { Name::Password } else { Name::Secret };
-            Named { text, name, start: m.start(), end: m.end(), caps: false, flag: false, query: false, arg: false }
+            Named { text, name, start: m.start(), end: m.end(), caps: false, flag: false, query: false, arg: false, cookies_to }
         };
         let before = out.len();
         named.find(out);
@@ -679,7 +692,9 @@ fn quoted(text: &str, at: usize) -> Option<Quoted> {
     for (open, close) in [("“", "”"), ("「", "」"), ("‘", "’")] {
         if text[i..].starts_with(open) {
             let start = i + open.len();
-            let len = text[start..].find([close.chars().next().unwrap(), '\n']).unwrap_or(text.len() - start);
+            // Often there is no closing one: don't read a long line for each.
+            let most = text[start..].char_indices().nth(VALUE).map_or(text.len() - start, |(i, _)| i);
+            let len = text[start..start + most].find([close.chars().next().unwrap(), '\n']).unwrap_or(most);
             return Some(Quoted { start, end: start + len, after: start + len });
         }
     }
@@ -735,10 +750,20 @@ impl Named<'_> {
         if let Some(q) = quoted(text, at) {
             let v = &text[q.start..q.end];
             let ok = self.quoted_secret(v);
-            // `password "x1y2"`, "the token `x1y2`": only if it can't be a word.
-            if ok && (!matches!(sep, Sep::Space | Sep::Is | Sep::Cell) || self.flag || is_mixed(v)) {
+            let ok = ok
+                && match sep {
+                    // `"--token", "--verbose"`, `["AUTH_SECRET", "S3_BUCKET"]`
+                    Sep::Next => !v.starts_with('-') && (self.flag || looks_random(v) || (is_mixed(v) && v.bytes().any(|c| c.is_ascii_lowercase()) && classify(v).is_none())),
+                    // `password "x1y2"`, "the token `x1y2`": only if it can't be a word.
+                    Sep::Space | Sep::Is | Sep::To | Sep::Cell | Sep::Below => self.flag || is_mixed(v),
+                    _ => true,
+                };
+            if ok {
                 out.push((q.start, q.end));
             }
+            return;
+        }
+        if sep == Sep::Next {
             return;
         }
         let end = self.value_end(sep, at, tight, VALUE);
@@ -779,6 +804,9 @@ impl Named<'_> {
                 _ => break,
             }
         }
+        if let Some(at) = self.value_field(i) {
+            return Some((Sep::Colon, at, false));
+        }
         let blanks = |mut i: usize| {
             while matches!(b.get(i), Some(b' ' | b'\t')) {
                 i += 1;
@@ -802,10 +830,21 @@ impl Named<'_> {
         } else if rest.starts_with('=') || rest.starts_with("!=") {
             let n = rest.bytes().take_while(|c| matches!(c, b'=' | b'!' | b'>' | b'~')).count();
             (Sep::Eq, i + n.min(3))
+        } else if rest.starts_with("?=") {
+            (Sep::Eq, i + 2)
+        } else if rest.starts_with(',') && (self.flag || self.caps) && i > self.end {
+            let j = i + 1 + rest[1..].bytes().take(64).take_while(u8::is_ascii_whitespace).count();
+            return quoted(self.text, j).map(|_| (Sep::Next, j, false));
         } else if rest.starts_with('|') && !rest.starts_with("||") {
             (Sep::Cell, i + 1)
         } else if spaced && rest.starts_with("is ") {
             (Sep::Is, i + 3)
+        } else if let Some(n) = ["to ", "→", "->", "("].iter().find(|w| spaced && rest.starts_with(**w)).map(|w| w.len()) {
+            (Sep::To, i + n)
+        } else if let Some(n) = ["的值是", "的值为", "值是", "值为", "设为", "设置为", "设成", "设置成", "改为", "改成", "换成", "更新为"].iter().find(|w| rest.starts_with(**w)).map(|w| w.len()) {
+            (Sep::Is, i + n)
+        } else if let Some(n) = ["--body", "-b", "--value"].iter().find(|w| self.caps && spaced && rest.starts_with(**w) && matches!(rest.as_bytes().get(w.len()), Some(b' ' | b'='))).map(|w| w.len()) {
+            (Sep::Body, i + n + 1)
         } else if rest.starts_with('是') || rest.starts_with('为') {
             let j = i + '是'.len_utf8();
             (Sep::Is, j + self.text[j..].chars().next().filter(|c| matches!(c, ':' | '：')).map_or(0, char::len_utf8))
@@ -820,12 +859,48 @@ impl Named<'_> {
         if self.text[j..].starts_with("**") && !self.text[j..].starts_with(MASK) {
             j = blanks(j + 2);
         }
+        if sep == Sep::Colon {
+            if let Some(below) = self.below(j) {
+                return Some((Sep::Below, below, false));
+            }
+        }
         Some((sep, j, !spaced && j == after))
+    }
+
+    /// `{"name": "TOKEN", "value": "…"}`, `- name: TOKEN⏎  value: …`: where the value starts.
+    fn value_field(&self, at: usize) -> Option<usize> {
+        let b = self.text.as_bytes();
+        let gap = |c: u8| c.is_ascii_whitespace() || matches!(c, b',' | b'"' | b'\'' | b'\\');
+        let mut i = at + b[at..].iter().take(64).take_while(|c| gap(**c)).count();
+        // `\n` spelled out
+        i += (b.get(i) == Some(&b'n') && b[i - 1] == b'\\') as usize;
+        i += b[i..].iter().take(64).take_while(|c| gap(**c)).count();
+        if i == at || !b.get(i..i + 5)?.eq_ignore_ascii_case(b"value") {
+            return None;
+        }
+        i += 5;
+        i += b[i..].iter().take(8).take_while(|c| matches!(c, b'"' | b'\'' | b'\\')).count();
+        i += b[i..].iter().take(8).take_while(|c| matches!(c, b' ' | b'\t')).count();
+        matches!(b.get(i), Some(b':' | b'=')).then(|| i + 1 + b[i + 1..].iter().take(8).take_while(|c| matches!(c, b' ' | b'\t')).count())
+    }
+
+    /// YAML: nothing after `token:` (or a `|`), and one word alone on the next line.
+    fn below(&self, at: usize) -> Option<usize> {
+        let b = self.text.as_bytes();
+        let mut i = at + b[at..].iter().take(3).take_while(|c| matches!(c, b'|' | b'>' | b'-' | b'+')).count();
+        i += (b.get(i) == Some(&b'\r')) as usize;
+        if b.get(i) != Some(&b'\n') {
+            return None;
+        }
+        let indent = b[i + 1..].iter().take(64).take_while(|c| matches!(c, b' ' | b'\t')).count();
+        let start = i + 1 + indent;
+        let len = b[start..].iter().take(VALUE).take_while(|c| !c.is_ascii_whitespace()).count();
+        (indent > 0 && len > 0 && b.get(start + len).is_none_or(|c| matches!(c, b'\n' | b'\r'))).then_some(start)
     }
 
     /// Dockerfile: `ENV TOKEN value`, `ARG …`
     fn after_env(&self) -> bool {
-        self.caps && ["ENV ", "ARG ", "env ", "SetEnv "].iter().any(|p| self.text[..self.start].ends_with(p))
+        self.caps && ["ENV ", "ARG ", "env ", "SetEnv ", "setx "].iter().any(|p| self.text[..self.start].ends_with(p))
     }
 
     /// Go: `var token string = "…"`
@@ -877,8 +952,12 @@ impl Named<'_> {
             Some(q) => (q.start, q.end),
             None => {
                 let mut end = at;
-                while end < b.len() && !matches!(b[end], b'\n' | b'\r' | b'"' | b'\'' | b'`') && !(b[end] == b'\\' && b.get(end + 1).is_some_and(|c| matches!(c, b'n' | b'r' | b'"' | b'\\'))) {
+                // A header isn't longer; reading on would add up when it repeats.
+                while end < b.len() && end - at < 2 * VALUE && !matches!(b[end], b'\n' | b'\r' | b'"' | b'\'' | b'`') && !(b[end] == b'\\' && b.get(end + 1).is_some_and(|c| matches!(c, b'n' | b'r' | b'"' | b'\\'))) {
                     end += 1;
+                }
+                while !self.text.is_char_boundary(end) {
+                    end -= 1;
                 }
                 (at, end)
             }
@@ -912,11 +991,12 @@ impl Named<'_> {
 
     /// `Cookie: a=…; b=…`: values that look like a session, not `SameSite=None`.
     fn cookies(&self, sep: Sep, at: usize, out: &mut Vec<(usize, usize)>) {
-        if sep != Sep::Colon {
+        if sep != Sep::Colon || at < self.cookies_to.get() {
             return;
         }
         let line = &self.text[at..];
         let line = &line[..line.find(['\n', '\r', '"', '\'', '`', '\\']).unwrap_or(line.len())];
+        self.cookies_to.set(at + line.len());
         let mut i = at;
         for part in line.split_inclusive(';') {
             if let Some(eq) = part.find('=') {
@@ -991,7 +1071,9 @@ impl Named<'_> {
     /// Is this unquoted value a literal secret, rather than code, a type or prose?
     fn plain_secret(&self, sep: Sep, tight: bool, v: &str, end: usize) -> bool {
         let env = self.is_env(sep, tight);
-        let given = env || self.query || (self.flag && matches!(sep, Sep::Eq | Sep::Space)) || (sep == Sep::Space && self.after_env());
+        // `x-api-key: value` as a header, to the end of the line or quotes.
+        let header = sep == Sep::Colon && self.text[self.start..].get(..2).is_some_and(|x| x.eq_ignore_ascii_case("x-")) && v.len() >= 6 && matches!(self.text.as_bytes().get(end), None | Some(b'\n' | b'\r' | b'"' | b'\'' | b'`' | b'\\'));
+        let given = env || header || self.query || sep == Sep::Body || (self.flag && matches!(sep, Sep::Eq | Sep::Space)) || (sep == Sep::Space && self.after_env());
         if v.is_empty() || is_placeholder(v) || is_reference(v) || is_env_name(v) || is_known_word(v) || is_path(v) || is_code(v, given) || v.contains("://") {
             return false;
         }
@@ -1005,6 +1087,8 @@ impl Named<'_> {
         }
         match sep {
             Sep::Is => return v.len() >= if password { 6 } else { 12 } && has_digit(v) && has_alpha(v) && !v.contains(['/', '.', '(', ':']),
+            Sep::To => return looks_random(v) || (password && v.len() >= 6 && has_digit(v) && has_alpha(v) && !v.contains(['/', '.', '(', ':'])),
+            Sep::Below => return looks_random(v),
             Sep::Cell => return v.len() >= 8 && is_mixed(v),
             Sep::Space if !given => return false,
             _ => {}
@@ -1022,7 +1106,11 @@ impl Named<'_> {
             // `token = token2`, `secret: value1`, `token = a+b`
             let letters = v.trim_end_matches(|c: char| c.is_ascii_digit());
             let numbered = v.len() - letters.len() <= 2 && letters.bytes().all(|c| c.is_ascii_alphabetic() || c == b'_');
-            return password || !(numbered || (!tight && !has_digit(v)));
+            return password || !((numbered && !self.caps) || (!tight && !has_digit(v)));
+        }
+        // `secret=abc,def;ghi`: no word, and code would have brackets.
+        if tight && sep == Sep::Eq && !self.arg && v.len() >= 6 && v.contains([',', ';']) && !v.contains(['(', ')', '[', ']', '{', '}', '<', '>']) {
+            return true;
         }
         // Letters only from here on: a word, unless it stands where nothing else could.
         let plain = v.bytes().all(|c| c.is_ascii_lowercase() || c == b'-') || (self.caps && is_plain_word(v) && !v.starts_with(|c: char| c.is_ascii_uppercase()));
@@ -1183,6 +1271,9 @@ fn looks_random(v: &str) -> bool {
         return false;
     }
     let digits = v.bytes().filter(|c| c.is_ascii_digit()).count();
+    if v.len() >= 32 && digits > 0 && digits < v.len() && v.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
     v.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| {
         let t = turns(s) * 100;
         (s.len() >= 12 && has_digit(s) && has_alpha(s) && t >= s.len() * 22) || (s.len() >= 16 && t >= s.len() * 36)
@@ -1278,6 +1369,30 @@ mod tests {
             c(":password => \"hunter\"", &["hunter"], &[":password => "]),
             c("config[\"token\"] = \"abc\"", &["\"abc\""], &["config[\"token\"]"]),
             c("<password>hunter</password>", &["hunter"], &["<password>", "</password>"]),
+            c("client_secret=abc,def;ghi next", &["abc", "def", "ghi"], &["client_secret=", " next"]),
+            c("AUTH_SECRET ?= abcdefgh", &["abcdefgh"], &["AUTH_SECRET ?= "]),
+            c("  AUTH_SECRET: abcdefgh1", &["abcdefgh1"], &["AUTH_SECRET: "]),
+            c("STRIPE_KEY=0123456789abcdef0123456789abcdef", &["012345", "abcdef"], &["STRIPE_KEY="]),
+            c("-H 'x-api-key: abcdefg'", &["abcdefg"], &["x-api-key: "]),
+            c("X-API-KEY: 1234567890\nAccept: */*", &["1234567890"], &["X-API-KEY: ", "Accept: */*"]),
+            // The name in one field, the value in the next
+            c("- name: DB_PASSWORD\n  value: hunter2abc\n- name: PORT\n  value: 80", &["hunter2abc"], &["name: DB_PASSWORD", "value: 80"]),
+            c(r#"{"key":"AUTH_SECRET","value":"hunter2abc","type":"plain"}"#, &["hunter2abc"], &["AUTH_SECRET", "\"type\":\"plain\""]),
+            c(r#"{"out":"- name: AUTH_SECRET\n  value: hunter2abc\n"}"#, &["hunter2abc"], &["name: AUTH_SECRET"]),
+            c("token: |\n  {HEX}\nnext: 1", &["{HEX}"], &["token: |", "next: 1"]),
+            c(r#"["deploy", "--token", "abcdef", "--verbose"]"#, &["abcdef"], &["--token", "--verbose"]),
+            c(r#"{\"command\":[\"x\",\"--password\",\"two words\"]}"#, &["two words"], &["--password"]),
+            c("monkeypatch.setenv(\"AUTH_SECRET\", \"hunter2abc\")", &["hunter2abc"], &["setenv(\"AUTH_SECRET\""]),
+            c("gh secret set AUTH_SECRET --body hunterabc", &["hunterabc"], &["AUTH_SECRET --body "]),
+            c("setx AUTH_TOKEN abcdefg", &["abcdefg"], &["setx AUTH_TOKEN "]),
+            c("docker login -u me -p hunterabc ghcr.io", &["hunterabc"], &["-u me -p ", " ghcr.io"]),
+            c("redis-cli -h db -a hunterabc ping", &["hunterabc"], &["-h db -a ", " ping"]),
+            c("curl -uadmin:hunterabc https://api", &["hunterabc"], &["-uadmin:", "https://api"]),
+            c("I set AUTH_SECRET to {HEX}.", &["{HEX}"], &["AUTH_SECRET to "]),
+            c("AUTH_SECRET → {HEX}", &["{HEX}"], &["AUTH_SECRET → "]),
+            c("AUTH_SECRET ({HEX})", &["{HEX}"], &["AUTH_SECRET ("]),
+            c("AUTH_SECRET 的值是 {HEX}", &["{HEX}"], &["AUTH_SECRET 的值是 "]),
+            c("把数据库密码改成 hunter2abc，再重启", &["hunter2abc"], &["密码改成 ", "，再重启"]),
             c("//registry.npmjs.org/:_authToken=abcd-ef01", &["abcd-ef01"], &["_authToken="]),
             // Prose, Markdown, Chinese
             c("**Password:** hunter2", &["hunter2"], &["**Password:** "]),
@@ -1306,7 +1421,8 @@ mod tests {
             "session_id: 2c81d0e4-1111-4222-8333-944455556666", "key: claude:2c81d0e4-1111-4222-8333-944455556666", "eos_token: \"</s>\"", "password_hash: string", "token_count = 12", "tokenizer = load()", "`token`, `secret` and `key`",
             "AUTH_SECRET 轮换之后要重启", "密码是必填的", "密钥管理", "这个 token 是一次性的", "密码：必填", "令牌刷新逻辑", "AUTH_SECRET", "docker run -u 1000:1000 app", "mkdir -p src/token", "password: 8 characters", "the key is sha256 hashed",
             "MONKEY=banana", "turkey: sandwich", "public_key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE", "token: TokenKind,", "secret = load_secret()", "password = getpass()", "pass: 45 tests", "tokens = tokenize(text)", "const token = await getToken();",
-            "starts with \"-----BEGIN CERTIFICATE-----\"",
+            "starts with \"-----BEGIN CERTIFICATE-----\"", "[\"AUTH_SECRET\", \"S3_BUCKET\"]", "[\"--token\", \"--verbose\"]", "add the token to user1234profile", "- name: AUTH_SECRET\n  valueFrom:\n    secretKeyRef: x1",
+            "secret:\n  enabled2: true", "token (see v2docs)", "把 token 改为 JWT", "client_secret=a,f(x)", "x-api-key: see the docs", "curl -u https://example.com",
         ]
     }
 
@@ -1420,7 +1536,7 @@ mod tests {
         assert!(!m.contains("hunter2") && !m.contains("abcdef0123"));
         let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 5 });
         assert!(took < limit, "{took:?}");
-        for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "token:a:b:"] {
+        for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "token:a:b:", "cookie:a;", "cookie: a=b; ", "authorization:", "authorization: x ", "key: “a", "key:\n a", "\"KEY\",\"a\""] {
             let t0 = std::time::Instant::now();
             mask(&bad.repeat((1 << 20) / bad.len()));
             assert!(t0.elapsed() < limit, "{bad:?} took {:?}", t0.elapsed());
