@@ -24,7 +24,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -48,6 +51,7 @@ pub struct App {
     reader: Mutex<Engine>,
     job: Mutex<Job>,
     scan: Mutex<ScanState>,
+    backfill_running: AtomicBool,
     token: String,
     port: u16,
 }
@@ -110,6 +114,40 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
         s.running = false;
         s.last = now_ms();
         drop(s);
+        crate::util::release_memory();
+        kick_memory_backfill(&app, 8);
+    });
+}
+
+/// Gently index a small bounded batch of sessions on background thread priority
+/// when not paused, without blocking UI requests or blasting fans.
+fn kick_memory_backfill(app: &Shared, batch: usize) {
+    if app.backfill_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    if app.job.lock().unwrap().running || app.scan.lock().unwrap().running {
+        app.backfill_running.store(false, Ordering::SeqCst);
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        crate::util::background_thread();
+        let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+        let res = Engine::open_at(paths).and_then(|mut e| {
+            let mem_paused = e.index.kv_get("memory_paused")?.as_deref() == Some("1");
+            if e.cfg.paused || mem_paused {
+                return Ok(());
+            }
+            let st = e.memory_status()?;
+            if !st.paused && st.pending_sessions > 0 {
+                let _ = e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = res {
+            eprintln!("[{}] memory backfill skipped: {e:#}", chrono::Local::now().format("%F %T"));
+        }
+        app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
     });
 }
@@ -177,7 +215,14 @@ pub fn run_daemon() -> Result<()> {
 
 fn serve(paths: Paths, port: u16, token: String, scheduler: bool, open: Option<String>) -> Result<()> {
     let engine = Engine::open_at(paths)?;
-    let app: Shared = Arc::new(App { reader: Mutex::new(engine), job: Mutex::new(Job::default()), scan: Mutex::new(ScanState::default()), token, port });
+    let app: Shared = Arc::new(App {
+        reader: Mutex::new(engine),
+        job: Mutex::new(Job::default()),
+        scan: Mutex::new(ScanState::default()),
+        backfill_running: AtomicBool::new(false),
+        token,
+        port,
+    });
     kick_scan(&app);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     rt.block_on(async move {
@@ -229,7 +274,13 @@ pub fn router(app: Shared) -> Router {
         .route("/api/requests", get(list_requests))
         .route("/api/requests/:id/:action", post(decide_request))
         .route("/api/devices", get(devices))
-        .route("/api/mcp/install", post(mcp_install));
+        .route("/api/mcp/install", post(mcp_install))
+        .route("/api/memory/status", get(memory_status))
+        .route("/api/memory/recall", get(memory_recall_get).post(memory_recall_post))
+        .route("/api/memory/enable", post(start_memory_enable))
+        .route("/api/memory/backfill", post(start_memory_backfill))
+        .route("/api/memory/rebuild", post(start_memory_rebuild))
+        .route("/api/memory/pause", post(set_memory_pause));
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
@@ -389,6 +440,9 @@ fn job_label(k: &str) -> &'static str {
         "prune" => s("清理", "cleaning up"),
         "verify" => s("校验", "verifying"),
         "update" => s("更新", "updating"),
+        "memory-enable" => s("启用向量模型", "enabling semantic model"),
+        "memory-backfill" => s("建立记忆索引", "indexing memory"),
+        "memory-rebuild" => s("重建记忆索引", "rebuilding memory index"),
         _ => s("工作", "working"),
     }
 }
@@ -409,6 +463,7 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         kick_scan(&app);
     }
     let scanning = app.scan.lock().unwrap().clone();
+    let app_for_mem = app.clone();
     read(&app, move |e| {
         let o = e.overview()?;
         let mut v = serde_json::to_value(&o)?;
@@ -416,6 +471,9 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         v["lang"] = json!(crate::i18n::code());
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
+        if let Ok(ms) = build_memory_status(e, &app_for_mem) {
+            v["memory"] = ms;
+        }
         Ok(v)
     })
     .await
@@ -870,6 +928,207 @@ async fn mcp_install(AxState(app): AxState<Shared>, Json(r): Json<McpReq>) -> Ap
     read(&app, move |_| Ok(json!({"lines": crate::mcp::install(&r.targets, false)?}))).await
 }
 
+// ------------------------------------------------------------------ memory
+
+fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
+    let st = e.memory_status()?;
+    let mem_paused = e.index.kv_get("memory_paused")?.as_deref() == Some("1");
+    let job_running = {
+        let j = app.job.lock().unwrap();
+        j.running && j.kind.starts_with("memory-")
+    };
+    let backfill_running = app.backfill_running.load(Ordering::Relaxed) || job_running;
+    let mut v = serde_json::to_value(&st)?;
+    v["backfill_running"] = json!(backfill_running);
+    v["paused"] = json!(st.paused || e.cfg.paused || mem_paused);
+    Ok(v)
+}
+
+async fn memory_status(AxState(app): AxState<Shared>) -> ApiResult {
+    let app2 = app.clone();
+    read(&app, move |e| build_memory_status(e, &app2)).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MemoryRecallReq {
+    #[serde(default, alias = "q")]
+    query: String,
+    agent: Option<String>,
+    project: Option<String>,
+    since: Option<String>,
+    since_days: Option<i64>,
+    limit: Option<usize>,
+    neighbors: Option<usize>,
+}
+
+async fn memory_recall_get(AxState(app): AxState<Shared>, Query(req): Query<MemoryRecallReq>) -> ApiResult {
+    memory_recall(app, req).await
+}
+
+async fn memory_recall_post(
+    AxState(app): AxState<Shared>,
+    Query(qreq): Query<MemoryRecallReq>,
+    body: std::result::Result<Json<MemoryRecallReq>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let req = match body {
+        Ok(Json(mut b)) => {
+            if b.query.trim().is_empty() {
+                b.query = qreq.query;
+            }
+            if b.agent.is_none() {
+                b.agent = qreq.agent;
+            }
+            if b.project.is_none() {
+                b.project = qreq.project;
+            }
+            if b.since.is_none() {
+                b.since = qreq.since;
+            }
+            if b.since_days.is_none() {
+                b.since_days = qreq.since_days;
+            }
+            if b.limit.is_none() {
+                b.limit = qreq.limit;
+            }
+            if b.neighbors.is_none() {
+                b.neighbors = qreq.neighbors;
+            }
+            b
+        }
+        Err(_) => qreq,
+    };
+    memory_recall(app, req).await
+}
+
+async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
+    kick_scan(&app);
+    let scanning = app.scan.lock().unwrap().running;
+    read(&app, move |e| {
+        let q = req.query.trim();
+        anyhow::ensure!(!q.is_empty(), "{}", s("请输入要回忆的问题或关键词", "Enter a question or keywords to recall"));
+        let agent = match req.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                AgentKind::parse(raw)
+                    .with_context(|| crate::t!("不认识的工具 {raw}（可选 claude / codex / agy）", "Unknown tool {raw} (choose claude / codex / agy)"))?,
+            ),
+            None => None,
+        };
+        let since_ms = if let Some(days) = req.since_days.filter(|&d| d > 0) {
+            Some(now_ms() - days * 86_400_000)
+        } else if let Some(raw) = req.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match raw.to_ascii_lowercase().as_str() {
+                "all" => None,
+                "today" => Some(now_ms() - 86_400_000),
+                _ => Some(now_ms() - crate::util::parse_duration_ms(raw)?),
+            }
+        } else {
+            None
+        };
+        if !scanning {
+            if let Ok(st) = e.memory_status() {
+                let mem_paused = e.index.kv_get("memory_paused").ok().flatten().as_deref() == Some("1");
+                if st.total_chunks == 0 && !st.paused && !mem_paused && st.total_sessions > 0 {
+                    let _ = e.memory_backfill(Some(16), &crate::engine::no_progress);
+                }
+            }
+        }
+        let rq = crate::memory::RecallQuery {
+            query: q.to_string(),
+            agent,
+            project: req.project.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            since_ms,
+            limit: req.limit.unwrap_or(8).clamp(1, 50),
+            neighbors: req.neighbors.unwrap_or(1).min(3),
+        };
+        let mut res = e.recall(&rq)?;
+        let clean = |text: &str| crate::redact::mask(&crate::redact::strip_blobs(text));
+        for h in &mut res.hits {
+            h.title = clean(&h.title);
+            h.text = clean(&h.text);
+            for nb in &mut h.before {
+                nb.text = clean(&nb.text);
+            }
+            for nb in &mut h.after {
+                nb.text = clean(&nb.text);
+            }
+        }
+        let mut v = serde_json::to_value(&res)?;
+        v["took_ms"] = json!(res.elapsed_ms);
+        v["total"] = json!(res.hits.len());
+        if let Some(arr) = v.get_mut("hits").and_then(Value::as_array_mut) {
+            for (item, hit) in arr.iter_mut().zip(res.hits.iter()) {
+                item["short_id"] = json!(agents::short_id(&hit.session_id));
+                item["agent_name"] = json!(hit.agent.name());
+            }
+        }
+        Ok(v)
+    })
+    .await
+}
+
+async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "memory-enable", |e, p| {
+        let _ = e.index.kv_remove("memory_paused");
+        let dl = e.memory_download_model(p)?;
+        let _ = e.scan(p);
+        let bf = e.memory_backfill(Some(64), p)?;
+        if !e.cfg.destinations.is_empty() {
+            let _ = e.sync(p);
+        }
+        Ok(json!({"download": dl, "backfill": bf, "indexed_sessions": bf.indexed_sessions}))
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MemoryBackfillReq {
+    limit: Option<usize>,
+}
+
+async fn start_memory_backfill(
+    AxState(app): AxState<Shared>,
+    body: std::result::Result<Json<MemoryBackfillReq>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let limit = body.ok().and_then(|Json(b)| b.limit).or(Some(100));
+    start_job(&app, "memory-backfill", move |e, p| {
+        let _ = e.index.kv_remove("memory_paused");
+        let _ = e.scan(p);
+        let rep = e.memory_backfill(limit, p)?;
+        if !e.cfg.destinations.is_empty() && rep.packs_written > 0 {
+            let _ = e.sync(p);
+        }
+        Ok(serde_json::to_value(rep)?)
+    })
+}
+
+async fn start_memory_rebuild(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "memory-rebuild", |e, p| {
+        let _ = e.index.kv_remove("memory_paused");
+        let _ = e.scan(p);
+        let rep = e.memory_rebuild(p)?;
+        if !e.cfg.destinations.is_empty() && rep.packs_written > 0 {
+            let _ = e.sync(p);
+        }
+        Ok(serde_json::to_value(rep)?)
+    })
+}
+
+#[derive(Deserialize)]
+struct MemoryPauseReq {
+    paused: bool,
+}
+
+async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPauseReq>) -> ApiResult {
+    read(&app, move |e| {
+        if r.paused {
+            e.index.kv_set("memory_paused", "1")?;
+        } else {
+            e.index.kv_remove("memory_paused")?;
+        }
+        Ok(json!({"ok": true, "paused": r.paused}))
+    })
+    .await
+}
+
 // -------------------------------------------------------------- scheduler
 
 fn scheduler_loop(app: Shared) {
@@ -881,6 +1140,9 @@ fn scheduler_loop(app: Shared) {
         let Ok(cfg) = Config::load_or_init(&paths) else { continue };
         if cfg.check_updates && crate::update::due(&paths) {
             crate::update::check(&paths);
+        }
+        if !cfg.paused {
+            kick_memory_backfill(&app, 12);
         }
         // Backing up onto the same disk only costs space; wait for a destination.
         if cfg.paused || !cfg.auto_backup || cfg.destinations.is_empty() {
@@ -1179,7 +1441,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") };
         let engine = Engine::open_at(paths).unwrap();
-        let app = App { reader: Mutex::new(engine), job: Default::default(), scan: Default::default(), token: "t".into(), port: 0 };
+        let app = App {
+            reader: Mutex::new(engine),
+            job: Default::default(),
+            scan: Default::default(),
+            backfill_running: AtomicBool::new(false),
+            token: "t".into(),
+            port: 0,
+        };
         let _ = router(Arc::new(app));
     }
     #[cfg(feature = "remote")]

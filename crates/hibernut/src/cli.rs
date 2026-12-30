@@ -111,6 +111,38 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Recall past decisions, bug fixes, and rationale verbatim across tools
+    Recall {
+        /// Question, decision topic, code identifier, or error text
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// Only this tool: claude, codex or agy
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only sessions whose project path contains this text
+        #[arg(long)]
+        project: Option<String>,
+        /// Only within this recent duration, e.g. 30d, 7d, 12h
+        #[arg(long)]
+        since: Option<String>,
+        /// Show at most this many passages
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
+        /// Attach this many neighboring chunks before and after each hit (0-3)
+        #[arg(long, default_value_t = 1)]
+        neighbors: usize,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Semantic memory index and local embedding model
+    Memory {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        cmd: Option<MemoryCmd>,
+    },
     /// Hibernate old sessions: compress and verify, then remove the originals; wake them anytime
     Archive {
         /// Sessions to hibernate or move out (leave out to pick by --older-than). A hibernating session can be moved out, and a moved-out one kept here again
@@ -340,6 +372,46 @@ enum McpCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Show memory index status and local embedding model state
+    Status {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download the local bilingual embedding model and index sessions
+    Enable {
+        /// Index at most this many sessions right now (default: 64; 0 to only download model)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download the local bilingual embedding model
+    Download {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run bounded indexing on unindexed or changed sessions
+    Backfill {
+        /// Index at most this many sessions in this run
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebuild the semantic memory index from scratch
+    Rebuild {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Chinese help text: (subcommand, about, [(arg id, help)]).
 type HelpZh = &'static [(&'static str, &'static str, &'static [(&'static str, &'static str)])];
 
@@ -385,6 +457,20 @@ const CMD_ZH: HelpZh = &[
         &[("id", "会话 id（前几位就够）"), ("tools", "显示工具调用"), ("version", "看某个历史版本（`hibernut versions` 里的序号或 id）")],
     ),
     ("search", "搜索所有会话（包括已收起的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
+    (
+        "recall",
+        "原话回忆：跨工具检索过去的架构决策、报错解法与代码原因（含已收起和已移走会话）",
+        &[
+            ("query", "要回忆的问题、决策主题、代码标识符或报错原文"),
+            AGENT_ZH,
+            ("project", "只看项目路径包含这段文字的会话"),
+            ("since", "只看最近这段时间，例如 30d、7d、12h"),
+            ("limit", "最多显示多少条原话片段"),
+            ("neighbors", "每条结果附带前后相邻片段数（0-3）"),
+            JSON_ZH,
+        ],
+    ),
+    ("memory", "语义记忆索引与本地双语向量模型", &[JSON_ZH]),
     (
         "archive",
         "收起旧会话：先压缩、校验，再删掉原文件；随时可以放回",
@@ -465,6 +551,14 @@ const SERVICE_ZH: HelpZh = &[("install", "开机后自动在后台运行", &[]),
 
 const MCP_ZH: HelpZh = &[("install", "注册到 claude / codex / agy", &[("targets", "claude、codex、agy（默认 claude codex）"), ("dry_run", "只看会改什么，不真的修改")])];
 
+const MEMORY_ZH: HelpZh = &[
+    ("status", "查看记忆索引进度与本地向量模型状态", &[JSON_ZH]),
+    ("enable", "下载本地双语向量模型并建立语义记忆索引", &[("limit", "本次最多索引多少个会话（默认 64；0 表示只下载模型）"), JSON_ZH]),
+    ("download", "下载本地双语向量模型（缓存在本机，离线运行）", &[JSON_ZH]),
+    ("backfill", "增量建立记忆索引（可限制单次会话数）", &[("limit", "本次最多索引多少个会话"), JSON_ZH]),
+    ("rebuild", "从头重建本机语义记忆索引", &[JSON_ZH]),
+];
+
 fn apply_zh(cmd: Command, table: HelpZh) -> Command {
     table.iter().fold(cmd, |cmd, (name, about, args)| {
         // `mut_args` keeps the argument order (positionals depend on it).
@@ -512,7 +606,8 @@ fn cli_command() -> Command {
         .mut_subcommand("dest", |c| apply_zh(c, DEST_ZH))
         .mut_subcommand("key", |c| apply_zh(c, KEY_ZH))
         .mut_subcommand("service", |c| apply_zh(c, SERVICE_ZH))
-        .mut_subcommand("mcp", |c| apply_zh(c, MCP_ZH));
+        .mut_subcommand("mcp", |c| apply_zh(c, MCP_ZH))
+        .mut_subcommand("memory", |c| apply_zh(c, MEMORY_ZH));
     let mut cmd = zh_chrome(cmd);
     // The `help` subcommands only exist once the command is built.
     cmd.build();
@@ -572,6 +667,8 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         "prune" => s("清理", "Cleaning up"),
         "verify" => s("校验", "Verifying"),
         "reindex" => s("重建索引", "Rebuilding index"),
+        "memory" | "backfill" => s("建立记忆索引", "Indexing memory"),
+        "model" => s("下载向量模型", "Downloading model"),
         _ => stage,
     };
     if done == total || done.is_multiple_of(25) {
@@ -731,6 +828,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Recall { query, agent, project, since, limit, neighbors, json } => {
+            recall_cmd(&query, agent.as_deref(), project.as_deref(), since.as_deref(), limit, neighbors, json)
+        }
+        Cmd::Memory { json, cmd } => memory_cmd(cmd, json),
         Cmd::Archive { ids, older_than, agent, move_away, hibernated, dry_run, yes } => {
             let mode = if move_away { crate::engine::ArchiveMode::Move } else { crate::engine::ArchiveMode::Keep };
             let mut e = Engine::open()?;
@@ -1253,6 +1354,20 @@ fn status(json: bool) -> Result<()> {
     let pl = |n: u64| if n == 1 { "" } else { "s" };
     let (here, here_sn, size) = (o.here, pl(o.here), human_bytes(o.local_bytes));
     println!("{}", t!("  本机 {here} 个会话 · {size} · {backup}", "  {here} session{here_sn} here · {size} · {backup}"));
+    if let Ok(ms) = e.memory_status() {
+        let mode = ms.mode.label();
+        println!(
+            "{}",
+            t!(
+                "  记忆索引：{}/{} 个会话 · {} 个片段 · {}（{mode}）",
+                "  memory: {}/{} sessions · {} chunks · {} ({mode})",
+                ms.indexed_sessions,
+                ms.total_sessions,
+                ms.total_chunks,
+                human_bytes(ms.index_bytes)
+            )
+        );
+    }
     println!();
     for a in &o.agents {
         let put_away = if a.archived > 0 { t!("，另有 {} 个已收起或移走", ", + {} hibernating or moved out", a.archived) } else { String::new() };
@@ -1571,5 +1686,448 @@ fn service(cmd: ServiceCmd) -> Result<()> {
     {
         let _ = (cmd, exe, home);
         bail!(s("这个系统请通过任务计划程序运行 `hibernut daemon`", "On this system, use Task Scheduler to run `hibernut daemon`"))
+    }
+}
+
+fn parse_since_ms(since: Option<&str>) -> Result<Option<i64>> {
+    let Some(raw) = since.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "all" => Ok(None),
+        "today" => Ok(Some(crate::util::now_ms() - 86_400_000)),
+        _ => Ok(Some(crate::util::now_ms() - parse_duration_ms(raw)?)),
+    }
+}
+
+fn sanitize_hit(h: &mut crate::memory::RecallHit) {
+    h.title = crate::redact::mask(&crate::redact::strip_blobs(&h.title));
+    h.text = crate::redact::mask(&crate::redact::strip_blobs(&h.text));
+    for nb in &mut h.before {
+        nb.text = crate::redact::mask(&crate::redact::strip_blobs(&nb.text));
+    }
+    for nb in &mut h.after {
+        nb.text = crate::redact::mask(&crate::redact::strip_blobs(&nb.text));
+    }
+}
+
+fn fmt_turn_range(start: u32, end: u32) -> String {
+    match (start, end) {
+        (0, 0) => String::new(),
+        (a, b) if a == b || b == 0 => t!("第 {a} 轮", "turn {a}"),
+        (0, b) => t!("第 {b} 轮", "turn {b}"),
+        (a, b) => t!("第 {a}-{b} 轮", "turns {a}-{b}"),
+    }
+}
+
+fn print_indented(prefix: &str, text: &str) {
+    for line in text.trim().lines() {
+        println!("{prefix}{line}");
+    }
+}
+
+fn recall_cmd(
+    query: &[String],
+    agent: Option<&str>,
+    project: Option<&str>,
+    since: Option<&str>,
+    limit: usize,
+    neighbors: usize,
+    json: bool,
+) -> Result<()> {
+    let q = query.join(" ");
+    let q = q.trim();
+    if q.is_empty() {
+        bail!("{}", s("请输入要回忆的问题或关键词", "Enter a question or keywords to recall"));
+    }
+    let agent = agent.map(parse_agent).transpose()?;
+    let since_ms = parse_since_ms(since)?;
+    let mut e = Engine::open()?;
+    if let Ok(st) = e.memory_status() {
+        if st.total_chunks == 0 && !st.paused {
+            if st.total_sessions == 0 {
+                let _ = e.scan(&crate::engine::no_progress);
+            }
+            let _ = e.memory_backfill(Some(32), &crate::engine::no_progress);
+        }
+    }
+    let rq = crate::memory::RecallQuery {
+        query: q.to_string(),
+        agent,
+        project: project.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        since_ms,
+        limit: limit.clamp(1, 50),
+        neighbors: neighbors.min(3),
+    };
+    let mut res = e.recall(&rq)?;
+    for h in &mut res.hits {
+        sanitize_hit(h);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+    let mode_desc = match res.mode {
+        crate::memory::RecallMode::Hybrid => s("混合检索：语义向量 + BM25", "Hybrid: semantic + BM25"),
+        crate::memory::RecallMode::Bm25 => s(
+            "关键词检索：BM25（运行 `hibernut memory enable` 启用本地双语语义向量）",
+            "BM25-only (run `hibernut memory enable` for local bilingual semantic recall)",
+        ),
+    };
+    if res.hits.is_empty() {
+        println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
+        if res.indexed_sessions < res.total_sessions {
+            println!(
+                "{}",
+                t!(
+                    "  提示：已索引 {}/{} 个会话，可运行 `hibernut memory backfill` 建立更多记忆索引。",
+                    "  Tip: {}/{} sessions indexed — run `hibernut memory backfill` to index more.",
+                    res.indexed_sessions,
+                    res.total_sessions
+                )
+            );
+        }
+        return Ok(());
+    }
+    println!(
+        "{}",
+        t!(
+            "找到 {} 段原话记忆（{} · {} ms）",
+            "Recalled {} verbatim passages ({} · {} ms)",
+            res.hits.len(),
+            mode_desc,
+            res.elapsed_ms
+        )
+    );
+    for (i, h) in res.hits.iter().enumerate() {
+        let when = chrono::DateTime::from_timestamp_millis(h.ts)
+            .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| ago(h.ts));
+        let proj = if h.project.is_empty() {
+            s("无项目", "no project").to_string()
+        } else {
+            crate::util::tilde(std::path::Path::new(&h.project))
+        };
+        let turns = fmt_turn_range(h.turn_start, h.turn_end);
+        let state_note = if h.state == State::Local { String::new() } else { format!(" · {}", h.state.label()) };
+        let turns_part = if turns.is_empty() { String::new() } else { format!(" · {turns}") };
+        println!(
+            "\n[{}] {} {} · {} · {} · {}{} · {:.2}{}",
+            i + 1,
+            agent_mark(h.agent),
+            h.agent.name(),
+            proj,
+            when,
+            agents::short_id(&h.session_id),
+            turns_part,
+            h.score,
+            state_note
+        );
+        if !h.title.is_empty() {
+            println!("    {}", h.title);
+        }
+        for nb in &h.before {
+            let nt = fmt_turn_range(nb.turn_start, nb.turn_end);
+            let head = if nt.is_empty() { s("上文", "before").to_string() } else { format!("{} · {nt}", s("上文", "before")) };
+            println!("    ┌ [{head}]");
+            print_indented("    │ ", &nb.text);
+        }
+        print_indented("    ┃ ", &h.text);
+        for nb in &h.after {
+            let nt = fmt_turn_range(nb.turn_start, nb.turn_end);
+            let head = if nt.is_empty() { s("下文", "after").to_string() } else { format!("{} · {nt}", s("下文", "after")) };
+            println!("    └ [{head}]");
+            print_indented("    │ ", &nb.text);
+        }
+    }
+    println!(
+        "{}",
+        t!(
+            "\n查看完整会话：hibernut show {}",
+            "\nRead full session: hibernut show {}",
+            agents::short_id(&res.hits[0].session_id)
+        )
+    );
+    Ok(())
+}
+
+fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
+    let last_step = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    move |stage: &str, done: usize, total: usize, detail: &str| {
+        if quiet || total == 0 {
+            return;
+        }
+        let is_bytes = matches!(stage, "download" | "model") && total > 100_000;
+        let step = if is_bytes { done >> 18 } else { done };
+        if done < total && step == last_step.swap(step, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let label = match stage {
+            "download" | "model" => s("下载向量模型", "Downloading model"),
+            "rebuild" => s("重建记忆索引", "Rebuilding memory"),
+            "scan" => s("扫描会话", "Scanning"),
+            _ => s("建立记忆索引", "Indexing memory"),
+        };
+        let pct = ((done as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as usize;
+        let filled = (pct * 20) / 100;
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+        let counts = if is_bytes {
+            format!("{} / {}", human_bytes(done as u64), human_bytes(total as u64))
+        } else {
+            format!("{done}/{total}")
+        };
+        let extra = if detail.is_empty() { String::new() } else { format!(" · {}", crate::util::clip(detail, 28)) };
+        eprint!("\r{label} [{bar}] {pct:>3}% ({counts}){extra}   ");
+        if done >= total {
+            eprintln!();
+            last_step.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+        let _ = std::io::stderr().flush();
+    }
+}
+
+fn print_backfill_report(rep: &crate::memory::BackfillReport, rebuilt: bool) {
+    if rebuilt {
+        println!(
+            "{}",
+            t!(
+                "✓ 已重建记忆索引：{} 个会话，{} 个片段（{}），剩余 {} 个待索引",
+                "✓ Rebuilt memory index: {} sessions, {} chunks ({}), {} remaining",
+                rep.indexed_sessions,
+                rep.chunks_written,
+                rep.mode.label(),
+                rep.remaining_sessions
+            )
+        );
+    } else {
+        println!(
+            "{}",
+            t!(
+                "✓ 记忆索引已更新：新增/更新 {} 个会话，{} 个片段（{}），剩余 {} 个待索引",
+                "✓ Indexed {} sessions ({} chunks, {}), {} remaining",
+                rep.indexed_sessions,
+                rep.chunks_written,
+                rep.mode.label(),
+                rep.remaining_sessions
+            )
+        );
+    }
+    for (k, err) in rep.failed.iter().take(10) {
+        println!("{}", t!("  ! {k}：{err}", "  ! {k}: {err}"));
+    }
+}
+
+fn memory_status_cmd(json: bool) -> Result<()> {
+    let e = Engine::open()?;
+    let st = e.memory_status()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&st)?);
+        return Ok(());
+    }
+    println!("{}", t!("hibernut 记忆索引 · {}", "hibernut memory · {}", st.mode.label()));
+    println!();
+    let model_state = if st.test_embedder {
+        s("测试向量器已启用", "test embedder active").to_string()
+    } else if st.model_downloaded {
+        t!("已就绪（{}，{}）", "ready ({}, {})", st.model_name, human_bytes(st.model_bytes))
+    } else {
+        t!("未下载（{}，运行 `hibernut memory enable` 下载到本地）", "not downloaded ({} — run `hibernut memory enable`)", st.model_name)
+    };
+    println!("{}", t!("  向量模型：{model_state}", "  Embedding model: {model_state}"));
+    if !st.model_dir.is_empty() && st.model_downloaded {
+        println!("{}", t!("  模型目录：{}", "  Model path:      {}", crate::util::tilde(std::path::Path::new(&st.model_dir))));
+    }
+    println!(
+        "{}",
+        t!(
+            "  已索引会话：{} / {}（待索引 {}）",
+            "  Sessions:        {} / {} indexed ({} pending)",
+            st.indexed_sessions,
+            st.total_sessions,
+            st.pending_sessions
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "  记忆片段：{} 个（含向量 {} 个）· 占用 {}",
+            "  Chunks:          {} ({} embedded) · {}",
+            st.total_chunks,
+            st.embedded_chunks,
+            human_bytes(st.index_bytes)
+        )
+    );
+    if st.synced_packs > 0 {
+        println!("{}", t!("  加密同步包：{} 个", "  Encrypted packs: {}", st.synced_packs));
+    }
+    if st.paused {
+        println!("{}", s("  状态：已暂停", "  State:           paused"));
+    }
+    if !st.model_ready {
+        println!(
+            "\n{}",
+            s(
+                "  提示：当前已支持关键词与代码标识符检索；运行 `hibernut memory enable` 可启用中英双语语义回忆（模型本地运行，会话不外发）。",
+                "  Tip: Keyword & code recall works now. Run `hibernut memory enable` for local bilingual semantic recall (runs 100% locally)."
+            )
+        );
+    } else if st.pending_sessions > 0 {
+        println!(
+            "\n{}",
+            s(
+                "  提示：运行 `hibernut memory backfill` 可继续索引剩余旧会话。",
+                "  Tip: Run `hibernut memory backfill` to index remaining sessions."
+            )
+        );
+    }
+    Ok(())
+}
+
+fn memory_cmd(cmd: Option<MemoryCmd>, top_json: bool) -> Result<()> {
+    match cmd {
+        None => memory_status_cmd(top_json),
+        Some(MemoryCmd::Status { json }) => memory_status_cmd(json || top_json),
+        Some(MemoryCmd::Download { json }) => {
+            let json = json || top_json;
+            let mut e = Engine::open()?;
+            let prog = memory_progress_fn(json);
+            let dl = e.memory_download_model(&prog)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&dl)?);
+                return Ok(());
+            }
+            if dl.cached {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ 本地向量模型已存在：{}（{}）",
+                        "✓ Local embedding model already downloaded: {} ({})",
+                        dl.model_id,
+                        crate::util::tilde(std::path::Path::new(&dl.model_dir))
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ 已下载本地向量模型 {}（{}）→ {}",
+                        "✓ Downloaded local embedding model {} ({}) → {}",
+                        dl.model_id,
+                        human_bytes(dl.total_bytes.max(dl.bytes_downloaded)),
+                        crate::util::tilde(std::path::Path::new(&dl.model_dir))
+                    )
+                );
+            }
+            Ok(())
+        }
+        Some(MemoryCmd::Enable { limit, json }) => {
+            let json = json || top_json;
+            let mut e = Engine::open()?;
+            let prog = memory_progress_fn(json);
+            let dl = e.memory_download_model(&prog)?;
+            let batch = limit.unwrap_or(64);
+            let bf = if batch > 0 {
+                e.scan(&prog)?;
+                Some(e.memory_backfill(Some(batch), &prog)?)
+            } else {
+                None
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"download": dl, "backfill": bf}))?);
+                return Ok(());
+            }
+            println!(
+                "{}",
+                t!(
+                    "✓ 本地向量模型已启用：{}（{}）",
+                    "✓ Local embedding model ready: {} ({})",
+                    dl.model_id,
+                    crate::util::tilde(std::path::Path::new(&dl.model_dir))
+                )
+            );
+            if let Some(rep) = &bf {
+                print_backfill_report(rep, false);
+            }
+            Ok(())
+        }
+        Some(MemoryCmd::Backfill { limit, json }) => {
+            let json = json || top_json;
+            let mut e = Engine::open()?;
+            let prog = memory_progress_fn(json);
+            e.scan(&prog)?;
+            let rep = e.memory_backfill(limit, &prog)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            print_backfill_report(&rep, false);
+            Ok(())
+        }
+        Some(MemoryCmd::Rebuild { json }) => {
+            let json = json || top_json;
+            let mut e = Engine::open()?;
+            let prog = memory_progress_fn(json);
+            e.scan(&prog)?;
+            let rep = e.memory_rebuild(&prog)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(());
+            }
+            print_backfill_report(&rep, true);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_help_and_memory_subcommands_build_cleanly() {
+        crate::i18n::set("zh");
+        let zh = cli_command();
+        zh.debug_assert();
+        crate::i18n::set("en");
+        let en = cli_command();
+        en.debug_assert();
+
+        let parsed = Cli::try_parse_from([
+            "hibernut",
+            "recall",
+            "--agent",
+            "claude",
+            "--project",
+            "hibernut",
+            "--since",
+            "30d",
+            "--limit",
+            "5",
+            "--neighbors",
+            "2",
+            "--json",
+            "why",
+            "zstd",
+        ])
+        .expect("recall args parse");
+        match parsed.cmd {
+            Some(Cmd::Recall { query, agent, project, since, limit, neighbors, json }) => {
+                assert_eq!(query, vec!["why", "zstd"]);
+                assert_eq!(agent.as_deref(), Some("claude"));
+                assert_eq!(project.as_deref(), Some("hibernut"));
+                assert_eq!(since.as_deref(), Some("30d"));
+                assert_eq!(limit, 5);
+                assert_eq!(neighbors, 2);
+                assert!(json);
+            }
+            _ => panic!("expected Recall"),
+        }
+
+        assert!(Cli::try_parse_from(["hibernut", "memory"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "memory", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "memory", "enable", "--limit", "10"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "memory", "download"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "memory", "backfill", "--limit", "25"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "memory", "rebuild"]).is_ok());
     }
 }

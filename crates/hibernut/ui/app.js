@@ -5,8 +5,11 @@
 // The desktop shell's init script tags <html> before first paint; repeat it here in case it ran too early.
 if (window.__HIBERNUT_DESKTOP__) document.documentElement.classList.add("native", String(window.__HIBERNUT_DESKTOP__));
 
+const PAGES = new Set(["home", "sessions", "memory", "usage", "settings"]);
+const hashPage = () => { const p = location.hash.slice(1); return PAGES.has(p) ? p : "home"; };
+
 const S = {
-  page: location.hash.slice(1) || "home",
+  page: hashPage(),
   lang: (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en",
   ov: null,
   seg: "all",
@@ -29,6 +32,7 @@ const S = {
   job: null,
   pathAsk: null,
   use: { range: "30d", agent: "", session: null, by: "model", data: null, stale: false, model: "", sort: "newest", limit: 50, reqs: null, open: "", at: -1, error: "" }, // usage page
+  mem: { q: "", agent: "", project: "", neighbors: 1, limit: 12, status: null, res: null, loading: false, error: "", ctxOpen: {}, projects: [] }, // memory page
   segPos: {}, // last indicator position per segmented control, so it slides instead of jumping
   lastPage: null,
   dlg: null,
@@ -133,6 +137,8 @@ const IC = {
   list: () => svg(20, [["path", { d: "M4 5.5h12M4 10h12M4 14.5h8" }]], "0 0 20 20"),
   search: () => svg(20, [["circle", { cx: 9, cy: 9, r: 5.25 }], ["path", { d: "m13 13 3.5 3.5" }]], "0 0 20 20"),
   plug: () => svg(20, [["path", { d: "M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0V7Z" }], ["path", { d: "M10 15v2.5" }]], "0 0 20 20"),
+  memory: () => svg(20, [["path", { d: "M4.5 3h11A1.5 1.5 0 0 1 17 4.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 15.5v-11A1.5 1.5 0 0 1 4.5 3Z" }], ["path", { d: "M7.5 3v6.5L10 7.7l2.5 1.8V3" }]], "0 0 20 20"),
+  spark: () => svg(18, [["path", { d: "M9 2.2c.5 3.2 1.6 4.3 4.8 4.8-3.2.5-4.3 1.6-4.8 4.8-.5-3.2-1.6-4.3-4.8-4.8 3.2-.5 4.3-1.6 4.8-4.8Z" }], ["path", { d: "M14.2 11.8c.2 1.4.7 1.9 2.1 2.1-1.4.2-1.9.7-2.1 2.1-.2-1.4-.7-1.9-2.1-2.1 1.4-.2 1.9-.7 2.1-2.1Z" }]], "0 0 18 18"),
 };
 /** One toast at a time: a new one replaces the current; each shows for 4.5 s. kind only picks the icon. */
 function toast(msg, kind) {
@@ -208,6 +214,7 @@ async function pollJob(onDone) {
       break;
     }
     if (S.page === "home") paintFreeProgress();
+    if (S.page === "memory") { loadMemoryStatus(true); }
     await new Promise((r) => setTimeout(r, 700));
   }
   await refresh();
@@ -224,7 +231,7 @@ function jobError(j) {
 // ------------------------------------------------------------------ chrome
 function paintChrome() {
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
-  const names = { home: L("概览", "Overview"), sessions: L("会话", "Sessions"), usage: L("用量", "Usage"), settings: L("设置", "Settings") };
+  const names = { home: L("概览", "Overview"), sessions: L("会话", "Sessions"), memory: L("记忆", "Memory"), usage: L("用量", "Usage"), settings: L("设置", "Settings") };
   let active = null;
   for (const b of $("tabs").querySelectorAll("button")) {
     const on = b.dataset.page === S.page;
@@ -275,6 +282,12 @@ function paintRun() {
       sync: L("正在同步", "Syncing"), prune: L("正在清理", "Cleaning up"), verify: L("正在校验", "Verifying"),
       request: L("正在执行", "Working"), scan: L("正在读取", "Reading"), usage: L("正在统计 token", "Counting tokens"), upload: L("正在上传", "Uploading"),
       download: L("正在下载", "Downloading"), delete: L("正在删除", "Deleting"),
+      "memory-enable": L("正在启用向量模型", "Enabling semantic model"),
+      "memory-backfill": L("正在建立记忆索引", "Indexing memory"),
+      "memory-rebuild": L("正在重建记忆索引", "Rebuilding memory"),
+      model: L("正在下载向量模型", "Downloading model"),
+      memory: L("正在建立记忆索引", "Indexing memory"),
+      backfill: L("正在建立记忆索引", "Indexing memory"),
     };
     if (j.kind === "update") {
       txt.textContent = L("正在下载更新", "Downloading update") + (j.total > 0 ? ` ${Math.round((j.done / j.total) * 100)}%` : "…");
@@ -286,6 +299,10 @@ function paintRun() {
     dot.className = "dot orange";
     if (o.scanning.stage === "usage") txt.textContent = L("正在统计 token", "Counting tokens") + (o.scanning.total > 0 ? ` ${o.scanning.done} / ${o.scanning.total}` : "…");
     else txt.textContent = o.scanning.total > 0 ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`) : L("正在读取会话…", "Reading sessions…");
+  } else if (S.mem.status && S.mem.status.backfill_running) {
+    dot.className = "dot orange";
+    const ms = S.mem.status;
+    txt.textContent = ms.total_sessions > 0 ? L(`正在索引记忆 ${ms.indexed_sessions} / ${ms.total_sessions}`, `Indexing memory ${ms.indexed_sessions} / ${ms.total_sessions}`) : L("正在索引记忆…", "Indexing memory…");
   } else if (o && o.paused) {
     dot.className = "dot gray";
     txt.textContent = L("已暂停", "Paused");
@@ -304,7 +321,7 @@ function home() {
   const o = S.ov;
   if (!o) {
     const sk = () => h("div", { class: "tile" }, h("span", { class: "sk v" }), h("span", { class: "sk l" }), h("span", { class: "sk s" }));
-    return [h("section", { class: "card tiles", "aria-busy": "true", "aria-label": L("加载中…", "Loading…") }, sk(), sk(), sk())];
+    return [h("section", { class: "card tiles four", "aria-busy": "true", "aria-label": L("加载中…", "Loading…") }, sk(), sk(), sk(), sk())];
   }
   const out = [requestsBanner()];
   const scanning = o.scanning && o.scanning.running;
@@ -321,13 +338,22 @@ function home() {
     L("还没有会话。用过 Claude Code、Codex 或 Antigravity 后，记录会出现在这里。", "No sessions yet. Use Claude Code, Codex, or Antigravity and your sessions will appear here.")));
 
   const backupTile = !o.destinations.length
-    ? tile(L("未设置", "Off"), L("备份", "Backup"), L("添加移动硬盘、NAS 或网盘", "Add a drive, NAS, or cloud storage"), false, true)
-    : tile(o.last_backup ? ago(o.last_backup) : "—", L("备份", "Backup"), L(`到 ${destName()}`, `to ${destName()}`), false, true);
+    ? tile(L("未设置", "Off"), L("备份", "Backup"), L("添加移动硬盘、NAS 或网盘", "Add a drive, NAS, or cloud storage"), false, true, () => go("settings", { addDest: "folder" }))
+    : tile(o.last_backup ? ago(o.last_backup) : "—", L("备份", "Backup"), L(`到 ${destName()}`, `to ${destName()}`), false, true, () => go("settings"));
+  const mem = o.memory || S.mem.status;
+  const memVal = mem ? (mem.total_chunks ? count(mem.total_chunks) : n(mem.indexed_sessions || 0)) : "—";
+  const memSub = mem
+    ? (mem.model_ready
+        ? L(`已索引 ${n(mem.indexed_sessions || 0)} 个会话 · 语义就绪`, `${n(mem.indexed_sessions || 0)} sessions · semantic ready`)
+        : L(`已索引 ${n(mem.indexed_sessions || 0)} 个会话 · 关键词就绪`, `${n(mem.indexed_sessions || 0)} sessions · keyword ready`))
+    : L("跨工具原话检索", "Cross-tool verbatim recall");
+  const memoryTile = tile(memVal, L("记忆", "Memory"), memSub, false, false, () => go("memory"));
   const hibernating = o.archived + o.moved;
-  out.push(h("section", { class: "card tiles" },
-    tile(n(o.here), L("会话在本机", "Sessions here"), hibernating ? L(`另有 ${hibernating} 个已收起或移走`, `+ ${hibernating} hibernating or moved out`) : tools ? L(`来自 ${tools} 个工具`, `from ${tools} tool${tools === 1 ? "" : "s"}`) : ""),
+  out.push(h("section", { class: "card tiles four" },
+    tile(n(o.here), L("会话在本机", "Sessions here"), hibernating ? L(`另有 ${hibernating} 个已收起或移走`, `+ ${hibernating} hibernating or moved out`) : tools ? L(`来自 ${tools} 个工具`, `from ${tools} tool${tools === 1 ? "" : "s"}`) : "", false, false, () => go("sessions")),
     tile(bytes(o.local_bytes), L("占用空间", "Space used"),
       o.store_local_bytes ? L(`收起的另占 ${bytes(o.store_local_bytes)}`, `+ ${bytes(o.store_local_bytes)} hibernating`) : L(`磁盘还剩 ${bytes(o.free_bytes)}`, `${bytes(o.free_bytes)} free on disk`)),
+    memoryTile,
     backupTile));
 
   if (o.sessions) out.push(oldCard(o));
@@ -370,8 +396,11 @@ function home() {
   return out;
 }
 const chev = () => { const c = IC.chev(); c.classList.add("ch"); return c; };
-function tile(v, l, s, good, small) {
-  return h("div", { class: "tile" }, h("span", { class: "v" + (good ? " good" : "") + (small ? " small" : "") }, v), h("span", { class: "l" }, l), h("span", { class: "s" }, s));
+function tile(v, l, s, good, small, onclick) {
+  const attrs = onclick
+    ? { class: "tile click", role: "button", tabindex: "0", onclick, onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onclick(); } } }
+    : { class: "tile" };
+  return h("div", attrs, h("span", { class: "v" + (good ? " good" : "") + (small ? " small" : "") }, v), h("span", { class: "l" }, l), h("span", { class: "s" }, s));
 }
 
 /** Old sessions: 收起 / 移走 / 删除, each saying exactly what it does. */
@@ -875,12 +904,12 @@ function inlineMd(part) {
   }
   return out;
 }
-function openTranscript(r) {
+function openTranscript(r, opts = {}) {
   const dr = $("drawer");
   clearTimeout(closeDrawer.timer); // reopened while the close animation runs
   dr.classList.remove("closing");
   dr.hidden = false;
-  $("drawer-title").textContent = r.meta.title;
+  $("drawer-title").textContent = (r.meta && r.meta.title) || r.title || r.session_id || "";
   const load = async () => {
     const seq = (openTranscript.seq = (openTranscript.seq || 0) + 1);
     const body = $("drawer-body");
@@ -888,10 +917,19 @@ function openTranscript(r) {
     try {
       const t = await api(`/api/session/${encodeURIComponent(r.key)}/transcript?tools=${$("drawer-tools").checked}`);
       if (seq !== openTranscript.seq) return;
-      body.replaceChildren(...t.turns.map((x, i) => h("div", { class: "turn " + x.role + (i && t.turns[i - 1].role === x.role ? " cont" : "") },
+      const nodes = t.turns.map((x, i) => h("div", { class: "turn " + x.role + (i && t.turns[i - 1].role === x.role ? " cont" : "") },
         i && t.turns[i - 1].role === x.role ? null : h("div", { class: "who" }, x.role === "user" ? L("你", "You") : x.role === "assistant" ? "AI" : L("工具", "Tool")),
-        h("div", { class: "body" }, x.role === "tool" ? x.text : richText(x.text)))));
-      body.scrollTop = 0;
+        h("div", { class: "body" }, x.role === "tool" ? x.text : richText(x.text))));
+      body.replaceChildren(...nodes);
+      if (opts.turnStart > 0 && nodes.length) {
+        const idx = Math.min(nodes.length - 1, Math.max(0, opts.turnStart - 1));
+        const target = nodes[idx];
+        target.classList.add("flash");
+        requestAnimationFrame(() => target.scrollIntoView({ block: "center" }));
+        setTimeout(() => target.classList.remove("flash"), 2200);
+      } else {
+        body.scrollTop = 0;
+      }
       if (!t.turns.length) body.append(h("div", { class: "empty" }, h("span", { class: "ic" }, IC.list()), h("span", { class: "h" }, L("没有对话内容", "Nothing to show"))));
     } catch (e) {
       if (seq !== openTranscript.seq) return;
@@ -982,7 +1020,7 @@ function settings() {
   out.push(...group(L("让 AI 帮你查会话", "Let AI look things up"), [
     row(L("允许 AI 搜索和阅读会话", "Let AI search and read sessions"), L("AI 只能读，放回或收起要你在这里确认", "Read-only. Waking or hibernating asks for your OK here."), toggle("ai", c.ai.enabled)),
     row(L("发给 AI 前遮掉密钥", "Mask secrets for AI"), L("把 API key、token 和密码替换成 ***", "Replace API keys, tokens, and passwords with ***"), toggle("ai-mask", c.ai.mask_secrets)),
-    row(L("接入 AI 工具", "Connect AI tools"), L("在 Claude Code 或 Codex 里添加 hibernut 的 MCP 服务", "Add hibernut's MCP server to Claude Code or Codex"), h("span", { class: "actions" },
+    row(L("接入 AI 工具", "Connect AI tools"), L("在 Claude Code 或 Codex 里添加 hibernut 的 MCP 服务，支持 recall_memory 原话回忆", "Add hibernut's MCP server to Claude Code or Codex for recall_memory"), h("span", { class: "actions" },
       h("button", { class: "btn ghost sm", onclick: () => mcpInstall(["claude"]) }, "Claude Code"),
       h("button", { class: "btn ghost sm", onclick: () => mcpInstall(["codex"]) }, "Codex"))),
   ]));
@@ -1460,16 +1498,441 @@ function requestDetail(q) {
 }
 const short = (t) => (t.length > 28 ? t.slice(0, 27) + "…" : t);
 
+// ----------------------------------------------------------------- memory
+function memQueryInput() {
+  if (memQueryInput.el) {
+    if (memQueryInput.el.value !== S.mem.q && document.activeElement !== memQueryInput.el) {
+      memQueryInput.el.value = S.mem.q;
+    }
+  } else {
+    const el = h("input", { type: "search", id: "mem-q", autocomplete: "off", spellcheck: "false", value: S.mem.q });
+    el.addEventListener("input", () => {
+      S.mem.q = el.value;
+      clearTimeout(el.t);
+      if (!el.value.trim()) {
+        S.mem.res = null;
+        S.mem.error = "";
+        paintMemoryResults();
+        return;
+      }
+      el.t = setTimeout(() => { if (!el.composing) runRecall(); }, 300);
+    });
+    el.addEventListener("compositionstart", () => { el.composing = true; });
+    el.addEventListener("compositionend", () => {
+      el.composing = false;
+      S.mem.q = el.value;
+      clearTimeout(el.t);
+      if (el.value.trim()) el.t = setTimeout(() => runRecall(), 200);
+    });
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        clearTimeout(el.t);
+        S.mem.q = el.value;
+        runRecall();
+      }
+    });
+    memQueryInput.el = el;
+  }
+  memQueryInput.el.placeholder = L("回忆过去的决策、报错解法、代码原因…", "Recall past decisions, bug fixes, or rationale…");
+  memQueryInput.el.setAttribute("aria-label", memQueryInput.el.placeholder);
+  return memQueryInput.el;
+}
+
+function memProjectInput() {
+  if (memProjectInput.el) {
+    if (memProjectInput.el.value !== S.mem.project && document.activeElement !== memProjectInput.el) {
+      memProjectInput.el.value = S.mem.project;
+    }
+  } else {
+    const el = h("input", { type: "text", id: "mem-project", class: "mem-proj", list: "mem-projects-list", autocomplete: "off", spellcheck: "false", value: S.mem.project });
+    el.addEventListener("input", () => {
+      S.mem.project = el.value;
+      clearTimeout(el.t);
+      el.t = setTimeout(() => { if (S.mem.q.trim()) runRecall(); }, 280);
+    });
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        clearTimeout(el.t);
+        S.mem.project = el.value;
+        if (S.mem.q.trim()) runRecall();
+      }
+    });
+    memProjectInput.el = el;
+  }
+  memProjectInput.el.placeholder = L("筛选项目…", "Filter project…");
+  memProjectInput.el.setAttribute("aria-label", L("按项目筛选", "Filter by project"));
+  return memProjectInput.el;
+}
+
+async function loadMemoryStatus(inPlace) {
+  try {
+    const [st, sess] = await Promise.all([
+      api("/api/memory/status"),
+      S.mem.projects.length ? null : api("/api/sessions?limit=150").catch(() => null),
+    ]);
+    S.mem.status = st;
+    if (sess && sess.items) {
+      const seen = new Set();
+      for (const r of sess.items) {
+        const pn = projName(r.meta && r.meta.project);
+        if (pn) seen.add(pn);
+      }
+      S.mem.projects = [...seen].sort();
+    }
+  } catch (e) {
+    if (!inPlace) S.mem.error = S.mem.error || "";
+  }
+  paintRun();
+  if (S.page === "memory") {
+    if (inPlace && $("mem-status-host")) {
+      $("mem-status-host").replaceChildren(...memoryStatusCards());
+    } else {
+      paint();
+    }
+  }
+}
+
+async function runRecall() {
+  const m = S.mem;
+  const q = m.q.trim();
+  if (!q) {
+    m.res = null;
+    m.error = "";
+    m.loading = false;
+    paintMemoryResults();
+    return;
+  }
+  const seq = (runRecall.seq = (runRecall.seq || 0) + 1);
+  m.loading = true;
+  m.error = "";
+  paintMemoryResults();
+  const p = new URLSearchParams({ query: q, limit: String(m.limit), neighbors: String(m.neighbors) });
+  if (m.agent) p.set("agent", m.agent);
+  if (m.project.trim()) p.set("project", m.project.trim());
+  try {
+    const res = await api("/api/memory/recall?" + p);
+    if (seq !== runRecall.seq) return;
+    m.res = res;
+    m.error = "";
+  } catch (e) {
+    if (seq !== runRecall.seq) return;
+    m.error = e.message;
+  }
+  m.loading = false;
+  paintMemoryResults();
+}
+
+function enableMemoryModel() {
+  runJob("/api/memory/enable", {}, (j) => {
+    const err = jobError(j);
+    if (err) { toast(err.msg || L("启用语义模型失败", "Couldn't enable semantic model"), "err"); return; }
+    toast(L("语义向量模型已就绪，正在后台索引会话", "Local embedding model enabled"), "ok");
+    loadMemoryStatus();
+    if (S.mem.q.trim()) runRecall();
+  });
+  loadMemoryStatus(true);
+}
+
+function startMemoryBackfill() {
+  runJob("/api/memory/backfill", {}, (j) => {
+    const err = jobError(j);
+    if (err) { toast(err.msg || L("索引未完成", "Indexing failed"), "err"); return; }
+    const nIdx = (j.result && (j.result.indexed_sessions ?? j.result.sessions)) || 0;
+    toast(nIdx ? L(`已索引 ${n(nIdx)} 个会话`, `Indexed ${sessionsN(nIdx)}`) : L("记忆索引已是最新", "Memory index is up to date"), "ok");
+    loadMemoryStatus();
+    if (S.mem.q.trim()) runRecall();
+  });
+  loadMemoryStatus(true);
+}
+
+async function toggleMemoryPause(paused) {
+  try {
+    await api("/api/memory/pause", { body: { paused } });
+    await loadMemoryStatus(true);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function confirmMemoryRebuild() {
+  const yes = await ask({
+    title: L("重建记忆索引？", "Rebuild memory index?"),
+    body: L("会重新切分所有会话并建立双语记忆索引，原始会话与备份不受影响。", "Re-chunks and re-indexes your sessions for memory recall. Original sessions and backups stay untouched."),
+    ok: L("重建", "Rebuild"),
+  });
+  if (!yes) return;
+  runJob("/api/memory/rebuild", {}, (j) => {
+    const err = jobError(j);
+    if (err) { toast(err.msg || L("重建失败", "Rebuild failed"), "err"); return; }
+    toast(L("记忆索引已重建", "Memory index rebuilt"), "ok");
+    loadMemoryStatus();
+    if (S.mem.q.trim()) runRecall();
+  });
+  loadMemoryStatus(true);
+}
+
+function memoryStatusCards() {
+  const st = S.mem.status;
+  const j = S.job;
+  const busy = !!(j && j.running);
+  const memJob = busy && typeof j.kind === "string" && j.kind.startsWith("memory-");
+  const out = [];
+
+  if (st && !st.model_ready) {
+    const enabling = busy && j.kind === "memory-enable";
+    const pct = enabling && j.total > 0 ? Math.max(4, Math.round((j.done / j.total) * 100)) : 0;
+    const dlBytes = st.model_bytes || st.model_download_bytes || 0;
+    const modelMeta = [st.model_name || st.model_id, dlBytes ? `~${bytes(dlBytes)}` : null, L("下载后缓存在本机，离线可用", "Cached locally once downloaded")].filter(Boolean).join(" · ");
+    out.push(h("section", { class: "card mem-banner" },
+      h("div", { class: "mem-banner-ic" }, IC.spark()),
+      h("div", { class: "grow" },
+        h("span", { class: "t" }, L("启用语义向量模型（本地运行，不发外网）", "Enable local embedding model")),
+        h("span", { class: "sub" }, L("当前关键词与代码标识符检索（BM25）已可直接使用。下载轻量双语向量模型后，即可跨 Claude Code、Codex 与 Antigravity 解锁中英语义回忆，会话原文绝不离开这台电脑。",
+          "Keyword and code-identifier recall (BM25) already works immediately. Download the compact bilingual embedding model to unlock semantic recall across Claude Code, Codex, and Antigravity — session text never leaves this computer.")),
+        modelMeta ? h("span", { class: "meta-line" }, modelMeta) : null,
+        enabling ? h("div", { class: "bar" + (pct ? "" : " indet") }, h("span", { style: pct ? `width:${pct}%` : "" })) : null),
+      h("div", { class: "acts" },
+        h("button", { type: "button", class: "btn", id: "mem-enable-btn", disabled: busy, onclick: enableMemoryModel },
+          enabling ? L("正在下载…", "Downloading…") : L("启用语义向量模型", "Enable local embedding model")))));
+  }
+
+  if (st) {
+    const totalSess = st.total_sessions || 0;
+    const pending = st.pending_sessions != null ? st.pending_sessions : Math.max(0, totalSess - (st.indexed_sessions || 0));
+    const idxSess = st.model_ready && st.pending_sessions != null
+      ? Math.max(0, totalSess - pending)
+      : Math.min(totalSess || st.indexed_sessions || 0, st.indexed_sessions || 0);
+    const running = !!(st.backfill_running || memJob);
+    const modeBadge = h("span", { class: "status " + (st.model_ready ? "st-local" : "st-remote") },
+      st.model_ready ? L("混合语义 + BM25", "Hybrid semantic + BM25") : L("关键词 BM25", "Keyword BM25"));
+    const statsParts = [
+      L(`已索引 ${n(idxSess)} / ${n(totalSess)} 个会话`, `${n(idxSess)} / ${n(totalSess)} sessions indexed`),
+      L(`${n(st.total_chunks || 0)} 个片段`, `${n(st.total_chunks || 0)} chunks`),
+      bytes(st.index_bytes || 0),
+    ];
+    if (st.model_ready && st.model_name) statsParts.push(st.model_name);
+    if (st.paused) statsParts.push(L("后台索引已暂停", "Indexing paused"));
+
+    const pct = memJob && j.total > 0
+      ? Math.max(3, Math.round((j.done / j.total) * 100))
+      : totalSess > 0 ? Math.max(2, Math.round((idxSess / totalSess) * 100)) : 0;
+    const showBar = running || pending > 0;
+
+    out.push(h("section", { class: "card mem-status" },
+      h("div", { class: "mem-status-row" },
+        modeBadge,
+        h("span", { class: "mem-status-stats" }, statsParts.join(" · ")),
+        h("span", { class: "actions" },
+          pending > 0 || running || st.paused
+            ? h("button", { type: "button", class: "btn ghost sm", onclick: () => toggleMemoryPause(!st.paused) },
+                st.paused ? L("继续", "Resume") : L("暂停", "Pause"))
+            : null,
+          pending > 0
+            ? h("button", { type: "button", class: "btn ghost sm", disabled: busy, onclick: startMemoryBackfill },
+                running ? L("正在索引…", "Indexing…") : L("立即索引", "Backfill now"))
+            : totalSess > 0
+              ? h("button", { type: "button", class: "btn quiet sm muted", disabled: busy, onclick: confirmMemoryRebuild }, L("重建", "Rebuild"))
+              : null)),
+      showBar ? h("div", { class: "bar" + (running && !pct ? " indet" : "") + (st.paused ? " paused" : "") },
+        h("span", { style: pct ? `width:${pct}%` : "" })) : null));
+  }
+  return out;
+}
+
+function fmtDay(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const lang = S.lang === "zh" ? "zh-CN" : "en-US";
+  return d.toLocaleDateString(lang, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function turnBadgeText(start, end) {
+  if (!start && !end) return "";
+  const a = start || end;
+  const b = end || start;
+  return a === b ? L(`第 ${a} 轮`, `Turn ${a}`) : L(`第 ${a}–${b} 轮`, `Turns ${a}–${b}`);
+}
+
+function splitNeighbors(hit) {
+  let before = Array.isArray(hit.before) ? hit.before : [];
+  let after = Array.isArray(hit.after) ? hit.after : [];
+  if (!before.length && !after.length && Array.isArray(hit.neighbors)) {
+    const idx = hit.chunk_idx ?? 0;
+    before = hit.neighbors.filter((x) => (x.chunk_idx ?? -1) < idx);
+    after = hit.neighbors.filter((x) => (x.chunk_idx ?? 999999) > idx);
+  }
+  return { before, after };
+}
+
+function neighborBlock(nb, dir, id) {
+  if (!nb || !nb.text) return null;
+  const open = !!S.mem.ctxOpen[id];
+  const turns = turnBadgeText(nb.turn_start, nb.turn_end);
+  const label = [dir === "before" ? L("上文上下文 (-1)", "Context before (-1)") : L("下文上下文 (+1)", "Context after (+1)"), turns].filter(Boolean).join(" · ");
+  const toggle = () => {
+    S.mem.ctxOpen[id] = !open;
+    paintMemoryResults();
+  };
+  return h("div", { class: "mem-neighbor" },
+    h("div", { class: "mem-nb-head" },
+      h("span", {}, label),
+      h("button", { type: "button", class: "btn quiet sm muted", onclick: toggle }, open ? L("收起", "Collapse") : L("展开全文", "Expand"))),
+    open ? h("div", { class: "mem-rich mem-nb-full" }, richText(nb.text))
+         : h("div", { class: "mem-nb-preview", onclick: toggle }, plainMd(nb.text)));
+}
+
+function memoryHitCard(hit, idx) {
+  const agentKey = AG[hit.agent] ? hit.agent : "claude";
+  const ag = AG[agentKey];
+  const turns = turnBadgeText(hit.turn_start, hit.turn_end);
+  const shortId = hit.short_id || String(hit.session_id || "").slice(0, 8);
+  const { before, after } = splitNeighbors(hit);
+  const hitKey = hit.key || `${agentKey}:${hit.session_id || idx}`;
+  const state = hit.state && hit.state !== "local" ? h("span", { class: "status st-" + hit.state }, stateLabel(hit.state)) : null;
+
+  return h("article", { class: "card mem-hit" },
+    h("div", { class: "mem-hit-head" },
+      h("span", { class: "mark sm " + agentKey, "data-tip": ag.name, "aria-label": ag.name }, ag.mark),
+      h("div", { class: "grow" },
+        h("div", { class: "mem-hit-title-row" },
+          h("span", { class: "t" }, hit.title || L("(无标题)", "(untitled)")),
+          turns ? h("span", { class: "mem-pill turns" }, turns) : null,
+          state),
+        h("div", { class: "mem-prov" },
+          h("span", {}, ag.name),
+          hit.project ? ["·", h("span", { "data-tip": hit.project }, projName(hit.project))] : null,
+          hit.ts ? ["·", h("span", { "data-tip": new Date(hit.ts).toLocaleString() }, fmtDay(hit.ts))] : null,
+          shortId ? ["·", h("span", { class: "mono" }, shortId)] : null,
+          hit.score != null ? ["·", h("span", {}, L(`相关度 ${Number(hit.score).toFixed(2)}`, `score ${Number(hit.score).toFixed(2)}`))] : null)),
+      h("div", { class: "mem-hit-acts" },
+        hit.key ? h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => openTranscript({ key: hit.key, meta: { title: hit.title || shortId } }, { turnStart: hit.turn_start || 0 }),
+        }, L("打开原会话", "Open session")) : null)),
+    h("div", { class: "mem-hit-body" },
+      before.map((nb, i) => neighborBlock(nb, "before", `${hitKey}:b:${i}`)),
+      h("div", { class: "mem-rich mem-passage" }, richText(hit.text || "")),
+      after.map((nb, i) => neighborBlock(nb, "after", `${hitKey}:a:${i}`))));
+}
+
+function paintMemoryResults(hostEl) {
+  const host = hostEl || $("mem-results");
+  if (!host) return;
+  const m = S.mem;
+  const st = m.status;
+  host.replaceChildren();
+
+  if (!m.q.trim()) {
+    const examples = [
+      L("为什么当时选了这个技术方案", "Why did we choose this design"),
+      L("上次报错是怎么定位和修复的", "How did we debug and fix the error"),
+      L("加密备份和恢复密钥是怎么处理的", "How does encrypted backup key sync work"),
+    ];
+    host.append(h("section", { class: "card mem-starter" },
+      h("span", { class: "t" }, L("跨工具原话记忆检索", "Cross-tool verbatim memory")),
+      h("span", { class: "sub" }, L("直接找回 Claude Code、Codex 与 Antigravity 里的原始对话片段（包括已收起和已移走的旧会话），不经大模型摘要损耗，附带完整出处与前后上下文。",
+        "Recall exact, un-summarized passages across Claude Code, Codex, and Antigravity — including hibernating and moved-out sessions — with full provenance and neighboring context.")),
+      h("div", { class: "mem-chips" }, examples.map((ex) =>
+        h("button", {
+          type: "button",
+          class: "mem-chip",
+          onclick: () => { m.q = ex; if (memQueryInput.el) memQueryInput.el.value = ex; runRecall(); },
+        }, ex)))));
+    return;
+  }
+
+  if (m.loading && !m.res) {
+    host.append(h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在回忆原话片段…", "Recalling verbatim passages…"))));
+    return;
+  }
+
+  if (m.error) {
+    host.append(h("section", { class: "card" }, h("div", { class: "empty" },
+      h("span", { class: "ic bad" }, IC.warn()),
+      h("span", { class: "h selectable" }, L("检索出错：", "Recall failed: ") + m.error),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => runRecall() }, L("重试", "Try again")))));
+    return;
+  }
+
+  const res = m.res;
+  if (!res) return;
+  const hits = Array.isArray(res.hits) ? res.hits : [];
+  if (!hits.length) {
+    const pending = st ? Math.max(0, (st.total_sessions || 0) - (st.indexed_sessions || 0)) : 0;
+    host.append(h("section", { class: "card" }, h("div", { class: "empty" },
+      h("span", { class: "ic" }, IC.memory()),
+      h("span", { class: "h" }, L("没有找到匹配的记忆片段", "No matching memory passages")),
+      pending > 0 ? h("span", {}, L(`还有 ${n(pending)} 个会话尚未完成索引`, `${n(pending)} sessions haven't been indexed yet`)) : null,
+      pending > 0
+        ? h("button", { type: "button", class: "btn sm", onclick: startMemoryBackfill }, L("立即索引", "Backfill now"))
+        : (m.agent || m.project.trim()
+            ? h("button", { type: "button", class: "btn ghost sm", onclick: () => { m.agent = ""; m.project = ""; if (memProjectInput.el) memProjectInput.el.value = ""; paint(); runRecall(); } }, L("清除筛选", "Clear filters"))
+            : null))));
+    return;
+  }
+
+  const modeText = res.mode === "hybrid" || res.model_ready
+    ? L("混合语义 + BM25", "Hybrid semantic + BM25")
+    : L("关键词 BM25", "Keyword BM25");
+  const elapsed = res.elapsed_ms ?? res.took_ms;
+  const metaParts = [
+    L(`找到 ${n(hits.length)} 段原话记忆`, `${n(hits.length)} verbatim passage${hits.length === 1 ? "" : "s"}`),
+    modeText,
+    elapsed != null ? `${elapsed} ms` : null,
+  ].filter(Boolean);
+
+  host.append(
+    h("div", { class: "mem-meta-bar" }, h("span", {}, metaParts.join(" · ")), m.loading ? h("span", { class: "spin" }) : null),
+    ...hits.map((hit, idx) => memoryHitCard(hit, idx)));
+}
+
+function memoryPage() {
+  const m = S.mem;
+  const agentTabs = [["", L("全部工具", "All tools")], ["claude", "Claude Code"], ["codex", "Codex"], ["agy", "Antigravity"]];
+  const qEl = memQueryInput();
+  const pEl = memProjectInput();
+  const datalist = h("datalist", { id: "mem-projects-list" }, m.projects.map((p) => h("option", { value: p })));
+  const ctxCheck = h("input", {
+    type: "checkbox",
+    checked: m.neighbors > 0,
+    onchange: (e) => { m.neighbors = e.target.checked ? 1 : 0; if (m.q.trim()) runRecall(); },
+  });
+
+  const searchCard = h("section", { class: "card mem-bar" },
+    h("div", { class: "mem-search-row" },
+      qEl,
+      h("button", { type: "button", class: "btn", onclick: () => { m.q = qEl.value; runRecall(); } }, L("回忆", "Recall"))),
+    h("div", { class: "mem-filter-row" },
+      h("div", { class: "seg small segs", "data-seg": "mem-agent", role: "group", "aria-label": L("工具筛选", "Filter by tool") },
+        agentTabs.map(([id, label]) => h("button", {
+          type: "button",
+          class: m.agent === id ? "on" : "",
+          onclick: () => { m.agent = id; paint(); if (m.q.trim()) runRecall(); },
+        }, label))),
+      h("span", { class: "sp" }),
+      pEl,
+      datalist,
+      h("label", { class: "check" }, ctxCheck, h("span", {}, L("上下文 (±1)", "Context (±1)")))));
+
+  const statusHost = h("div", { id: "mem-status-host", style: "display:contents" }, ...memoryStatusCards());
+  const resultsHost = h("div", { id: "mem-results", class: "mem-results" });
+  paintMemoryResults(resultsHost);
+
+  return [requestsBanner(), searchCard, statusHost, resultsHost];
+}
+
 // ----------------------------------------------------------------- router
 function go(page, patch) {
   Object.assign(S, patch || {});
-  S.page = page;
-  history.replaceState(null, "", "#" + page);
+  S.page = PAGES.has(page) ? page : "home";
+  history.replaceState(null, "", "#" + S.page);
   S.open = "";
   paint();
-  if (page === "sessions") loadRows();
-  if (page === "settings") loadSettings();
-  if (page === "usage") loadUsage();
+  if (S.page === "sessions") loadRows();
+  if (S.page === "memory") { loadMemoryStatus(); if (S.mem.q.trim()) runRecall(); }
+  if (S.page === "settings") loadSettings();
+  if (S.page === "usage") loadUsage();
 }
 function paint() {
   paintChrome();
@@ -1480,7 +1943,7 @@ function paint() {
   const y = pane.scrollTop;
   const ae = document.activeElement;
   const fid = ae && ae.id && main.contains(ae) ? ae.id : null;
-  const view = S.page === "sessions" ? sessions() : S.page === "settings" ? settings() : S.page === "usage" ? usagePage() : home();
+  const view = S.page === "sessions" ? sessions() : S.page === "memory" ? memoryPage() : S.page === "settings" ? settings() : S.page === "usage" ? usagePage() : home();
   main.replaceChildren(...view.flat().filter(Boolean));
   placeSegs(main);
   if (same) pane.scrollTop = y;
@@ -1522,9 +1985,10 @@ async function loadSettings() {
 /** `auto`: a timer's, which mustn't clear a form being filled in. */
 async function refresh(auto) {
   try {
-    [S.ov, S.requests, S.devices, S.settings, S.update] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
+    [S.ov, S.requests, S.devices, S.settings, S.update, S.mem.status] = await Promise.all([api("/api/overview"), api("/api/requests"), api("/api/devices"),
       S.page === "settings" ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; }) : S.settings,
-      api("/api/update").catch(() => S.update)]);
+      api("/api/update").catch(() => S.update),
+      api("/api/memory/status").catch(() => S.mem.status)]);
   } catch (e) {
     if (S.restarting) return waitForRestart();
     paintChrome();
@@ -1540,8 +2004,18 @@ async function refresh(auto) {
   // While the first scan runs, keep the numbers moving.
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 1500);
+  } else if (S.mem.status && S.mem.status.backfill_running && !S.scanTimer) {
+    S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 2500);
   }
   if (S.page === "sessions") { await loadRows(); return; }
+  if (S.page === "memory") {
+    paintChrome();
+    paintRun();
+    if (!S.mem.projects.length) loadMemoryStatus(true);
+    else if (auto && $("mem-status-host")) $("mem-status-host").replaceChildren(...memoryStatusCards());
+    else paint();
+    return;
+  }
   if (S.page === "usage") { paintChrome(); paintRun(); await loadUsage(); return; }
   if (auto && S.page === "settings" && S.addDest) { paintChrome(); paintRun(); return; }
   paint();
@@ -1553,7 +2027,7 @@ $("backup-now").addEventListener("click", () => runJob("/api/backup", {}, (j) =>
   const b = j.result.backup;
   toast(b.snapshots ? L(`已备份 ${b.snapshots} 个有变化的会话，新增 ${bytes(b.new_bytes)}`, `Backed up ${b.snapshots} changed sessions (${bytes(b.new_bytes)} new)`) : L("都已经是最新的", "Everything is up to date"));
 }));
-window.addEventListener("hashchange", () => { const p = location.hash.slice(1) || "home"; if (p !== S.page) go(p); });
+window.addEventListener("hashchange", () => { const p = hashPage(); if (p !== S.page) go(p); });
 $("drawer-close").addEventListener("click", closeDrawer);
 // The sessions filter bar sticks under the toolbar; draw its hairline only once it is stuck.
 $("pane").addEventListener("scroll", () => {
