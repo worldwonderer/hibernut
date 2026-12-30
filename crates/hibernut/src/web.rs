@@ -6,6 +6,7 @@
 
 use crate::agents::{self, AgentKind};
 use crate::config::{Config, Destination, DestinationKind, Paths};
+use crate::crypto::KeyError;
 use crate::engine::{ArchiveMode, Engine, PathGone, RestoreOpts};
 use crate::i18n::s;
 use crate::index::{Filter, State};
@@ -45,6 +46,8 @@ pub struct Job {
     pub finished: i64,
     pub result: Value,
     pub error: String,
+    /// What kind of error, as in `ApiError`; empty for most.
+    pub code: String,
 }
 
 pub struct App {
@@ -165,7 +168,6 @@ pub fn load_token(paths: &Paths) -> Result<String> {
     }
     let t = hex::encode(rand::random::<[u8; 24]>());
     crate::util::write_atomic(&f, t.as_bytes())?;
-    crate::config::restrict_permissions(&f);
     Ok(t)
 }
 
@@ -272,6 +274,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/update/install", post(update_install))
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/key/saved", post(key_saved))
+        .route("/api/key/passphrase", get(get_passphrase).post(set_passphrase))
         .route("/api/requests", get(list_requests))
         .route("/api/requests/:id/:action", post(decide_request))
         .route("/api/devices", get(devices))
@@ -356,18 +359,23 @@ async fn index() -> impl IntoResponse {
 
 // ---------------------------------------------------------------- helpers
 
-struct ApiError(StatusCode, String);
+/// Status, text, and what kind of error it is where the page acts on that.
+struct ApiError(StatusCode, String, Option<&'static str>);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        let mut body = json!({"error": self.1});
+        if let Some(c) = self.2 {
+            body["code"] = json!(c);
+        }
+        (self.0, Json(body)).into_response()
     }
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         if let Some(g) = e.downcast_ref::<PathGone>() {
-            return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string());
+            return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string(), None);
         }
-        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"), KeyError::of(&e).map(KeyError::code))
     }
 }
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
@@ -387,7 +395,7 @@ where
         f(&mut e)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(r?))
 }
 
@@ -399,7 +407,7 @@ where
     {
         let mut j = app.job.lock().unwrap();
         if j.running {
-            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label(&j.kind))));
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label(&j.kind)), None));
         }
         *j = Job { running: true, kind: kind.into(), started: now_ms(), ..Default::default() };
     }
@@ -421,6 +429,7 @@ where
         match res {
             Ok(v) => j.result = v,
             Err(e) => {
+                j.code = KeyError::of(&e).map(KeyError::code).unwrap_or_default().into();
                 j.error = match e.downcast_ref::<PathGone>() {
                     Some(g) => json!({"path_gone": g.project}).to_string(),
                     None => format!("{e:#}"),
@@ -649,7 +658,7 @@ async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -
         )
             .into_response(),
         Ok(Err(e)) => ApiError::from(e).into_response(),
-        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None).into_response(),
     }
 }
 
@@ -710,6 +719,14 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
 }
 
 async fn start_archive(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
+    // Asked before it starts: the page has to show the recovery key first.
+    let r = std::sync::Arc::new(r);
+    let ask = r.clone();
+    let _ = read(&app, move |e| {
+        let keys = archive_keys(e, &ask)?;
+        e.check_recovery_key(&keys).map(|()| Value::Null)
+    })
+    .await?;
     start_job(&app, "archive", move |e, p| {
         let keys = archive_keys(e, &r)?;
         let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
@@ -841,6 +858,9 @@ struct DestReq {
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
     root: Option<String>,
+    /// The backup passphrase: a new one, or that of the backups there. Only
+    /// needed if the answer without it says so (`KeyError`).
+    passphrase: Option<String>,
 }
 
 async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiResult {
@@ -850,7 +870,6 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
             "folder" => {
                 let p = std::path::PathBuf::from(v(&r.path));
                 anyhow::ensure!(p.is_absolute(), "{}", s("请填写完整的文件夹路径", "Enter the folder's full path"));
-                std::fs::create_dir_all(&p)?;
                 (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(s("文件夹", "Folder").into()), DestinationKind::Folder { path: p })
             }
             "webdav" => (
@@ -883,14 +902,7 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
             "{}",
             crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name.")
         );
-        let d = Destination { name: name.clone(), kind };
-        let b = crate::backend::open_destination(&d)?;
-        b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址、账号和权限", "Write test failed. Check address, credentials, and permissions."))?;
-        b.delete("hibernut-check")?;
-        let joined = e.adopt_key_from(b.as_ref())?;
-        e.forget_destination(&d.name)?;
-        e.cfg.destinations.push(d);
-        e.save_config()?;
+        let joined = e.add_destination(Destination { name: name.clone(), kind }, r.passphrase.as_deref())?;
         Ok(json!({"ok": true, "name": name, "joined": joined}))
     })
     .await
@@ -911,11 +923,29 @@ async fn get_key(AxState(app): AxState<Shared>) -> ApiResult {
 
 async fn key_saved(AxState(app): AxState<Shared>) -> ApiResult {
     read(&app, |e| {
-        e.cfg.recovery_key_saved = true;
-        e.save_config()?;
+        e.confirm_recovery_key()?;
         Ok(json!({"ok": true}))
     })
     .await
+}
+
+async fn get_passphrase(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| Ok(json!({"set": e.passphrase_set()}))).await
+}
+
+#[derive(Deserialize)]
+struct PassphraseReq {
+    passphrase: String,
+}
+
+/// Set or change it. On an engine of its own: a location that doesn't answer
+/// would hold up every other request.
+async fn set_passphrase(AxState(app): AxState<Shared>, Json(r): Json<PassphraseReq>) -> ApiResult {
+    let paths = app_paths(&app);
+    let rep = tokio::task::spawn_blocking(move || Engine::open_at(paths)?.set_passphrase(&r.passphrase))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))??;
+    Ok(Json(json!({"ok": rep.iter().all(|d| d.error.is_none()), "destinations": rep})))
 }
 
 async fn list_requests(AxState(app): AxState<Shared>) -> ApiResult {
@@ -930,6 +960,8 @@ async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxP
         })
         .await;
     }
+    let ask = id.clone();
+    let _ = read(&app, move |e| crate::mcp::check_recovery_key(e, &ask).map(|()| Value::Null)).await?;
     start_job(&app, "request", move |e, _| Ok(json!({"result": crate::mcp::execute_request(e, &id)?})))
 }
 
@@ -1426,7 +1458,7 @@ async fn reveal(AxState(app): AxState<Shared>, Json(r): Json<RevealReq>) -> ApiR
             "data" => e.paths.data_dir.clone(),
             _ => anyhow::bail!("unknown folder"),
         };
-        std::fs::create_dir_all(&p)?;
+        crate::util::private_dir(&p)?;
         crate::util::open_folder(&p);
         Ok(json!({"ok": true}))
     })
@@ -1434,7 +1466,7 @@ async fn reveal(AxState(app): AxState<Shared>, Json(r): Json<RevealReq>) -> ApiR
 }
 
 async fn volumes() -> ApiResult {
-    let v = tokio::task::spawn_blocking(crate::util::backup_volumes).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let v = tokio::task::spawn_blocking(crate::util::backup_volumes).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(json!(v.into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect::<Vec<_>>())))
 }
 
@@ -1442,7 +1474,7 @@ async fn volumes() -> ApiResult {
 /// dialog stays open as long as you like.
 async fn pick_folder() -> ApiResult {
     let prompt = s("选择备份位置", "Choose a backup location").to_string();
-    let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(json!({"path": p})))
 }
 
@@ -1472,7 +1504,7 @@ async fn update_status(AxState(app): AxState<Shared>) -> ApiResult {
 
 async fn update_check(AxState(app): AxState<Shared>) -> ApiResult {
     let paths = app_paths(&app);
-    let st = tokio::task::spawn_blocking(move || crate::update::check(&paths)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let st = tokio::task::spawn_blocking(move || crate::update::check(&paths)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(serde_json::to_value(st).map_err(anyhow::Error::from)?))
 }
 
@@ -1510,7 +1542,8 @@ mod tests {
         cfg.agents.agy_ide_dir = Some(base.join("agy-ide"));
         cfg.compression_level = 3;
         cfg.save(&paths).unwrap();
-        let engine = Engine::open_at(paths).unwrap();
+        let mut engine = Engine::open_at(paths).unwrap();
+        engine.confirm_recovery_key().unwrap();
         let app = Arc::new(App {
             reader: Mutex::new(engine),
             job: Default::default(),

@@ -12,7 +12,7 @@
 //! (same shape as GitHub's), for testing.
 
 use crate::config::Paths;
-use crate::util::now_ms;
+use crate::util::{now_ms, private_dir, private_file};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -134,8 +134,7 @@ pub fn check(paths: &Paths) -> Status {
         Err(e) => c.error = format!("{e:#}"),
     }
     if let Ok(b) = serde_json::to_vec(&c) {
-        let _ = std::fs::create_dir_all(&paths.data_dir);
-        let _ = std::fs::write(cache_file(paths), b);
+        let _ = crate::util::write_atomic(&cache_file(paths), &b);
     }
     status_from(c)
 }
@@ -177,7 +176,7 @@ fn download(url: &str, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
     let mut resp = client()?.get(url).send().context(crate::t!("下载失败，请检查网络", "Download failed. Check your connection."))?;
     anyhow::ensure!(resp.status().is_success(), "{}", crate::t!("下载失败：{}", "Download failed: {}", resp.status()));
     let total = resp.content_length().unwrap_or(0);
-    let mut f = std::fs::File::create(dest)?;
+    let mut f = private_file().write(true).create(true).truncate(true).open(dest)?;
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
@@ -317,7 +316,7 @@ pub fn install(paths: &Paths, progress: &dyn Fn(u64, u64)) -> Result<Done> {
 
     let dir = paths.data_dir.join("update");
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     let sums_path = dir.join("SHA256SUMS.txt");
     download(&sums.url, &sums_path, &|_, _| {})?;
     let want = sum_for(&std::fs::read_to_string(&sums_path)?, &name).with_context(|| crate::t!("校验文件里没有 {name}", "{name} isn't in the checksums"))?;
@@ -359,7 +358,7 @@ fn run(cmd: &mut std::process::Command) -> Result<String> {
 fn swap_app(app: &Path, dmg: &Path, work: &Path) -> Result<()> {
     let parent = app.parent().context("app folder")?;
     let mnt = work.join("mnt");
-    std::fs::create_dir_all(&mnt)?;
+    private_dir(&mnt)?;
     run(std::process::Command::new("hdiutil").arg("attach").arg("-nobrowse").arg("-readonly").arg("-noautoopen").arg("-mountpoint").arg(&mnt).arg(dmg))?;
     let staged = parent.join(".hibernut-update.app");
     let _ = std::fs::remove_dir_all(&staged);
@@ -405,7 +404,7 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 done
 for p in $HIBERNUT_PIDS; do kill -9 "$p" 2>/dev/null; done
 [ -n "$HIBERNUT_PIDS" ] && "$HIBERNUT_RELAUNCH" >/dev/null 2>&1 &"#;
-    let out = std::fs::File::create(log)?;
+    let out = private_file().write(true).create(true).truncate(true).open(log)?;
     let mut cmd = std::process::Command::new("/bin/sh");
     cmd.args(["-c", script])
         .env("HIBERNUT_RELAUNCH", &bin)
@@ -473,7 +472,7 @@ fn run_installer(home: &Path, setup: &Path, log: &Path) -> Result<()> {
 /// Swap the running binary for the one in the archive.
 fn replace_binary(exe: &Path, archive: &Path, work: &Path) -> Result<()> {
     let out = work.join("x");
-    std::fs::create_dir_all(&out)?;
+    private_dir(&out)?;
     // tar reads .tar.gz everywhere and .zip on Windows 10+.
     run(std::process::Command::new("tar").arg("-xf").arg(archive).arg("-C").arg(&out))?;
     let bin_name = if cfg!(windows) { "hibernut.exe" } else { "hibernut" };

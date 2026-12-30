@@ -438,7 +438,7 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
     #[cfg(feature = "remote")]
     {
         use std::io::{Read, Write};
-        std::fs::create_dir_all(dir.join("1_Pooling"))?;
+        crate::util::private_dir(&dir.join("1_Pooling"))?;
         let explicit_endpoint = std::env::var("HF_ENDPOINT")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -509,10 +509,10 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
             let file_len = resp.content_length().unwrap_or(0);
             let total_goal = est_total.max(downloaded + file_len).max(1);
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
+                crate::util::private_dir(parent)?;
             }
             let tmp = dest.with_extension(format!("part-{}", std::process::id()));
-            let mut out = std::fs::File::create(&tmp)?;
+            let mut out = crate::util::private_file().write(true).create(true).truncate(true).open(&tmp)?;
             let mut reader = resp;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
@@ -2311,7 +2311,9 @@ pub(crate) mod tests {
                 }];
             }
             cfg.save(&paths).unwrap();
-            Engine::open_at(paths).unwrap()
+            let mut e = Engine::open_at(paths).unwrap();
+            e.confirm_recovery_key().unwrap();
+            e
         };
 
         // Seed synthetic Claude, Codex, and Antigravity sessions with embedded secrets.
@@ -2367,6 +2369,7 @@ pub(crate) mod tests {
         let scoped_mem = ScopedTestMemory::new(&base, true, &empty_models);
 
         let mut a = mk_engine("a", true);
+        a.set_passphrase("correct horse battery").unwrap();
         a.backup(None, "manual", &no_progress).unwrap();
 
         let st = a.memory_status().unwrap();
@@ -2430,10 +2433,7 @@ pub(crate) mod tests {
         // 4. Device B adopts key, syncs, and IMMEDIATELY recalls moved-out sessions without waking/restoring!
         let mut b = mk_engine("b", false);
         let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } };
-        let backend = crate::backend::open_destination(&dest).unwrap();
-        assert!(b.adopt_key_from(backend.as_ref()).unwrap());
-        b.cfg.destinations.push(dest);
-        b.save_config().unwrap();
+        assert!(b.add_destination(dest, Some("correct horse battery")).unwrap());
         let mut b = mk_engine("b", true);
         let srep = b.sync(&no_progress).unwrap();
         assert!(srep[0].error.is_none());

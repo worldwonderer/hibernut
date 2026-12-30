@@ -3,6 +3,7 @@
 //! (restore, archive) becomes a request you approve in hibernut first.
 
 use crate::agents::{self, AgentKind};
+use crate::crypto::KeyError;
 use crate::engine::{no_progress, Engine, RestoreOpts};
 use crate::i18n::{self, s};
 use crate::index::{Filter, State};
@@ -242,6 +243,13 @@ fn new_request(engine: &Engine, kind: &str, payload: &Value, summary: &str) -> R
     ))
 }
 
+/// Whether an approved request would have to wait until the recovery key is saved.
+pub fn check_recovery_key(engine: &Engine, id: &str) -> Result<()> {
+    let Some(r) = engine.index.request(id)?.filter(|r| r.kind == "archive" && r.status == "pending") else { return Ok(()) };
+    let p: Value = serde_json::from_str(&r.payload)?;
+    engine.check_recovery_key(&serde_json::from_value::<Vec<String>>(p["keys"].clone())?)
+}
+
 /// Carry out an approved request.
 pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
     let r = engine.index.request(id)?.context(s("找不到这个请求", "No such request"))?;
@@ -281,6 +289,8 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
             engine.index.set_request(&r.id, "approved", &s)?;
             Ok(s)
         }
+        // Nothing was tried. It can be approved again once the key is saved.
+        Err(e) if KeyError::of(&e) == Some(KeyError::RecoveryKeyUnconfirmed) => Err(e),
         Err(e) => {
             engine.index.set_request(&r.id, "failed", &format!("{e:#}"))?;
             Err(e)

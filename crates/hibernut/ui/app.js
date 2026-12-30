@@ -204,7 +204,12 @@ async function api(path, opts = {}) {
   const t = await r.text();
   let j;
   try { j = JSON.parse(t); } catch { j = t; }
-  if (!r.ok) throw new Error((j && j.error) || t || r.statusText);
+  if (!r.ok) {
+    const err = new Error((j && j.error) || t || r.statusText);
+    // "passphrase_new" and the like: what the page can act on.
+    err.code = (j && j.code) || "";
+    throw err;
+  }
   return j;
 }
 

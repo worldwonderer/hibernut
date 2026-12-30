@@ -47,7 +47,9 @@ impl World {
         cfg.agents.agy_ide_dir = Some(ai);
         cfg.compression_level = 3;
         cfg.save(&paths).unwrap();
-        Engine::open_at(paths).unwrap()
+        let mut e = Engine::open_at(paths).unwrap();
+        e.confirm_recovery_key().unwrap();
+        e
     }
 
     fn paths(&self, who: &str) -> Paths {
@@ -316,15 +318,12 @@ fn full_lifecycle() {
         std::fs::read(codex_b.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl"))).unwrap(),
         originals[3].1
     );
-    // A new computer that just adds the same folder picks up the key kept
-    // there, with nothing to type.
+    // A new computer that adds the same folder picks up the key kept there,
+    // with the backup passphrase.
     let mut d = w.engine("d");
     let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: shared.clone() } };
-    let backend = hibernut::backend::open_destination(&dest).unwrap();
-    assert!(d.adopt_key_from(backend.as_ref()).unwrap(), "switches to the key stored in the backup location");
-    assert!(!d.adopt_key_from(backend.as_ref()).unwrap(), "same key now");
-    d.cfg.destinations.push(dest);
-    d.save_config().unwrap();
+    a.set_passphrase("correct horse battery").unwrap();
+    assert!(d.add_destination(dest, Some("correct horse battery")).unwrap(), "switches to the key stored in the backup location");
     let mut d = w.engine("d");
     let s = d.sync(&no_progress).unwrap();
     assert!(s[0].error.is_none(), "{:?}", s[0].error);
@@ -1609,9 +1608,7 @@ fn an_unplugged_drives_folder_isnt_the_drive() {
         std::fs::rename(&nas, &away).unwrap();
         std::fs::create_dir_all(nas.join("hibernut-store")).unwrap();
         if claimed_before {
-            for f in ["hibernut.json", "hibernut-key"] {
-                std::fs::copy(away.join("hibernut-store").join(f), nas.join("hibernut-store").join(f)).unwrap();
-            }
+            std::fs::copy(away.join("hibernut-store/hibernut.json"), nas.join("hibernut-store/hibernut.json")).unwrap();
         }
         let file = session(&w, "a", NEW, "written meanwhile", 9);
         assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
@@ -2266,9 +2263,7 @@ fn a_place_noted_by_the_older_version() {
             // The folder it was mounted at looks the same by its hibernut.json.
             std::fs::rename(&nas, &away).unwrap();
             std::fs::create_dir_all(&nas).unwrap();
-            for f in ["hibernut.json", "hibernut-key"] {
-                std::fs::copy(away.join(f), nas.join(f)).unwrap();
-            }
+            std::fs::copy(away.join("hibernut.json"), nas.join("hibernut.json")).unwrap();
             assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
             assert!(a.archive(&[format!("claude:{NEW}")], ArchiveMode::Move, false, &no_progress).unwrap().archived.is_empty());
             std::fs::remove_dir_all(&nas).unwrap();
@@ -3573,10 +3568,8 @@ fn memory_bounded_backfill_and_cross_device_encrypted_sync() {
     // (both hybrid semantic vector search and BM25 + ±1 neighbors) without waking/restoring!
     let mut b = w.engine("b");
     let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } };
-    let backend = hibernut::backend::open_destination(&dest).unwrap();
-    assert!(b.adopt_key_from(backend.as_ref()).unwrap(), "Device B adopts key from NAS");
-    b.cfg.destinations.push(dest);
-    b.save_config().unwrap();
+    a.set_passphrase("correct horse battery").unwrap();
+    assert!(b.add_destination(dest, Some("correct horse battery")).unwrap(), "Device B adopts key from NAS");
     let mut b = w.engine("b");
     let s_b = b.sync(&no_progress).unwrap();
     assert!(s_b[0].error.is_none(), "{:?}", s_b[0].error);
@@ -4069,6 +4062,7 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
         cfg.compression_level = 3;
         cfg.web.port = port;
         cfg.save(&paths).unwrap();
+        Engine::open_at(paths.clone()).unwrap().confirm_recovery_key().unwrap();
     }
 
     let bin = env!("CARGO_BIN_EXE_hibernut");
@@ -4288,6 +4282,7 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
         cfg.compression_level = 3;
         cfg.web.port = port;
         cfg.save(&paths).unwrap();
+        Engine::open_at(paths.clone()).unwrap().confirm_recovery_key().unwrap();
     }
 
     let claude_key = format!("claude:{claude_id}");
