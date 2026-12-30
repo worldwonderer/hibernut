@@ -1108,7 +1108,7 @@ fn run(cli: Cli) -> Result<()> {
                     e.save_config()?;
                     println!("✓ {k} = {v}");
                 }
-                _ => print_settings(&e),
+                (name, _) => print_settings(&e, name.as_deref())?,
             }
             Ok(())
         }
@@ -1121,11 +1121,15 @@ fn run(cli: Cli) -> Result<()> {
             None => crate::mcp::serve(),
             Some(McpCmd::Install { targets, dry_run }) => {
                 let t = if targets.is_empty() { vec!["claude".into(), "codex".into()] } else { targets };
-                for r in crate::mcp::install(&t, dry_run)? {
+                let done = crate::mcp::install(&t, dry_run)?;
+                for r in &done {
                     println!("{}", r.text);
-                    if let Some(cmd) = r.command {
+                    if let Some(cmd) = &r.command {
                         println!("  {cmd}");
                     }
+                }
+                if done.iter().any(|r| !r.ok) {
+                    return Err(Partly(String::new()).into());
                 }
                 Ok(())
             }
@@ -1543,9 +1547,10 @@ fn status(json: bool) -> Result<()> {
         s("本地存储（未设外部备份盘）", "local store (no backup drive)").to_string()
     } else {
         let names = o.destinations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(s("、", ", "));
-        // A computer that only reads the backups syncs without backing up.
-        let last = o.destinations.iter().map(|d| d.last_sync).fold(o.last_backup, i64::max);
-        let when = if last > 0 { ago(last) } else { s("还没同步", "not synced yet").into() };
+        // A computer that has nothing of its own syncs without backing up.
+        let read = o.destinations.iter().map(|d| d.last_sync).max().filter(|_| o.here == 0);
+        let last = if o.last_backup > 0 { o.last_backup } else { read.unwrap_or(0) };
+        let when = if last > 0 { ago(last) } else { s("还没有备份过", "nothing backed up yet").into() };
         t!("备份盘：{names}（{when}）", "backup: {names} ({when})")
     };
     println!("  {policy} · {backup}");
@@ -1612,36 +1617,44 @@ fn status(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_settings(e: &Engine) {
+/// All settings, or only the one named.
+fn print_settings(e: &Engine, only: Option<&str>) -> Result<()> {
     let c = &e.cfg;
+    let mut lines: Vec<String> = vec![];
     let onoff = |b: bool| if b { s("开", "on") } else { s("关", "off") };
-    println!("device-name      {}", c.device_name);
-    println!("{}", t!("auto-backup      {}（每 {} 分钟）", "auto-backup      {} (every {} min)", onoff(c.auto_backup), c.backup_interval_min));
-    println!("old-after        {}d", c.old_after_days);
-    println!(
+    lines.push(format!("device-name      {}", c.device_name));
+    lines.push(t!("auto-backup      {}（每 {} 分钟）", "auto-backup      {} (every {} min)", onoff(c.auto_backup), c.backup_interval_min));
+    lines.push(format!("old-after        {}d", c.old_after_days));
+    lines.push(format!(
         "auto-archive     {}",
         c.auto_archive_days.map(|d| t!("超过 {d} 天未打开自动归档", "archive after {d} days inactive")).unwrap_or(s("关（手动）", "off (manual)").into())
-    );
-    println!("put-away-mode    {}", c.put_away_mode.as_str());
-    println!("compression      {}", c.compression_level);
-    println!(
-        "{}",
-        t!(
-            "retention        每天 {} / 每周 {} / 每月 {}",
-            "retention        daily {} / weekly {} / monthly {}",
-            c.retention.daily,
-            c.retention.weekly,
-            c.retention.monthly
-        )
-    );
-    println!("agent.claude     {}", onoff(c.agents.claude));
-    println!("agent.codex      {}", onoff(c.agents.codex));
-    println!("agent.agy        {}", onoff(c.agents.agy));
-    println!("ai               {}", onoff(c.ai.enabled));
-    println!("ai-mask          {}", onoff(c.ai.mask_secrets));
-    println!("web-port         {}", c.web.port);
-    println!("paused           {}", onoff(c.paused));
-    println!("language         {}", c.language);
+    ));
+    lines.push(format!("put-away-mode    {}", c.put_away_mode.as_str()));
+    lines.push(format!("compression      {}", c.compression_level));
+    lines.push(t!(
+        "retention        每天 {} / 每周 {} / 每月 {}",
+        "retention        daily {} / weekly {} / monthly {}",
+        c.retention.daily,
+        c.retention.weekly,
+        c.retention.monthly
+    ));
+    lines.push(format!("agent.claude     {}", onoff(c.agents.claude)));
+    lines.push(format!("agent.codex      {}", onoff(c.agents.codex)));
+    lines.push(format!("agent.agy        {}", onoff(c.agents.agy)));
+    lines.push(format!("ai               {}", onoff(c.ai.enabled)));
+    lines.push(format!("ai-mask          {}", onoff(c.ai.mask_secrets)));
+    lines.push(format!("web-port         {}", c.web.port));
+    lines.push(format!("paused           {}", onoff(c.paused)));
+    lines.push(format!("language         {}", c.language));
+    lines.push(format!("check-updates    {}", onoff(c.check_updates)));
+    if let Some(name) = only {
+        let name = name.trim().replace('_', "-");
+        let name = if name == "backup-interval" { "auto-backup".into() } else { name }; // said on that line
+        let line = lines.iter().find(|l| l.split_whitespace().next() == Some(name.as_str()));
+        println!("{}", line.with_context(|| t!("没有这个设置：{name}。运行 `hibernut settings` 列出全部", "No such setting: {name}. Run `hibernut settings` to list them"))?);
+        return Ok(());
+    }
+    println!("{}", lines.join("\n"));
     println!(
         "{}",
         s(
@@ -1649,6 +1662,7 @@ fn print_settings(e: &Engine) {
             "\nChange a setting: hibernut settings <name> <value>, e.g. hibernut settings auto-archive 14d"
         )
     );
+    Ok(())
 }
 
 fn dest(cmd: DestCmd) -> Result<()> {
@@ -1740,6 +1754,9 @@ fn dest(cmd: DestCmd) -> Result<()> {
             }
             let mut e = Engine::open()?;
             sync_print(&mut e)?;
+            if e.index.kv_get("last_backup")?.is_none() {
+                println!("{}", s("  运行 `hibernut backup` 把这台电脑上的会话备份到那里。", "  Run `hibernut backup` to back up this computer's sessions there."));
+            }
         }
     }
     Ok(())
@@ -2249,7 +2266,13 @@ mod tests {
         crate::i18n::set("zh");
         let mut zh = cli_command();
         let zh_help = zh.render_help().to_string();
-        zh.debug_assert();
+        zh.clone().debug_assert();
+        fn untranslated(c: &Command) -> Vec<String> {
+            let han = |t: String| t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            let own = c.get_about().is_none_or(|a| !han(a.to_string())).then(|| c.get_name().to_string());
+            own.into_iter().chain(c.get_subcommands().filter(|c| c.get_name() != "help").flat_map(untranslated)).collect()
+        }
+        assert_eq!(untranslated(&zh), Vec::<String>::new());
         assert!(zh_help.contains("restore") && !zh_help.contains("\n  wake "), "wake must be hidden in zh --help:\n{zh_help}");
         crate::i18n::set("en");
         let mut en = cli_command();

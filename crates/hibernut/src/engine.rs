@@ -2563,7 +2563,9 @@ impl Engine {
                     if let Some(p) = target.parent() {
                         std::fs::create_dir_all(p)?;
                     }
-                    let mut out = Hashing { file: std::fs::File::create(new)?, hash: blake3::Hasher::new(), failed: None };
+                    // Private until it gets its own mode below, not the other way round.
+                    let file = crate::util::private_file().write(true).create(true).truncate(true).open(new)?;
+                    let mut out = Hashing { file, hash: blake3::Hasher::new(), failed: None };
                     produce(self, e, *transform, &mut out)?;
                     let (file, sent) = out.finish()?;
                     file.sync_all()?;
