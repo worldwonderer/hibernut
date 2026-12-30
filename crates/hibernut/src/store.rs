@@ -350,6 +350,14 @@ impl Store {
         zstd::decode_all(&compressed[..]).with_context(|| crate::t!("记忆索引包解压失败", "Couldn't decompress the memory pack"))
     }
 
+    pub fn has_memory_pack(&self, device: &str, snap_id: &str) -> bool {
+        let prefix = format!("memory/{device}/{snap_id}");
+        self.local
+            .list(&format!("memory/{device}"))
+            .map(|keys| keys.iter().any(|k| *k == prefix || k.starts_with(&format!("{prefix}-"))))
+            .unwrap_or(false)
+    }
+
     pub fn delete_memory_packs(&self, device: &str, snap_id: &str) -> Result<()> {
         let prefix = format!("memory/{device}/{snap_id}");
         for k in self.local.list(&format!("memory/{device}"))? {

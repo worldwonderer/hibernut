@@ -3242,29 +3242,15 @@ fn an_older_version_with_the_same_log() {
 
 // ------------------------------------------------------------------ Semantic Memory E2E
 
-static MEMORY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct MemoryEnvGuard<'a> {
-    _lock: std::sync::MutexGuard<'a, ()>,
+struct MemoryEnvGuard {
+    _scoped: hibernut::memory::ScopedTestMemory,
 }
 
-impl<'a> MemoryEnvGuard<'a> {
-    fn new(test_embedder: bool, model_dir: &Path) -> Self {
-        let lock = MEMORY_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::env::set_var("HIBERNUT_MODEL_DIR", model_dir);
-        if test_embedder {
-            std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
-        } else {
-            std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
+impl MemoryEnvGuard {
+    fn new(base: &Path, test_embedder: bool, model_dir: &Path) -> Self {
+        Self {
+            _scoped: hibernut::memory::ScopedTestMemory::new(base, test_embedder, model_dir),
         }
-        Self { _lock: lock }
-    }
-}
-
-impl Drop for MemoryEnvGuard<'_> {
-    fn drop(&mut self) {
-        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
-        std::env::remove_var("HIBERNUT_MODEL_DIR");
     }
 }
 
@@ -3359,7 +3345,7 @@ fn memory_verbatim_recall_across_tools_and_archive_states() {
 
     // First verify graceful BM25-only mode before any embedding model is downloaded.
     {
-        let _guard = MemoryEnvGuard::new(false, &empty_models);
+        let _guard = MemoryEnvGuard::new(&w.base, false, &empty_models);
         let (claude_key, codex_key, agy_key, _) = seed_bilingual_memory_corpus(&w, "bm25", &[]);
         let mut e = w.engine("bm25");
         e.backup(None, "manual", &no_progress).unwrap();
@@ -3379,7 +3365,7 @@ fn memory_verbatim_recall_across_tools_and_archive_states() {
 
     // Now verify full Hybrid (int8 vector + CJK/code BM25 + RRF + rerank + ±1 neighbors)
     // across Local -> Hibernated (Keep) -> Moved out (Move).
-    let _guard = MemoryEnvGuard::new(true, &empty_models);
+    let _guard = MemoryEnvGuard::new(&w.base, true, &empty_models);
     let (claude_key, codex_key, agy_key, files) = seed_bilingual_memory_corpus(&w, "a", &[]);
     let nas = w.base.join("nas");
     let mut a = w.engine("a");
@@ -3494,7 +3480,7 @@ fn memory_bounded_backfill_and_cross_device_encrypted_sync() {
     let w = World::new();
     let empty_models = w.base.join("empty-models");
     std::fs::create_dir_all(&empty_models).unwrap();
-    let _guard = MemoryEnvGuard::new(true, &empty_models);
+    let _guard = MemoryEnvGuard::new(&w.base, true, &empty_models);
 
     let (claude_key, codex_key, agy_key, _) = seed_bilingual_memory_corpus(&w, "a", &[]);
     // Add two extra Claude sessions so we have 5 sessions total to test bounded batches.
@@ -3689,7 +3675,7 @@ fn memory_double_secret_redaction_everywhere_and_surfaces() {
     seed_bilingual_memory_corpus(&w, "a", &[sec_ant, sec_ghp, sec_bearer, sec_age]);
 
     {
-        let _guard = MemoryEnvGuard::new(true, &empty_models);
+        let _guard = MemoryEnvGuard::new(&w.base, true, &empty_models);
         let mut cfg = Config::load_or_init(&srv_paths).unwrap();
         cfg.agents.claude_dir = Some(claude_dir);
         cfg.agents.codex_dir = Some(codex_dir);
@@ -3979,7 +3965,7 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
     let w = World::new();
     let empty_models = w.base.join("empty-models");
     std::fs::create_dir_all(&empty_models).unwrap();
-    let _guard = MemoryEnvGuard::new(true, &empty_models);
+    let _guard = MemoryEnvGuard::new(&w.base, true, &empty_models);
 
     let home = w.base.join("butler-home");
     std::fs::create_dir_all(&home).unwrap();
@@ -4160,13 +4146,14 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
     assert!(ov2["freed_bytes"].as_u64().unwrap() > 0, "expected freed_bytes > 0 after local compression: {ov2}");
     assert_eq!(ov2["month_usage"]["tokens"].as_u64().unwrap(), tokens_before, "30d ledger preserved after put-away");
 
-    // 5. Verify `put_away_mode = "backup"` without destination still falls back safely to `Keep` in `run_scheduled`,
-    // and adding a destination under `"auto"` offloads via `Move`.
+    // 5. Verify legacy `put_away_mode = "backup"` maps seamlessly to `PutAwayMode::Auto` (falling back safely to `Keep`
+    // without destination), `PutAwayMode::Local` keeps an offline copy even with a destination, and `"auto"` offloads via `Move`.
     drop(_web);
     age_file(&fresh_claude_file, 35);
     {
         let mut e = Engine::open_at(paths.clone()).unwrap();
-        e.cfg.put_away_mode = PutAwayMode::Backup;
+        e.cfg.set_key("put_away_mode", "backup").unwrap();
+        assert_eq!(e.cfg.put_away_mode, PutAwayMode::Auto);
         e.save_config().unwrap();
         assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
         let sched = e.run_scheduled(false, &no_progress).unwrap();
@@ -4180,8 +4167,10 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
     age_file(&offload_file, 40);
     {
         let mut e = Engine::open_at(paths.clone()).unwrap();
-        e.cfg.put_away_mode = PutAwayMode::Auto;
         e.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas } });
+        e.cfg.put_away_mode = PutAwayMode::Local;
+        assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
+        e.cfg.put_away_mode = PutAwayMode::Auto;
         e.save_config().unwrap();
     }
     let mut e = Engine::open_at(paths).unwrap();
@@ -4205,7 +4194,7 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
     let w = World::new();
     let empty_models = w.base.join("empty-models");
     std::fs::create_dir_all(&empty_models).unwrap();
-    let _guard = MemoryEnvGuard::new(true, &empty_models);
+    let _guard = MemoryEnvGuard::new(&w.base, true, &empty_models);
 
     let home = w.base.join("wake-home");
     std::fs::create_dir_all(&home).unwrap();
@@ -4519,7 +4508,14 @@ fn cli_archive_non_tty_open_pipe_fails_fast_and_yes_succeeds() {
 
     let restored = base_cmd("en").args(["restore", "c7c7c7c7"]).output().unwrap();
     assert!(restored.status.success(), "stderr: {}", String::from_utf8_lossy(&restored.stderr));
+    let restored_out = String::from_utf8_lossy(&restored.stdout);
+    assert!(restored_out.contains("claude --resume c7c7c7c7"), "restore must print resume command:\n{restored_out}");
     assert!(sfile.exists(), "restored back to original path");
+
+    let restored_idem = base_cmd("en").args(["restore", "c7c7c7c7"]).output().unwrap();
+    assert!(restored_idem.status.success());
+    let idem_out = String::from_utf8_lossy(&restored_idem.stdout);
+    assert!(idem_out.contains("already active") && idem_out.contains("claude --resume c7c7c7c7"), "{idem_out}");
 }
 
 #[test]

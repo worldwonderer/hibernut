@@ -171,7 +171,7 @@ No. Skipping the backup folder runs hibernut in local store mode: sessions unope
 <details>
 <summary><strong>Can I customize the 30‑day auto‑archive window or disable it?</strong></summary>
 
-Yes. Open **Settings → Auto‑Archive** to select `7`, `14`, `30`, or `90` inactive days, choose local compression vs. backup offload, or turn auto‑archive off (`hibernut settings auto-archive off`).
+Yes. Open **Settings → Auto‑Archive** to select `7`, `14`, `30`, or `90` inactive days, choose your storage policy (**Free local space** vs. **Keep local offline copy**), or turn auto‑archive off (`hibernut settings auto-archive off`).
 
 </details>
 

@@ -401,7 +401,7 @@ impl Engine {
     pub fn effective_put_away_mode(&self) -> ArchiveMode {
         match self.cfg.put_away_mode {
             PutAwayMode::Local => ArchiveMode::Keep,
-            PutAwayMode::Backup | PutAwayMode::Auto => {
+            PutAwayMode::Auto => {
                 if !self.cfg.destinations.is_empty() {
                     ArchiveMode::Move
                 } else {
@@ -2607,7 +2607,9 @@ impl Engine {
                 }
             }
         }
-        for k in there.iter().filter(|k| k.starts_with("memory/")) {
+        let mut mem_there: Vec<&String> = there.iter().filter(|k| k.starts_with("memory/")).collect();
+        mem_there.sort();
+        for k in mem_there {
             let sid = crate::memory::pack_snapshot_id(k);
             if self.index.is_deleted(sid)? {
                 continue;
@@ -2616,7 +2618,7 @@ impl Engine {
                 continue;
             }
             if let Ok(sealed) = remote.get(k) {
-                if mine(k) && !self.store.local.exists(k).unwrap_or(false) {
+                if mine(k) && !self.store.has_memory_pack(&me, sid) {
                     let _ = self.store.local.put(k, &sealed);
                 }
                 let _ = crate::memory::import_encrypted_pack(self, k, &sealed);
@@ -3384,6 +3386,7 @@ impl Engine {
             for s in &doomed {
                 freed.extend(self.packs_of(&self.manifest(&s.id)?)?);
                 self.store.delete_manifest(&s.device, &s.id)?;
+                let _ = self.store.delete_memory_packs(&s.device, &s.id);
                 self.index.remove_snapshot(&s.id)?;
             }
         }

@@ -206,17 +206,21 @@ pub struct ModelSpec {
     passage_prefix: &'static str,
 }
 
+fn test_model_spec() -> ModelSpec {
+    ModelSpec {
+        id: TEST_MODEL_ID.into(),
+        name: "Hibernut Deterministic Test Embedder (384d)".into(),
+        dims: 384,
+        expected_bytes: 0,
+        pooling: Pooling::Mean,
+        query_prefix: "",
+        passage_prefix: "",
+    }
+}
+
 pub fn active_model_spec() -> ModelSpec {
     if is_test_embedder_enabled() {
-        return ModelSpec {
-            id: TEST_MODEL_ID.into(),
-            name: "Hibernut Deterministic Test Embedder (384d)".into(),
-            dims: 384,
-            expected_bytes: 0,
-            pooling: Pooling::Mean,
-            query_prefix: "",
-            passage_prefix: "",
-        };
+        return test_model_spec();
     }
     let raw = std::env::var("HIBERNUT_MEMORY_MODEL")
         .ok()
@@ -224,6 +228,13 @@ pub fn active_model_spec() -> ModelSpec {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
     spec_for_id(&raw)
+}
+
+pub fn active_model_spec_for(paths: &Paths) -> ModelSpec {
+    if is_test_embedder_enabled_for(paths) {
+        return test_model_spec();
+    }
+    active_model_spec()
 }
 
 pub fn spec_for_id(id: &str) -> ModelSpec {
@@ -267,10 +278,71 @@ pub fn spec_for_id(id: &str) -> ModelSpec {
     }
 }
 
+static SCOPED_TEST_OVERRIDES: OnceLock<std::sync::RwLock<Vec<(PathBuf, bool, PathBuf)>>> = OnceLock::new();
+
+fn test_overrides() -> &'static std::sync::RwLock<Vec<(PathBuf, bool, PathBuf)>> {
+    SCOPED_TEST_OVERRIDES.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Per-directory test embedder and model directory override for parallel in-process tests,
+/// avoiding process-global `std::env::set_var` races across concurrent test threads.
+pub struct ScopedTestMemory {
+    prefix: PathBuf,
+}
+
+impl ScopedTestMemory {
+    pub fn new(prefix: impl Into<PathBuf>, test_embedder: bool, model_dir: impl Into<PathBuf>) -> Self {
+        let prefix = prefix.into();
+        let model_dir = model_dir.into();
+        Self::set_for(&prefix, test_embedder, &model_dir);
+        Self { prefix }
+    }
+
+    pub fn set_test_embedder(&self, test_embedder: bool, model_dir: impl Into<PathBuf>) {
+        Self::set_for(&self.prefix, test_embedder, &model_dir.into());
+    }
+
+    fn set_for(prefix: &Path, test_embedder: bool, model_dir: &Path) {
+        let mut guard = test_overrides().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.iter_mut().find(|(p, _, _)| p == prefix) {
+            entry.1 = test_embedder;
+            entry.2 = model_dir.to_path_buf();
+        } else {
+            guard.push((prefix.to_path_buf(), test_embedder, model_dir.to_path_buf()));
+        }
+    }
+}
+
+impl Drop for ScopedTestMemory {
+    fn drop(&mut self) {
+        let mut guard = test_overrides().write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(p, _, _)| p != &self.prefix);
+    }
+}
+
+pub fn scoped_model_dir_for(data_dir: &Path) -> Option<PathBuf> {
+    let guard = test_overrides().read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|(prefix, _, _)| data_dir.starts_with(prefix))
+        .map(|(_, _, dir)| dir.clone())
+}
+
 pub fn is_test_embedder_enabled() -> bool {
     std::env::var("HIBERNUT_MEMORY_TEST_EMBEDDER")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
         .unwrap_or(false)
+}
+
+pub fn is_test_embedder_enabled_for(paths: &Paths) -> bool {
+    {
+        let guard = test_overrides().read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, enabled, _)) = guard.iter().rev().find(|(prefix, _, _)| paths.data_dir.starts_with(prefix)) {
+            return *enabled;
+        }
+    }
+    is_test_embedder_enabled()
 }
 
 fn model_slug(model_id: &str) -> String {
@@ -327,8 +399,8 @@ pub fn pack_snapshot_id(key: &str) -> &str {
 // ------------------------------------------------------------------ Model download
 
 pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownloadReport> {
-    let spec = active_model_spec();
-    if is_test_embedder_enabled() {
+    let spec = active_model_spec_for(paths);
+    if is_test_embedder_enabled_for(paths) {
         progress("download", 0, 0, &spec.id);
         return Ok(ModelDownloadReport {
             model_id: spec.id,
@@ -659,10 +731,10 @@ pub enum ActiveEmbedder {
 
 impl ActiveEmbedder {
     pub fn try_load(paths: &Paths) -> Option<Self> {
-        if is_test_embedder_enabled() {
+        if is_test_embedder_enabled_for(paths) {
             return Some(ActiveEmbedder::Test);
         }
-        let spec = active_model_spec();
+        let spec = active_model_spec_for(paths);
         let dir = model_dir_for(paths, &spec.id);
         if !is_model_downloaded(&dir) {
             return None;
@@ -1467,8 +1539,8 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
 // ------------------------------------------------------------------ Status, Backfill & Recall
 
 pub fn status(engine: &Engine) -> Result<MemoryStatus> {
-    let spec = active_model_spec();
-    let test_embedder = is_test_embedder_enabled();
+    let spec = active_model_spec_for(&engine.paths);
+    let test_embedder = is_test_embedder_enabled_for(&engine.paths);
     let dir = model_dir_for(&engine.paths, &spec.id);
     let model_downloaded = !test_embedder && is_model_downloaded(&dir);
     let model_ready = test_embedder || model_downloaded;
@@ -1671,8 +1743,6 @@ pub fn index_keys_incremental(engine: &Engine, keys: &[String]) -> Result<()> {
         return Ok(());
     }
     let embedder = ActiveEmbedder::try_load(&engine.paths);
-    let target_model = embedder.as_ref().map(|e| e.model_id().to_string()).unwrap_or_default();
-    let tag = model_pack_tag(&target_model);
 
     // Keep synchronous neural embedding bounded during huge initial backups (>32 sessions)
     // so backup stays snappy while BM25 + small batches embed immediately.
@@ -1680,24 +1750,42 @@ pub fn index_keys_incremental(engine: &Engine, keys: &[String]) -> Result<()> {
 
     for key in keys {
         let Some(row) = engine.index.session(key)? else { continue };
-        let need_db = session_needs_indexing(&engine.index, &row, &target_model)?;
+        let avail_emb = if embedder.is_some() && neural_budget > 0 {
+            embedder.as_ref()
+        } else {
+            None
+        };
+        let target_model = avail_emb.map(|e| e.model_id()).unwrap_or("");
+        let need_db = session_needs_indexing(&engine.index, &row, target_model)?;
+        let existing_model = if !need_db {
+            source_state(&engine.index, &row.key)?
+                .map(|(_, _, mid)| mid)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let effective_pack_model = if !target_model.is_empty() {
+            target_model
+        } else {
+            existing_model.as_str()
+        };
+        let expected_tag = model_pack_tag(effective_pack_model);
         let need_pack = row.device == engine.cfg.device_id
             && !row.snapshot.is_empty()
             && !engine
                 .store
                 .local
-                .exists(&format!("memory/{}/{}-{tag}", engine.cfg.device_id, row.snapshot))
-                .unwrap_or(false);
+                .exists(&format!("memory/{}/{}-{expected_tag}", engine.cfg.device_id, row.snapshot))
+                .unwrap_or(false)
+            // Never overwrite existing neural vectors with a BM25-only pass just to emit a pack.
+            && (avail_emb.is_some() || existing_model.is_empty());
         if !need_db && !need_pack {
             continue;
         }
-        let use_emb = if embedder.is_some() && neural_budget > 0 {
+        if avail_emb.is_some() {
             neural_budget -= 1;
-            embedder.as_ref()
-        } else {
-            None
-        };
-        let _ = index_one_session(engine, &row, use_emb);
+        }
+        let _ = index_one_session(engine, &row, avail_emb);
     }
     Ok(())
 }
@@ -2138,8 +2226,6 @@ fn compute_proximity(hay: &str, query_tokens: &[String]) -> f32 {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn cjk_and_code_tokenizer() {
         let toks = tokenize_for_fts("修复 Engine::sync_one 里的 SQLITE_BUSY 报错 readPackIndex");
@@ -2275,11 +2361,10 @@ pub(crate) mod tests {
         .collect::<String>();
         std::fs::write(&agy_p, agy_body).unwrap();
 
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Enable deterministic test embedder to test full hybrid vector + BM25 + encrypted sync pipeline.
-        std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
-        // point model dir to empty temp dir so local machine doesn't affect unit test
-        std::env::set_var("HIBERNUT_MODEL_DIR", base.join("empty-models"));
+        // Enable deterministic test embedder scoped to this temp directory (no global env race).
+        let empty_models = base.join("empty-models");
+        std::fs::create_dir_all(&empty_models).unwrap();
+        let scoped_mem = ScopedTestMemory::new(&base, true, &empty_models);
 
         let mut a = mk_engine("a", true);
         a.backup(None, "manual", &no_progress).unwrap();
@@ -2364,8 +2449,14 @@ pub(crate) mod tests {
         let rb_cn = b.recall(&RecallQuery { query: "指数退避 死锁".into(), ..Default::default() }).unwrap();
         assert_eq!(rb_cn.hits[0].session_id, claude_id);
 
-        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
-        std::env::remove_var("HIBERNUT_MODEL_DIR");
+        // 5. Even if the embedder becomes unavailable later, subsequent backup -> sync must preserve
+        // existing neural vectors and memory packs without downgrading or re-uploading `-bm25` packs.
+        scoped_mem.set_test_embedder(false, &empty_models);
+        a.backup(None, "auto", &no_progress).unwrap();
+        let settle = a.sync(&no_progress).unwrap();
+        assert_eq!(settle[0].uploaded, 0, "must not regenerate or re-upload memory packs: {:?}", settle[0]);
+        scoped_mem.set_test_embedder(true, &empty_models);
+        assert_eq!(a.memory_status().unwrap().embedded_sessions, 3);
     }
 
     #[test]
@@ -2374,14 +2465,12 @@ pub(crate) mod tests {
         use crate::engine::{no_progress, Engine};
         use serde_json::json;
 
-        let _env_guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().to_path_buf();
         let empty_models = base.join("empty-models");
         std::fs::create_dir_all(&empty_models).unwrap();
 
-        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
-        std::env::set_var("HIBERNUT_MODEL_DIR", &empty_models);
+        let scoped_mem = ScopedTestMemory::new(&base, false, &empty_models);
 
         let paths = Paths {
             config_file: base.join("home/config.toml"),
@@ -2434,7 +2523,7 @@ pub(crate) mod tests {
 
         // 2. Semantic model becomes ready, BEFORE vector backfill runs:
         // indexed_sessions is 3 (full-text ready), while embedded_sessions MUST be 0 and pending_sessions 3!
-        std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
+        scoped_mem.set_test_embedder(true, &empty_models);
         let st1 = e.memory_status().unwrap();
         assert!(st1.model_ready);
         assert_eq!(st1.indexed_sessions, 3);
@@ -2471,8 +2560,5 @@ pub(crate) mod tests {
         assert_eq!(st3.embedded_sessions, 3);
         assert_eq!(st3.pending_sessions, 0);
         assert_eq!(st3.embedded_chunks, st3.total_chunks);
-
-        std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
-        std::env::remove_var("HIBERNUT_MODEL_DIR");
     }
 }

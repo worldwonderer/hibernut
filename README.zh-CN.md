@@ -170,7 +170,7 @@ hibernut mcp install claude codex
 <details>
 <summary><strong>可以调整 30 天自动归档周期，或者关闭自动归档吗？</strong></summary>
 
-可以。在「设置 → 自动归档」中可选择 `7 / 14 / 30 / 90 天` 未打开自动归档、切换归档存储方式（自动推荐 / 仅本地压缩 / 归档至备份盘释放本地空间），也可随时关闭自动归档（或执行 `hibernut settings auto-archive off`）。
+可以。在「设置 → 自动归档」中可选择 `7 / 14 / 30 / 90 天` 未打开自动归档、切换存储策略（优先释放本机空间 / 保留本机离线压缩副本），也可随时关闭自动归档（或执行 `hibernut settings auto-archive off`）。
 
 </details>
 

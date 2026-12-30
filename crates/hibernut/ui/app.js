@@ -2159,14 +2159,21 @@ function settings() {
   // 1. Top Card: Auto-Archive
   const autoEnabled = c.auto_archive_days != null && Number(c.auto_archive_days) > 0;
   const unopenedDays = String(c.auto_archive_days || c.old_after_days || 30);
-  const policyMode = c.put_away_mode || "auto";
-  const policyDesc = {
-    auto: L("未配置备份位置时在本地压缩；配置备份位置后加密存入备份盘并释放本地空间", "Compresses locally by default; offloads encrypted to backup drive once configured"),
-    local: L("始终在本地保留压缩副本，不连备份盘也可离线恢复", "Always keep a compressed copy on this Mac for offline restore"),
-    backup: hasDest()
-      ? L(`加密存入 ${destName()} 并释放本机空间`, `Offload encrypted to ${destName()} and free space on this Mac`)
-      : L("请先在下方添加备份位置；未添加前会自动采用本地压缩", "Add a backup location below; safely compresses locally until one is added"),
-  }[policyMode] || "";
+  const policyMode = c.put_away_mode === "local" ? "local" : "auto";
+  const policyDesc = policyMode === "local"
+    ? L(
+        "始终在本机保留 zstd 离线压缩副本（已配备份位置时仍同步加密副本），断网或未插备份盘也能一键恢复",
+        "Always keep an offline compressed copy on this computer (while still syncing encrypted to backup) so sessions restore offline anytime",
+      )
+    : hasDest()
+      ? L(
+          `加密存至 ${destName()} 并 100% 释放本机空间；选「保留本机离线压缩副本」则断网或未插备份盘时也能离线恢复`,
+          `Encrypts to ${destName()} to free 100% of local session space; pick “Keep local offline copy” to restore offline without the drive`,
+        )
+      : L(
+          "已配备份位置时仅加密存至备份盘以释放 100% 本机空间（当前未配备份位置，自动在本机无损压缩）",
+          "Offloads encrypted to your backup location to free 100% of local space (compresses locally until a backup location is added)",
+        );
 
   out.push(...group(L("自动归档", "Auto-Archive"), [
     row(
@@ -2188,9 +2195,8 @@ function settings() {
       L("存储策略", "Storage policy"),
       policyDesc,
       select("put_away_mode", policyMode, [
-        ["auto", L("自动（推荐）", "Automatic (recommended)")],
-        ["local", L("仅本地压缩", "Compress on this Mac")],
-        ["backup", L("存至备份盘释放本地空间", "Offload to backup drive")],
+        ["auto", L("优先释放本机空间（推荐）", "Free local space (recommended)")],
+        ["local", L("保留本机离线压缩副本", "Keep local offline copy")],
       ]),
     ),
   ]));

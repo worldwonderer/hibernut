@@ -1669,8 +1669,16 @@ mod tests {
         {
             let mut e = app.reader.lock().unwrap();
             e.reload().unwrap();
-            assert_eq!(e.cfg.put_away_mode, PutAwayMode::Backup);
+            assert_eq!(e.cfg.put_away_mode, PutAwayMode::Auto);
             // Safe fallback to Keep when no destination is configured!
+            assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
+        }
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "local"}))).await;
+        assert_eq!(st, 200);
+        {
+            let mut e = app.reader.lock().unwrap();
+            e.reload().unwrap();
+            assert_eq!(e.cfg.put_away_mode, PutAwayMode::Local);
             assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
         }
         let _ = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "auto"}))).await;
@@ -1776,13 +1784,12 @@ mod tests {
 
         let empty_models = tmp.path().join("empty-models");
         std::fs::create_dir_all(&empty_models).unwrap();
+        let tmp_base = tmp.path().to_path_buf();
 
         let (st_before, st_after, job_done) = tokio::task::spawn_blocking({
             let app = app.clone();
             move || {
-                let _env_guard = crate::memory::tests::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
-                std::env::set_var("HIBERNUT_MODEL_DIR", &empty_models);
+                let scoped_mem = crate::memory::ScopedTestMemory::new(&tmp_base, false, &empty_models);
                 {
                     let mut e = app.reader.lock().unwrap();
                     e.scan(&crate::engine::no_progress).unwrap();
@@ -1790,7 +1797,7 @@ mod tests {
                 }
                 let (_, _, before) = http_call(port, &app.token, "GET", "/api/memory/status", None);
 
-                std::env::set_var("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
+                scoped_mem.set_test_embedder(true, &empty_models);
                 let (code, _, _) = http_call(port, &app.token, "POST", "/api/memory/enable", Some(json!({})));
                 assert_eq!(code, 200);
                 let mut fin = Job::default();
@@ -1803,8 +1810,6 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
                 let (_, _, after) = http_call(port, &app.token, "GET", "/api/memory/status", None);
-                std::env::remove_var("HIBERNUT_MEMORY_TEST_EMBEDDER");
-                std::env::remove_var("HIBERNUT_MODEL_DIR");
                 (before, after, fin)
             }
         })

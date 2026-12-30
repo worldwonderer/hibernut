@@ -72,6 +72,7 @@ impl Backend for LocalBackend {
                 }
             }
         }
+        out.sort();
         Ok(out)
     }
     fn delete(&self, key: &str) -> Result<()> {

@@ -176,9 +176,9 @@ enum Cmd {
         #[arg(long, short)]
         yes: bool,
     },
-    /// Restore an archived session: put it back where its tool keeps it, ready to continue
+    /// Restore an archived session and print the command to continue it
     Restore {
-        /// Session to restore
+        /// Session to restore (the first few characters are enough)
         id: String,
         /// Restore an older version
         #[arg(long)]
@@ -197,6 +197,7 @@ enum Cmd {
         dry_run: bool,
     },
     /// Restore a session in 1 step and print the command to continue it
+    #[command(hide = true)]
     Wake {
         /// Session id or key (the first few characters are enough)
         session: String,
@@ -501,9 +502,9 @@ const CMD_ZH: HelpZh = &[
     ("delete", "删除：彻底删除会话，原文件和所有备份版本都不留", &[("ids", "要删除的会话 id"), YES_ZH]),
     (
         "restore",
-        "恢复：把会话恢复到工具原来的位置，可以接着聊",
+        "恢复：将已归档会话恢复到工具原位置，并输出继续对话命令",
         &[
-            ("id", "要恢复的会话 id"),
+            ("id", "要恢复的会话 id（前几位就够）"),
             ("version", "恢复某个历史版本"),
             ("as_new", "另存为新会话（不覆盖原来的）"),
             ("map", "项目换了位置：旧路径=新路径"),
@@ -995,7 +996,29 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Restore { id, version, as_new, map, force, dry_run } => {
             let mut e = Engine::open()?;
-            let row = e.resolve(&id)?;
+            let row = match e.resolve(&id) {
+                Ok(r) => r,
+                Err(_) => {
+                    e.scan(&progress)?;
+                    e.resolve(&id)?
+                }
+            };
+            if version.is_none() && !as_new && map.is_none() && !dry_run && row.state == State::Local && row.snapshot.is_empty() {
+                let rep = e.wake(&row.key, None, force)?;
+                println!(
+                    "{}",
+                    t!(
+                        "✓ 「{}」处于活跃状态（{}）",
+                        "✓ “{}” is already active ({})",
+                        row.meta.title,
+                        row.agent.name()
+                    )
+                );
+                if let Some(cmd) = rep.resume {
+                    println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
+                }
+                return Ok(());
+            }
             let map = map
                 .map(|m| {
                     let (a, b) = m.split_once('=').context(s("--map 的格式是 旧路径=新路径", "--map takes OLD_PATH=NEW_PATH"))?;
@@ -1017,6 +1040,16 @@ fn run(cli: Cli) -> Result<()> {
                         rep.files,
                         human_bytes(rep.bytes),
                         rep.skipped_same
+                    )
+                );
+            } else if rep.files == 0 && rep.skipped_same > 0 {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ 「{}」处于活跃状态（{}）",
+                        "✓ “{}” is already active ({})",
+                        row.meta.title,
+                        row.agent.name()
                     )
                 );
             } else {
@@ -2305,11 +2338,15 @@ mod tests {
     #[test]
     fn cli_help_and_memory_subcommands_build_cleanly() {
         crate::i18n::set("zh");
-        let zh = cli_command();
+        let mut zh = cli_command();
+        let zh_help = zh.render_help().to_string();
         zh.debug_assert();
+        assert!(zh_help.contains("restore") && !zh_help.contains("\n  wake "), "wake must be hidden in zh --help:\n{zh_help}");
         crate::i18n::set("en");
-        let en = cli_command();
+        let mut en = cli_command();
+        let en_help = en.render_help().to_string();
         en.debug_assert();
+        assert!(en_help.contains("restore") && !en_help.contains("\n  wake "), "wake must be hidden in en --help:\n{en_help}");
 
         let parsed = Cli::try_parse_from([
             "hibernut",
