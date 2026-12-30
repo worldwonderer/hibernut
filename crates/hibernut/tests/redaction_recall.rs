@@ -681,7 +681,7 @@ fn messages_keep_their_place_whatever_is_shown() {
             assert_eq!((&m["role"], s["tool"] == true), (&s["role"], s["role"] == "tool"));
             assert!(m["text"].as_str().unwrap().contains(s["text"].as_str().unwrap().trim()));
         }
-        assert_eq!(h["match"], json!({"exact": ["flux", "capacitor", "gigawatts"], "partial": []}));
+        assert_eq!(h["match"], json!({"exact": ["flux", "capacitor", "gigawatts"], "partial": [], "forms": []}));
     };
     check(&format!("/api/session/{key}/transcript"));
     check(&format!("/api/session/{key}/transcript?version={version}"));
@@ -922,6 +922,59 @@ fn a_part_of_a_word_is_not_the_word() {
     assert_eq!((list(&r.hits[1].matched.exact), list(&r.hits[1].matched.partial)), ("".into(), "web".into()));
     let m = &ask(&e, "busy_timeout image").hits[0].matched;
     assert_eq!((list(&m.exact), list(&m.partial)), ("".into(), "busy_timeout,image".into()));
+}
+
+/// The answer uses another form of the one word that tells, or writes it in one
+/// piece, while others have every common word of the question.
+#[test]
+fn the_form_of_a_word_does_not_matter() {
+    let w = World::new(false);
+    let log = |words: &str| (0..180).map(|i| format!("{i:04} {words}")).collect::<Vec<_>>().join("\n");
+    w.claude(
+        DOCKER,
+        "/w/api",
+        &[
+            user("Our deploys are slow. Each release pushes the whole API again. Where should I start looking?"),
+            tool("docker build -t orders-api:slim .", log("=> exporting layers")),
+            ai("We shrank the container image from 1.2GB to 78MB with a multi-stage Docker build; the production dependencies are all that is left."),
+            user("Can you make the health check less chatty?"),
+            tool("rg -n healthz src", "src/server.ts:41: app.get('/healthz', log, (_, res) => res.send('ok'))"),
+            ai("Done: `/healthz` no longer goes through the request logger. Everything else is still logged."),
+        ],
+    );
+    w.claude(
+        &numbered(1),
+        "/w/gotable",
+        &[
+            user("How do I set the column size in the Go table component, and how does the image column get its size?"),
+            ai("The table measures the size of each column first; pass a fixed size and the container keeps its width. Each image cell reads its size from the header."),
+        ],
+    );
+    w.codex(
+        COOKIE,
+        "/w/gallery",
+        &[
+            user("the gallery shows WebP images at the wrong size, how can we resize them"),
+            tool("ls -la public/images", log("image container size how.webp")),
+            ai("Thumbnails are generated at a fixed size now; each image keeps its aspect ratio inside the container."),
+        ],
+    );
+    w.agy(SECRET, &[user("Login works locally but every request is rejected in production."), ai("Production has no AUTH_SECRET, so tokens are signed with a random key on every start.")]);
+    w.claude(&numbered(2), "/w/shop", &[user("compress the product pictures"), tool("node scripts/resize.mjs --ratio 4:3", "ok"), ai("212 pictures went from 184MB to 61MB.")]);
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    for (q, id) in [
+        ("how did we shrink the container image size", DOCKER.to_string()),
+        ("users couldn't log in to production", SECRET.into()),
+        // Only a command has the file's name.
+        ("resize.mjs", numbered(2)),
+    ] {
+        let r = ask(&e, q);
+        assert_eq!(r.hits[0].session_id, id, "{q}: {:#?}", r.hits.iter().map(|h| (h.score, &h.title, &h.matched)).collect::<Vec<_>>());
+    }
+    let hit = &ask(&e, "how did we shrink the container image size").hits[0];
+    assert_eq!((hit.message_index, hit.matched.partial.join(","), hit.matched.forms.join(",")), (3, "shrink".into(), "shrank".into()));
 }
 
 #[test]
