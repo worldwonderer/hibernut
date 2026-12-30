@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>hibernut — Local AI Coding Session Archiver, Session Memory &amp; Token Usage</title>
+<title>hibernut demo</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='8' fill='%2318181B'/%3E%3Cpath d='M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z' fill='%23F4F4F5'/%3E%3C/svg%3E">
 <style>
 /* hibernut UI design tokens — warm graphite stone & archival paper, zero external requests */
@@ -441,10 +441,6 @@ kbd.kbd {
   flex: none;
 }
 
-.dot.busy {
-  background: var(--accent);
-}
-
 /* Main content pane */
 .content {
   flex: 1;
@@ -468,26 +464,6 @@ kbd.kbd {
   margin: 0;
   font: 600 15px/20px var(--font);
   white-space: nowrap;
-}
-
-.toolbar .sub-h {
-  font-size: 12.5px;
-  line-height: 18px;
-  color: var(--fg-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.toolbar .sp {
-  flex: 1;
-}
-
-.toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
 }
 
 .pane {
@@ -547,13 +523,6 @@ main {
 }
 
 .btn.quiet:hover { background: var(--fill); }
-
-.btn.danger {
-  background: var(--red);
-  color: #FFFFFF;
-}
-
-.btn.danger:hover { background: var(--red-hover); }
 
 .icon-ctl {
   width: 28px;
@@ -714,12 +683,6 @@ main {
   color: var(--fg-2);
 }
 
-.card-meta {
-  font: 500 12px/18px var(--font);
-  color: var(--fg-3);
-  font-variant-numeric: tabular-nums;
-}
-
 .hero-num-row {
   display: flex;
   align-items: baseline;
@@ -737,13 +700,6 @@ main {
 .hero-unit {
   font: 500 14px/20px var(--font);
   color: var(--fg-2);
-}
-
-.hero-sub-stat {
-  margin-left: auto;
-  font: 500 12.5px/18px var(--font);
-  color: var(--fg-3);
-  font-variant-numeric: tabular-nums;
 }
 
 .hero-desc {
@@ -802,28 +758,6 @@ main {
   box-shadow: 0 0 0 1.5px var(--ring);
 }
 
-.hero-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.mini-chip {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  background: var(--bg-sunken);
-  color: var(--fg-2);
-  font-size: 12px;
-  line-height: 26px;
-  transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
-}
-
-.mini-chip:hover {
-  background: var(--fill-hover);
-  color: var(--fg-1);
-}
-
 .hero-btns {
   display: flex;
   align-items: center;
@@ -877,20 +811,6 @@ main {
   box-shadow: 0 0 0 1.5px var(--ring);
 }
 
-.clear-btn {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  display: inline-grid;
-  place-items: center;
-  color: var(--fg-3);
-}
-
-.clear-btn:hover {
-  background: var(--fill);
-  color: var(--fg-1);
-}
-
 .filter-bar {
   display: flex;
   align-items: center;
@@ -921,12 +841,6 @@ main {
   white-space: nowrap;
 }
 
-.chips-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .q-chip {
   display: inline-flex;
   align-items: center;
@@ -947,13 +861,6 @@ main {
 .q-chip:hover {
   background: var(--fill-hover);
   color: var(--fg-1);
-}
-
-.q-chip.on {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-  font-weight: 500;
-  box-shadow: inset 0 0 0 1px rgba(37, 84, 199, 0.28);
 }
 
 /* Recall hit cards */
@@ -1010,32 +917,12 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
-.hit-score {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  font: 500 12px/18px var(--mono);
-  color: var(--fg-3);
-  font-variant-numeric: tabular-nums;
-}
-
 .archived-pill {
   height: 20px;
   padding: 0 8px;
   border-radius: 5px;
   background: var(--fill);
   color: var(--fg-2);
-  font: 500 11.5px/20px var(--font);
-  white-space: nowrap;
-}
-
-.redacted-pill {
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 5px;
-  background: var(--amber-soft);
-  color: var(--amber-text);
   font: 500 11.5px/20px var(--font);
   white-space: nowrap;
 }
@@ -1090,92 +977,6 @@ main {
   font: 400 12px/18px var(--mono);
   white-space: pre-wrap;
   overflow-x: auto;
-}
-
-.neighbor-block {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-sunken);
-  font-size: 12.5px;
-  line-height: 19px;
-  color: var(--fg-2);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-width: 68ch;
-}
-
-.neighbor-tag {
-  font: 500 11.5px/16px var(--font);
-  color: var(--fg-3);
-  font-variant-numeric: tabular-nums;
-}
-
-/* 1-Step Restore / Resume Terminal Banner */
-.restore-ready {
-  margin: 0 16px 12px;
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: var(--green-soft);
-  box-shadow: inset 0 0 0 0.5px rgba(22, 163, 74, 0.25);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.restore-ready-left {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.restore-ready-left strong {
-  font-size: 12.5px;
-  line-height: 18px;
-  font-weight: 600;
-  color: var(--green-text);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.restore-ready-left code {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--fg-1);
-}
-
-.hit-foot {
-  padding: 10px 16px;
-  background: var(--bg-sunken);
-  border-top: 0.5px solid var(--line);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.hit-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.cli-preview {
-  margin: 0 16px 12px;
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: #141417;
-  color: #EDEDEF;
-  font: 400 12px/18px var(--mono);
-  white-space: pre-wrap;
-  overflow-x: auto;
-  font-variant-numeric: tabular-nums;
 }
 
 /* Overview tool rows & Usage tiles */
@@ -1453,12 +1254,6 @@ main {
   background: var(--bg-sunken);
 }
 
-.utable .tool-cell {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
 .utable .nm {
   font-weight: 500;
   display: block;
@@ -1558,19 +1353,6 @@ main {
   font-size: 12.5px;
 }
 
-.detail-quiet {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--bg-sunken);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--fg-3);
-}
-
 /* Editorial Usage Share Card Modal */
 .modal-overlay {
   position: absolute;
@@ -1607,13 +1389,6 @@ main {
 .modal-head strong {
   font-size: 14px;
   font-weight: 600;
-}
-
-.modal-ctls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .modal-body {
@@ -1675,7 +1450,7 @@ main {
   .btn,
   .icon-ctl,
   .seg button,
-  .mini-chip,
+ 
   .q-chip,
   .col,
   .utable tbody tr {
@@ -1705,6 +1480,125 @@ main {
   .recall-input { font-size: 16px; }
   .hero-input { font-size: 16px; }
 }
+
+/* First start, review drawer, receipts, settings */
+.choice { display: flex; align-items: flex-start; gap: 10px; margin: 0 -12px; padding: 10px 12px; border-radius: 10px; cursor: pointer; transition: background-color var(--t-fast) var(--ease); }
+.choice:hover { background: var(--bg-sunken); }
+.choice.on { background: var(--accent-soft); }
+.choice .t { font-size: 13.5px; font-weight: 500; }
+.choice .sub { font-size: 12.5px; line-height: 19px; color: var(--fg-2); }
+input[type="radio"], input[type="checkbox"] { width: 14px; height: 14px; margin: 3px 0 0; flex: none; accent-color: var(--accent); }
+.onboard { padding: 20px; display: flex; flex-direction: column; gap: 20px; }
+.onboard h2, .dialog h2 { margin: 0; font: 600 16px/24px var(--font); }
+.onboard h3 { margin: 0; font: 600 13.5px/20px var(--font); }
+.onboard p { margin: 0; max-width: 72ch; }
+.onboard > p { margin-top: -12px; font-size: 13px; line-height: 20px; color: var(--fg-2); }
+.onboard .part { display: flex; flex-direction: column; gap: 8px; }
+.onboard .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 16px; border-top: 0.5px solid var(--line); }
+.small { font-size: 12.5px; line-height: 19px; color: var(--fg-3); }
+.place { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; }
+.place svg, .good, .tone-ok { color: var(--green-text); }
+.place svg { margin-top: 3px; flex: none; }
+.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.policy { display: inline-flex; align-items: center; gap: 7px; min-height: 26px; padding: 3px 10px; border-radius: 6px; background: var(--bg-sunken); box-shadow: inset 0 0 0 0.5px var(--line-strong); color: var(--fg-2); font: 500 12px/18px var(--font); text-align: left; }
+.policy:hover { background: var(--fill); color: var(--fg-1); }
+.dot.gray { background: var(--fg-4); }
+.dot.amber { background: #D97706; }
+.notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 10px 12px; border-radius: 10px; background: var(--amber-soft); font-size: 12.5px; line-height: 19px; }
+.notice > span { flex: 1; min-width: 180px; }
+.archive-action-strip .grow .sub { display: block; font-size: 12px; line-height: 18px; color: var(--fg-3); }
+.archive-action-strip .grow { min-width: min(100%, 260px); font-size: 13px; line-height: 20px; color: var(--fg-2); }
+.run-card { padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.run-card p { margin: 0; font-size: 12.5px; line-height: 19px; color: var(--fg-3); }
+.run-card .bar { margin-top: 0; }
+.run-head { display: flex; align-items: flex-start; gap: 10px; }
+.run-head .t { flex: 1; min-width: 0; font-size: 14px; line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.run-head > svg { margin-top: 3px; flex: none; }
+.run-head .icon-ctl { margin: -4px -6px -4px 0; }
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 12.5px; line-height: 18px; color: var(--fg-3); }
+.steps li { position: relative; }
+.steps li + li::before { content: "\203A"; position: absolute; left: -13px; }
+.steps li.done { color: var(--fg-2); }
+.steps li.now { color: var(--fg-1); font-weight: 600; }
+.receipt { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; font-size: 12.5px; line-height: 19px; }
+.receipt dt { color: var(--fg-3); }
+.receipt dd { margin: 0; overflow-wrap: anywhere; }
+.receipt code { padding: 1px 6px; border-radius: 5px; background: var(--bg-sunken); }
+.sheet-intro { margin: 0; padding: 16px 20px 12px; font-size: 13px; line-height: 20px; color: var(--fg-2); }
+.pick-all { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; min-height: 40px; padding: 0 20px; background: var(--bg-sunken); box-shadow: inset 0 0.5px 0 var(--line), inset 0 -0.5px 0 var(--line); font-size: 12.5px; color: var(--fg-2); }
+.pick-all input { margin: 0; }
+.pick-row { display: flex; align-items: flex-start; gap: 12px; min-height: 56px; padding: 10px 20px; border-bottom: 0.5px solid var(--line); cursor: pointer; }
+.pick-row:hover { background: var(--bg-sunken); }
+.pick-row .t { font-size: 13px; line-height: 19px; font-weight: 500; overflow-wrap: anywhere; }
+.pick-row:has(input:not(:checked)) .t { color: var(--fg-3); }
+.pick-row .sub { display: flex; flex-wrap: wrap; gap: 0 12px; font-size: 12px; line-height: 18px; color: var(--fg-3); overflow-wrap: anywhere; }
+.pick-row .size { flex: none; font-size: 12px; line-height: 19px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.held { padding: 16px 20px; }
+.held h3 { margin: 0 0 6px; font: 600 12.5px/18px var(--font); }
+.held ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; line-height: 18px; }
+.held li span { display: block; }
+.sheet-body { flex: 1; min-height: 0; overflow-y: auto; }
+.sheet-foot { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 12px 20px; border-top: 0.5px solid var(--line-strong); }
+.sheet-foot .acts { margin-left: auto; }
+.muted { color: var(--fg-3); }
+.dialog { width: min(460px, 100%); max-height: 100%; overflow-y: auto; padding: 20px; background: var(--bg-content); border-radius: var(--r-dialog); box-shadow: var(--shadow-modal); display: flex; flex-direction: column; gap: 14px; }
+.dialog p { margin: 0; font-size: 13px; line-height: 20px; color: var(--fg-2); }
+.dialog .acts.end { justify-content: flex-end; }
+.dialog .err { color: var(--red-text); }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--fg-2); }
+.field input { height: 32px; padding: 0 10px; border: 0; border-radius: var(--r-ctl); background: var(--bg-sunken); box-shadow: inset 0 0 0 1px var(--ctl-border); color: var(--fg-1); }
+.field input:focus { outline: none; box-shadow: 0 0 0 1.5px var(--ring); }
+.check { display: inline-flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 20px; color: var(--fg-2); cursor: pointer; }
+.keybox { padding: 10px 12px; border-radius: 8px; background: var(--bg-sunken); font: 400 12px/19px var(--mono); overflow-wrap: anywhere; }
+select.pick { height: var(--h-ctl); max-width: 100%; padding: 0 26px 0 10px; border: 0; border-radius: var(--r-ctl); font-size: 12.5px; color: var(--fg-1); -webkit-appearance: none; appearance: none; background: var(--bg-group) linear-gradient(45deg, transparent 50%, var(--fg-3) 50%) right 14px center / 5px 5px no-repeat; background-image: linear-gradient(45deg, transparent 50%, var(--fg-3) 50%), linear-gradient(-45deg, transparent 50%, var(--fg-3) 50%); background-position: right 14px center, right 9px center; background-size: 5px 5px; box-shadow: 0 0 0 0.5px var(--ctl-border), 0 1px 1px rgba(0, 0, 0, 0.03); }
+.switch { flex: none; width: 36px; height: 22px; padding: 2px; border-radius: 999px; background: var(--fill-hover); box-shadow: inset 0 0 0 0.5px var(--ctl-border); }
+.switch span { display: block; width: 18px; height: 18px; border-radius: 50%; background: #FFFFFF; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); transition: transform var(--t-fast) var(--ease); }
+.switch[aria-checked="true"] { background: var(--accent); }
+.switch[aria-checked="true"] span { transform: translateX(14px); }
+.row.wrap { flex-wrap: wrap; }
+.row.wrap .grow { min-width: min(100%, 170px); }
+.turn code { padding: 1px 4px; border-radius: 4px; background: var(--fill); font-size: 0.92em; }
+.usage-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.fchips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.fchip { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 2px 0 10px; border-radius: 8px; background: var(--fill); font-size: 12.5px; }
+.fchip .icon-ctl { width: 24px; height: 24px; }
+.models { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.mcp-json { margin: 8px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--bg-sunken); font: 400 12px/18px var(--mono); overflow-x: auto; }
+mark { border-radius: 3px; padding: 0 1px; color: inherit; background: rgba(245, 190, 60, 0.42); }
+html[data-theme="dark"] mark { background: rgba(240, 180, 100, 0.32); }
+@media (prefers-color-scheme: dark) { html:not([data-theme="light"]) mark { background: rgba(240, 180, 100, 0.32); } }
+.toast { position: absolute; left: 50%; top: 14px; z-index: 60; transform: translateX(-50%); max-width: calc(100% - 32px); padding: 8px 14px; border-radius: 10px; background: var(--fg-1); color: var(--bg-content); font-size: 12.5px; line-height: 18px; box-shadow: var(--shadow-modal); }
+
+@media (max-width: 860px) {
+  .drawer, .modal-overlay, .toast { position: fixed; }
+  .drawer-panel { width: 100%; }
+  .modal-overlay { padding: 12px; }
+  .window { height: auto; min-height: 84vh; overflow: visible; }
+  .side { border-radius: var(--r-window) var(--r-window) 0 0; }
+  .content { border-radius: 0 0 var(--r-window) var(--r-window); }
+  .side-top { padding: 12px 16px 6px; }
+  .nav button { flex: 1; justify-content: center; min-height: 40px; padding: 0 6px; }
+  .btn, select.pick, .policy { min-height: 36px; }
+  .seg button { min-height: 32px; }
+  .icon-ctl { width: 36px; height: 36px; }
+  .choice, .pick-row, .pick-all { min-height: 44px; }
+  .field input, select.pick { font-size: 16px; }
+  .demo-ctls .btn { min-height: 32px; }
+}
+@media (max-width: 480px) {
+  main { padding: 16px 12px 24px; }
+  .nav { padding: 4px 8px 8px; }
+  .nav button { gap: 5px; font-size: 13px; }
+  .nav button svg { width: 14px; }
+  .tile { padding: 14px 14px; }
+  .tile .v { font-size: 21px; }
+  .hit-head { flex-wrap: wrap; }
+  .hit-head .acts { width: 100%; }
+  .cols { gap: 1px; padding: 0; }
+  .col { padding: 0; }
+  .receipt { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .receipt dd { margin-bottom: 8px; }
+}
 </style>
 </head>
 <body>
@@ -1731,11 +1625,12 @@ main {
       <path d="M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z" fill="#F4F4F5"/>
     </svg>
     <div class="demo-title">
-      <strong id="hdr-title">hibernut — Interactive Web Demo</strong>
-      <span id="hdr-sub">Synthetic sessions · 30-day auto-archive · Cross-tool session memory · 1-click restore &amp; Share Card</span>
+      <strong id="hdr-title">hibernut demo</strong>
+      <span id="hdr-sub">Invented sessions. Nothing here reads or changes your files.</span>
     </div>
   </div>
   <div class="demo-ctls">
+    <button type="button" class="btn ghost" id="first-start"></button>
     <div class="seg" id="lang-seg" role="group" aria-label="Language">
       <button type="button" data-lang="en">English</button>
       <button type="button" data-lang="zh">简体中文</button>
@@ -1761,511 +1656,226 @@ main {
         <span>hibernut</span>
       </span>
     </div>
-    <nav class="nav" id="nav-tabs" role="tablist" aria-label="Primary sections"></nav>
+    <nav class="nav" id="nav-tabs"></nav>
     <div class="side-foot">
       <span class="dot" id="foot-dot" aria-hidden="true"></span>
       <span id="foot-text"></span>
     </div>
   </aside>
-
   <section class="content">
-    <header class="toolbar">
-      <h1 id="page-title"></h1>
-      <span class="sub-h" id="page-sub"></span>
-      <span class="sp"></span>
-      <div class="toolbar-right" id="toolbar-right"></div>
-    </header>
-    <div class="pane">
-      <main id="main"></main>
-    </div>
+    <header class="toolbar"><h1 id="page-title"></h1></header>
+    <div class="pane" id="pane"><main id="main"></main></div>
   </section>
-
-  <div class="drawer" id="drawer" hidden>
-    <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="dr-title">
-      <div class="drawer-head">
-        <span class="brand-tile sm" id="dr-mark"></span>
-        <strong id="dr-title"></strong>
-        <button type="button" class="icon-ctl" id="dr-close" aria-label="Close"></button>
-      </div>
-      <div class="drawer-body" id="dr-body"></div>
-    </div>
-  </div>
-
-  <div class="modal-overlay" id="share-modal" hidden>
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
-      <div class="modal-head">
-        <strong id="share-modal-title"></strong>
-        <div class="modal-ctls">
-          <div class="seg" id="share-range-seg" role="group" aria-label="Time range"></div>
-          <div class="seg" id="share-style-seg" role="group" aria-label="Card theme"></div>
-          <button type="button" class="icon-ctl" id="share-close-btn" aria-label="Close"></button>
-        </div>
-      </div>
-      <div class="modal-body">
-        <canvas class="share-canvas" id="share-canvas" width="1200" height="675"></canvas>
-      </div>
-      <div class="modal-foot">
-        <span class="privacy-note" id="share-privacy-note"></span>
-        <div class="modal-actions">
-          <button type="button" class="btn ghost" id="share-copy-btn"></button>
-          <button type="button" class="btn" id="share-dl-btn"></button>
-        </div>
-      </div>
-    </div>
-  </div>
+  <div id="overlay"></div>
+  <div class="toast" id="toast" role="status" hidden></div>
 </div>
 
 <script>
 "use strict";
 
-/* Authentic official brand vector paths (viewBox="0 0 24 24") */
 const BRAND_PATHS = {
   claude: "M4.7144 15.9555l4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z",
   codex: "M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z",
   agy: "M19.996 20.686C21.099 21.513 22.754 20.961 21.237 19.445C16.688 15.033 17.653 2.901 12 2.901C6.347 2.901 7.313 15.033 2.763 19.445C1.108 21.099 2.901 21.513 4.004 20.686C8.278 17.79 8.002 12.689 12 12.689C15.998 12.689 15.722 17.79 19.996 20.686Z"
 };
 
-/* Empirical local benchmark metrics (100% synthetic session examples) */
-const BENCH = {
-  sessionsIndexed: 748,
-  chunksIndexed: 27820,
-  rawCorpusGB: 28.4,
-  indexSizeMB: 86.4,
+/* Everything below is invented. All figures on the page are computed from it. */
+const TODAY = "2026-12-29";
+const AG = {
+  claude: { name: "Claude Code", color: "#D97757" },
+  codex:  { name: "Codex",       color: "#787882" },
+  agy:    { name: "Antigravity", color: "#3186FF" },
 };
 
+/* id, tool, project, last change, MB, days it ran, titles, words that mean the same, messages [who, zh, en, code]. `at` is the message a search opens. */
+const SESSIONS = [
+  { id: "4b9e10d4", agent: "codex", project: "web-console", date: "2026-11-03", mb: 212, days: 6, at: 2,
+    zh: "修复子路径部署后的白屏", en: "Fix the blank page after deploying to a subpath",
+    words: "打包后页面白屏怎么修的 白屏 打包 部署 子路径 blank page white screen after production build deploy vite safari",
+    msgs: [
+      ["user", "本地 `pnpm dev` 正常，打包后部署到 `/console/`，页面全白。控制台报 `Failed to load module script`。", "`pnpm dev` works, but after a production build under `/console/` the page is blank. The console says `Failed to load module script`."],
+      ["tool", "GET /assets/index-D8a9.js → 200 text/html", "GET /assets/index-D8a9.js → 200 text/html"],
+      ["assistant", "静态资源都请求到了根路径，拿回来的是 `index.html`，所以页面白屏。Vite 默认 `base: '/'`，改成相对路径再打包：", "The assets are requested from the site root and come back as `index.html`, hence the blank page. Vite defaults to `base: '/'`. Make it relative and build again:", "export default defineConfig({\n  base: './',\n  build: { modulePreload: { polyfill: true } }\n});"],
+      ["user", "改完重新打包，桌面和 iOS 上的 Safari 都正常了。", "Rebuilt with that. Safari on desktop and iOS both work now."]] },
+  { id: "7f3a91c2", agent: "claude", project: "account-portal", date: "2026-12-21", mb: 48, days: 7, at: 2,
+    zh: "本地登录需要哪些环境变量", en: "Which env vars the local login needs",
+    words: "本地登录环境变量 登录 回调 env vars for local login oauth callback cookie localhost",
+    msgs: [
+      ["user", "每次在本地登录都跳回线上域名。", "Every local login sends me back to the production domain."],
+      ["tool", "已读取 .env.local：OAUTH_CLIENT_ID=portal-dev AUTH_CLIENT_SECRET=*** SESSION_SIGNING_KEY=***", "Read .env.local: OAUTH_CLIENT_ID=portal-dev AUTH_CLIENT_SECRET=*** SESSION_SIGNING_KEY=***"],
+      ["assistant", "本地登录要配齐这 4 个环境变量。少了 `COOKIE_DOMAIN`，浏览器会丢掉会话 Cookie：", "The local login needs these 4 env vars. Without `COOKIE_DOMAIN` the browser drops the session cookie:", "OAUTH_REDIRECT_URI=http://localhost:5173/auth/callback\nVITE_API_ORIGIN=http://localhost:8787\nCOOKIE_DOMAIN=localhost\nAUTH_CLIENT_SECRET=***"],
+      ["user", "加上 `COOKIE_DOMAIN=localhost` 就能登录了。", "With `COOKIE_DOMAIN=localhost` I can log in."]] },
+  { id: "9c2d84e1", agent: "agy", project: "api-gateway", date: "2026-10-28", mb: 96, days: 5, at: 1,
+    zh: "跨域请求带不上 Cookie", en: "Cross-origin requests don't send the cookie",
+    words: "跨域 cors cookie samesite credentials 登录态 cross-origin set-cookie",
+    msgs: [
+      ["user", "`fetch` 已经加了 `credentials: 'include'`，响应里也有 `Set-Cookie`，下一次请求还是没带上。", "`fetch` has `credentials: 'include'` and the response has `Set-Cookie`, but the next request doesn't send it."],
+      ["assistant", "有两处要改：带凭据的跨域请求不能用通配符 `*`，要写明来源；跨站 Cookie 还要设 `SameSite=None; Secure`：", "Two things: a cross-origin request with credentials can't use the wildcard `*`, name the origin instead. And a cross-site cookie needs `SameSite=None; Secure`:", "cors({ origin: ['https://app.example.dev'], credentials: true });\nres.cookie('sid', token, { httpOnly: true, secure: true, sameSite: 'none' });"],
+      ["user", "好了，跨域登录不掉了。", "That did it, the login sticks."]] },
+  { id: "3e81c6a0", agent: "claude", project: "billing-worker", date: "2026-10-14", mb: 34, days: 4, at: 1,
+    zh: "把 Docker 镜像从 1.2 GB 减到 80 MB", en: "Shrink the Docker image from 1.2 GB to 80 MB",
+    words: "docker 镜像 体积 瘦身 dockerfile alpine image size smaller",
+    msgs: [
+      ["user", "CI 每次推 1.2 GB 的镜像，太慢了。", "CI pushes a 1.2 GB image every time. Too slow."],
+      ["assistant", "分阶段构建：编译留在完整镜像里，运行层只复制产物和生产依赖。", "Use a multi-stage build: compile in the full image and copy only the output and production dependencies into the runtime layer.", "FROM node:22-bookworm AS build\nWORKDIR /src\nCOPY . .\nRUN corepack enable && pnpm install --frozen-lockfile && pnpm build\nRUN pnpm --filter billing-worker --prod deploy /out\n\nFROM node:22-alpine\nWORKDIR /app\nCOPY --from=build /out .\nCMD [\"node\", \"dist/index.js\"]"],
+      ["user", "现在是 78 MB。", "It is 78 MB now."]] },
+  { id: "d4092a6b", agent: "claude", project: "chat-stream", date: "2026-11-09", mb: 61, days: 5, at: 1,
+    zh: "为什么从 WebSocket 换成 SSE", en: "Why we moved from WebSocket to SSE",
+    words: "websocket sse 流式 推送 代理 为什么放弃 streaming proxy event-stream why we dropped",
+    msgs: [
+      ["user", "有客户反馈 WebSocket 经常被公司代理断开。", "Customers report that company proxies keep cutting the WebSocket."],
+      ["assistant", "回复是单向的，用 SSE 就够了：走普通 HTTP，鉴权不用改。记得关掉 Nginx 的缓冲：", "The replies only go one way, so SSE is enough: plain HTTP, same authentication. Turn off Nginx buffering:", "res.writeHead(200, {\n  'Content-Type': 'text/event-stream',\n  'X-Accel-Buffering': 'no'\n});"],
+      ["user", "换成 SSE 之后没有再断。", "No more drops since we switched to SSE."]] },
+  { id: "5a72e19c", agent: "codex", project: "core-sdk", date: "2026-11-24", mb: 9, days: 3, at: 1,
+    zh: "rebase 出错后退回原来的提交", en: "Undo a rebase that went wrong",
+    words: "git rebase reflog 退回 撤销 分支 恢复 undo botched reset",
+    msgs: [
+      ["user", "rebase 解冲突时丢了两个提交，还没有推送。怎么退回去？", "I lost two commits while resolving conflicts in a rebase. Not pushed yet. How do I go back?"],
+      ["assistant", "用 `git reflog` 找到 `rebase (start)` 前面那一条，先建备份分支，再重置：", "Find the entry before `rebase (start)` in `git reflog`, make a backup branch, then reset:", "git reflog -n 10 --date=iso\ngit branch backup-before-reset\ngit reset --hard HEAD@{5}"],
+      ["user", "两个提交都回来了。", "Both commits are back."]] },
+  { id: "6d04f2b8", agent: "codex", project: "web-console", date: "2026-12-26", mb: 5, days: 4, at: 1,
+    zh: "端口 3000 被占用", en: "Port 3000 is already in use",
+    words: "端口 3000 占用 进程 eaddrinuse port in use process lsof kill",
+    msgs: [
+      ["user", "启动时报 `EADDRINUSE: address already in use :::3000`。", "Starting it fails with `EADDRINUSE: address already in use :::3000`."],
+      ["assistant", "先看是哪个进程在监听端口，确认之后再结束它：", "See which process listens on the port, then stop it:", "lsof -nP -iTCP:3000 -sTCP:LISTEN\nkill <PID>"],
+      ["user", "是上次没退干净的测试进程。", "It was a test process left over from last time."]] },
+  { id: "a15c77e3", agent: "agy", project: "local-indexer", date: "2026-12-28", mb: 27, days: 9, at: 1,
+    zh: "SQLite 并发写入报 517", en: "SQLite error 517 with concurrent writes",
+    words: "sqlite 517 busy snapshot 锁库 并发 数据库 database is locked concurrent wal",
+    msgs: [
+      ["user", "已经设了 `busy_timeout`，多线程写入还是偶尔报 517。", "`busy_timeout` is set, but concurrent writes still fail with 517 now and then."],
+      ["assistant", "517 是 `SQLITE_BUSY_SNAPSHOT`：事务先读后写，中间别人提交了。等待没有用，写事务一开始就要拿锁：", "517 is `SQLITE_BUSY_SNAPSHOT`: the transaction read first, and someone else committed before it wrote. Waiting doesn't help. Take the write lock at the start:", "conn.transaction_with_behavior(TransactionBehavior::Immediate)?"],
+      ["user", "16 个线程压测，没有再报错。", "Stress test with 16 threads, no more errors."]] },
+  { id: "c81f3d07", agent: "claude", project: "account-portal", date: "2026-11-27", mb: 418, days: 6, at: 1,
+    zh: "结算页视觉回归，附截图", en: "Visual regression of the checkout page, with screenshots",
+    words: "截图 视觉 回归 结算 screenshot checkout",
+    msgs: [["user", "对比这 40 张截图，看看哪里变了。", "Compare these 40 screenshots and tell me what changed."], ["assistant", "两处不同：合计一行低了 4px，暗色下的边框变浅了。", "Two differences: the total row sits 4px lower, and the border is lighter in dark mode."]] },
+  { id: "2b6c90fe", agent: "claude", project: "web-console", date: "2026-11-21", mb: 154, days: 5, at: 1,
+    zh: "重做设置页的布局", en: "Rework the settings page layout",
+    words: "设置 布局 页面 settings layout",
+    msgs: [["user", "设置项太多了，手机上要滑很久。", "There are too many settings, on a phone you scroll forever."], ["assistant", "分成四组，每组一张卡片，少用的收进「高级」。", "Split them into four groups, one card each, and move the rare ones to “Advanced”."]] },
+  { id: "e07d15ab", agent: "codex", project: "billing-worker", date: "2026-11-18", mb: 12, days: 3, at: 1,
+    zh: "发票金额四舍五入差一分钱", en: "Invoice totals are off by one cent",
+    words: "发票 金额 四舍五入 精度 rounding invoice cent",
+    msgs: [["user", "发票合计偶尔差一分钱。", "Invoice totals are sometimes off by one cent."], ["assistant", "每行先四舍五入再相加，误差会累积。改成按分存整数，最后再格式化。", "Rounding each line before adding lets the error grow. Store integer cents and format at the end."]] },
+  { id: "91ad4c3e", agent: "agy", project: "chat-stream", date: "2026-11-15", mb: 73, days: 4, at: 1,
+    zh: "三种聊天气泡的设计稿", en: "Three designs for the chat bubbles",
+    words: "设计 气泡 聊天 design chat bubble",
+    msgs: [["user", "给聊天页做三种气泡样式。", "Make three bubble styles for the chat page."], ["assistant", "做好了三种：无边框、浅底色和细线框。推荐浅底色，长回复更容易读。", "Here are three: borderless, tinted, and outlined. I suggest tinted, long replies are easier to read."]] },
+  { id: "0f52b7d9", agent: "codex", project: "local-indexer", date: "2026-11-11", mb: 21, days: 4, at: 1,
+    zh: "首次建索引太慢", en: "The first index takes too long",
+    words: "索引 慢 性能 slow index performance",
+    msgs: [["user", "第一次建索引要 40 秒。", "The first index takes 40 seconds."], ["assistant", "每个文件一个事务太多了。改成 500 个文件一批，降到 3 秒。", "One transaction per file is too many. In batches of 500 files it takes 3 seconds."]] },
+  { id: "b3e6a821", agent: "claude", project: "api-gateway", date: "2026-10-20", mb: 186, days: 5, at: 1,
+    zh: "给网关加上限流", en: "Add rate limits to the gateway",
+    words: "限流 网关 429 rate limit gateway",
+    msgs: [["user", "给每个 API Key 加限流。", "Add a rate limit per API key."], ["assistant", "用 Redis 令牌桶，超出返回 429，并带上 `Retry-After`。", "A token bucket in Redis. Over the limit it answers 429 with `Retry-After`."]] },
+  { id: "68c0fd14", agent: "codex", project: "core-sdk", date: "2026-10-06", mb: 44, days: 5, at: 1,
+    zh: "发布脚本漏掉了类型文件", en: "The release script leaves out the type files",
+    words: "发布 类型 npm release types",
+    msgs: [["user", "装了新版本之后没有类型提示。", "No type hints after installing the new version."], ["assistant", "`files` 里没有 `dist/*.d.ts`，加上以后重新发布。", "`files` doesn't list `dist/*.d.ts`. Add it and publish again."]] },
+  { id: "d95e2076", agent: "claude", project: "web-console", date: "2026-09-25", mb: 297, days: 6, at: 1,
+    zh: "表格滚动卡顿", en: "The table stutters when scrolling",
+    words: "表格 滚动 卡顿 虚拟列表 table scroll stutter",
+    msgs: [["user", "一万行的表格滚动很卡，录屏在附件里。", "A table with ten thousand rows stutters. Recording attached."], ["assistant", "只渲染看得见的行，行高固定 36px，滚动就顺了。", "Render only the visible rows with a fixed height of 36px. Scrolling is smooth now."]] },
+  { id: "f7b41c60", agent: "agy", project: "account-portal", date: "2026-09-14", mb: 58, days: 4, at: 1,
+    zh: "邮箱验证码收不到", en: "Verification emails don't arrive",
+    words: "邮箱 验证码 邮件 email verification spf",
+    msgs: [["user", "有些用户收不到验证码。", "Some users never get the verification code."], ["assistant", "SPF 记录里少了新的发信服务器，补上之后就能收到。", "The SPF record is missing the new mail server. They arrive once it is added."]] },
+  { id: "1ac83e5f", agent: "claude", project: "core-sdk", date: "2026-12-29", mb: 19, days: 8, at: 1, inUse: true,
+    zh: "给重试逻辑补测试", en: "Add tests for the retry logic",
+    words: "测试 重试 test retry backoff",
+    msgs: [["user", "重试逻辑没有测试，补一下。", "The retry logic has no tests. Please add some."], ["assistant", "加了 6 个：退避时间、最大次数、可重试的错误，以及取消。", "Added 6: backoff times, the maximum number of tries, which errors are retried, and cancelling."]] },
+  { id: "84d7b092", agent: "claude", project: "billing-worker", date: "2026-12-16", mb: 66, days: 6, at: 1,
+    zh: "对账任务跑了两遍", en: "The reconciliation job ran twice",
+    words: "对账 定时任务 重复 cron job twice idempotent",
+    msgs: [["user", "昨晚的对账任务跑了两遍。", "Last night's reconciliation job ran twice."], ["assistant", "两个实例同时触发了。用数据库里的锁保证每天只跑一次。", "Two instances started it at once. A lock in the database makes sure it runs once a day."]] },
+];
+
+/* Dollars per million tokens: input, cache read, output. Without a price a model counts as unpriced. */
+const MODELS = {
+  "claude-opus-5-6":   { agent: "claude", price: [4, 0.2, 20] },
+  "claude-sonnet-5-6": { agent: "claude", price: [2, 0.1, 10] },
+  "gpt-6.2-sol":       { agent: "codex",  price: [2, 0.1, 10] },
+  "house-coder-30b":   { agent: "codex",  price: null },
+  "gemini-4-neon":     { agent: "agy",    price: [3, 0.15, 15] },
+};
+
+const dayMs = 86400000;
+const dayNo = (d) => Math.round(Date.parse(d + "T00:00:00Z") / dayMs);
+const dayOf = (no) => new Date(no * dayMs).toISOString().slice(0, 10);
+const NOW = dayNo(TODAY);
+
+/* Model requests, made up from the sessions: always the same ones. */
+const REQUESTS = (() => {
+  let seed = 20261229;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const out = [];
+  for (const s of SESSIONS) {
+    const last = dayNo(s.date);
+    const count = 50 + Math.round(rnd() * 90);
+    for (let i = 0; i < count; i++) {
+      const day = last - Math.floor(Math.pow(rnd(), 1.4) * s.days);
+      const names = Object.keys(MODELS).filter((m) => MODELS[m].agent === s.agent);
+      const model = names.length > 1 && rnd() < (s.agent === "codex" ? 0.08 : 0.35) ? names[1] : names[0];
+      const min = 9 * 60 + Math.floor(rnd() * 540);
+      out.push({
+        s, model, day, min,
+        input: 1200 + Math.round(rnd() * rnd() * 26000),
+        output: 180 + Math.round(rnd() * rnd() * 5200),
+        cache: 18000 + Math.round(rnd() * 96000),
+        took: 3 + rnd() * 40,
+      });
+    }
+  }
+  return out.sort((a, b) => b.day - a.day || b.min - a.min);
+})();
+
+const PLACE = "NAS-Backup";
 const S = {
   lang: (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en",
   theme: "auto",
-  page: "home", // home | find | usage
-  selectedQueryId: "q1",
-  customQuery: "",
-  browseAll: false,
-  imeComposing: false,
-  agentFilter: "",
-  stateFilter: "", // "" | "active" | "archived"
-  mode: "hybrid", // hybrid (Semantic + Full-text) | fulltext (Full-text only)
-  openNeighbors: { q1: true },
-  openCli: {},
-  restoredIds: {},
-  expandedRestoreBar: {},
-  drawerHit: null,
-  deleteStep: 0,
-  deletedIds: {},
-  usageBy: "model",
-  hoverDay: 11,
-  archiveSim: "idle", // idle | running | done
-  shareOpen: false,
-  shareStyle: "dark", // dark | light
-  shareRange: "30d", // 30d | 7d | all
-  shareFeedback: "",
+  page: "home", // home | find | usage | settings
+  first: null, // { choice } while the first screen is shown
+  policy: "manual", // manual | auto
+  days: 30,
+  place: PLACE, // the backup location, "" without one
+  where: "auto", // auto | local
+  keySaved: true,
+  archived: new Set(),
+  kept: new Map(), // restored just now: id -> time until which it is left alone
+  run: null, // { step } while archiving, { count, mb } afterwards
+  q: "", agent: "", state: "", project: "",
+  receipt: null,
+  use: { range: "30d", agent: "", project: "", by: "model" },
+  share: { range: "30d", agent: "", project: "", theme: "light", named: true, hidden: new Set() },
+  over: null, // the drawer or dialog on top
 };
+const OLD_ONES = SESSIONS.filter((s) => NOW - dayNo(s.date) > 52).map((s) => s.id);
+S.archived = new Set(OLD_ONES);
 
+const $ = (id) => document.getElementById(id);
 const L = (zh, en) => (S.lang === "zh" ? zh : en);
+const n = (v) => v.toLocaleString("en-US");
+const plural = (v, one) => `${n(v)} ${one}${v === 1 ? "" : "s"}`;
+const sessions = (v) => plural(v, "session");
+const size = (mb) => (mb >= 1000 ? `${(mb / 1000).toFixed(2)} GB` : mb >= 10 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`);
+const tok = (v) => (v >= 999500 ? `${(v / 1e6).toFixed(1)}M` : v >= 10000 ? `${(v / 1000).toFixed(1)}K` : n(v));
+const sum = (list, f) => list.reduce((a, x) => a + f(x), 0);
+const age = (s) => NOW - dayNo(s.date);
+const title = (s) => L(s.zh, s.en);
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const shortDay = (no) => { const [, m, d] = dayOf(no).split("-").map(Number); return L(`${m}月${d}日`, `${EN_MONTHS[m - 1]} ${d}`); };
+const span = (a, b) => (a === b ? shortDay(a) : `${shortDay(a)} – ${shortDay(b)}`);
+const clock = (t) => `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+const uuid = (s) => `${s.id}-5b1d-4c3e-9a6f-2d40${s.id}`;
+const resumeCmd = (s) => (s.agent === "agy" ? "" : `cd ~/work/${s.project} && ${s.agent === "claude" ? "claude --resume" : "codex resume"} ${uuid(s)}`);
+const pathOf = (s) => (s.agent === "claude" ? `~/.claude/projects/-Users-mei-work-${s.project}/${uuid(s)}.jsonl`
+  : s.agent === "codex" ? `~/.codex/sessions/${s.date.replace(/-/g, "/")}/rollout-${s.date}T14-22-10-${uuid(s)}.jsonl`
+    : `~/.gemini/antigravity/conversations/${uuid(s)}.db`);
 
-const AG = {
-  claude: { name: "Claude Code", resume: (id) => `claude --resume ${id}` },
-  codex:  { name: "Codex",       resume: (id) => `codex resume ${id}` },
-  agy:    { name: "Antigravity", resume: (id) => `agy open ${id}` },
-};
-
-/* Everyday developer pain-point sessions mixing Active & Archived across Claude Code, Codex, Antigravity */
-const QUERIES = [
-  {
-    id: "q1",
-    chipZh: "打包后页面白屏怎么修的",
-    chipEn: "Blank screen after production build",
-    queryZh: "打包后页面白屏怎么修的",
-    queryEn: "Blank screen after production build",
-    keywords: ["blank", "white screen", "vite", "base", "modulepreload", "safari", "build", "打包", "白屏", "静态资源", "页面"],
-    fullTextMatch: true,
-    agent: "codex",
-    sessionId: "4b9e10d4",
-    title: "Fix blank screen on subpath deploy and Safari preload",
-    project: "~/work/web-console",
-    date: "2026-11-03",
-    turns: "24–27",
-    initiallyArchived: true,
-    storageNoteZh: "已归档于 NAS-Backup（age X25519 加密 · 本机原文件占 0 B）",
-    storageNoteEn: "Archived on NAS-Backup (age X25519 encrypted · 0 B raw files on disk)",
-    score: 0.96,
-    latencyMs: 18,
-    prevNeighbor: {
-      turns: "23",
-      text: "User: 本地 `pnpm dev` 一切正常，发到线上 `/console/` 子路径后页面全白，控制台报 `Failed to load module script: Expected a JavaScript module`。"
-    },
-    hitTurns: [
-      {
-        role: "user",
-        text: "为什么静态资源请求全都打到根路径 `/assets/index-D8a9.js` 返回了 HTML？Safari 偶尔还卡在动态 import。"
-      },
-      {
-        role: "assistant",
-        text: "根因有两个：Vite 默认 `base: '/'`，部署在 `/console/` 子目录下会把所有 chunk 请求打到站点根路由并拿到 fallback 的 `index.html`；同时旧版 Safari 需要开启 `modulePreload.polyfill`。在 `vite.config.ts` 改成相对基准路径即可：",
-        code: "export default defineConfig({\n  base: './',\n  build: {\n    modulePreload: { polyfill: true },\n    sourcemap: 'hidden'\n  }\n});"
-      }
-    ],
-    nextNeighbor: {
-      turns: "28",
-      text: "User: 改成 `base: './'` 重新构建发上去，桌面和 iOS Safari 都秒开了。"
-    }
-  },
-  {
-    id: "q2",
-    chipZh: "本地登录加了哪些环境变量",
-    chipEn: "Env vars for local OAuth login",
-    queryZh: "本地登录加了哪些环境变量",
-    queryEn: "Env vars for local OAuth login",
-    keywords: ["env", "oauth", "callback", "login", "localhost", "cookie_domain", "环境变量", "本地联调", "本地登录", "登录"],
-    fullTextMatch: true,
-    redactedDemo: true,
-    agent: "claude",
-    sessionId: "7f3a91c2",
-    title: "Configure local OAuth callback without hitting staging",
-    project: "~/work/account-portal",
-    date: "2026-12-21",
-    turns: "12–15",
-    initiallyArchived: false,
-    storageNoteZh: "活跃会话 · 原文件保存在本机工具目录",
-    storageNoteEn: "Active session · Original files live in local tool folder",
-    score: 0.95,
-    latencyMs: 16,
-    prevNeighbor: {
-      turns: "11",
-      text: "User: 每次点本地登录都被跳回线上域名，而且 `.env.local` 里的密钥别写进日志（`AUTH_CLIENT_SECRET=***`）。"
-    },
-    hitTurns: [
-      {
-        role: "tool",
-        text: "Loaded .env.local -> OAUTH_CLIENT_ID=portal-dev  AUTH_CLIENT_SECRET=***  SESSION_SIGNING_KEY=***"
-      },
-      {
-        role: "assistant",
-        text: "本地联调 OAuth 回调必须同时配齐这 4 个环境变量，缺了 `COOKIE_DOMAIN=localhost` 会导致写回的会话 Cookie 被浏览器按线上父域名丢弃：",
-        code: "OAUTH_REDIRECT_URI=http://localhost:5173/auth/callback\nVITE_API_ORIGIN=http://localhost:8787\nCOOKIE_DOMAIN=localhost\nAUTH_CLIENT_SECRET=***"
-      }
-    ],
-    nextNeighbor: {
-      turns: "16",
-      text: "User: 补上 `COOKIE_DOMAIN=localhost` 之后本地回调一次登进去了。"
-    }
-  },
-  {
-    id: "q3",
-    chipZh: "CORS 跨域带不上 Cookie 最后改了哪行配置",
-    chipEn: "Exact CORS and SameSite cookie config that fixed auth",
-    queryZh: "CORS 跨域带不上 Cookie 最后改了哪行配置",
-    queryEn: "Exact CORS and SameSite cookie config that fixed auth",
-    keywords: ["cors", "cookie", "samesite", "credentials", "allow-origin", "跨域", "配置", "auth"],
-    fullTextMatch: true,
-    agent: "agy",
-    sessionId: "9c2d84e1",
-    title: "Fix cross-origin fetch dropping Set-Cookie session header",
-    project: "~/work/api-gateway",
-    date: "2026-11-18",
-    turns: "31–34",
-    initiallyArchived: true,
-    storageNoteZh: "已归档于 NAS-Backup（age X25519 加密 · 本机原文件占 0 B）",
-    storageNoteEn: "Archived on NAS-Backup (age X25519 encrypted · 0 B raw files on disk)",
-    score: 0.94,
-    latencyMs: 21,
-    prevNeighbor: {
-      turns: "30",
-      text: "User: 前端 `fetch` 已经加了 `credentials: 'include'`，响应头也有 `Set-Cookie`，为什么下一页请求还是没带上？"
-    },
-    hitTurns: [
-      {
-        role: "assistant",
-        text: "浏览器同时拦了两处：① 带凭据请求时 `Access-Control-Allow-Origin` 绝不能返回通配符 `*`，必须精确回显白名单 `Origin` 并开启 `Allow-Credentials: true`；② 跨站子域发 Cookie 必须显式设 `SameSite=None; Secure`：",
-        code: "cors({\n  origin: ['https://app.example.dev', 'https://localhost:5173'],\n  credentials: true,\n});\nres.cookie('sid', token, { httpOnly: true, secure: true, sameSite: 'none' });"
-      }
-    ],
-    nextNeighbor: {
-      turns: "35",
-      text: "User: 去掉 `*` 回显具体 origin 并改成 `sameSite: 'none'` 后，跨域登录态稳了。"
-    }
-  },
-  {
-    id: "q4",
-    chipZh: "Docker 镜像从 1.2GB 压到 80MB 改了哪几行",
-    chipEn: "Dockerfile changes that shrank the image from 1.2GB to 80MB",
-    queryZh: "Docker 镜像从 1.2GB 压到 80MB 改了哪几行",
-    queryEn: "Dockerfile changes that shrank the image from 1.2GB to 80MB",
-    keywords: ["docker", "dockerfile", "alpine", "standalone", "multi-stage", "镜像", "体积", "瘦身"],
-    fullTextMatch: false,
-    agent: "claude",
-    sessionId: "3e81c6a0",
-    title: "Shrink worker container image with multi-stage standalone output",
-    project: "~/work/billing-worker",
-    date: "2026-10-14",
-    turns: "18–21",
-    initiallyArchived: true,
-    storageNoteZh: "已归档于本机压缩包（zstd 无损压缩 · 断网可一键恢复）",
-    storageNoteEn: "Archived locally with zstd compression (restores offline in one click)",
-    score: 0.92,
-    latencyMs: 24,
-    prevNeighbor: {
-      turns: "17",
-      text: "Tool (docker): billing-worker:latest  1.24GB  (node_modules + python3/make build toolchain retained)"
-    },
-    hitTurns: [
-      {
-        role: "user",
-        text: "CI 每次推 1.24 GB 镜像太慢了，怎么把编译链和无用依赖全甩掉？"
-      },
-      {
-        role: "assistant",
-        text: "拆成三阶段构建：构建层保留完整 `node:22-bookworm` 编译原生模块，再用 `pnpm deploy --prod /out` 只提取运行时最小依赖树，最后运行层换成干净的 `node:22-alpine` 仅拷入 `/out`（最终镜像 78 MB）：",
-        code: "FROM node:22-bookworm AS build\nWORKDIR /src\nCOPY . .\nRUN corepack enable && pnpm install --frozen-lockfile && pnpm build\nRUN pnpm --filter billing-worker --prod deploy /out\n\nFROM node:22-alpine\nUSER node\nWORKDIR /app\nCOPY --from=build --chown=node:node /out .\nCMD [\"node\", \"dist/index.js\"]"
-      }
-    ],
-    nextNeighbor: {
-      turns: "22",
-      text: "User: `docker images` 显示 78.4 MB，CI 推送从 95 秒降到 8 秒。"
-    }
-  },
-  {
-    id: "q5",
-    chipZh: "为什么放弃 WebSocket 改用 SSE",
-    chipEn: "Why we dropped WebSockets for SSE",
-    queryZh: "为什么放弃 WebSocket 改用 SSE",
-    queryEn: "Why we dropped WebSockets for SSE",
-    keywords: ["websocket", "websockets", "sse", "event-stream", "streaming", "proxy", "流式", "推送", "缓冲", "放弃"],
-    fullTextMatch: true,
-    agent: "claude",
-    sessionId: "d4092a6b",
-    title: "Migrate token streaming endpoint from WebSocket to HTTP/2 SSE",
-    project: "~/work/chat-stream",
-    date: "2026-11-09",
-    turns: "19–22",
-    initiallyArchived: true,
-    storageNoteZh: "已超过 30 天自动归档至 NAS-Backup",
-    storageNoteEn: "Auto-archived after 30 days inactive to NAS-Backup",
-    score: 0.93,
-    latencyMs: 20,
-    prevNeighbor: {
-      turns: "18",
-      text: "User: 企业内网客户反馈 WebSocket `Upgrade` 经常被网关超时掐断，而且浏览器 `new WebSocket()` 没法直接带标准 `Authorization` 头。"
-    },
-    hitTurns: [
-      {
-        role: "assistant",
-        text: "生成式回复本身是单向下行流，改用 `POST` + `text/event-stream`（SSE）更稳：直接复用现有 HTTP/2 连接池与 Bearer 鉴权中间件，穿过企业七层代理不掉线，只需在响应头关掉 Nginx 代理缓冲：",
-        code: "res.writeHead(200, {\n  'Content-Type': 'text/event-stream; charset=utf-8',\n  'Cache-Control': 'no-cache, no-transform',\n  'X-Accel-Buffering': 'no'\n});"
-      }
-    ],
-    nextNeighbor: {
-      turns: "23",
-      text: "User: 切到 SSE 加 `X-Accel-Buffering: no` 后，客户内网流式首字延迟稳定在 180 ms。"
-    }
-  },
-  {
-    id: "q6",
-    chipZh: "Git rebase 搞乱分支后怎么用 reflog 无损退回",
-    chipEn: "Exact git reflog command to undo a botched rebase",
-    queryZh: "Git rebase 搞乱分支后怎么用 reflog 无损退回",
-    queryEn: "Exact git reflog command we used to undo a botched rebase",
-    keywords: ["git", "rebase", "reflog", "reset", "undo", "回滚", "分支", "恢复"],
-    fullTextMatch: true,
-    agent: "codex",
-    sessionId: "5a72e19c",
-    title: "Recover pre-rebase branch tip cleanly from git reflog",
-    project: "~/work/core-sdk",
-    date: "2026-10-29",
-    turns: "9–12",
-    initiallyArchived: true,
-    storageNoteZh: "同步自另一台开发机加密归档（age X25519）",
-    storageNoteEn: "Synced from second workstation via age-encrypted archive",
-    score: 0.91,
-    latencyMs: 19,
-    prevNeighbor: {
-      turns: "8",
-      text: "User: 交互式 rebase 解冲突时漏了两个提交，还没强推，怎么精确退回 rebase 之前那一刻？"
-    },
-    hitTurns: [
-      {
-        role: "assistant",
-        text: "先用 `git reflog` 找到紧挨着 `rebase (start)` 之前的那条记录（这里是 `HEAD@{5}`），先建一个备份分支确认 `git diff` 无误，再直接重置回去：",
-        code: "git reflog -n 10 --date=iso\ngit branch backup-before-reset\ngit reset --hard HEAD@{5}"
-      }
-    ],
-    nextNeighbor: {
-      turns: "13",
-      text: "User: 退回 `HEAD@{5}` 了，丢掉的两个提交原封不动都在。"
-    }
-  },
-  {
-    id: "q7",
-    chipZh: "端口 3000 被僵尸进程占住怎么一行查出来释放",
-    chipEn: "One-liner to find and stop the process holding port 3000",
-    queryZh: "端口 3000 被僵尸进程占住怎么一行查出来释放",
-    queryEn: "One-liner to find and stop the zombie process holding port 3000",
-    keywords: ["port", "3000", "lsof", "eaddrinuse", "kill", "端口", "占用", "进程"],
-    fullTextMatch: true,
-    agent: "codex",
-    sessionId: "6d04f2b8",
-    title: "Resolve EADDRINUSE on local dev port 3000 cleanly",
-    project: "~/work/dev-scripts",
-    date: "2026-12-26",
-    turns: "4–6",
-    initiallyArchived: false,
-    storageNoteZh: "活跃会话 · 原文件保存在本机工具目录",
-    storageNoteEn: "Active session · Original files live in local tool folder",
-    score: 0.90,
-    latencyMs: 14,
-    prevNeighbor: {
-      turns: "3",
-      text: "Tool (node): Error: listen EADDRINUSE: address already in use :::3000"
-    },
-    hitTurns: [
-      {
-        role: "assistant",
-        text: "只筛选处于 `LISTEN` 状态的进程避免误伤浏览器连接，先看清命令名再发 `TERM` 优雅退出：",
-        code: "lsof -nP -iTCP:3000 -sTCP:LISTEN\nkill -TERM $(lsof -tiTCP:3000 -sTCP:LISTEN)"
-      }
-    ],
-    nextNeighbor: {
-      turns: "7",
-      text: "User: 查出来是上次异常退出的 vitest 子进程，清掉后服务正常启动。"
-    }
-  },
-  {
-    id: "q8",
-    chipZh: "SQLite 并发写入报 code 517 锁库怎么解决",
-    chipEn: "Fix SQLite BUSY_SNAPSHOT (code 517) under concurrent writes",
-    queryZh: "SQLite 并发写入报 code 517 锁库怎么解决",
-    queryEn: "Fix SQLite BUSY_SNAPSHOT code 517 under concurrent WAL writes",
-    keywords: ["sqlite", "517", "sqlite_busy_snapshot", "wal", "begin immediate", "并发", "锁库"],
-    fullTextMatch: true,
-    agent: "agy",
-    sessionId: "a15c77e3",
-    title: "Eliminate SQLite code 517 under parallel background writes",
-    project: "~/work/local-indexer",
-    date: "2026-12-19",
-    turns: "11–14",
-    initiallyArchived: false,
-    storageNoteZh: "活跃会话 · 原文件保存在本机工具目录",
-    storageNoteEn: "Active session · Original files live in local tool folder",
-    score: 0.95,
-    latencyMs: 17,
-    prevNeighbor: {
-      turns: "10",
-      text: "User: 已经设了 `busy_timeout = 5000`，为什么多线程写 WAL 还是偶发报 extended code 517？"
-    },
-    hitTurns: [
-      {
-        role: "assistant",
-        text: "`busy_timeout` 不会重试 `SQLITE_BUSY_SNAPSHOT` (517)——当默认 `DEFERRED` 事务先读后写、期间别的连接提交了新快照时就会立即失败。所有写事务直接用 `BEGIN IMMEDIATE` 提前拿写锁即可彻底根治：",
-        code: "let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;"
-      }
-    ],
-    nextNeighbor: {
-      turns: "15",
-      text: "User: 换成 `TransactionBehavior::Immediate` 后 16 线程压测零报错。"
-    }
-  }
-];
-
-/* Synthetic Token Usage & Editorial Share Card presets */
-const SHARE_RANGES = {
-  "7d": {
-    badgeEn: "Last 7 days",
-    badgeZh: "近 7 天用量",
-    tokens: "51.6M",
-    inOutEn: "7.8M input · 2.1M output · 41.7M cache read",
-    inOutZh: "输入 7.8M · 输出 2.1M · 缓存读取 41.7M",
-    cost: "$118.40",
-    hitRate: "84.2%",
-    calls: "1,194",
-    tools: [
-      { key: "claude", name: "Claude Code", tok: "29.4M", pct: 57, color: "#D97757" },
-      { key: "codex",  name: "Codex",       tok: "15.0M", pct: 29, color: "#787882" },
-      { key: "agy",    name: "Antigravity", tok: "7.2M",  pct: 14, color: "#3186FF" },
-    ],
-    models: [
-      { name: "claude-opus-4-6",   tok: "24.8M", pct: 48 },
-      { name: "gpt-5.3-codex",     tok: "15.0M", pct: 29 },
-      { name: "claude-sonnet-4-6", tok: "7.4M",  pct: 14 },
-    ]
-  },
-  "30d": {
-    badgeEn: "Last 30 days",
-    badgeZh: "近 30 天用量",
-    tokens: "184.6M",
-    inOutEn: "26.0M input · 7.0M output · 151.2M cache read",
-    inOutZh: "输入 26.0M · 输出 7.0M · 缓存读取 151.2M",
-    cost: "$412.80",
-    hitRate: "85.3%",
-    calls: "4,218",
-    tools: [
-      { key: "claude", name: "Claude Code", tok: "101.5M", pct: 55, color: "#D97757" },
-      { key: "codex",  name: "Codex",       tok: "57.2M",  pct: 31, color: "#787882" },
-      { key: "agy",    name: "Antigravity", tok: "25.9M",  pct: 14, color: "#3186FF" },
-    ],
-    models: [
-      { name: "claude-opus-4-6",   tok: "88.9M", pct: 48 },
-      { name: "gpt-5.3-codex",     tok: "57.4M", pct: 31 },
-      { name: "claude-sonnet-4-6", tok: "26.5M", pct: 14 },
-    ]
-  },
-  "all": {
-    badgeEn: "All-time usage",
-    badgeZh: "全部累计用量",
-    tokens: "842.0M",
-    inOutEn: "114.5M input · 31.2M output · 696.3M cache read",
-    inOutZh: "输入 114.5M · 输出 31.2M · 缓存读取 696.3M",
-    cost: "$1,894.50",
-    hitRate: "85.8%",
-    calls: "19,640",
-    tools: [
-      { key: "claude", name: "Claude Code", tok: "446.3M", pct: 53, color: "#D97757" },
-      { key: "codex",  name: "Codex",       tok: "277.9M", pct: 33, color: "#787882" },
-      { key: "agy",    name: "Antigravity", tok: "117.8M", pct: 14, color: "#3186FF" },
-    ],
-    models: [
-      { name: "claude-opus-4-6",   tok: "396.4M", pct: 47 },
-      { name: "gpt-5.3-codex",     tok: "277.9M", pct: 33 },
-      { name: "claude-sonnet-4-6", tok: "118.0M", pct: 14 },
-    ]
-  }
-};
-
-const USAGE_DAYS = [
-  { d: "12-17", inM: 4.2, outM: 0.9, cacheM: 28.4, cost: 22.10 },
-  { d: "12-18", inM: 5.8, outM: 1.3, cacheM: 36.1, cost: 31.40 },
-  { d: "12-19", inM: 6.4, outM: 1.5, cacheM: 42.0, cost: 35.80 },
-  { d: "12-20", inM: 2.1, outM: 0.4, cacheM: 14.2, cost: 11.20 },
-  { d: "12-21", inM: 1.8, outM: 0.3, cacheM: 11.8, cost: 9.45 },
-  { d: "12-22", inM: 7.1, outM: 1.8, cacheM: 49.5, cost: 41.60 },
-  { d: "12-23", inM: 6.9, outM: 1.6, cacheM: 46.2, cost: 38.90 },
-  { d: "12-24", inM: 4.5, outM: 1.0, cacheM: 31.0, cost: 24.50 },
-  { d: "12-25", inM: 2.9, outM: 0.6, cacheM: 19.4, cost: 15.10 },
-  { d: "12-26", inM: 8.2, outM: 2.1, cacheM: 58.6, cost: 48.70 },
-  { d: "12-27", inM: 7.6, outM: 1.9, cacheM: 53.1, cost: 44.30 },
-  { d: "12-28", inM: 9.1, outM: 2.4, cacheM: 64.8, cost: 54.20 },
-  { d: "12-29", inM: 6.0, outM: 1.4, cacheM: 41.5, cost: 35.55 },
-];
-
-const USAGE_MODELS = [
-  { name: "claude-opus-4-6", tools: "Claude Code", share: 46, inTok: "11.2M", outTok: "3.1M", cache: "74.6M", hit: "87%", reqs: "1,490", cost: "$218.40" },
-  { name: "gpt-5.3-codex", tools: "Codex", share: 31, inTok: "8.4M", outTok: "2.2M", cache: "46.8M", hit: "85%", reqs: "1,382", cost: "$109.60" },
-  { name: "claude-sonnet-4-6", tools: "Claude Code, Antigravity", share: 15, inTok: "4.1M", outTok: "1.1M", cache: "21.3M", hit: "84%", reqs: "864", cost: "$56.20" },
-  { name: "gemini-3.1-pro", tools: "Antigravity", share: 8, inTok: "2.3M", outTok: "0.6M", cache: "8.5M", hit: "79%", reqs: "482", cost: "$28.60" },
-];
-
-const USAGE_TOOLS = [
-  { key: "claude", name: "Claude Code", tools: "claude", share: 55, inTok: "13.8M", outTok: "3.8M", cache: "88.4M", hit: "86%", reqs: "2,044", cost: "$254.10" },
-  { key: "codex",  name: "Codex",       tools: "codex",  share: 31, inTok: "8.4M",  outTok: "2.2M", cache: "46.8M", hit: "85%", reqs: "1,382", cost: "$109.60" },
-  { key: "agy",    name: "Antigravity", tools: "agy",    share: 14, inTok: "3.8M",  outTok: "1.0M", cache: "16.0M", hit: "81%", reqs: "792",   cost: "$49.10" },
-];
-
-const USAGE_REQS = [
-  { when: "12-29 18:42", model: "claude-opus-4-6", tool: "Claude Code", session: "Configure local OAuth callback (7f3a)", inTok: "14.2K", outTok: "1.8K", cache: "92.4K", took: "8.4s", cost: "$0.39" },
-  { when: "12-29 18:39", model: "gpt-5.3-codex", tool: "Codex (sub-agent)", session: "Resolve EADDRINUSE on port 3000 (6d04)", inTok: "9.6K", outTok: "1.4K", cache: "64.1K", took: "6.1s", cost: "$0.16" },
-  { when: "12-29 17:55", model: "gemini-3.1-pro", tool: "Antigravity", session: "Eliminate SQLite code 517 (a15c)", inTok: "11.0K", outTok: "1.2K", cache: "48.0K", took: "5.3s", cost: "$0.12" },
-  { when: "12-29 16:18", model: "claude-sonnet-4-6", tool: "Claude Code", session: "Migrate streaming to SSE (d409)", inTok: "6.4K", outTok: "0.9K", cache: "38.2K", took: "3.7s", cost: "$0.05" },
-];
-
-/* Safe DOM construction — strict element & textNode creation only */
+/* Elements and text nodes only, never HTML strings */
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -2273,1435 +1883,761 @@ function h(tag, attrs, ...kids) {
     if (k === "class") el.className = v;
     else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
     else if (k === "style") el.style.cssText = v;
-    else if (k === "value") el.value = String(v);
+    else if (k === "value" || k === "checked") el[k] = v;
     else el.setAttribute(k, v === true ? "" : String(v));
   }
-  for (const c of kids.flat()) {
-    if (c == null || c === false) continue;
-    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
-  }
+  for (const c of kids.flat(Infinity)) if (c != null && c !== false) el.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return el;
 }
-
-function strokeIcon(size, paths, vb) {
-  const NS = "http://www.w3.org/2000/svg";
-  const el = document.createElementNS(NS, "svg");
-  for (const [k, v] of Object.entries({
-    width: size,
-    height: size,
-    viewBox: vb || `0 0 ${size} ${size}`,
-    fill: "none",
-    stroke: "currentColor",
-    "stroke-width": "1.5",
-    "stroke-linecap": "round",
-    "stroke-linejoin": "round",
-    "aria-hidden": "true"
-  })) el.setAttribute(k, String(v));
-  for (const [tag, at] of paths) {
-    const c = document.createElementNS(NS, tag);
-    for (const [k, v] of Object.entries(at)) c.setAttribute(k, String(v));
-    el.append(c);
-  }
+const svgEl = (tag, attrs) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  return el;
+};
+function strokeIcon(px, paths) {
+  const el = svgEl("svg", { width: px, height: px, viewBox: `0 0 ${px} ${px}`, fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" });
+  for (const [tag, at] of paths) el.append(svgEl(tag, at));
   return el;
 }
-
-/* Official brand vector SVG builder (Claude Code, Codex, Antigravity) */
 function brandSvg(agent, px) {
-  const NS = "http://www.w3.org/2000/svg";
-  const el = document.createElementNS(NS, "svg");
-  el.setAttribute("width", String(px));
-  el.setAttribute("height", String(px));
-  el.setAttribute("viewBox", "0 0 24 24");
-  el.setAttribute("aria-hidden", "true");
-
-  const makePath = (d, fill, rule) => {
-    const p = document.createElementNS(NS, "path");
-    p.setAttribute("d", d);
-    p.setAttribute("fill", fill);
-    if (rule) p.setAttribute("fill-rule", rule);
-    return p;
-  };
-
-  if (agent === "claude") {
-    el.append(makePath(BRAND_PATHS.claude, "#D97757"));
-  } else if (agent === "codex") {
-    el.append(makePath(BRAND_PATHS.codex, "currentColor", "evenodd"));
-  } else {
-    el.append(
-      makePath(BRAND_PATHS.agy, "url(#agy-brand-g1)"),
-      makePath(BRAND_PATHS.agy, "url(#agy-brand-g2)")
-    );
-  }
+  const el = svgEl("svg", { width: px, height: px, viewBox: "0 0 24 24", "aria-hidden": "true" });
+  const path = (fill, rule) => el.append(svgEl("path", { d: BRAND_PATHS[agent], fill, ...(rule ? { "fill-rule": rule } : {}) }));
+  if (agent === "claude") path("#D97757");
+  else if (agent === "codex") path("currentColor", "evenodd");
+  else { path("url(#agy-brand-g1)"); path("url(#agy-brand-g2)"); }
   return el;
 }
-
-function brandTile(agent, small) {
-  return h("span", { class: small ? "brand-tile sm" : "brand-tile" }, brandSvg(agent, small ? 13 : 16));
-}
-
+const brandTile = (agent, small) => h("span", { class: small ? "brand-tile sm" : "brand-tile" }, brandSvg(agent, small ? 13 : 16));
 const IC = {
+  home:   () => strokeIcon(16, [["rect", { x: 2, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 2, y: 9, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 9, width: 5, height: 5, rx: 1.5 }]]),
   search: () => strokeIcon(16, [["circle", { cx: 7, cy: 7, r: 4.5 }], ["path", { d: "m10.5 10.5 3.2 3.2" }]]),
+  chart:  () => strokeIcon(16, [["path", { d: "M2.5 13.5h11M4.5 10.5v-3M8 10.5v-7M11.5 10.5v-5" }]]),
+  tune:   () => strokeIcon(16, [["path", { d: "M2.5 5h6M12.5 5h1M2.5 11h1M7.5 11h6" }], ["circle", { cx: 10.5, cy: 5, r: 1.8 }], ["circle", { cx: 5.5, cy: 11, r: 1.8 }]]),
   close:  () => strokeIcon(16, [["path", { d: "M4.5 4.5l7 7M11.5 4.5l-7 7" }]]),
-  clear:  () => strokeIcon(14, [["path", { d: "M4 4l6 6M10 4l-6 6" }]]),
   check:  () => strokeIcon(14, [["path", { d: "M2.5 7.5 5.5 10.5 11.5 4" }]]),
   card:   () => strokeIcon(16, [["rect", { x: 2, y: 3, width: 12, height: 10, rx: 2 }], ["path", { d: "M5 7h6M5 9.8h3.5" }]]),
-  more:   () => strokeIcon(16, [["circle", { cx: 4, cy: 8, r: 1 }], ["circle", { cx: 8, cy: 8, r: 1 }], ["circle", { cx: 12, cy: 8, r: 1 }]]),
 };
+const btn = (cls, label, onclick, attrs) => h("button", { type: "button", class: "btn" + (cls ? " " + cls : ""), onclick, ...attrs }, label);
+const seg = (label, list, now, set) => h("div", { class: "seg", role: "group", "aria-label": label },
+  list.map(([v, l]) => h("button", { type: "button", id: `seg-${label.replace(/\W+/g, "")}-${v || "all"}`, class: v === now ? "on" : "", "aria-pressed": String(v === now), onclick: () => set(v) }, l)));
+const picker = (label, id, list, now, set) => h("select", { class: "pick", id, "aria-label": label, onchange: (e) => set(e.target.value) }, list.map(([v, l]) => h("option", { value: v, selected: v === now }, l)));
+const PROJECTS = [...new Set(SESSIONS.map((s) => s.project))].sort();
+const projectPicker = (id, now, set) => picker(L("按项目筛选", "Filter by project"), id, [["", L("全部项目", "All projects")], ...PROJECTS.map((p) => [p, p])], now, set);
+const agentPicker = (id, now, set) => picker(L("按工具筛选", "Filter by tool"), id, [["", L("全部工具", "All tools")], ...Object.entries(AG).map(([k, a]) => [k, a.name])], now, set);
 
-const $ = (id) => document.getElementById(id);
-
-function isHitArchived(q) {
-  if (S.restoredIds[q.id]) return false;
-  return !!q.initiallyArchived;
+let toastTimer = 0;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("toast").hidden = true; }, 2600);
 }
+const copy = (text, said) => (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject())
+  .then(() => toast(said), () => toast(L("这里不能复制，请手动选中文字", "Copying isn't possible here. Select the text instead")));
 
-function sessEn(count) {
-  return `${count} session${count === 1 ? "" : "s"}`;
-}
+/* ---------------- What the app knows ---------------- */
+const AGE_RULE = () => L("天数从会话文件最后一次修改算起，只是查看不会重新计时。", "Age counts from when the session file was last modified. Viewing a session doesn't reset it.");
+const isArchived = (s) => S.archived.has(s.id);
+/** Compressed here, a session still takes about two thirds: screenshots hardly shrink. */
+const moves = () => Boolean(S.place) && S.where === "auto";
+const freed = (mb) => (moves() ? mb : mb * 0.36);
+const activeOnes = () => SESSIONS.filter((s) => !isArchived(s));
+const archivedOnes = () => SESSIONS.filter(isArchived);
+const oldOnes = () => activeOnes().filter((s) => age(s) >= S.days);
+const heldBack = () => activeOnes().filter((s) => s.inUse || S.kept.has(s.id));
+const readyOnes = () => oldOnes().filter((s) => !heldBack().includes(s));
 
-function archiveMetrics() {
-  const restoredCount = Object.keys(S.restoredIds).length;
-  const baseArchived = S.archiveSim === "done" ? 488 : 402;
-  const baseActive = S.archiveSim === "done" ? 260 : 346;
-  const freedBytes = S.archiveSim === "done" ? 23.0 : 18.2;
-  return {
-    archived: Math.max(0, baseArchived - restoredCount),
-    active: baseActive + restoredCount,
-    activeGB: "8.4 GB",
-    freedBytes,
-    freedGB: freedBytes > 0 ? `${freedBytes.toFixed(1)} GB` : "",
-    readyCount: S.archiveSim === "done" ? 0 : 86,
-    readyBytes: 4.8,
-    readyGB: "4.8 GB",
+function report({ range, agent, project }) {
+  const from = { today: NOW, "7d": NOW - 6, "30d": NOW - 29, all: Math.min(...REQUESTS.map((r) => r.day)) }[range];
+  const list = REQUESTS.filter((r) => r.day >= from && (!agent || r.s.agent === agent) && (!project || r.s.project === project));
+  const total = (rows) => {
+    const t = { calls: rows.length, input: 0, output: 0, cache: 0, cost: 0, unpriced: 0 };
+    for (const r of rows) {
+      const p = MODELS[r.model].price;
+      t.input += r.input; t.output += r.output; t.cache += r.cache;
+      if (p) t.cost += (r.input * p[0] + r.cache * p[1] + r.output * p[2]) / 1e6; else t.unpriced += 1;
+    }
+    t.tokens = t.input + t.output;
+    return t;
   };
+  const by = (key) => {
+    const groups = new Map();
+    for (const r of list) { const k = key(r); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
+    return [...groups].map(([k, rows]) => ({ key: k, ...total(rows) })).sort((a, b) => b.tokens - a.tokens);
+  };
+  return { from, to: NOW, list, total: total(list), by };
+}
+const money = (t, digits = 2) => (t.unpriced && t.unpriced === t.calls ? "—" : (t.unpriced ? "≥" : "≈ ") + "$" + t.cost.toFixed(digits));
+const unpriced = (t) => (t.unpriced ? L(`${n(t.unpriced)} 次未计价`, `${n(t.unpriced)} unpriced`) : "");
+const hitRate = (t) => `${Math.round((t.cache / Math.max(1, t.cache + t.input)) * 100)}%`;
+const RANGES = () => [["today", L("今天", "Today")], ["7d", L("7 天", "7 days")], ["30d", L("30 天", "30 days")], ["all", L("全部", "All")]];
+
+/* ---------------- The first screen ---------------- */
+function startOver() {
+  Object.assign(S, { page: "home", first: { choice: "" }, policy: "manual", days: 30, place: "", where: "auto", keySaved: false, archived: new Set(), kept: new Map(), run: null, receipt: null, over: null, q: "", agent: "", state: "", project: "" });
+  paint();
+  $("pane").scrollTop = 0;
+}
+
+function firstScreen() {
+  const w = S.first;
+  const option = (id, t, sub) => h("label", { class: "choice" + (w.choice === id ? " on" : "") },
+    h("input", { type: "radio", name: "old", id: "choose-" + id, checked: w.choice === id, onchange: () => { w.choice = id; paint(); } }),
+    h("span", { class: "grow" }, h("span", { class: "t" }, t), h("span", { class: "sub" }, sub)));
+  return [h("section", { class: "card onboard" },
+    h("h2", {}, L("开始使用 hibernut", "Set up hibernut")),
+    h("p", {}, L(`在这台电脑上找到 ${SESSIONS.length} 个会话，共 ${size(sum(SESSIONS, (s) => s.mb))}。在你选好之前，不会归档任何会话。`,
+      `Found ${sessions(SESSIONS.length)} on this computer, ${size(sum(SESSIONS, (s) => s.mb))} in all. Nothing is archived until you choose.`)),
+    h("div", { class: "part", role: "radiogroup", "aria-labelledby": "q-old" },
+      h("h3", { id: "q-old" }, L("旧会话怎么处理？", "What should happen to old sessions?")),
+      option("manual", L("只手动归档", "Manual archive only"), L("hibernut 不会自己归档会话，由你挑选。", "hibernut never archives by itself. You pick the sessions.")),
+      option("auto", L("自动归档超过 30 天未修改的会话", "Auto-archive sessions not modified for 30+ days"),
+        L("每个会话先备份并校验，再移除原文件。归档后仍能搜索，随时可以恢复。", "Each one is backed up and checked before its original is removed. It stays searchable, and you can restore it anytime.")),
+      h("p", { class: "small" }, AGE_RULE())),
+    h("div", { class: "part" },
+      h("h3", {}, L("备份位置（可选）", "Backup location (optional)")),
+      S.place
+        ? h("p", { class: "place" }, IC.check(), h("span", {}, L(`已添加「${S.place}」。归档的会话会先在本机加密，再存到那里。`, `Added “${S.place}”. Archived sessions are encrypted here first, then stored there.`)))
+        : [h("p", { class: "small" }, L("无需外置盘：本机加密压缩，可离线恢复，但没有异地副本", "No external drive needed: encrypted local compression, restorable offline, no off-device copy")),
+          h("div", { class: "acts" }, btn("ghost", L("选择文件夹…", "Choose folder…"), () => open({ kind: "pass" }), { id: "add-place" }))]),
+    h("div", { class: "foot" },
+      btn("lg", L("开始使用", "Get started"), () => { S.policy = w.choice; S.first = null; paint(); }, { id: "first-done", disabled: !w.choice }),
+      h("span", { class: "small" }, w.choice ? L("以后可以在设置里更改。", "You can change this later in Settings.") : L("请先选择旧会话的处理方式。", "First choose what happens to old sessions."))))];
+}
+
+/* ---------------- Overview ---------------- */
+function policyText() {
+  if (S.policy !== "auto") return [L("只手动归档", "Manual archive only"), "gray"];
+  if (!S.keySaved) return [L("自动归档还没有开始", "Auto-archive hasn't started"), "amber"];
+  return [L(`自动归档已开启 · ${S.days} 天未修改`, `Auto-archive on · not modified for ${S.days}+ days`), ""];
+}
+
+function overview() {
+  const put = archivedOnes();
+  const act = activeOnes();
+  const ready = readyOnes();
+  const [policy, tone] = policyText();
+  const archiveCard = h("section", { class: "card archive-banner" },
+    h("div", { class: "archive-top" },
+      h("div", { class: "archive-headline" },
+        h("strong", {}, put.length ? L(`当前已归档 ${put.length} 个会话，释放 ${size(freed(sum(put, (s) => s.mb)))}`, `${plural(put.length, "archived session")}, ${size(freed(sum(put, (s) => s.mb)))} freed`) : L("还没有归档会话", "No archived sessions yet")),
+        h("span", {}, [
+          L(`本机现有 ${act.length} 个活跃会话（${size(sum(act, (s) => s.mb))}）`, `${sessions(act.length)} active on this computer (${size(sum(act, (s) => s.mb))})`),
+          put.length ? L("已归档的仍可搜索，随时可以恢复", "archived ones stay searchable and can be restored anytime") : null,
+          S.place ? L(`备份到 ${S.place}`, `backed up to ${S.place}`) : null].filter(Boolean).join(" · "))),
+      h("button", { type: "button", class: "policy", onclick: () => go("settings") }, h("span", { class: "dot " + tone }), policy)),
+    S.policy === "auto" && !S.keySaved ? h("div", { class: "notice" },
+      h("span", {}, L("自动归档要等你保存恢复密钥后才会开始。", "Auto-archive starts once you have saved your recovery key.")),
+      btn("", L("保存恢复密钥…", "Save recovery key…"), () => open({ kind: "key" }))) : null,
+    ready.length ? h("div", { class: "archive-action-strip" },
+      h("span", { class: "grow" },
+        L(`${ready.length} 个会话超过 ${S.days} 天未修改，归档约可释放 ${size(freed(sum(ready, (s) => s.mb)))}`, `${sessions(ready.length)} not modified for ${S.days}+ days, archiving frees about ${size(freed(sum(ready, (s) => s.mb)))}`),
+        h("span", { class: "sub" }, AGE_RULE())),
+      btn("", L("挑选并归档…", "Review and archive…"), openReview, { id: "review", disabled: Boolean(S.run && S.run.step) }))
+      : h("div", { class: "archive-action-strip" }, h("span", { class: "grow" }, L(`没有超过 ${S.days} 天未修改的会话。`, `No sessions have gone ${S.days}+ days without changes.`), h("span", { class: "sub" }, AGE_RULE()))));
+
+  const input = h("input", { type: "text", class: "hero-input", id: "hero-q", "aria-label": L("搜索历史对话", "Search past conversations"), placeholder: L("搜以前的报错、配置、命令…", "Search an old bug, setting, or command…"),
+    onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) find(input.value); } });
+  const msgs = sum(SESSIONS, (s) => s.msgs.length);
+  const memory = h("section", { class: "card hero-card" },
+    h("div", { class: "hero-top" },
+      h("div", { class: "card-head-row" }, h("span", { class: "card-title" }, L("会话记忆", "Session memory")), h("span", { class: "quiet-tag" }, L("全文 + 语义", "Full-text + semantic"))),
+      h("div", { class: "hero-num-row" }, h("span", { class: "hero-num" }, SESSIONS.length), h("span", { class: "hero-unit" }, L("个可搜索的会话", "searchable sessions"))),
+      h("span", { class: "hero-desc" }, L(`${msgs} 条消息。Claude Code、Codex、Antigravity 一起搜，活跃和已归档的都在内`, `${msgs} messages. Claude Code, Codex and Antigravity together, active and archived`))),
+    h("div", { class: "hero-search-row" }, h("div", { class: "search-field" }, h("span", { class: "lead-ic" }, IC.search()), input, h("span", { class: "trail-slot" }, h("kbd", { class: "kbd" }, "⌘K"))), btn("ghost", L("查找", "Find"), () => find(input.value))));
+
+  const r = report({ range: "30d" });
+  const usage = h("section", { class: "card hero-card" },
+    h("div", { class: "hero-top" },
+      h("div", { class: "card-head-row" }, h("span", { class: "card-title" }, L("近 30 天用量", "Last 30 days usage")), h("span", { class: "quiet-tag" }, span(r.from, r.to))),
+      h("div", { class: "hero-num-row" }, h("span", { class: "hero-num" }, tok(r.total.tokens)), h("span", { class: "hero-unit" }, "Tokens")),
+      h("span", { class: "hero-desc" }, L(`API 标价折算 ${money(r.total)}`, `API list-price equiv. ${money(r.total)}`), r.total.unpriced ? " · " + unpriced(r.total) : "", h("br"),
+        L(`${n(r.total.calls)} 次模型请求 · 缓存命中率 ${hitRate(r.total)}`, `${plural(r.total.calls, "request")} · ${hitRate(r.total)} cache hit rate`))),
+    h("div", { class: "hero-btns" }, btn("", [IC.card(), L("生成分享卡", "Share card")], () => openShare({ range: "30d", agent: "", project: "" }), { id: "hero-share" }), btn("ghost", L("查看用量", "View usage"), () => go("usage"))));
+
+  return [archiveCard, runCard(), h("div", { class: "hero-grid" }, memory, usage),
+    h("span", { class: "section-head" }, L("工具", "Tools")),
+    h("section", { class: "card" }, Object.keys(AG).map((k) => {
+      const mine = SESSIONS.filter((s) => s.agent === k);
+      const put_ = mine.filter(isArchived);
+      const act_ = mine.filter((s) => !isArchived(s));
+      return h("div", { class: "row" }, brandTile(k),
+        h("div", { class: "grow" }, h("span", { class: "t" }, AG[k].name),
+          h("span", { class: "sub" }, L(`${act_.length} 个活跃（${size(sum(act_, (s) => s.mb))}）`, `${act_.length} active (${size(sum(act_, (s) => s.mb))})`) + (put_.length ? L(` · ${put_.length} 个已归档`, ` · ${put_.length} archived`) : ""))),
+        btn("quiet", L("查看", "View"), () => { S.agent = k; S.state = ""; S.project = ""; S.q = ""; go("find"); }));
+    }))];
+}
+
+/* ---------------- Archiving: review, run, result ---------------- */
+function openReview() {
+  open({ kind: "review", picked: new Set(readyOnes().map((s) => s.id)) });
+}
+
+function reviewDrawer(o) {
+  const list = readyOnes();
+  const held = heldBack();
+  const picked = list.filter((s) => o.picked.has(s.id));
+  const mb = sum(picked, (s) => s.mb);
+  const all = h("input", { type: "checkbox", id: "pick-all", checked: picked.length === list.length, onchange: (e) => { o.picked = new Set(e.target.checked ? list.map((s) => s.id) : []); paintOver(); } });
+  all.indeterminate = picked.length > 0 && picked.length < list.length;
+  const to = moves() ? S.place : L("本机", "this computer");
+  return drawer(L("归档旧会话", "Archive old sessions"),
+    [h("p", { class: "sheet-intro" }, L(`超过 ${S.days} 天未修改的会话。${AGE_RULE()}`, `Sessions not modified for ${S.days}+ days. ${AGE_RULE()} `),
+      moves() ? L(`加密存到「${S.place}」，本机不再保留副本。恢复时要能连上它。`, `Encrypted and stored in “${S.place}”, with no copy left on this computer. Restoring needs that location.`)
+        : L("加密压缩后留在本机，可离线恢复，没有异地副本。", "Encrypted and compressed on this computer. Restorable offline, no off-device copy.")),
+    h("label", { class: "pick-all" }, all, h("span", {}, L("全选", "Select all"))),
+    list.map((s) => h("label", { class: "pick-row" },
+      h("input", { type: "checkbox", id: "pick-" + s.id, checked: o.picked.has(s.id), onchange: (e) => { if (e.target.checked) o.picked.add(s.id); else o.picked.delete(s.id); paintOver(); } }),
+      brandTile(s.agent, true),
+      h("span", { class: "grow" }, h("span", { class: "t" }, title(s)),
+        h("span", { class: "sub" }, h("span", {}, s.project), h("span", { class: "mono" }, s.id), h("span", {}, L(`修改于 ${s.date}`, `modified ${s.date}`)), h("span", {}, L(`存到 ${to}`, `to ${to}`)))),
+      h("span", { class: "size" }, size(s.mb)))),
+    held.length ? h("section", { class: "held" }, h("h3", {}, L(`这次不动（${held.length}）`, `Left alone this time (${held.length})`)),
+      h("ul", {}, held.map((s) => h("li", {}, h("span", {}, title(s), " ", h("code", { class: "muted" }, s.id)),
+        h("span", { class: "muted" }, S.kept.has(s.id) ? L(`刚恢复过，${clock(S.kept.get(s.id))} 之前不会归档`, `Just restored, protected until ${clock(S.kept.get(s.id))}`) : L("正在使用", "In use")))))) : null],
+    [h("span", { class: "small", role: "status" }, picked.length
+      ? L(`已选 ${picked.length} / ${list.length} 个，共 ${size(mb)}，约可释放 ${size(freed(mb))}`, `${picked.length} of ${list.length} selected, ${size(mb)}, frees about ${size(freed(mb))}`) : L("没有选中会话", "Nothing selected")),
+    h("div", { class: "acts" }, btn("ghost", L("取消", "Cancel"), close),
+      btn("", L(`归档 ${picked.length} 个会话`, `Archive ${sessions(picked.length)}`), () => {
+        const start = () => { close(); archive(picked); };
+        if (S.keySaved) start(); else open({ kind: "key", then: start });
+      }, { id: "review-go", disabled: !picked.length }))]);
+}
+
+const STEPS = () => [["scan", L("扫描", "Scan")], ["backup", L("备份", "Back up")], ...(S.place ? [["sync", L("同步", "Sync")]] : []), ["check", L("校验并归档", "Verify and archive")]];
+function archive(list) {
+  const steps = STEPS().length;
+  const next = (i) => {
+    if (i < steps) { S.run = { step: i + 1 }; paint(); setTimeout(() => next(i + 1), 550); return; }
+    for (const s of list) S.archived.add(s.id);
+    S.run = { count: list.length, mb: sum(list, (s) => s.mb) };
+    paint();
+  };
+  next(0);
+}
+
+function runCard() {
+  const r = S.run;
+  if (!r) return null;
+  if (r.step) {
+    const steps = STEPS();
+    return h("section", { class: "card run-card", role: "status" }, h("div", { class: "run-head" }, h("span", { class: "t" }, L("正在归档…", "Archiving…"))),
+      h("ol", { class: "steps" }, steps.map(([, l], i) => h("li", { class: i + 1 < r.step ? "done" : i + 1 === r.step ? "now" : "" }, l))),
+      h("div", { class: "bar" }, h("span", { style: `width:${Math.round((r.step / steps.length) * 100) - 10}%` })));
+  }
+  return h("section", { class: "card run-card", role: "status" },
+    h("div", { class: "run-head" }, h("span", { class: "tone-ok" }, IC.check()), h("span", { class: "t" }, L(`已归档 ${r.count} 个会话，释放 ${size(freed(r.mb))}`, `Archived ${sessions(r.count)}, ${size(freed(r.mb))} freed`)),
+      h("button", { type: "button", class: "icon-ctl", "aria-label": L("关闭", "Dismiss"), onclick: () => { S.run = null; paint(); } }, IC.close())),
+    h("p", {}, L("存好的副本已读回，并用 BLAKE3 核对一致，之后才移除原文件。", "The stored copies were read back and matched by BLAKE3 before the originals were removed.")));
+}
+
+function restore(s) {
+  const until = new Date(Date.now() + 30 * 60000);
+  S.archived.delete(s.id);
+  S.kept.set(s.id, until);
+  S.receipt = { s, until };
+  if (S.over) close();
+  if (S.page !== "find") go("find"); else paint();
+  $("pane").scrollTop = 0;
+  if ($("receipt")) $("receipt").scrollIntoView({ block: "nearest" });
+}
+
+function receiptCard() {
+  const r = S.receipt;
+  if (!r) return null;
+  const cmd = resumeCmd(r.s);
+  const fact = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+  return h("section", { class: "card run-card", id: "receipt", "aria-label": L("恢复结果", "Restore receipt") },
+    h("div", { class: "run-head" }, h("span", { class: "tone-ok" }, IC.check()), h("span", { class: "t" }, L(`已恢复「${title(r.s)}」`, `Restored “${title(r.s)}”`)),
+      h("button", { type: "button", class: "icon-ctl", "aria-label": L("关闭", "Dismiss"), onclick: () => { S.receipt = null; paint(); } }, IC.close())),
+    h("dl", { class: "receipt" },
+      fact(L("位置", "Path"), h("code", {}, pathOf(r.s))),
+      fact(L("文件", "Files"), L(`1 个文件，${size(r.s.mb)}`, `1 file, ${size(r.s.mb)}`)),
+      fact(L("校验", "Check"), h("span", { class: "good" }, L("BLAKE3 校验通过，和备份一致", "BLAKE3 verified, matches the backup"))),
+      fact(L("保护", "Protected"), L(`${clock(r.until)} 之前不会被自动归档`, `Not auto-archived before ${clock(r.until)}`)),
+      cmd ? fact(L("续聊", "Resume"), h("code", {}, cmd)) : null),
+    cmd ? null : h("p", {}, L("打开 Antigravity 就能继续这个会话。", "Open Antigravity to continue this session.")),
+    h("div", { class: "acts" }, cmd ? btn("", L("复制续聊命令", "Copy resume command"), () => copy(cmd, L("续聊命令已复制", "Resume command copied")), { id: "copy-resume" }) : null,
+      btn("ghost", L("查看对话", "Open transcript"), () => open({ kind: "session", s: r.s }))));
+}
+
+/* ---------------- Find ---------------- */
+function find(q) { S.q = q.trim(); S.agent = S.state = S.project = ""; S.receipt = null; go("find"); $("find-q").focus(); }
+
+const termsOf = (q) => {
+  const t = q.toLowerCase().split(/\s+/).filter(Boolean);
+  // Chinese has no spaces: pairs of characters stand in for words.
+  const pairs = t.flatMap((w) => (/[\u4e00-\u9fff]/.test(w) && w.length > 2 ? [...w].slice(1).map((c, i) => w[i] + c) : []));
+  return [...new Set([...t, ...pairs])].filter((w) => w.length > 1 && !["the", "for", "and", "after", "why", "how", "怎么", "什么", "哪些"].includes(w));
+};
+const said = (m) => L(m[1], m[2]);
+function matches() {
+  let list = SESSIONS.filter((s) => (!S.agent || s.agent === S.agent) && (!S.project || s.project === S.project) && (!S.state || (S.state === "archived") === isArchived(s)));
+  if (!S.q.trim()) return list.sort((a, b) => dayNo(b.date) - dayNo(a.date)).map((s) => ({ s }));
+  const terms = termsOf(S.q);
+  return list.map((s) => {
+    const shown = (title(s) + " " + s.msgs.map((m) => said(m) + " " + (m[4] || "")).join(" ")).toLowerCase();
+    const words = terms.filter((t) => shown.includes(t)).length;
+    const alike = terms.filter((t) => s.words.toLowerCase().includes(t)).length;
+    return { s, words, score: words * 2 + alike };
+  }).filter((m) => m.score >= Math.max(2, terms.length * 0.6)).sort((a, b) => b.score - a.score).slice(0, 4);
+}
+/** The text with the words that were searched for marked. */
+function marked(text, terms) {
+  const hits = terms.filter((t) => text.toLowerCase().includes(t)).sort((a, b) => b.length - a.length);
+  if (!hits.length) return [text];
+  const re = new RegExp(hits.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "gi");
+  const out = [];
+  let at = 0;
+  for (const m of text.matchAll(re)) { out.push(text.slice(at, m.index), h("mark", {}, m[0])); at = m.index + m[0].length; }
+  return [...out, text.slice(at)];
+}
+/** `code` in a message, and the marked words. */
+const rich = (text, terms) => text.split("`").map((part, i) => (i % 2 ? h("code", {}, marked(part, terms)) : marked(part, terms)));
+const message = (s, m, i, terms) => h("div", { class: "turn " + m[0] },
+  h("span", { class: "who" }, m[0] === "user" ? L("你", "You") : m[0] === "tool" ? L("工具", "Tool") : AG[s.agent].name, ` · #${i + 1}`),
+  h("div", { class: "t-box" }, rich(said(m), terms), m[3] ? h("pre", {}, marked(m[3], terms)) : null));
+
+function findPage() {
+  const input = h("input", { type: "text", class: "recall-input", id: "find-q", value: S.q, "aria-label": L("搜索历史对话", "Search past conversations"), placeholder: L("搜以前的报错、配置、命令…", "Search an old bug, setting, or command…"),
+    oninput: () => { S.q = input.value; S.receipt = null; $("results").replaceChildren(...results()); } });
+  const set = (k) => (v) => { S[k] = v; S.receipt = null; paint(); };
+  const tries = [["打包后页面白屏", "Blank page after production build"], ["跨域带不上 Cookie", "CORS cookie"], ["为什么放弃 WebSocket", "Why we dropped WebSocket"]];
+  return [
+    h("section", { class: "card recall-box" },
+      h("div", { class: "search-field" }, h("span", { class: "lead-ic" }, IC.search()), input, h("span", { class: "trail-slot" }, h("kbd", { class: "kbd" }, "⌘K"))),
+      h("div", { class: "filter-left" },
+        seg(L("状态", "State"), [["", L("全部", "All")], ["active", L("活跃", "Active")], ["archived", L("已归档", "Archived")]], S.state, set("state")),
+        agentPicker("find-agent", S.agent, set("agent")), projectPicker("find-project", S.project, set("project")))),
+    h("div", { class: "chips-block" }, h("span", { class: "chips-label" }, L("试试：", "Try:")),
+      tries.map(([zh, en]) => h("button", { type: "button", class: "q-chip", onclick: () => find(L(zh, en)) }, L(zh, en)))),
+    h("div", { id: "results", class: "results-list" }, results())];
+}
+
+function results() {
+  const list = matches();
+  const terms = termsOf(S.q);
+  const actions = (s, small) => [
+    isArchived(s) ? btn("", L("恢复", "Restore"), () => restore(s), { "data-restore": s.id }) : null,
+    small && !isArchived(s) ? null : btn("ghost", L("查看对话", "Open transcript"), () => open({ kind: "session", s }), { "data-open": s.id })];
+  if (!list.length) return [receiptCard(), h("section", { class: "card empty" }, h("span", {}, L("没有找到相关的对话。换个说法，或者去掉筛选。", "Nothing found. Try other words, or remove a filter.")))].filter(Boolean);
+  if (!S.q.trim()) return [receiptCard(), h("section", { class: "card" }, list.map(({ s }) => h("div", { class: "row wrap" }, brandTile(s.agent, true),
+    h("div", { class: "grow" }, h("span", { class: "t" }, title(s)), h("span", { class: "sub" }, `${s.project} · ${s.date} · ${size(s.mb)}` + (isArchived(s) ? L(" · 已归档", " · archived") : ""))),
+    h("div", { class: "acts" }, isArchived(s) ? btn("", L("恢复", "Restore"), () => restore(s), { "data-restore": s.id }) : null, btn("ghost", L("查看对话", "Open transcript"), () => open({ kind: "session", s }))))))].filter(Boolean);
+  return [receiptCard(), h("p", { class: "note" }, L(`找到 ${list.length} 段对话，来自 ${list.length} 个会话 · 全文 + 语义`, `${plural(list.length, "passage")} in ${sessions(list.length)} · Full-text + semantic`)),
+    ...list.map(({ s, words }) => h("article", { class: "card hit-card", "data-id": s.id },
+      h("div", { class: "hit-head" }, brandTile(s.agent),
+        h("div", { class: "hit-meta" },
+          h("div", { class: "hit-title-row" }, h("span", { class: "hit-title" }, marked(title(s), terms)), isArchived(s) ? h("span", { class: "archived-pill" }, L("已归档", "Archived")) : null),
+          h("div", { class: "hit-prov" }, AG[s.agent].name, " · ", s.project, " · ", s.date, " · ", h("span", { class: "mono" }, s.id))),
+        h("div", { class: "acts" }, actions(s))),
+      h("div", { class: "hit-body" },
+        words ? null : h("p", { class: "note", style: "margin:0" }, L("按意思找到：这里没有你输入的词，但内容相近。", "Found by meaning: your words aren't here, but it is about something similar.")),
+        [s.at - 1, s.at].filter((i) => i >= 0).map((i) => message(s, s.msgs[i], i, terms)))))].filter(Boolean);
+}
+
+function sessionDrawer(o) {
+  const s = o.s;
+  const cmd = resumeCmd(s);
+  return drawer(title(s), h("div", { class: "drawer-body" },
+    h("div", { class: "cmd-bar" },
+      h("div", { class: "grow" }, h("span", {}, `${AG[s.agent].name} · ${s.project} · ${s.date} · ${size(s.mb)}`),
+        h("span", { class: "muted" }, isArchived(s) ? (moves() ? L(`已归档，加密存在「${S.place}」`, `Archived, encrypted in “${S.place}”`) : L("已归档，加密压缩在本机", "Archived, encrypted and compressed on this computer")) : L("活跃，原文件在工具的目录里", "Active, its file is in the tool's folder"))),
+      isArchived(s) ? btn("", L("恢复", "Restore"), () => restore(s)) : cmd ? btn("ghost", L("复制续聊命令", "Copy resume command"), () => copy(cmd, L("续聊命令已复制", "Resume command copied"))) : null),
+    s.msgs.map((m, i) => message(s, m, i, termsOf(S.q)))));
+}
+
+/* ---------------- Usage ---------------- */
+function usagePage() {
+  const u = S.use;
+  const r = report(u);
+  const t = r.total;
+  const set = (k) => (v) => { u[k] = v; paint(); };
+  const tile = (l, v, s) => h("div", { class: "tile" }, h("span", { class: "l" }, l), h("span", { class: "v" }, v), h("span", { class: "s" }, s || "\u00a0"));
+  const days = [];
+  const weekly = r.to - r.from > 40 ? 7 : 1;
+  for (let d = r.to; d >= r.from; d -= weekly) days.unshift({ a: Math.max(r.from, d - weekly + 1), b: d, input: 0, output: 0 });
+  for (const q of r.list) { const c = days.find((x) => q.day >= x.a && q.day <= x.b); c.input += q.input; c.output += q.output; }
+  const top = Math.max(...days.map((d) => d.input + d.output), 1);
+  const head = (cols) => h("thead", {}, h("tr", {}, cols.map((c) => h("th", {}, c))));
+  const rows = u.by === "request" ? [] : r.by({ model: (x) => x.model, tool: (x) => x.s.agent, day: (x) => x.day }[u.by]);
+  if (u.by === "day") rows.sort((a, b) => b.key - a.key);
+  const nameOf = (x) => (u.by === "tool" ? AG[x.key].name : u.by === "day" ? shortDay(x.key) : x.key);
+  const biggest = Math.max(...rows.map((x) => x.tokens), 1);
+  const costCell = (x) => h("td", {}, money(x), x.unpriced ? h("span", { class: "sub" }, unpriced(x)) : null);
+  return [
+    h("div", { class: "usage-bar" }, seg(L("时间范围", "Time range"), RANGES(), u.range, set("range")),
+      h("div", { class: "acts" }, agentPicker("use-agent", u.agent, set("agent")), projectPicker("use-project", u.project, set("project")),
+        btn("", [IC.card(), L("生成分享卡", "Share card")], () => openShare(u), { id: "open-share", disabled: !t.calls }))),
+    h("section", { class: "card tiles" },
+      tile("Tokens", tok(t.tokens), L(`输入 ${tok(t.input)} · 输出 ${tok(t.output)}`, `${tok(t.input)} in · ${tok(t.output)} out`)),
+      tile(L("缓存读取", "Cache read"), tok(t.cache), L(`命中率 ${hitRate(t)}`, `${hitRate(t)} hit rate`)),
+      tile(L("请求次数", "Requests"), n(t.calls), ""),
+      tile(L("API 标价折算", "API list-price equiv."), t.calls ? money(t) : "—", unpriced(t))),
+    h("section", { class: "card chart" },
+      h("div", { class: "chart-head" }, h("span", {}, h("span", { class: "t" }, weekly > 1 ? L("每周 Token", "Tokens by week") : L("每日 Token", "Tokens by day")), " ", h("span", { class: "small" }, span(r.from, r.to))),
+        h("span", { class: "legend" }, h("span", { class: "legend-item" }, h("i", { class: "out" }), L("输出", "Output")), h("span", { class: "legend-item" }, h("i", { class: "in" }), L("输入", "Input")))),
+      h("div", { class: "chart-body" }, h("div", { class: "yaxis" }, h("span", {}, tok(top)), h("span", {}, tok(Math.round(top / 2))), h("span", {}, "0")),
+        h("div", { class: "plot" }, h("div", { class: "cols" }, days.map((d) => h("div", { class: "col", title: `${span(d.a, d.b)}: ${tok(d.input + d.output)}` },
+          h("div", { class: "stack" }, d.output ? h("span", { class: "out", style: `height:${(d.output / top) * 100}%` }) : null, d.input ? h("span", { class: "in", style: `height:${(d.input / top) * 100}%` }) : null)))))),
+      h("div", { class: "xaxis" }, h("span", {}, shortDay(r.from)), r.to - r.from > 1 ? h("span", {}, shortDay(Math.round((r.from + r.to) / 2))) : null, r.to > r.from ? h("span", {}, shortDay(r.to)) : null)),
+    h("section", { class: "card" },
+      h("div", { class: "table-head" }, seg(L("分组", "Group by"), [["model", L("模型", "Model")], ["tool", L("工具", "Tool")], ["day", L("日期", "Day")], ["request", L("请求", "Requests")]], u.by, set("by"))),
+      h("div", { class: "table-wrap", tabindex: "0" }, h("table", { class: "utable" }, u.by === "request"
+        ? [head([L("会话", "Session"), L("模型", "Model"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("耗时", "Took"), L("标价折算", "List equiv.")]),
+          h("tbody", {}, r.list.slice(0, 12).map((x) => h("tr", {}, h("td", {}, h("span", { class: "nm" }, title(x.s)), h("span", { class: "sub" }, `${shortDay(x.day)} ${String(Math.floor(x.min / 60)).padStart(2, "0")}:${String(x.min % 60).padStart(2, "0")}`)),
+            h("td", { class: "mono" }, x.model), h("td", {}, tok(x.input)), h("td", {}, tok(x.output)), h("td", {}, tok(x.cache)), h("td", {}, `${x.took.toFixed(1)}s`),
+            h("td", {}, MODELS[x.model].price ? "≈ $" + ((x.input * MODELS[x.model].price[0] + x.cache * MODELS[x.model].price[1] + x.output * MODELS[x.model].price[2]) / 1e6).toFixed(4) : "—"))))]
+        : [head([{ model: L("模型", "Model"), tool: L("工具", "Tool"), day: L("日期", "Day") }[u.by], L("占比", "Share"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("命中率", "Hit rate"), L("请求", "Requests"), L("标价折算", "List equiv.")]),
+          h("tbody", {}, rows.map((x) => h("tr", {}, h("td", {}, h("span", { class: "nm" + (u.by === "model" ? " mono" : "") }, nameOf(x)), u.by === "model" ? h("span", { class: "sub" }, AG[MODELS[x.key].agent].name) : null),
+            h("td", {}, h("span", { class: "meter" }, h("span", { style: `width:${(x.tokens / biggest) * 100}%` })), `${Math.round((x.tokens / t.tokens) * 100)}%`),
+            h("td", {}, tok(x.input)), h("td", {}, tok(x.output)), h("td", {}, tok(x.cache)), h("td", {}, hitRate(x)), h("td", {}, n(x.calls)), costCell(x))))]))),
+    h("p", { class: "note" }, L("在本机统计，包括子代理和后台运行；会话归档后数据还在。金额按公开的 API 标价折算，不是账单。「未计价」表示没有公开的 API 价格。",
+      "Counts usage on this computer, including sub-agents and background runs; it stays after sessions are archived. Amounts use public API list prices and are not a bill. “Unpriced” means no public API pricing."))];
+}
+
+/* ---------------- Settings ---------------- */
+function settingsPage() {
+  const row = (t, sub, ctl) => h("div", { class: "row wrap" }, h("div", { class: "grow" }, h("span", { class: "t" }, t), h("span", { class: "sub" }, sub)), ctl);
+  const auto = S.policy === "auto";
+  const json = `{\n  "mcpServers": {\n    "hibernut": {\n      "command": "/Users/mei/.local/bin/hibernut",\n      "args": ["mcp"]\n    }\n  }\n}`;
+  return [
+    h("span", { class: "section-head" }, L("归档", "Archiving")),
+    h("section", { class: "card" },
+      row(L("自动归档旧会话", "Auto-archive old sessions"), auto ? L(`超过 ${S.days} 天未修改的会话会自动归档。归档后仍能搜索，随时可以恢复。`, `Sessions not modified for ${S.days}+ days are archived automatically. They stay searchable, and you can restore them anytime.`) : L("已关闭，只在你手动操作时归档。", "Off. Sessions are archived only when you do it."),
+        h("button", { type: "button", class: "switch", role: "switch", id: "set-auto", "aria-checked": String(auto), "aria-label": L("自动归档旧会话", "Auto-archive old sessions"), onclick: () => { S.policy = auto ? "manual" : "auto"; paint(); } }, h("span"))),
+      row(L("多久算旧", "What counts as old"), AGE_RULE() + L("正在使用的会话不会被动。", " Sessions in use are left alone."),
+        picker(L("多久算旧", "What counts as old"), "set-days", ["7", "14", "30", "90"].map((d) => [d, L(`${d} 天未修改`, `${d} days`)]), String(S.days), (v) => { S.days = Number(v); paint(); })),
+      row(L("归档后存在哪里", "Where archived sessions go"), S.where === "local"
+        ? L("归档后在本机保留加密的压缩副本，不连备份位置也能恢复。", "Archived sessions keep an encrypted, compressed copy on this computer, so they restore without a backup location.")
+        : S.place ? L(`归档后只存到「${S.place}」，不占本机空间。恢复时要能连上它。`, `Archived sessions are stored only in “${S.place}” and take no space here. Restoring needs that location.`)
+          : L("还没有备份位置，所以归档后在本机保留压缩副本。", "There is no backup location yet, so archived sessions stay here compressed."),
+      picker(L("归档后存在哪里", "Where archived sessions go"), "set-where", [["auto", L("优先释放本机空间", "Free up this computer")], ["local", L("在本机保留压缩副本", "Keep a compressed copy here")]], S.where, (v) => { S.where = v; paint(); }))),
+    h("span", { class: "section-head" }, L("备份与多端同步", "Backup & cross-device sync")),
+    h("section", { class: "card" },
+      S.place ? row(S.place, L("/Volumes/NAS/hibernut · 刚刚同步", "/Volumes/NAS/hibernut · synced just now"))
+        : row(L("添加备份位置", "Add a backup location"), L("支持移动硬盘、NAS、同步目录、WebDAV 和对象存储，全程本地加密。", "External drive, NAS, folder, WebDAV, or object storage, encrypted locally before upload."), btn("", L("添加", "Add"), () => open({ kind: "pass" }))),
+      S.place ? row(L("备份密码", "Backup passphrase"), L("在另一台电脑上打开这些备份时要输入它。", "Another computer asks for it to open these backups."), btn("ghost", L("更改…", "Change…"), () => open({ kind: "pass", change: true }))) : null,
+      row(L("恢复密钥", "Recovery key"), L("不用备份密码也能打开备份。请存到这台电脑以外的地方。", "Opens your backups without the passphrase. Keep it somewhere other than this computer."), btn("ghost", L("查看…", "Show…"), () => open({ kind: "key" })))),
+    h("span", { class: "section-head" }, L("连接 AI 工具（MCP）", "Connect AI tools (MCP)")),
+    h("section", { class: "card" },
+      row(L("添加到 Claude Code 或 Codex", "Add to Claude Code or Codex"), h("code", {}, "hibernut mcp install claude codex")),
+      h("div", { class: "row" }, h("div", { class: "grow" },
+        h("div", { class: "card-head-row" }, h("span", { class: "t" }, "Antigravity"), btn("ghost", L("复制配置", "Copy configuration"), () => copy(json, L("已复制配置", "Configuration copied")))),
+        h("span", { class: "sub" }, L("把这段内容放进 ", "Put this in "), h("code", {}, "~/.gemini/config/mcp_config.json")), h("pre", { class: "mcp-json" }, json))),
+      row(L("AI 可以做什么", "What the AI can do"), L("搜索和阅读会话直接可用。恢复和归档只能提交请求，你在 hibernut 里同意后才执行。", "Searching and reading need no approval. Restoring and archiving only file a request, and nothing happens until you approve it in hibernut.")))];
+}
+
+/* ---------------- Drawer and dialogs ---------------- */
+let cameFrom = "";
+function open(o) {
+  if (!S.over) cameFrom = document.activeElement ? document.activeElement.id : "";
+  S.over = o;
+  paintOver();
+  const first = $("overlay").querySelector("[data-first], input, button:not([disabled])");
+  if (first) first.focus({ preventScroll: true });
+}
+function close() {
+  S.over = null;
+  paintOver();
+  if (cameFrom && $(cameFrom)) $(cameFrom).focus({ preventScroll: true });
+}
+const closeX = () => h("button", { type: "button", class: "icon-ctl", id: "over-close", "data-first": true, "aria-label": L("关闭", "Close"), onclick: close }, IC.close());
+const outside = (e) => { if (e.target === e.currentTarget) close(); };
+const drawer = (t, body, foot) => h("div", { class: "drawer", onclick: outside }, h("div", { class: "drawer-panel", role: "dialog", "aria-modal": "true", "aria-label": t },
+  h("div", { class: "drawer-head" }, h("strong", {}, t), closeX()), h("div", { class: "sheet-body" }, body), foot ? h("div", { class: "sheet-foot" }, foot) : null));
+const dialog = (t, ...kids) => h("div", { class: "modal-overlay", onclick: outside }, h("div", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-label": t }, h("h2", {}, t), kids));
+
+function passDialog(o) {
+  const field = (id, l) => h("label", { class: "field" }, l, h("input", { type: "password", id, autocomplete: "off" }));
+  const err = h("p", { class: "err", role: "alert", hidden: true });
+  const ok = () => {
+    const [a, b] = [$("pass-1").value, $("pass-2").value];
+    const bad = [...a].length < 8 ? L("至少要 8 个字符。", "Use at least 8 characters.") : a !== b ? L("两次输入的不一样。", "The two don't match.") : "";
+    err.textContent = bad;
+    err.hidden = !bad;
+    if (bad) return;
+    S.place = PLACE;
+    close();
+    paint();
+    toast(o.change ? L("备份密码已更新", "Backup passphrase updated") : L(`已添加「${PLACE}」`, `Added “${PLACE}”`));
+  };
+  return dialog(o.change ? L("更改备份密码", "Change the backup passphrase") : L("设置备份密码", "Set a backup passphrase"),
+    h("p", {}, o.change ? L("已有的备份不用重传，已经连上的电脑也不受影响。", "Your backups don't have to be uploaded again, and computers already connected stay connected. ") : "",
+      L("以后在另一台电脑上打开这些备份要用到它。hibernut 不保存也找不回这个密码：忘了的话，只能用恢复密钥打开。", "You will need it to open these backups on another computer. hibernut can't look it up for you: if you forget it, only the recovery key opens them.")),
+    field("pass-1", L("备份密码", "Backup passphrase")), field("pass-2", L("再输入一次", "Enter it again")),
+    h("p", { class: "small" }, L("这是演示，输入的内容不会保存，也不会发送。", "This is a demo. What you type is neither saved nor sent.")), err,
+    h("div", { class: "acts end" }, btn("ghost", L("取消", "Cancel"), close), btn("", o.change ? L("更新密码", "Update passphrase") : L("设置并添加", "Set and add"), ok, { id: "pass-ok" })));
+}
+
+function keyDialog(o) {
+  const key = "AGE-SECRET-KEY-1DEM0-NOT-A-REAL-KEY-DEM0-NOT-A-REAL-KEY-DEM0-0000";
+  const ok = btn("", o.then ? L("继续", "Continue") : L("完成", "Done"), () => { S.keySaved = true; if (o.then) o.then(); else { close(); paint(); } }, { id: "key-ok", disabled: !S.keySaved });
+  return dialog(o.then ? L("先保存恢复密钥", "Save your recovery key first") : L("恢复密钥", "Recovery key"),
+    h("p", {}, o.then ? L("归档会移除原文件，之后只剩加密副本。万一这台电脑坏了或丢了，要靠这把密钥打开它们。请把它存到别处，比如密码管理器。", "Archiving removes the original files and leaves encrypted copies. If this computer breaks or gets lost, this key is what opens them. Keep it somewhere else, such as a password manager.")
+      : L("有了它，就能在任何电脑上打开你的加密备份。请存到这台电脑以外的地方，也不要给别人看。", "It opens your encrypted backups on any computer. Keep it somewhere other than this computer, and don't share it.")),
+    h("div", { class: "keybox" }, key),
+    S.keySaved ? null : h("label", { class: "check" }, h("input", { type: "checkbox", id: "key-saved", onchange: (e) => { ok.disabled = !e.target.checked; } }), L("我已保存", "I've saved it")),
+    h("div", { class: "acts end" }, S.keySaved ? null : btn("ghost", L("取消", "Cancel"), close), ok));
+}
+
+/* ---------------- Share card ---------------- */
+function openShare(scope) {
+  Object.assign(S.share, { range: scope.range, agent: scope.agent, project: scope.project, named: true });
+  open({ kind: "share" });
+}
+
+function shareDialog() {
+  const sh = S.share;
+  const r = report(sh);
+  const set = (k) => (v) => { sh[k] = v; paintOver(); };
+  const models = r.by((x) => x.model);
+  const canvas = h("canvas", { class: "share-canvas", id: "share-canvas", role: "img", "aria-label": L("用量分享卡预览", "Share card preview") });
+  drawShareCard(canvas, r, sh);
+  const chip = (id, label, off) => h("span", { class: "fchip" }, label, h("button", { type: "button", id, class: "icon-ctl", "aria-label": L(`移除筛选“${label}”`, `Remove filter “${label}”`), onclick: off }, IC.close()));
+  const file = ["hibernut-usage", sh.agent, dayOf(r.from), r.to > r.from ? dayOf(r.to) : ""].filter(Boolean).join("-") + ".png";
+  const names = [L("总数", "totals"), L("工具名", "tool names"), sh.project && sh.named ? L("项目名", "the project name") : null].filter(Boolean);
+  return h("div", { class: "modal-overlay", onclick: outside }, h("div", { class: "modal-card", role: "dialog", "aria-modal": "true", "aria-labelledby": "share-title" },
+    h("div", { class: "modal-head" }, h("strong", { id: "share-title" }, L("用量分享卡", "Usage share card")), closeX()),
+    h("div", { class: "modal-head" }, seg(L("卡片时间", "Card range"), RANGES(), sh.range, set("range")), seg(L("卡片主题", "Card theme"), [["dark", L("深色", "Dark")], ["light", L("浅色", "Light")]], sh.theme, set("theme")),
+      sh.agent || sh.project ? h("div", { class: "fchips", style: "width:100%" },
+        sh.agent ? chip("no-agent", AG[sh.agent].name, () => set("agent")("")) : null,
+        sh.project ? [chip("no-project", L("项目：", "Project: ") + sh.project, () => set("project")("")),
+          h("label", { class: "check" }, h("input", { type: "checkbox", id: "share-named", checked: sh.named, onchange: (e) => set("named")(e.target.checked) }), L("图上显示项目名", "Show the project name on the image"))] : null) : null),
+    h("div", { class: "modal-body" }, canvas),
+    h("div", { class: "modal-foot" },
+      h("div", { style: "width:100%" }, h("p", { class: "small", style: "margin:0 0 4px" }, L("可以写在图上的模型名", "Model names allowed on the image")),
+        h("div", { class: "models" }, models.map((m, i) => h("label", { class: "check" }, h("input", { type: "checkbox", id: "share-model-" + i, checked: !sh.hidden.has(m.key), onchange: (e) => { if (e.target.checked) sh.hidden.delete(m.key); else sh.hidden.add(m.key); paintOver(); } }), m.key)))),
+      h("span", { class: "privacy-note grow" }, r.total.calls
+        ? L(`图上只有${names.join("、")}和勾选的模型名。没勾选的模型算进“其他”，总数不变。`, `The image shows ${names.join(", ")} and the ticked model names. Models you untick count as “other”; totals stay the same.`)
+        : L("这个范围内没有请求，没有可以分享的数字。", "There are no requests in this range, so nothing to share.")),
+      h("div", { class: "modal-actions" },
+        r.total.calls ? h("a", { class: "btn ghost", id: "share-download", href: "#", download: file, onclick: (e) => { e.currentTarget.href = canvas.toDataURL("image/png"); } }, L("下载 PNG", "Download PNG")) : null,
+        btn("", L("复制图片", "Copy image"), () => canvas.toBlob((blob) => {
+          const no = L("无法复制图片，请改用“下载 PNG”", "Could not copy the image. Use Download PNG instead");
+          if (!blob || typeof ClipboardItem === "undefined" || !navigator.clipboard) { toast(no); return; }
+          navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]).then(() => toast(L("图片已复制", "Image copied")), () => toast(no));
+        }, "image/png"), { id: "share-copy", disabled: !r.total.calls })))));
+}
+
+function roundRect(ctx, x, y, w, hgt, r) {
+  const q = Math.min(r, w / 2, hgt / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + q, y);
+  ctx.arcTo(x + w, y, x + w, y + hgt, q);
+  ctx.arcTo(x + w, y + hgt, x, y + hgt, q);
+  ctx.arcTo(x, y + hgt, x, y, q);
+  ctx.arcTo(x, y, x + w, y, q);
+  ctx.closePath();
+}
+
+function drawShareCard(canvas, r, sh) {
+  const [W, H] = [1200, 675];
+  canvas.width = W * 2;
+  canvas.height = H * 2;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(2, 2);
+  const pal = sh.theme === "dark"
+    ? { ground: "#111113", surface: "#17171A", tile: "#202026", line: "rgba(255,255,255,0.10)", fg1: "#F2F2F4", fg2: "#B4B4BC", fg3: "#868690", track: "rgba(255,255,255,0.07)", accent: "#4B7BE5", bar2: "#6F7482", bar3: "#484C58", codex: "#9E9EA8" }
+    : { ground: "#F6F4EF", surface: "#FCFBF8", tile: "#EFECE4", line: "rgba(24,23,20,0.10)", fg1: "#18181B", fg2: "#4A4944", fg3: "#72706A", track: "rgba(24,23,20,0.07)", accent: "#2554C7", bar2: "#7E7D75", bar3: "#AEACA3", codex: "#3F3F46" };
+  const css = getComputedStyle(document.documentElement);
+  const fonts = [css.getPropertyValue("--font"), css.getPropertyValue("--mono")];
+  ctx.textBaseline = "middle";
+  const write = (text, x, y, { size: px = 14, weight = 400, color = pal.fg2, mono = false, right = false } = {}) => {
+    ctx.font = `${weight} ${px}px ${fonts[mono ? 1 : 0]}`;
+    ctx.fillStyle = color;
+    ctx.textAlign = right ? "right" : "left";
+    ctx.fillText(text, x, y);
+    return ctx.measureText(text).width;
+  };
+  const box = (x, y, w, hgt, q, fill) => { roundRect(ctx, x, y, w, hgt, q); ctx.fillStyle = fill; ctx.fill(); };
+  const rule = (x1, y1, x2, y2) => { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.strokeStyle = pal.line; ctx.lineWidth = 1; ctx.stroke(); };
+  const mark = (agent, x, y, px) => {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(px / 24, px / 24);
+    ctx.fillStyle = agent === "codex" ? pal.fg1 : AG[agent].color;
+    ctx.fill(new Path2D(BRAND_PATHS[agent]), "evenodd");
+    ctx.restore();
+  };
+
+  ctx.fillStyle = pal.ground;
+  ctx.fillRect(0, 0, W, H);
+  box(28, 28, W - 56, H - 56, 18, pal.surface);
+  ctx.strokeStyle = pal.line;
+  ctx.stroke();
+
+  box(64, 58, 34, 34, 8, pal.fg1);
+  ctx.save();
+  ctx.translate(64, 58);
+  ctx.scale(34 / 28, 34 / 28);
+  ctx.fillStyle = pal.surface;
+  ctx.fill(new Path2D("M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z"));
+  ctx.restore();
+  const w0 = write("hibernut", 110, 75, { size: 21, weight: 600, color: pal.fg1 });
+  write(L("·  AI 编程 Token 用量", "·  AI coding token usage"), 120 + w0, 75, { size: 14.5, color: pal.fg3 });
+  write(`${RANGES().find(([k]) => k === sh.range)[1]}  ·  ${span(r.from, r.to)}`, W - 64, 75, { weight: 500, right: true });
+  rule(64, 110, W - 64, 110);
+
+  const tools = r.by((x) => x.s.agent);
+  let x = 64;
+  for (const t of tools) {
+    ctx.font = `500 14px ${fonts[0]}`;
+    const w = ctx.measureText(AG[t.key].name).width + 46;
+    box(x, 124, w, 30, 8, pal.tile);
+    mark(t.key, x + 10, 131, 16);
+    write(AG[t.key].name, x + 34, 139, { weight: 500, color: pal.fg1 });
+    x += w + 8;
+  }
+  if (sh.project && sh.named) write(L("项目：", "Project: ") + sh.project, x + 8, 139, { size: 14.5 });
+
+  const t = r.total;
+  if (!t.calls) write(L("这段时间没有请求", "No requests in this period"), 64, 344, { size: 30, weight: 600, color: pal.fg1 });
+  else {
+    const label = { weight: 500, color: pal.fg3 };
+    write(L("Token（输入 + 输出）", "Tokens (input + output)"), 64, 190, label);
+    write(tok(t.tokens), 62, 240, { size: 60, weight: 600, color: pal.fg1 });
+    write(L(`输入 ${tok(t.input)}  ·  输出 ${tok(t.output)}`, `${tok(t.input)} in  ·  ${tok(t.output)} out`), 64, 286);
+    const figure = (at, l, v, s) => { rule(at - 26, 180, at - 26, 296); write(l, at, 190, label); write(v, at, 240, { size: 34, weight: 600, color: pal.fg1 }); write(s, at, 286); };
+    figure(502, L("API 标价折算", "API list-price equiv."), money(t), unpriced(t) || L("折算参考，非实际账单", "Reference value, not a bill"));
+    figure(764, L("请求次数", "Requests"), n(t.calls), "");
+    figure(970, L("缓存命中率", "Cache hit rate"), hitRate(t), L(`缓存读取 ${tok(t.cache)}`, `${tok(t.cache)} cache read`));
+    rule(64, 316, W - 64, 316);
+
+    const share = (v) => `${Math.round((v / t.tokens) * 100)}%`;
+    const wide = tools.length < 2;
+    if (!wide) {
+      rule(584, 340, 584, 556);
+      write(L("工具构成", "By tool"), 64, 350, label);
+      let bx = 64;
+      tools.forEach((a, i) => {
+        const w = (a.tokens / t.tokens) * 488;
+        ctx.fillStyle = a.key === "codex" ? pal.codex : a.key === "agy" ? pal.accent : AG.claude.color;
+        ctx.fillRect(bx, 374, Math.max(2, w - 2), 10);
+        bx += w;
+        const y = 422 + i * 50;
+        mark(a.key, 66, y - 11, 22);
+        write(AG[a.key].name, 104, y, { size: 16, weight: 500, color: pal.fg1 });
+        write(tok(a.tokens), 492, y, { size: 15.5, weight: 500, color: pal.fg1, mono: true, right: true });
+        write(share(a.tokens), 552, y, { size: 14.5, color: pal.fg3, mono: true, right: true });
+      });
+    }
+    const mx = wide ? 64 : 616;
+    const mw = W - 64 - mx;
+    write(L("模型", "Models"), mx, 350, label);
+    const all = r.by((q) => q.model);
+    const shown = all.filter((m) => !sh.hidden.has(m.key)).slice(0, 4);
+    const rest = t.tokens - sum(shown, (m) => m.tokens);
+    if (rest > 0) shown.push({ key: "", tokens: rest });
+    const most = Math.max(...shown.map((m) => m.tokens));
+    shown.slice(0, 5).forEach((m, i) => {
+      const y = 382 + i * 40;
+      write(m.key || L("其他", "Other"), mx, y, { size: 15, weight: 500, color: m.key ? pal.fg1 : pal.fg2, mono: Boolean(m.key) });
+      write(`${tok(m.tokens)}  ${share(m.tokens)}`, mx + mw, y, { size: 14.5, mono: true, right: true });
+      box(mx, y + 13, mw, 6, 3, pal.track);
+      box(mx, y + 13, Math.max(6, (m.tokens / most) * mw), 6, 3, m.key ? (i ? pal.bar2 : pal.accent) : pal.bar3);
+    });
+  }
+  rule(64, 580, W - 64, 580);
+  const mb = sum(archivedOnes(), (s) => s.mb);
+  write([L(`hibernut 已索引 ${SESSIONS.length} 个会话`, `${sessions(SESSIONS.length)} indexed in hibernut`), mb ? L(`已释放 ${size(freed(mb))}`, `${size(freed(mb))} freed`) : ""].filter(Boolean).join("  ·  "), 64, 613, { weight: 500 });
+  write(L("在本机统计  ·  hibernut.com", "Counted on this computer  ·  hibernut.com"), W - 64, 613, { color: pal.fg3, right: true });
+}
+
+/* ---------------- Painting ---------------- */
+function paintOver() {
+  const host = $("overlay");
+  const fid = host.contains(document.activeElement) ? document.activeElement.id : "";
+  const body = host.querySelector(".sheet-body, .modal-card");
+  const y = body ? body.scrollTop : 0;
+  const was = host.dataset.kind;
+  const o = S.over;
+  host.replaceChildren(...(o ? [{ review: reviewDrawer, session: sessionDrawer, share: shareDialog, pass: passDialog, key: keyDialog }[o.kind](o)] : []));
+  host.dataset.kind = o ? o.kind : "";
+  if (o && was === o.kind) {
+    host.firstElementChild.style.animation = "none";
+    for (const el of host.querySelectorAll(".drawer-panel")) el.style.animation = "none";
+    const now = host.querySelector(".sheet-body, .modal-card");
+    if (now) now.scrollTop = y;
+    if (fid && $(fid)) $(fid).focus({ preventScroll: true });
+  }
 }
 
 function applyTheme() {
   if (S.theme === "auto") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.setAttribute("data-theme", S.theme);
-  for (const b of $("theme-seg").querySelectorAll("button")) {
-    const on = b.dataset.theme === S.theme;
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-pressed", String(on));
-  }
-  for (const b of $("lang-seg").querySelectorAll("button")) {
-    const on = b.dataset.lang === S.lang;
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-pressed", String(on));
-  }
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
+  for (const [id, now] of [["theme-seg", S.theme], ["lang-seg", S.lang]]) {
+    for (const b of $(id).querySelectorAll("button")) {
+      const on = (b.dataset.theme || b.dataset.lang) === now;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
+  }
 }
 
-function isDarkActive() {
-  return document.documentElement.getAttribute("data-theme") === "dark" ||
-    (S.theme === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-}
-
-function openShareCardModal() {
-  S.shareOpen = true;
-  S.shareFeedback = "";
-  S.shareStyle = isDarkActive() ? "dark" : "dark";
-  paintShareModal();
-}
-
-function runArchiveSimulation() {
-  if (S.archiveSim !== "idle") return;
-  S.archiveSim = "running";
+function go(page) {
+  S.page = page;
+  if (page !== "home") S.first = null;
+  history.replaceState(null, "", page === "home" ? "#home" : "#" + page);
   paint();
-  setTimeout(() => {
-    S.archiveSim = "done";
-    paint();
-  }, 650);
+  $("pane").scrollTop = 0;
 }
 
-function restoreHitNow(hit) {
-  S.restoredIds[hit.id] = true;
-  S.expandedRestoreBar[hit.id] = true;
-  if (navigator.clipboard) {
-    navigator.clipboard.writeText(AG[hit.agent].resume(hit.sessionId)).catch(() => {});
-  }
-  paint();
-}
-
-/* ---------------- Page 1: Overview (概览 / Overview) ---------------- */
-function renderOverviewPage() {
-  const m = archiveMetrics();
-
-  const headlineText = m.archived > 0
-    ? (m.freedBytes > 0
-        ? L(`已自动归档 ${m.archived} 个旧会话，释放 ${m.freedGB} 空间，随时可一键恢复。`,
-            `Archived ${m.archived} inactive ${m.archived === 1 ? "session" : "sessions"}, freeing ${m.freedGB}. Restore anytime in one click.`)
-        : L(`已自动归档 ${m.archived} 个旧会话，随时可一键恢复。`,
-            `Archived ${m.archived} inactive ${m.archived === 1 ? "session" : "sessions"}. Restore anytime in one click.`))
-    : L(`当前 ${m.active} 个活跃会话（占 ${m.activeGB}），全文与语义检索已就绪。`,
-        `${sessEn(m.active)} active (${m.activeGB}), indexed and ready to search.`);
-
-  const banner = h("section", { class: "card archive-banner", id: "archive-report" },
-    h("div", { class: "archive-top" },
-      h("div", { class: "archive-headline" },
-        h("strong", { id: "archive-report-headline" }, headlineText),
-        h("span", {}, L(
-          `当前活跃 ${m.active} 个会话 · 加密归档于 NAS-Backup（age X25519 + zstd），归档后会话记忆与 Token 用量照常可用`,
-          `${sessEn(m.active)} active · Encrypted archive on NAS-Backup (age X25519 + zstd) with offline recall and token usage`
-        ))
-      ),
-      h("span", { class: "quiet-tag" }, L("自动归档已开启 · 30 天未打开", "Auto-archive on · 30d inactive"))
-    ),
-    S.archiveSim === "idle" ? h("div", { class: "archive-action-strip" },
-      h("span", { class: "sub" }, L(
-        `另有 ${m.readyCount} 个会话已超过 30 天未打开` + (m.readyBytes > 0 ? `（预计释放 ${m.readyGB}）` : ""),
-        `${sessEn(m.readyCount)} inactive for 30+ days` + (m.readyBytes > 0 ? ` (~${m.readyGB} reclaimable)` : "")
-      )),
-      h("button", {
-        type: "button",
-        class: "btn",
-        id: "archive-now",
-        onclick: runArchiveSimulation
-      }, m.readyBytes > 0
-        ? L(`立即归档 ${m.readyCount} 个旧会话（预计释放 ${m.readyGB}）`, `Archive ${m.readyCount} inactive ${m.readyCount === 1 ? "session" : "sessions"} (free ~${m.readyGB})`)
-        : L(`立即归档 ${m.readyCount} 个旧会话`, `Archive ${m.readyCount} inactive ${m.readyCount === 1 ? "session" : "sessions"}`))
-    ) : S.archiveSim === "running" ? h("div", { class: "archive-action-strip" },
-      h("div", { class: "grow" },
-        h("span", { class: "sub" }, L(
-          "正在压缩加密（age X25519）、逐块校验 SHA-256 并更新本地检索索引…",
-          "Encrypting chunks with age, verifying SHA-256 hashes, and updating local recall index…"
-        )),
-        h("div", { class: "bar" }, h("span", { style: "width:80%" }))
-      )
-    ) : h("div", { class: "archive-action-strip" },
-      h("span", { class: "sub", style: "color:var(--green-text);font-weight:500;" },
-        IC.check(),
-        h("span", {}, L(
-          "已归档 86 个旧会话，累计释放 23.0 GB 空间，所有历史对话仍可毫秒级检索",
-          "Archived 86 inactive sessions — 23.0 GB freed total, every past turn searchable offline"
-        ))
-      ),
-      h("button", {
-        type: "button",
-        class: "btn ghost",
-        onclick: () => { S.page = "find"; S.selectedQueryId = "q1"; S.customQuery = ""; S.browseAll = false; paint(); }
-      }, L("去「查找」体验一键恢复", "Try 1-click Restore in Find"))
-    )
-  );
-
-  let quickInput;
-  const jumpToFind = (qStr, presetId) => {
-    S.page = "find";
-    S.browseAll = false;
-    if (presetId) {
-      S.selectedQueryId = presetId;
-      S.customQuery = "";
-    } else {
-      S.customQuery = (qStr || "").trim();
-    }
-    paint();
-    requestAnimationFrame(() => {
-      const el = $("find-q");
-      if (el) el.focus();
-    });
-  };
-
-  const placeholderText = L(
-    "搜上次修好的报错、配通的环境变量、忘掉的命令…",
-    "Search a bug you fixed, an env var that worked, or a forgotten command…"
-  );
-
-  quickInput = h("input", {
-    type: "text",
-    class: "hero-input",
-    "aria-label": placeholderText,
-    placeholder: placeholderText,
-    onkeydown: (e) => {
-      if (e.key === "Enter" && !e.isComposing) jumpToFind(quickInput.value, "");
-    }
-  });
-
-  const memoryHero = h("section", { class: "card hero-card", id: "hero-memory" },
-    h("div", { class: "hero-top" },
-      h("div", { class: "card-head-row" },
-        h("span", { class: "card-title" }, L("会话记忆", "Session Memory")),
-        h("span", { class: "card-meta" }, L("语义 + 全文", "Semantic + Full-text"))
-      ),
-      h("div", { class: "hero-num-row" },
-        h("span", { class: "hero-num" }, String(BENCH.sessionsIndexed)),
-        h("span", { class: "hero-unit" }, L("个可检索会话", "searchable sessions")),
-        h("span", { class: "hero-sub-stat" }, L(`${BENCH.chunksIndexed.toLocaleString()} 段对话`, `${BENCH.chunksIndexed.toLocaleString()} passages`))
-      ),
-      h("span", { class: "hero-desc" }, L(
-        `跨 Claude Code、Codex、Antigravity 搜索历史对话中的技术决策、报错修复与配置记录（索引 ${BENCH.indexSizeMB} MB，占 ${BENCH.rawCorpusGB} GB 原会话 <0.8%），归档后照常毫秒级命中。`,
-        `Deterministic local search across Claude Code, Codex, and Antigravity (${BENCH.indexSizeMB} MB index, <0.8% of ${BENCH.rawCorpusGB} GB raw), active or archived.`
-      ))
-    ),
-    h("div", { style: "display:flex;flex-direction:column;gap:8px;" },
-      h("div", { class: "hero-search-row" },
-        h("div", { class: "search-field" },
-          h("span", { class: "lead-ic" }, IC.search()),
-          quickInput,
-          h("span", { class: "trail-slot" }, h("kbd", { class: "kbd" }, "⌘K"))
-        ),
-        h("button", {
-          type: "button",
-          class: "btn",
-          onclick: () => jumpToFind(quickInput.value, quickInput.value.trim() ? "" : "q1")
-        }, L("查找", "Find"))
-      ),
-      h("div", { class: "hero-chips" },
-        [
-          ["q1", L("打包后页面白屏", "Blank screen after build")],
-          ["q2", L("本地登录环境变量", "Local OAuth env vars")],
-          ["q5", L("WebSocket 改用 SSE", "WebSockets to SSE")]
-        ].map(([qid, label]) => h("button", {
-          type: "button",
-          class: "mini-chip",
-          onclick: () => jumpToFind("", qid)
-        }, label))
-      )
-    )
-  );
-
-  const ledgerHero = h("section", { class: "card hero-card", id: "hero-ledger" },
-    h("div", { class: "hero-top" },
-      h("div", { class: "card-head-row" },
-        h("span", { class: "card-title" }, L("本月用量", "Monthly Usage")),
-        h("span", { class: "card-meta" }, L("近 30 天", "Last 30d"))
-      ),
-      h("div", { class: "hero-num-row" },
-        h("span", { class: "hero-num" }, "184.6M"),
-        h("span", { class: "hero-unit" }, "Tokens"),
-        h("span", { class: "hero-sub-stat" }, L("≈ $412.80 API 牌价", "≈ $412.80 list-price equiv."))
-      ),
-      h("span", { class: "hero-desc" }, L(
-        "输入 26.0M · 输出 7.0M · 缓存读取 151.2M · 缓存命中率 85.3% · 共 4,218 次去重请求（含子代理与 codex exec），归档后历史用量完整保留。",
-        "26.0M input · 7.0M output · 151.2M cache read (85.3% hit rate) across 4,218 deduplicated requests. Preserved after archiving."
-      ))
-    ),
-    h("div", { class: "hero-btns" },
-      h("button", {
-        type: "button",
-        class: "btn",
-        id: "hero-share-card",
-        onclick: openShareCardModal
-      }, IC.card(), h("span", {}, L("生成分享卡", "Share card"))),
-      h("button", {
-        type: "button",
-        class: "btn ghost",
-        onclick: () => { S.page = "usage"; paint(); }
-      }, L("查看用量", "View usage"))
-    )
-  );
-
-  const done = S.archiveSim === "done";
-  const toolRows = [
-    { k: "claude", active: done ? 118 : 162, archived: done ? 232 : 188, totalGB: "14.6 GB" },
-    { k: "codex",  active: done ? 92 : 120,  archived: done ? 170 : 142, totalGB: "9.2 GB" },
-    { k: "agy",    active: done ? 50 : 64,   archived: done ? 86 : 72,   totalGB: "4.6 GB" },
-  ];
-
-  return [
-    banner,
-    h("div", { class: "hero-grid" }, memoryHero, ledgerHero),
-    h("span", { class: "section-head" }, L("各工具会话分布", "Sessions by tool")),
-    h("section", { class: "card" },
-      toolRows.map((a) => h("div", { class: "row" },
-        brandTile(a.k, false),
-        h("div", { class: "grow" },
-          h("span", { class: "t" }, AG[a.k].name),
-          h("span", { class: "sub" }, L(
-            `活跃 ${a.active} 个 · 已归档 ${a.archived} 个（历史总量 ${a.totalGB}）`,
-            `${a.active} active · ${a.archived} archived (${a.totalGB} total history)`
-          ))
-        ),
-        h("button", {
-          type: "button",
-          class: "btn quiet",
-          onclick: () => { S.page = "find"; S.agentFilter = a.k; S.browseAll = false; paint(); }
-        }, L("查看会话", "View sessions"))
-      ))
-    )
-  ];
-}
-
-/* ---------------- Page 2: Unified Find (查找 / Find) ---------------- */
-function activeQueryText() {
-  if (S.browseAll) return "";
-  if (S.customQuery.trim()) return S.customQuery.trim();
-  const q = QUERIES.find((x) => x.id === S.selectedQueryId) || QUERIES[0];
-  return S.lang === "zh" ? q.queryZh : q.queryEn;
-}
-
-function matchQueries() {
-  let list = QUERIES.filter((q) => !S.deletedIds[q.id]);
-  if (S.agentFilter) list = list.filter((q) => q.agent === S.agentFilter);
-  if (S.stateFilter === "active") list = list.filter((q) => !isHitArchived(q));
-  if (S.stateFilter === "archived") list = list.filter((q) => isHitArchived(q));
-
-  if (S.browseAll) return list;
-
-  const raw = S.customQuery.trim().toLowerCase();
-  if (!raw) {
-    const picked = list.find((q) => q.id === S.selectedQueryId);
-    const rest = list.filter((q) => q.id !== S.selectedQueryId);
-    list = picked ? [picked, ...rest.slice(0, 3)] : list.slice(0, 4);
-  } else {
-    const terms = raw.split(/\s+/).filter(Boolean);
-    list = list
-      .map((q) => {
-        const hay = [q.queryEn, q.queryZh, q.title, q.project, q.keywords.join(" "), ...q.hitTurns.map((t) => t.text + " " + (t.code || ""))].join(" ").toLowerCase();
-        let hits = 0;
-        for (const t of terms) if (hay.includes(t)) hits += 1;
-        return { q, hits };
-      })
-      .filter((x) => x.hits > 0)
-      .sort((a, b) => b.hits - a.hits || b.q.score - a.q.score)
-      .map((x) => x.q);
-  }
-  if (S.mode === "fulltext") {
-    list = list.filter((q) => q.fullTextMatch || (raw && q.title.toLowerCase().includes(raw)));
-  }
-  return list;
-}
-
-function renderFindPage() {
-  const out = [];
-  const qText = activeQueryText();
-  const placeholderText = L(
-    "搜上次修好的报错、配通的环境变量、忘掉的命令…",
-    "Search a bug you fixed, an env var that worked, or a forgotten command…"
-  );
-
-  const input = h("input", {
-    type: "text",
-    class: "recall-input",
-    id: "find-q",
-    "aria-label": placeholderText,
-    value: qText,
-    placeholder: placeholderText,
-    oncompositionstart: () => { S.imeComposing = true; },
-    oncompositionend: (e) => {
-      S.imeComposing = false;
-      S.browseAll = false;
-      S.customQuery = e.target.value;
-      if (!S.customQuery.trim()) S.selectedQueryId = "q1";
-      paintResultsOnly();
-    },
-    oninput: (e) => {
-      if (S.imeComposing) return;
-      S.browseAll = false;
-      S.customQuery = e.target.value;
-      if (!S.customQuery.trim()) S.browseAll = true;
-      paintResultsOnly();
-    }
-  });
-
-  const clearBtn = h("button", {
-    type: "button",
-    class: "clear-btn",
-    "aria-label": L("清空搜索词", "Clear search"),
-    title: L("清空并浏览全部会话", "Clear to browse all sessions"),
-    onclick: () => {
-      S.customQuery = "";
-      S.browseAll = true;
-      paint();
-      requestAnimationFrame(() => { const el = $("find-q"); if (el) el.focus(); });
-    }
-  }, IC.clear());
-
-  const toolSeg = h("div", { class: "seg", role: "group", "aria-label": L("按工具筛选", "Filter by tool") },
-    [
-      ["", L("全部工具", "All tools")],
-      ["claude", "Claude Code"],
-      ["codex", "Codex"],
-      ["agy", "Antigravity"]
-    ].map(([val, lbl]) => h("button", {
-      type: "button",
-      class: S.agentFilter === val ? "on" : "",
-      "aria-pressed": String(S.agentFilter === val),
-      onclick: () => { S.agentFilter = val; paint(); }
-    }, lbl))
-  );
-
-  const stateSeg = h("div", { class: "seg", role: "group", "aria-label": L("按状态筛选", "Filter by state") },
-    [
-      ["", L("全部", "All")],
-      ["active", L("活跃", "Active")],
-      ["archived", L("已归档", "Archived")]
-    ].map(([val, lbl]) => h("button", {
-      type: "button",
-      class: S.stateFilter === val ? "on" : "",
-      "aria-pressed": String(S.stateFilter === val),
-      onclick: () => { S.stateFilter = val; paint(); }
-    }, lbl))
-  );
-
-  const modeSeg = h("div", { class: "seg", role: "group", "aria-label": L("检索模式", "Search mode") },
-    h("button", {
-      type: "button",
-      class: S.mode === "hybrid" ? "on" : "",
-      "aria-pressed": String(S.mode === "hybrid"),
-      onclick: () => { S.mode = "hybrid"; paint(); }
-    }, L("语义 + 全文", "Semantic + Full-text")),
-    h("button", {
-      type: "button",
-      class: S.mode === "fulltext" ? "on" : "",
-      "aria-pressed": String(S.mode === "fulltext"),
-      onclick: () => { S.mode = "fulltext"; paint(); }
-    }, L("仅全文检索", "Full-text only"))
-  );
-
-  /* Keep 3 concise single-row quick-try chips */
-  const primaryChipIds = ["q1", "q2", "q5"];
-  const featuredChips = primaryChipIds
-    .map((id) => QUERIES.find((q) => q.id === id && !S.deletedIds[q.id]))
-    .filter(Boolean);
-  if (featuredChips.length < 3) {
-    for (const q of QUERIES) {
-      if (featuredChips.length >= 3) break;
-      if (!S.deletedIds[q.id] && !featuredChips.includes(q)) featuredChips.push(q);
-    }
-  }
-
-  out.push(
-    h("section", { class: "card" },
-      h("div", { class: "recall-box" },
-        h("div", { class: "search-field" },
-          h("span", { class: "lead-ic" }, IC.search()),
-          input,
-          h("span", { class: "trail-slot" },
-            qText ? clearBtn : null,
-            h("kbd", { class: "kbd" }, "⌘K")
-          )
-        ),
-        h("div", { class: "filter-bar" },
-          h("div", { class: "filter-left" }, toolSeg, stateSeg),
-          modeSeg
-        )
-      )
-    ),
-    h("div", { class: "chips-block" },
-      h("span", { class: "chips-label" }, L("试着搜：", "Try:")),
-      ...featuredChips.map((q) => h("button", {
-        type: "button",
-        class: "q-chip" + (!S.browseAll && !S.customQuery.trim() && S.selectedQueryId === q.id ? " on" : ""),
-        onclick: () => {
-          S.browseAll = false;
-          S.selectedQueryId = q.id;
-          S.customQuery = "";
-          S.agentFilter = "";
-          S.stateFilter = "";
-          S.openNeighbors[q.id] = true;
-          paint();
-        }
-      }, S.lang === "zh" ? q.chipZh : q.chipEn))
-    )
-  );
-
-  const host = h("div", { id: "results-host", class: "results-list" });
-  fillResults(host);
-  out.push(host);
-  return out;
-}
-
-function paintResultsOnly() {
-  const host = $("results-host");
-  if (host) fillResults(host);
-}
-
-function fillResults(host) {
-  const hits = matchQueries();
-  host.replaceChildren();
-  if (!hits.length) {
-    host.append(h("section", { class: "card empty" },
-      h("span", {}, S.mode === "fulltext"
-        ? L("仅全文检索未命中该语义表述，切回「语义 + 全文」即可搜出对应的历史对话。", "Full-text keyword search missed this phrasing — switch to Semantic + Full-text to find the matching conversation.")
-        : L("当前筛选条件下没有匹配的会话。", "No sessions match the current filters.")),
-      h("button", {
-        type: "button",
-        class: "btn ghost",
-        onclick: () => {
-          S.mode = "hybrid";
-          S.agentFilter = "";
-          S.stateFilter = "";
-          S.customQuery = "";
-          S.browseAll = false;
-          S.selectedQueryId = "q1";
-          paint();
-        }
-      }, L("重置筛选条件", "Reset filters"))
-    ));
-    return;
-  }
-
-  hits.forEach((hit, idx) => {
-    const showNb = !!S.openNeighbors[hit.id];
-    const showCli = !!S.openCli[hit.id];
-    const archived = isHitArchived(hit);
-    const restoreShown = !!S.expandedRestoreBar[hit.id];
-    const ag = AG[hit.agent];
-    const resumeCmd = ag.resume(hit.sessionId);
-
-    const cliText =
-`$ hibernut recall ${JSON.stringify(activeQueryText() || hit.title)} --limit 3
-[${idx + 1}] ${ag.name} · ${hit.project} · ${hit.date} · session ${hit.sessionId} · turns ${hit.turns}  (${archived ? "archived" : "active"} · ${hit.latencyMs}ms)
-    "${hit.title}"
-    ${hit.hitTurns.map((t) => `${t.role.toUpperCase()}: ${t.text}`).join("\n    ")}
-
-$ hibernut restore ${hit.sessionId.slice(0, 4)}
-Restored -> ${resumeCmd}`;
-
-    let copyCmdBtn;
-    copyCmdBtn = h("button", {
-      type: "button",
-      class: "btn",
-      onclick: () => {
-        if (navigator.clipboard) navigator.clipboard.writeText(resumeCmd).catch(() => {});
-        copyCmdBtn.textContent = L("已复制", "Copied");
-        setTimeout(() => { copyCmdBtn.textContent = L("复制命令", "Copy command"); }, 1400);
-      }
-    }, L("复制命令", "Copy command"));
-
-    host.append(h("section", { class: "card hit-card", "data-session-id": hit.sessionId },
-      h("div", { class: "hit-head" },
-        brandTile(hit.agent, false),
-        h("div", { class: "hit-meta" },
-          h("div", { class: "hit-title-row" },
-            h("span", { class: "hit-title" }, hit.title),
-            archived ? h("span", { class: "archived-pill" }, L("已归档", "Archived")) : null,
-            hit.redactedDemo ? h("span", { class: "redacted-pill" }, L("双重密钥脱敏 ***", "Double-masked secrets ***")) : null
-          ),
-          h("div", { class: "hit-prov" },
-            h("span", {}, ag.name), "·",
-            h("span", { class: "mono" }, hit.project), "·",
-            h("span", {}, hit.date), "·",
-            h("span", { class: "mono" }, hit.sessionId), "·",
-            h("span", {}, L(`第 ${hit.turns} 轮`, `turns ${hit.turns}`))
-          )
-        ),
-        !S.browseAll ? h("div", { class: "hit-score" },
-          h("span", {}, `${hit.latencyMs} ms`)
-        ) : null
-      ),
-      !S.browseAll ? h("div", { class: "hit-body" },
-        showNb && hit.prevNeighbor ? h("div", { class: "neighbor-block" },
-          h("span", { class: "neighbor-tag" }, L(`前文上下文 · 第 ${hit.prevNeighbor.turns} 轮`, `Previous context · Turn ${hit.prevNeighbor.turns}`)),
-          h("span", {}, hit.prevNeighbor.text)
-        ) : null,
-        hit.hitTurns.map((t) => h("div", { class: "turn " + t.role },
-          h("span", { class: "who" }, t.role === "user" ? L("提问 (User)", "You") : t.role === "tool" ? L("工具输出", "Tool output") : ag.name),
-          h("div", { class: "t-box" },
-            h("span", {}, t.text),
-            t.code ? h("pre", {}, t.code) : null
-          )
-        )),
-        showNb && hit.nextNeighbor ? h("div", { class: "neighbor-block" },
-          h("span", { class: "neighbor-tag" }, L(`后文上下文 · 第 ${hit.nextNeighbor.turns} 轮`, `Following context · Turn ${hit.nextNeighbor.turns}`)),
-          h("span", {}, hit.nextNeighbor.text)
-        ) : null
-      ) : null,
-      restoreShown ? h("div", { class: "restore-ready", id: "restore-banner" },
-        h("div", { class: "restore-ready-left" },
-          h("strong", {},
-            IC.check(),
-            h("span", {}, S.restoredIds[hit.id]
-              ? L(`会话已恢复「${hit.title}」`, `Session restored: “${hit.title}”`)
-              : L(`会话已就绪「${hit.title}」`, `Session ready: “${hit.title}”`))
-          ),
-          h("code", { id: "restore-cmd-text" }, resumeCmd)
-        ),
-        copyCmdBtn
-      ) : null,
-      showCli ? h("pre", { class: "cli-preview" }, cliText) : null,
-      h("div", { class: "hit-foot" },
-        h("div", { class: "hit-actions" },
-          !S.browseAll ? h("button", {
-            type: "button",
-            class: "btn ghost",
-            onclick: () => { S.openNeighbors[hit.id] = !showNb; paintResultsOnly(); }
-          }, showNb ? L("收起上下文 (±1)", "Hide ±1 turns") : L("展开上下文 (±1)", "Show ±1 turns")) : null,
-          h("button", {
-            type: "button",
-            class: "btn ghost",
-            onclick: () => { S.openCli[hit.id] = !showCli; paintResultsOnly(); }
-          }, showCli ? L("隐藏 CLI", "Hide CLI") : L("CLI 预览", "CLI preview")),
-          h("button", {
-            type: "button",
-            class: "btn ghost",
-            onclick: () => { S.drawerHit = hit; S.deleteStep = 0; paintDrawer(); }
-          }, L("查看完整对话", "Open transcript"))
-        ),
-        archived ? h("button", {
-          type: "button",
-          class: "btn",
-          "data-restore-btn": hit.sessionId,
-          onclick: () => restoreHitNow(hit)
-        }, L("恢复并继续", "Restore & resume")) : h("button", {
-          type: "button",
-          class: "btn ghost",
-          onclick: () => { S.expandedRestoreBar[hit.id] = !S.expandedRestoreBar[hit.id]; paintResultsOnly(); }
-        }, restoreShown ? L("收起命令", "Hide command") : L("继续对话", "Resume"))
-      )
-    ));
-  });
-}
-
-/* ---------------- Page 3: Token Usage + Editorial Share Card (用量 / Usage) ---------------- */
-function renderUsagePage() {
-  const hd = USAGE_DAYS[S.hoverDay] || USAGE_DAYS[USAGE_DAYS.length - 1];
-  const rows = S.usageBy === "tool" ? USAGE_TOOLS : USAGE_MODELS;
-
-  return [
-    h("section", { class: "card tiles" },
-      tileEl("184.6M", L("去重总 Token（30 天）", "Deduplicated tokens (30d)"), L("输入 26.0M · 输出 7.0M", "26.0M input · 7.0M output")),
-      tileEl("151.2M", L("缓存读取", "Cache read"), L("缓存命中率 85.3%", "85.3% cache hit rate")),
-      tileEl("4,218", L("去重请求数", "Deduped requests"), L("含子代理与 codex exec", "Includes sub-agents & codex exec")),
-      tileEl("$412.80", L("API 牌价折算", "List-price equiv."), L("归档旧会话后历史用量完整保留", "Preserved after archiving"))
-    ),
-    h("section", { class: "card chart" },
-      h("div", { class: "chart-head" },
-        h("span", { class: "t" }, L("每日 Token 消耗", "Daily token volume")),
-        h("span", { class: "legend" },
-          h("span", { class: "mono", style: "margin-right:8px;color:var(--fg-1);" },
-            `${hd.d} · ${hd.inM.toFixed(1)}M in · ${hd.outM.toFixed(1)}M out · ${hd.cacheM.toFixed(1)}M cache · $${hd.cost.toFixed(2)}`),
-          h("span", { class: "legend-item" }, h("i", { class: "in" }), L("输入", "Input")),
-          h("span", { class: "legend-item" }, h("i", { class: "out" }), L("输出", "Output"))
-        )
-      ),
-      h("div", { class: "chart-body" },
-        h("div", { class: "yaxis" }, h("span", {}, "12M"), h("span", {}, "6M"), h("span", {}, "0")),
-        h("div", { class: "plot" },
-          h("div", { class: "cols" },
-            USAGE_DAYS.map((b, idx) => h("div", {
-              class: "col" + (S.hoverDay === idx ? " on" : ""),
-              onpointerenter: () => { S.hoverDay = idx; paint(); },
-              onclick: () => { S.hoverDay = idx; paint(); }
-            },
-              h("div", { class: "stack" },
-                h("span", { class: "out", style: `height:${(b.outM / 12) * 100}%` }),
-                h("span", { class: "in", style: `height:${(b.inM / 12) * 100}%` })
-              )
-            ))
-          )
-        )
-      ),
-      h("div", { class: "xaxis" },
-        USAGE_DAYS.filter((_, i) => i % 2 === 0).map((b) => h("span", {}, b.d))
-      )
-    ),
-    h("section", { class: "card" },
-      h("div", { class: "table-head" },
-        h("div", { class: "seg", role: "group", "aria-label": L("分组维度", "Group by") },
-          [["model", L("按模型", "By model")], ["tool", L("按工具", "By tool")], ["request", L("逐笔请求", "Single requests")]].map(([id, lbl]) =>
-            h("button", {
-              type: "button",
-              class: S.usageBy === id ? "on" : "",
-              "aria-pressed": String(S.usageBy === id),
-              onclick: () => { S.usageBy = id; paint(); }
-            }, lbl))
-        ),
-        h("button", {
-          type: "button",
-          class: "btn",
-          id: "open-share-card",
-          onclick: openShareCardModal
-        }, IC.card(), h("span", {}, L("生成分享卡", "Usage Share Card")))
-      ),
-      S.usageBy === "request"
-        ? h("div", { class: "table-wrap" }, h("table", { class: "utable" },
-            h("thead", {}, h("tr", {},
-              [L("时间 / 会话", "Time / Session"), L("模型", "Model"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("耗时", "Duration"), L("牌价", "List price")].map((c) => h("th", {}, c))
-            )),
-            h("tbody", {}, USAGE_REQS.map((r) => h("tr", {},
-              h("td", {}, h("span", { class: "nm" }, r.session), h("span", { class: "sub" }, `${r.when} · ${r.tool}`)),
-              h("td", { class: "mono" }, r.model),
-              h("td", {}, r.inTok),
-              h("td", {}, r.outTok),
-              h("td", {}, r.cache),
-              h("td", {}, r.took),
-              h("td", {}, r.cost)
-            )))
-          ))
-        : h("div", { class: "table-wrap" }, h("table", { class: "utable" },
-            h("thead", {}, h("tr", {},
-              [S.usageBy === "tool" ? L("工具", "Tool") : L("模型", "Model"), L("占比", "Share"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("命中率", "Hit rate"), L("请求数", "Requests"), L("牌价", "List price")].map((c) => h("th", {}, c))
-            )),
-            h("tbody", {}, rows.map((r) => h("tr", {},
-              h("td", {},
-                r.key
-                  ? h("div", { class: "tool-cell" },
-                      brandTile(r.key, true),
-                      h("div", {}, h("span", { class: "nm" }, r.name), h("span", { class: "sub" }, r.tools))
-                    )
-                  : h("div", {}, h("span", { class: "nm mono" }, r.name), h("span", { class: "sub" }, r.tools))
-              ),
-              h("td", {}, h("span", { class: "meter" }, h("span", { style: `width:${(r.share / maxShare(rows)) * 100}%` })), `${r.share}%`),
-              h("td", {}, r.inTok),
-              h("td", {}, r.outTok),
-              h("td", {}, r.cache),
-              h("td", {}, r.hit),
-              h("td", {}, r.reqs),
-              h("td", {}, r.cost)
-            )))
-          ))
-    ),
-    h("p", { class: "note" }, L(
-      "所有数据直接从本机 Claude Code、Codex、Antigravity 会话文件去重统计（内置离线牌价表，零联网请求）。分享卡在本地 Canvas 绘制，不包含任何目录路径、机器名或会话标题。",
-      "Counted offline from local Claude Code, Codex, and Antigravity files with request-level deduplication. Share Cards render locally on HTML5 Canvas with zero directory paths, hostnames, or session titles."
-    ))
-  ];
-}
-
-function maxShare(rows) {
-  return Math.max(...rows.map((r) => r.share), 1);
-}
-
-function tileEl(v, l, s) {
-  return h("div", { class: "tile" },
-    h("span", { class: "l" }, l),
-    h("span", { class: "v" }, v),
-    h("span", { class: "s" }, s)
-  );
-}
-
-/* ---------------- Transcript Drawer (quiet metadata & isolated 2-step delete) ---------------- */
-function paintDrawer() {
-  const dr = $("drawer");
-  const hit = S.drawerHit;
-  if (!hit) {
-    dr.hidden = true;
-    return;
-  }
-  dr.hidden = false;
-  const ag = AG[hit.agent];
-  const archived = isHitArchived(hit);
-  $("dr-mark").replaceChildren(brandSvg(hit.agent, 13));
-  $("dr-title").textContent = `${hit.title} · ${ag.name}`;
-  $("dr-close").replaceChildren(IC.close());
-  $("dr-close").setAttribute("aria-label", L("关闭详情", "Close transcript"));
-
-  const body = $("dr-body");
-  const resumeCmd = ag.resume(hit.sessionId);
-
-  const restoreOrCopyBtn = h("button", {
-    type: "button",
-    class: "btn",
-    onclick: () => {
-      S.restoredIds[hit.id] = true;
-      S.expandedRestoreBar[hit.id] = true;
-      if (navigator.clipboard) navigator.clipboard.writeText(resumeCmd).catch(() => {});
-      paintDrawer();
-      paint();
-    }
-  }, archived ? L("恢复并复制命令", "Restore & copy command") : L("复制继续对话命令", "Copy resume command"));
-
-  const storageDetail = S.restoredIds[hit.id]
-    ? L("状态：活跃（已从归档恢复至工具原目录）", "State: Active (restored to original tool directory)")
-    : (S.lang === "zh" ? hit.storageNoteZh : hit.storageNoteEn);
-
-  const moreBlock = S.deleteStep === 0
-    ? h("button", {
-        type: "button",
-        class: "icon-ctl more-menu-btn",
-        "aria-label": L("更多操作", "More actions"),
-        title: L("更多操作", "More actions"),
-        onclick: () => { S.deleteStep = 1; paintDrawer(); }
-      }, IC.more())
-    : S.deleteStep === 1
-    ? h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" },
-        h("span", { style: "color:var(--red-text);font-weight:500;" }, L("第 1/2 步：永久删除将同时清除归档备份与检索索引", "Step 1/2: Permanent delete erases archive backup and recall index")),
-        h("button", { type: "button", class: "btn ghost", onclick: () => { S.deleteStep = 0; paintDrawer(); } }, L("取消", "Cancel")),
-        h("button", { type: "button", class: "btn danger", id: "del-arm-check", onclick: () => { S.deleteStep = 2; paintDrawer(); } }, L("继续确认", "Continue"))
-      )
-    : h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" },
-        h("span", { style: "color:var(--red-text);font-weight:600;" }, L("第 2/2 步：确认彻底删除该会话（不可恢复）", "Step 2/2: Confirm irreversible session deletion")),
-        h("button", { type: "button", class: "btn ghost", onclick: () => { S.deleteStep = 0; paintDrawer(); } }, L("保留会话", "Keep session")),
-        h("button", {
-          type: "button",
-          class: "btn danger",
-          id: "del-final-btn",
-          onclick: () => {
-            S.deletedIds[hit.id] = true;
-            S.drawerHit = null;
-            S.deleteStep = 0;
-            paint();
-          }
-        }, L("永久删除", "Delete permanently"))
-      );
-
-  body.replaceChildren(
-    h("div", { class: "cmd-bar" },
-      h("div", { style: "display:flex;flex-direction:column;gap:4px;" },
-        h("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" },
-          h("span", { class: "archived-pill" }, archived ? L("已归档", "Archived") : L("活跃", "Active")),
-          h("span", { style: "font-weight:500;" }, `${hit.project} · ${hit.date} · ${L(`第 ${hit.turns} 轮`, `turns ${hit.turns}`)}`)
-        ),
-        h("code", {}, resumeCmd)
-      ),
-      restoreOrCopyBtn
-    ),
-    hit.prevNeighbor ? h("div", { class: "neighbor-block" },
-      h("span", { class: "neighbor-tag" }, L(`前文上下文 · 第 ${hit.prevNeighbor.turns} 轮`, `Previous context · Turn ${hit.prevNeighbor.turns}`)),
-      h("span", {}, hit.prevNeighbor.text)
-    ) : null,
-    ...hit.hitTurns.map((t) => h("div", { class: "turn " + t.role },
-      h("span", { class: "who" }, t.role === "user" ? L("提问 (User)", "You") : t.role === "tool" ? L("工具输出", "Tool output") : ag.name),
-      h("div", { class: "t-box" },
-        h("span", {}, t.text),
-        t.code ? h("pre", {}, t.code) : null
-      )
-    )),
-    hit.nextNeighbor ? h("div", { class: "neighbor-block" },
-      h("span", { class: "neighbor-tag" }, L(`后文上下文 · 第 ${hit.nextNeighbor.turns} 轮`, `Following context · Turn ${hit.nextNeighbor.turns}`)),
-      h("span", {}, hit.nextNeighbor.text)
-    ) : null,
-    h("div", { class: "detail-quiet" },
-      h("span", {}, storageDetail),
-      moreBlock
-    )
-  );
-}
-
-/* ---------------- Editorial 2x Retina <canvas> Usage Share Card Renderer ---------------- */
-function roundRectPath(ctx, x, y, w, hgt, r) {
-  const rad = Math.min(r, w / 2, hgt / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.arcTo(x + w, y, x + w, y + hgt, rad);
-  ctx.arcTo(x + w, y + hgt, x, y + hgt, rad);
-  ctx.arcTo(x, y + hgt, x, y, rad);
-  ctx.arcTo(x, y, x + w, y, rad);
-  ctx.closePath();
-}
-
-function drawBrandIconCanvas(ctx, agent, x, y, tileSize, pal) {
-  roundRectPath(ctx, x, y, tileSize, tileSize, 7);
-  ctx.fillStyle = pal.tileBg;
-  ctx.fill();
-  ctx.strokeStyle = pal.line;
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  if (typeof Path2D !== "function") return;
-  const iconPx = Math.round(tileSize * 0.60);
-  const pad = (tileSize - iconPx) / 2;
-
-  ctx.save();
-  ctx.translate(x + pad, y + pad);
-  ctx.scale(iconPx / 24, iconPx / 24);
-  if (agent === "claude") {
-    ctx.fillStyle = "#D97757";
-    ctx.fill(new Path2D(BRAND_PATHS.claude));
-  } else if (agent === "codex") {
-    ctx.fillStyle = pal.fg1;
-    ctx.fill(new Path2D(BRAND_PATHS.codex), "evenodd");
-  } else {
-    const g = ctx.createLinearGradient(5, 3, 17, 20);
-    g.addColorStop(0, "#FBBC04");
-    g.addColorStop(0.28, "#FC413D");
-    g.addColorStop(0.62, "#3186FF");
-    g.addColorStop(1, "#3186FF");
-    ctx.fillStyle = g;
-    ctx.fill(new Path2D(BRAND_PATHS.agy));
-  }
-  ctx.restore();
-}
-
-function drawShareCardCanvas() {
-  const cv = $("share-canvas");
-  if (!cv) return;
-  const ctx = cv.getContext("2d");
-  if (!ctx) return;
-
-  const W = 1200;
-  const H = 675;
-  cv.width = W;
-  cv.height = H;
-
-  const dark = S.shareStyle === "dark";
-  const d = SHARE_RANGES[S.shareRange] || SHARE_RANGES["30d"];
-  const m = archiveMetrics();
-
-  /* Flat Dark Obsidian & Warm Archival Paper stock — zero glows, zero radial washes */
-  const pal = dark ? {
-    ground: "#111113",
-    surface: "#17171A",
-    tileBg: "#202024",
-    line: "rgba(255, 255, 255, 0.09)",
-    fg1: "#F2F2F5",
-    fg2: "#B4B4BE",
-    fg3: "#858590",
-    accent: "#5B89E5",
-    barStep2: "rgba(255, 255, 255, 0.28)",
-    barStep3: "rgba(255, 255, 255, 0.16)",
-    track: "rgba(255, 255, 255, 0.07)",
-    codexBar: "#9E9EA8",
-    logoBox: "#F2F2F5",
-    logoNut: "#17171A"
-  } : {
-    ground: "#F4F2EC",
-    surface: "#FCFBF8",
-    tileBg: "#F3F1EB",
-    line: "rgba(24, 23, 20, 0.10)",
-    fg1: "#18181B",
-    fg2: "#4A4945",
-    fg3: "#72706A",
-    accent: "#2554C7",
-    barStep2: "rgba(24, 23, 20, 0.26)",
-    barStep3: "rgba(24, 23, 20, 0.15)",
-    track: "rgba(24, 23, 20, 0.07)",
-    codexBar: "#52525B",
-    logoBox: "#18181B",
-    logoNut: "#FCFBF8"
-  };
-
-  const sans = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif';
-  const mono = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
-
-  ctx.fillStyle = pal.ground;
-  ctx.fillRect(0, 0, W, H);
-
-  /* Editorial sheet frame */
-  roundRectPath(ctx, 24, 24, W - 48, H - 48, 18);
-  ctx.fillStyle = pal.surface;
-  ctx.fill();
-  ctx.strokeStyle = pal.line;
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  const padX = 64;
-  const rightEdge = W - 64;
-
-  /* Top header */
-  const hy = 56;
-  roundRectPath(ctx, padX, hy, 40, 40, 10);
-  ctx.fillStyle = pal.logoBox;
-  ctx.fill();
-
-  ctx.save();
-  ctx.translate(padX, hy);
-  ctx.scale(40 / 28, 40 / 28);
-  ctx.fillStyle = pal.logoNut;
-  if (typeof Path2D === "function") {
-    ctx.fill(new Path2D("M8 17c0-4 3-7 7-7 2.5 0 4.5 1.5 5 3.5-1.5-.8-3.2-.6-4.3.5-1.4 1.4-1.2 3.6.2 4.8-2.4 1.6-7.9 1.2-7.9-1.8z"));
-  }
-  ctx.restore();
-
-  ctx.textBaseline = "top";
-  ctx.fillStyle = pal.fg1;
-  ctx.font = `600 22px ${sans}`;
-  ctx.fillText("hibernut", padX + 52, hy - 1);
-
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `400 14px ${sans}`;
-  ctx.fillText(L("本地 AI 编程记忆与 Token 用量", "Local AI coding memory & token usage"), padX + 52, hy + 24);
-
-  /* Quiet sentence-case period tag */
-  const periodTxt = S.lang === "zh" ? d.badgeZh : d.badgeEn;
-  ctx.font = `500 14px ${sans}`;
-  const pw = Math.ceil(ctx.measureText(periodTxt).width) + 28;
-  roundRectPath(ctx, rightEdge - pw, hy + 4, pw, 32, 8);
-  ctx.fillStyle = pal.tileBg;
-  ctx.fill();
-  ctx.strokeStyle = pal.line;
-  ctx.stroke();
-  ctx.fillStyle = pal.fg2;
-  ctx.fillText(periodTxt, rightEdge - pw + 14, hy + 12);
-
-  /* Hairline divider 1 */
-  const div1Y = 116;
-  ctx.beginPath();
-  ctx.moveTo(padX, div1Y);
-  ctx.lineTo(rightEdge, div1Y);
-  ctx.strokeStyle = pal.line;
-  ctx.stroke();
-
-  /* Hero KPI band */
-  const ky = 140;
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${sans}`;
-  ctx.fillText(L("去重总 Token 消耗", "Deduplicated token volume"), padX, ky);
-
-  ctx.fillStyle = pal.fg1;
-  ctx.font = `600 68px ${sans}`;
-  ctx.fillText(d.tokens, padX, ky + 24);
-
-  ctx.fillStyle = pal.fg2;
-  ctx.font = `400 16px ${sans}`;
-  ctx.fillText(S.lang === "zh" ? d.inOutZh : d.inOutEn, padX, ky + 106);
-
-  /* Right hairline-divided KPI columns (clean primary ink, zero neon pills) */
-  const kpis = [
-    [L("API 牌价折算", "List-price equiv."), d.cost],
-    [L("缓存命中率", "Cache hit rate"), d.hitRate],
-    [L("去重请求数", "Deduped requests"), d.calls]
-  ];
-  const colW = 168;
-  const clusterStart = rightEdge - colW * 3;
-  kpis.forEach(([lbl, val], i) => {
-    const cx = clusterStart + i * colW;
-    ctx.beginPath();
-    ctx.moveTo(cx, ky + 8);
-    ctx.lineTo(cx, ky + 118);
-    ctx.strokeStyle = pal.line;
-    ctx.stroke();
-
-    ctx.fillStyle = pal.fg3;
-    ctx.font = `500 13.5px ${sans}`;
-    ctx.fillText(lbl, cx + 20, ky + 14);
-
-    ctx.fillStyle = pal.fg1;
-    ctx.font = `600 32px ${sans}`;
-    ctx.fillText(val, cx + 20, ky + 48);
-  });
-
-  /* Hairline divider 2 */
-  const div2Y = 292;
-  ctx.beginPath();
-  ctx.moveTo(padX, div2Y);
-  ctx.lineTo(rightEdge, div2Y);
-  ctx.strokeStyle = pal.line;
-  ctx.stroke();
-
-  /* Two-column editorial split divided by vertical hairline */
-  const midX = 588;
-  const bodyTop = 316;
-  const bodyBot = 566;
-  ctx.beginPath();
-  ctx.moveTo(midX, bodyTop);
-  ctx.lineTo(midX, bodyBot);
-  ctx.strokeStyle = pal.line;
-  ctx.stroke();
-
-  /* Left column: By coding tool + authentic vector Path2D marks */
-  const leftW = midX - padX - 36;
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${sans}`;
-  ctx.fillText(L("各工具占比", "By coding tool"), padX, bodyTop);
-
-  const barY = bodyTop + 34;
-  const barH = 12;
-  let curX = padX;
-  d.tools.forEach((t, i) => {
-    const segW = i === d.tools.length - 1 ? (padX + leftW - curX) : Math.round((t.pct / 100) * leftW);
-    const col = t.key === "codex" ? pal.codexBar : t.color;
-    roundRectPath(ctx, curX, barY, Math.max(4, segW - (i < d.tools.length - 1 ? 4 : 0)), barH, 4);
-    ctx.fillStyle = col;
-    ctx.fill();
-    curX += segW;
-  });
-
-  d.tools.forEach((t, idx) => {
-    const ry = bodyTop + 72 + idx * 56;
-    drawBrandIconCanvas(ctx, t.key, padX, ry, 34, pal);
-
-    ctx.fillStyle = pal.fg1;
-    ctx.font = `500 17px ${sans}`;
-    ctx.fillText(t.name, padX + 46, ry + 7);
-
-    const metricStr = `${t.tok}  ·  ${t.pct}%`;
-    ctx.fillStyle = pal.fg2;
-    ctx.font = `500 15.5px ${mono}`;
-    const mw = ctx.measureText(metricStr).width;
-    ctx.fillText(metricStr, padX + leftW - mw, ry + 8);
-  });
-
-  /* Right column: Top models (single-hue hierarchy bars) */
-  const rx = midX + 36;
-  const rightW = rightEdge - rx;
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${sans}`;
-  ctx.fillText(L("主力模型排行", "Top models"), rx, bodyTop);
-
-  d.models.forEach((md, idx) => {
-    const my = bodyTop + 38 + idx * 70;
-    ctx.fillStyle = pal.fg1;
-    ctx.font = `500 16px ${mono}`;
-    ctx.fillText(md.name, rx, my);
-
-    const rightLbl = `${md.tok}  ·  ${md.pct}%`;
-    ctx.fillStyle = pal.fg2;
-    ctx.font = `500 15px ${mono}`;
-    const rw = ctx.measureText(rightLbl).width;
-    ctx.fillText(rightLbl, rx + rightW - rw, my + 1);
-
-    roundRectPath(ctx, rx, my + 28, rightW, 8, 4);
-    ctx.fillStyle = pal.track;
-    ctx.fill();
-
-    const fillW = Math.max(12, Math.round((md.pct / 56) * rightW));
-    roundRectPath(ctx, rx, my + 28, fillW, 8, 4);
-    ctx.fillStyle = idx === 0 ? pal.accent : idx === 1 ? pal.barStep2 : pal.barStep3;
-    ctx.fill();
-  });
-
-  /* Hairline divider 3 + Privacy-clean footer */
-  const div3Y = 584;
-  ctx.beginPath();
-  ctx.moveTo(padX, div3Y);
-  ctx.lineTo(rightEdge, div3Y);
-  ctx.strokeStyle = pal.line;
-  ctx.stroke();
-
-  const fy = 604;
-  const freedSuffixZh = m.freedBytes > 0 ? ` · 已归档释放 ${m.freedGB}` : "";
-  const freedSuffixEn = m.freedBytes > 0 ? ` · ${m.freedGB} archived & freed` : "";
-  ctx.fillStyle = pal.fg2;
-  ctx.font = `500 15.5px ${sans}`;
-  ctx.fillText(
-    L(
-      `${BENCH.sessionsIndexed} 个可检索会话（${BENCH.chunksIndexed.toLocaleString()} 段对话）${freedSuffixZh}`,
-      `${sessEn(BENCH.sessionsIndexed)} searchable (${BENCH.chunksIndexed.toLocaleString()} passages)${freedSuffixEn}`
-    ),
-    padX,
-    fy
-  );
-
-  const wm = "100% local · hibernut.com";
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 15px ${mono}`;
-  const wmw = ctx.measureText(wm).width;
-  ctx.fillText(wm, rightEdge - wmw, fy + 1);
-}
-
-function paintShareModal() {
-  const modal = $("share-modal");
-  if (!S.shareOpen) {
-    modal.hidden = true;
-    return;
-  }
-  modal.hidden = false;
-  $("share-modal-title").textContent = L("用量分享卡（2× Retina PNG）", "Usage Share Card (2× Retina PNG)");
-  $("share-close-btn").replaceChildren(IC.close());
-  $("share-close-btn").setAttribute("aria-label", L("关闭分享卡", "Close Share Card"));
-
-  $("share-range-seg").replaceChildren(
-    ...[
-      ["7d", L("近 7 天", "7d")],
-      ["30d", L("近 30 天", "30d")],
-      ["all", L("全部", "All")]
-    ].map(([id, lbl]) => h("button", {
-      type: "button",
-      class: S.shareRange === id ? "on" : "",
-      "aria-pressed": String(S.shareRange === id),
-      onclick: () => { S.shareRange = id; S.shareFeedback = ""; paintShareModal(); }
-    }, lbl))
-  );
-
-  $("share-style-seg").replaceChildren(
-    ...[
-      ["dark", L("深色黑曜", "Dark Obsidian")],
-      ["light", L("浅色纸感", "Warm Paper")]
-    ].map(([id, lbl]) => h("button", {
-      type: "button",
-      class: S.shareStyle === id ? "on" : "",
-      "aria-pressed": String(S.shareStyle === id),
-      onclick: () => { S.shareStyle = id; S.shareFeedback = ""; paintShareModal(); }
-    }, lbl))
-  );
-
-  $("share-privacy-note").textContent = S.shareFeedback || L(
-    "纯本地 Canvas 生成 · 不含任何目录路径、机器名或会话标题",
-    "Rendered locally on Canvas · Zero paths, hostnames, or session titles"
-  );
-  $("share-copy-btn").textContent = L("复制图片", "Copy PNG");
-  $("share-dl-btn").textContent = L("下载 PNG", "Download PNG");
-
-  drawShareCardCanvas();
-}
-
-function copyShareCardPng() {
-  const cv = $("share-canvas");
-  if (!cv || !cv.toBlob) return;
-  cv.toBlob((blob) => {
-    if (!blob) return;
-    if (navigator.clipboard && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
-      navigator.clipboard.write([new ClipboardItem({ "image/png": blob })])
-        .then(() => {
-          S.shareFeedback = L("已复制 1200×675 高清 PNG 到剪贴板", "Copied 1200×675 Retina PNG to clipboard");
-          paintShareModal();
-        })
-        .catch(() => {
-          S.shareFeedback = L("当前浏览器限制写入图片剪贴板，请点击右侧「下载 PNG」保存", "Clipboard image write restricted here — click Download PNG to save");
-          paintShareModal();
-        });
-    } else {
-      S.shareFeedback = L("当前环境不支持图片剪贴板，请点击「下载 PNG」保存", "Image clipboard unavailable — click Download PNG to save");
-      paintShareModal();
-    }
-  }, "image/png");
-}
-
-function downloadShareCardPng() {
-  const cv = $("share-canvas");
-  if (!cv) return;
-  const dataUrl = cv.toDataURL("image/png");
-  const link = h("a", {
-    id: "share-download-link",
-    href: dataUrl,
-    download: `hibernut-usage-${S.shareRange}-${S.shareStyle}.png`
-  });
-  document.body.append(link);
-  link.click();
-  link.remove();
-  S.shareFeedback = L(`已导出 hibernut-usage-${S.shareRange}-${S.shareStyle}.png (1200×675)`, `Downloaded hibernut-usage-${S.shareRange}-${S.shareStyle}.png (1200×675)`);
-  paintShareModal();
-}
-
-/* ---------------- Main App Chrome & Navigation ---------------- */
 function paint() {
+  const fid = document.activeElement ? document.activeElement.id : "";
   applyTheme();
-
-  $("hdr-title").textContent = L(
-    "hibernut — AI 编程会话归档、会话记忆与 Token 用量演示",
-    "hibernut — Local Session Archiver, Session Memory & Token Usage Demo"
-  );
-  $("hdr-sub").textContent = L(
-    "100% 合成示例数据 · 30 天自动归档 · 跨三工具会话检索 · 一键恢复会话与高清用量分享卡",
-    "100% synthetic sessions · 30-day auto-archive · Cross-tool session memory · 1-click restore & Retina Share Card"
-  );
-
-  const tabs = [
-    {
-      id: "home",
-      label: L("概览", "Overview"),
-      icon: strokeIcon(16, [["rect", { x: 2, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 2, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 2, y: 9, width: 5, height: 5, rx: 1.5 }], ["rect", { x: 9, y: 9, width: 5, height: 5, rx: 1.5 }]])
-    },
-    {
-      id: "find",
-      label: L("查找", "Find"),
-      icon: IC.search()
-    },
-    {
-      id: "usage",
-      label: L("用量", "Usage"),
-      icon: strokeIcon(16, [["path", { d: "M2.5 13.5h11M4.5 10.5v-3M8 10.5v-7M11.5 10.5v-5" }]])
-    }
-  ];
-
-  $("nav-tabs").replaceChildren(
-    ...tabs.map((t) => h("button", {
-      type: "button",
-      role: "tab",
-      "data-tab": t.id,
-      "aria-selected": String(S.page === t.id),
-      class: S.page === t.id ? "on" : "",
-      onclick: () => { S.page = t.id; paint(); }
-    }, t.icon, h("span", {}, t.label)))
-  );
-
-  $("foot-dot").className = S.archiveSim === "running" ? "dot busy" : "dot";
-  $("foot-text").textContent = S.archiveSim === "running"
-    ? L("正在归档旧会话…", "Archiving inactive sessions…")
-    : L("自动归档已开启 · NAS-Backup", "Auto-archive on · NAS-Backup");
-
-  const titles = {
-    home:  [L("概览", "Overview"), L("自动归档 30 天未打开会话，保留本地会话记忆与月度 Token 用量", "Auto-archive 30-day inactive sessions while keeping session memory and monthly token usage local")],
-    find:  [L("查找", "Find"), L("跨 Claude Code、Codex、Antigravity 统一检索活跃与已归档会话，支持一键恢复", "Unified bilingual recall across Active and Archived sessions with 1-click Restore")],
-    usage: [L("用量", "Usage"), L("请求级去重的 Token 用量、缓存命中率与离线牌价折算", "Request-deduplicated token usage, cache hit rate, and offline list-price equivalent")],
-  };
-  $("page-title").textContent = titles[S.page][0];
-  $("page-sub").textContent = titles[S.page][1];
-
-  const tbRight = $("toolbar-right");
-  if (S.page === "usage") {
-    tbRight.replaceChildren(
-      h("span", { class: "mono", style: "color:var(--fg-3);" }, "hibernut usage"),
-      h("button", {
-        type: "button",
-        class: "btn",
-        id: "toolbar-share-btn",
-        onclick: openShareCardModal
-      }, IC.card(), h("span", {}, L("生成分享卡", "Share Card")))
-    );
-  } else if (S.page === "find") {
-    tbRight.replaceChildren(
-      h("span", { class: "mono", style: "color:var(--fg-3);" }, "hibernut archive · hibernut recall · hibernut restore")
-    );
-  } else {
-    tbRight.replaceChildren(
-      h("button", {
-        type: "button",
-        class: "btn ghost",
-        id: "overview-toolbar-share-btn",
-        onclick: openShareCardModal
-      }, IC.card(), h("span", {}, L("生成分享卡", "Share Card")))
-    );
-  }
-
-  const main = $("main");
-  if (S.page === "find") main.replaceChildren(...renderFindPage());
-  else if (S.page === "usage") main.replaceChildren(...renderUsagePage());
-  else main.replaceChildren(...renderOverviewPage());
-
-  paintDrawer();
-  paintShareModal();
+  document.title = L("hibernut 演示", "hibernut demo");
+  $("hdr-title").textContent = L("hibernut 演示", "hibernut demo");
+  $("hdr-sub").textContent = L("会话都是虚构的，这里不会读取或改动你的文件。", "The sessions are invented. Nothing here reads or changes your files.");
+  $("first-start").textContent = L("从第一次打开看起", "See the first start");
+  const [autoL, lightL, darkL] = [L("自动", "Auto"), L("浅色", "Light"), L("深色", "Dark")];
+  [...$("theme-seg").children].forEach((b, i) => { b.textContent = [autoL, lightL, darkL][i]; });
+  const tabs = [["home", L("概览", "Overview"), IC.home], ["find", L("查找", "Find"), IC.search], ["usage", L("用量", "Usage"), IC.chart], ["settings", L("设置", "Settings"), IC.tune]];
+  $("nav-tabs").setAttribute("aria-label", L("主导航", "Primary"));
+  $("nav-tabs").replaceChildren(...tabs.map(([id, l, icon]) => h("button", { type: "button", id: "tab-" + id, "data-tab": id, class: S.page === id ? "on" : "", "aria-current": S.page === id ? "page" : null, onclick: () => go(id) }, icon(), h("span", {}, l))));
+  $("page-title").textContent = tabs.find(([id]) => id === S.page)[1];
+  const [foot, tone] = policyText();
+  $("foot-dot").className = "dot " + tone;
+  $("foot-text").textContent = S.run && S.run.step ? L("正在归档…", "Archiving…") : S.first ? L("还没有选择", "Not set up yet") : foot;
+  const page = { home: () => (S.first ? firstScreen() : overview()), find: findPage, usage: usagePage, settings: settingsPage }[S.page]();
+  $("main").replaceChildren(...page.flat().filter(Boolean));
+  paintOver();
+  if (fid && $(fid) && document.activeElement !== $(fid)) $(fid).focus({ preventScroll: true });
 }
-
-function focusFindInput() {
-  if (S.shareOpen) { S.shareOpen = false; paintShareModal(); }
-  if (S.drawerHit) { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); }
-  if (S.page !== "find") {
-    S.page = "find";
-    paint();
-  }
-  requestAnimationFrame(() => {
-    const el = $("find-q");
-    if (el) {
-      el.focus();
-      el.select();
-    }
-  });
-}
-
-function syncRouteFromHash() {
-  const hash = (location.hash || "").replace(/^#/, "").toLowerCase();
-  if (hash === "find" || hash === "memory" || hash === "sessions") S.page = "find";
-  else if (hash === "usage" || hash === "ledger") S.page = "usage";
-  else if (hash === "share") { S.page = "usage"; S.shareOpen = true; }
-  else if (hash === "home" || hash === "overview") S.page = "home";
-}
-
-$("dr-close").addEventListener("click", () => { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); });
-$("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); } });
-
-$("share-close-btn").addEventListener("click", () => { S.shareOpen = false; paintShareModal(); });
-$("share-modal").addEventListener("click", (e) => { if (e.target.id === "share-modal") { S.shareOpen = false; paintShareModal(); } });
-$("share-copy-btn").addEventListener("click", copyShareCardPng);
-$("share-dl-btn").addEventListener("click", downloadShareCardPng);
 
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-    e.preventDefault();
-    focusFindInput();
+  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
+  if (S.over) {
+    if (e.key === "Escape") close();
+    if (e.key === "Tab") {
+      const all = [...$("overlay").querySelectorAll("a[href], button:not([disabled]), input, select")];
+      const [first, last] = [all[0], all[all.length - 1]];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
     return;
   }
-  if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-    const inEditable = tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable);
-    if (!inEditable && !S.shareOpen && !S.drawerHit) {
-      e.preventDefault();
-      focusFindInput();
-      return;
-    }
-  }
-  if (e.key === "Escape") {
-    if (S.shareOpen) { S.shareOpen = false; paintShareModal(); }
-    else if (S.drawerHit) { S.drawerHit = null; S.deleteStep = 0; paintDrawer(); }
-    else if (document.activeElement && document.activeElement.tagName === "INPUT") {
-      document.activeElement.blur();
-    }
+  if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") || (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey && !e.altKey)) {
+    e.preventDefault();
+    if (S.page !== "find") go("find");
+    $("find-q").focus();
+    $("find-q").select();
   }
 });
 
-window.addEventListener("hashchange", () => { syncRouteFromHash(); paint(); });
-
-for (const b of $("lang-seg").querySelectorAll("button")) {
-  b.addEventListener("click", () => { S.lang = b.dataset.lang; paint(); });
+function route() {
+  const id = location.hash.replace(/^#/, "").toLowerCase();
+  if (id === "first") { startOver(); return; }
+  if (id === "share") { S.page = "usage"; paint(); openShare(S.use); return; }
+  if (["home", "find", "usage", "settings"].includes(id)) S.page = id;
+  paint();
 }
-for (const b of $("theme-seg").querySelectorAll("button")) {
-  b.addEventListener("click", () => { S.theme = b.dataset.theme; applyTheme(); if (S.shareOpen) drawShareCardCanvas(); });
-}
-
-syncRouteFromHash();
-paint();
+window.addEventListener("hashchange", route);
+$("first-start").addEventListener("click", startOver);
+for (const b of $("lang-seg").querySelectorAll("button")) b.addEventListener("click", () => { S.lang = b.dataset.lang; paint(); });
+for (const b of $("theme-seg").querySelectorAll("button")) b.addEventListener("click", () => { S.theme = b.dataset.theme; paint(); });
+route();
 </script>
 </body>
 </html>
