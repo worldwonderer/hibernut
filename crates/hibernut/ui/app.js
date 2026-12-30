@@ -3804,10 +3804,7 @@ function settings() {
       h("button", {
         type: "button",
         class: "btn ghost sm",
-        onclick: () => runJob("/api/verify", {}, (j) => toast(
-          j.error || (j.result.problems.length ? L(`发现 ${j.result.problems.length} 个问题`, `Found ${enPl(j.result.problems.length, "issue")}`) : L(`${j.result.snapshots} 个快照全部完好`, `All ${enPl(j.result.snapshots, "snapshot")} intact`)),
-          j.error || (j.result && j.result.problems && j.result.problems.length) ? "err" : "ok",
-        )),
+        onclick: () => runJob("/api/verify", {}, verified),
       }, L("校验", "Verify")),
     ),
     row("Claude Code", L("管理 Claude Code 会话", "Manage Claude Code sessions"), toggle("agent.claude", c.agents.claude)),
@@ -4053,6 +4050,25 @@ function autoToggle(c) {
       setKey("auto-backup", "on");
     },
   }, h("span"));
+}
+
+/** What the full check found. Problems are listed: a mere number leaves people with nothing to go on. */
+function verified(j) {
+  const bad = (j.result && j.result.problems) || [];
+  if (j.error || !bad.length) {
+    toast(j.error || L(`${n(j.result.snapshots)} 个快照全部完好`, `All ${enPl(j.result.snapshots, "snapshot")} intact`), j.error ? "err" : "ok");
+    return;
+  }
+  ask({
+    title: L(`发现 ${n(bad.length)} 个问题`, `Found ${enPl(bad.length, "problem")}`),
+    extra: [
+      h("p", {}, L("连不上的备份位置也会算作问题。如果有，先接好它，再校验一次。", "Backup locations that can't be reached count as problems too. If there is one, connect it and verify again.")),
+      h("ul", { class: "plain selectable" }, bad.slice(0, 10).map((x) => h("li", {}, x))),
+      bad.length > 10 ? h("p", { class: "muted" }, L(`还有 ${n(bad.length - 10)} 个`, `and ${n(bad.length - 10)} more`)) : null,
+    ],
+    ok: L("知道了", "Got it"),
+    cancel: null,
+  });
 }
 
 async function checkUpdate() {
