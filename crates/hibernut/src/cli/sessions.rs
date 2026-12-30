@@ -364,6 +364,8 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     };
     let mut plan = e.archive_scanned(&keys, mode, true, &progress)?;
     let n = plan.archived.len();
+    // What the plan can't promise: moving needs every location to be there.
+    let away = if mode == ArchiveMode::Move { e.not_connected()? } else { vec![] };
     if !a.json {
         let noun = en_sessions(n);
         if n == 0 {
@@ -375,6 +377,10 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
             println!("{}", t!("将归档 {n} 个会话。", "Will archive {n} {noun}."));
         }
         print_skipped(held.iter().chain(plan.not_archived()));
+        if n > 0 && !away.is_empty() {
+            let away = away.join(s("、", ", "));
+            println!("{}", t!("  现在连不上 {away}，连接后才能归档到那里。", "  {away} can't be reached now. Connect it first, or nothing can be archived there."));
+        }
         if a.dry_run {
             let rows: Vec<SessionRow> = plan.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).collect();
             for r in &rows {
@@ -386,7 +392,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     if a.dry_run || n == 0 {
         held.into_iter().for_each(|i| plan.add(i));
         if a.json {
-            print_archive_json(&e, &plan, &[], &[])?;
+            print_archive_json(&e, &plan, &[], &[], Some(&away))?;
         }
         return Ok(());
     }
@@ -409,8 +415,9 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     let mut problems: Vec<String> = rep.failed.iter().map(|f| t!("{} 没有归档：{}", "{} wasn't archived: {}", agents::short_id(&f.id), f.reason)).collect();
     problems.extend(bad.into_iter().filter(|b| !rep.failed.iter().any(|f| f.reason == *b)));
     if a.json {
-        held.into_iter().for_each(|i| rep.add(i));
-        print_archive_json(&e, &rep, &sync, &problems)?;
+        // The dry run lists these too.
+        held.into_iter().chain(plan.skipped_in_use).chain(plan.skipped).for_each(|i| rep.add(i));
+        print_archive_json(&e, &rep, &sync, &problems, None)?;
         return outcome(&problems);
     }
     let n = rep.archived.len();
@@ -438,8 +445,11 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     outcome(&problems)
 }
 
-fn print_archive_json(e: &Engine, rep: &ArchiveReport, sync: &[SyncReport], problems: &[String]) -> Result<()> {
+fn print_archive_json(e: &Engine, rep: &ArchiveReport, sync: &[SyncReport], problems: &[String], away: Option<&[String]>) -> Result<()> {
     let mut v = serde_json::to_value(rep)?;
+    if let Some(away) = away {
+        v["not_connected"] = json!(away);
+    }
     v["items"] = json!(e.archive_rows(&rep.archived, rep.mode)?);
     v["destination"] = json!(e.archive_place(rep.mode));
     v["sync"] = json!(sync);

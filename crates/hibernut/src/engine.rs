@@ -1450,6 +1450,7 @@ impl Engine {
         let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
         let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(|| crate::t!("备份里没有对话内容", "The backup has no conversation in it"))?;
         let e = m.files.iter().find(|f| f.stat.rel == p).unwrap();
+        self.at_hand(std::iter::once(e))?;
         let parsed = crate::transcript::parse_reader(m_agent(&m), self.file_reader(e), crate::transcript::FULL_BUDGET);
         Ok((row, parsed.turns))
     }
@@ -2501,6 +2502,7 @@ impl Engine {
                 }
             }
         }
+        self.at_hand(writes.iter().map(|w| w.1))?;
         rep.files = writes.len() + logs.len();
         rep.resume = agents::resume_command(agent, &new_id, &project);
         // Nothing to write: it is all here as it should be.
@@ -3048,6 +3050,29 @@ impl Engine {
         let r = &self.store.remotes[i];
         let last = self.index.kv_get(&format!("synced:{}", r.label()))?;
         Ok(last.is_some() && place_of(r.as_ref()).ok() == last)
+    }
+
+    /// Say which backup location is missing if these files can only be read
+    /// from there, instead of failing halfway over some pack.
+    fn at_hand<'a>(&self, files: impl Iterator<Item = &'a FileEntry>) -> Result<()> {
+        let mut packs = HashSet::new();
+        for h in files.flat_map(|e| &e.chunks) {
+            packs.extend(self.index.chunk(h)?.map(|c| c.0));
+        }
+        packs.retain(|p| !self.store.pack_is_local(p));
+        if packs.is_empty() {
+            return Ok(());
+        }
+        let away = self.not_connected()?;
+        let there = |p: &String| self.store.remotes.iter().any(|r| r.exists(&crate::store::pack_key(p)).unwrap_or(false));
+        if away.is_empty() || packs.iter().all(there) {
+            return Ok(());
+        }
+        let away = away.join(crate::i18n::s("、", ", "));
+        Err(archive::why(
+            archive::UNREACHABLE,
+            crate::t!("这个会话的备份在 {away}，现在连不上。请连接后再试", "The backup of this session is in {away}, which can't be reached now. Connect it and try again"),
+        ))
     }
 
     /// Destinations with backups that can't be read now, e.g. an unplugged drive.
