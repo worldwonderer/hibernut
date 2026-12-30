@@ -8,7 +8,7 @@ use crate::engine::{no_progress, ArchiveSelect, Engine, RestoreOpts};
 use crate::i18n::{self, s};
 use crate::index::{Filter, State};
 use crate::transcript::{RenderOpts, Role};
-use crate::util::{human_bytes, now_ms};
+use crate::util::{days_ms, human_bytes, now_ms};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -209,7 +209,7 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
                     ids.iter().filter_map(|v| v.as_str()).map(|i| engine.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
                 }
                 _ => {
-                    let idle = a["older_than_days"].as_i64().map_or(engine.default_idle_ms(), |d| d.max(1) * 86_400_000);
+                    let idle = a["older_than_days"].as_i64().map_or(engine.default_idle_ms(), |d| days_ms(d.max(1)));
                     engine.select_archive(&ArchiveSelect { idle_ms: Some(idle), ..Default::default() })?.keys()
                 }
             };
@@ -323,7 +323,7 @@ fn recall_memory(engine: &mut Engine, a: &Value) -> Result<String> {
         None => None,
     };
     let project = a.get("project").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let since_ms = a.get("since_days").and_then(Value::as_i64).filter(|&d| d > 0).map(|d| now_ms() - d * 86_400_000);
+    let since_ms = a.get("since_days").and_then(Value::as_i64).filter(|&d| d > 0).map(|d| now_ms() - days_ms(d));
     let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
     let neighbors = a.get("neighbors").and_then(Value::as_u64).unwrap_or(1).clamp(0, 3) as usize;
 
@@ -419,7 +419,7 @@ fn search(engine: &Engine, a: &Value) -> Result<String> {
         ..Default::default()
     };
     let (rows, _) = engine.index.list_sessions(&f)?;
-    let since = a["since_days"].as_i64().map(|d| now_ms() - d * 86_400_000);
+    let since = a["since_days"].as_i64().map(|d| now_ms() - days_ms(d));
     let project = a["project"].as_str().map(|s| s.to_lowercase());
     let mut out = String::new();
     let clean = |t: &str| crate::redact::for_output(t, true);

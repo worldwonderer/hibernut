@@ -59,7 +59,13 @@ pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
         "w" => 7 * 86_400_000,
         _ => anyhow::bail!("{}", crate::t!("不支持时长单位 {unit}，可用 m、h、d、w", "Invalid duration unit: {unit}. Use m, h, d, or w.")),
     };
-    Ok(n * mult)
+    // Wrapped around, "older than" would mean everything.
+    n.checked_mul(mult).ok_or_else(|| anyhow::anyhow!("{}", crate::t!("时长 {s} 太长了", "Duration {s} is too long")))
+}
+
+/// Days as asked for from outside, in ms. The largest that can be counted with if there are too many.
+pub fn days_ms(days: i64) -> i64 {
+    days.max(0).saturating_mul(86_400_000)
 }
 
 /// For every file hibernut makes for itself: only this user can read it, from
@@ -105,6 +111,25 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// Wait until a file is on the disk itself. Only one that is lost is an error:
+/// some network drives don't know how to do this, and are taken at their word.
+pub fn sync_file(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    // Windows wants it open for writing.
+    let f = std::fs::File::options().read(true).write(cfg!(windows)).open(path)?;
+    let io_error = if cfg!(windows) { 1117 } else { 5 };
+    match f.sync_all() {
+        Err(e) if matches!(e.kind(), StorageFull | QuotaExceeded) || e.raw_os_error() == Some(io_error) => return Err(e),
+        _ => {}
+    }
+    // Its name too.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 /// Truncate a string to at most `max` chars, adding an ellipsis.

@@ -15,6 +15,11 @@ pub trait Backend: Send + Sync {
     /// All keys under `prefix` (recursive).
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     fn delete(&self, key: &str) -> Result<()>;
+    /// Wait until an object is on the disk itself, so that it survives a power
+    /// cut. A cloud has it for good once it says so.
+    fn persist(&self, _key: &str) -> Result<()> {
+        Ok(())
+    }
     /// Total bytes stored (best effort).
     fn usage(&self) -> Result<u64> {
         Ok(0)
@@ -81,6 +86,9 @@ impl Backend for LocalBackend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+    fn persist(&self, key: &str) -> Result<()> {
+        crate::util::sync_file(&self.path(key)).with_context(|| crate::t!("无法写入 {key}，请检查权限和磁盘空间", "Couldn't write {key} — check permissions and space"))
     }
     fn usage(&self) -> Result<u64> {
         Ok(walkdir::WalkDir::new(&self.root)

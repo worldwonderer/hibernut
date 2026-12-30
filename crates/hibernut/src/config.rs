@@ -376,7 +376,7 @@ impl Config {
                                 Some(d)
                             }
                         } else {
-                            let d = (crate::util::parse_duration_ms(trimmed)? / 86_400_000).max(1) as u32;
+                            let d = (crate::util::parse_duration_ms(trimmed)? / 86_400_000).clamp(1, u32::MAX as i64) as u32;
                             self.old_after_days = d;
                             Some(d)
                         }

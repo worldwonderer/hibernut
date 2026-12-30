@@ -474,6 +474,10 @@ impl Engine {
             if wrapped_key_in(remote)?.as_ref() != Some(wrapped) {
                 remote.put(WRAPPED_KEY_FILE, &wrapped.to_bytes()?)?;
             }
+            // Again: a slow location may have taken a while too.
+            self.ensure_current_key()?;
+            self.cfg = Config::load_or_init(&self.paths)?;
+            self.ensure_new_name(&d.name)?;
         }
         self.forget_destination(&d.name)?;
         let (old_cfg, old_wrapped) = (self.cfg.clone(), std::fs::read(self.paths.wrapped_key_file()).ok());
@@ -494,7 +498,13 @@ impl Engine {
             Engine::open_at(self.paths.clone())
         })();
         match opened {
-            Ok(e) => *self = e,
+            Ok(e) => {
+                // From here on, `hibernut.json` missing there means that it's away.
+                if remote.exists("hibernut.json").unwrap_or(false) {
+                    let _ = e.index.kv_set(&format!("added:{}", remote.label()), "1");
+                }
+                *self = e
+            }
             Err(e) => {
                 self.cfg = old_cfg;
                 let _ = self.save_config();
@@ -1777,11 +1787,30 @@ impl Engine {
                 return Err(why(archive::VERIFY_FAILED, failed()));
             }
         }
+        // What was just read back may only be in memory yet: a power cut would
+        // take the backup, and the original would be gone as well.
+        let places: Vec<&dyn Backend> = match mode {
+            ArchiveMode::Keep => vec![self.store.local.as_ref()],
+            ArchiveMode::Move => self.store.remotes.iter().map(|r| r.as_ref()).collect(),
+        };
+        let lists = packs.iter().map(|p| format!("index/{p}"));
+        let needed: Vec<String> = packs.iter().map(|p| pack_key(p)).chain(lists).chain([format!("snapshots/{}/{}", snap.device, snap.id)]).collect();
+        for place in places {
+            for k in &needed {
+                // A list that is missing there isn't needed: this computer knows it.
+                if k.starts_with("packs/") || place.exists(k)? {
+                    place.persist(k).map_err(unverified)?;
+                }
+            }
+        }
         stage("archive");
-        self.remove_originals(&root, &row, &found, || {
+        self.index.durable(true)?;
+        let removed = self.remove_originals(&root, &row, &found, || {
             self.index.set_backed_up(key, &snap.id, row.backed_up.max(snap.created))?;
             self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })
-        })
+        });
+        let _ = self.index.durable(false);
+        removed
     }
 
     fn unfinished(&self, key: &str) -> Result<bool> {
@@ -2077,7 +2106,7 @@ impl Engine {
 
     /// Another destination may get the same name later.
     pub fn forget_destination(&self, name: &str) -> Result<()> {
-        ["sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
+        ["added", "sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
     }
 
     /// Every piece of this version is in some pack.
@@ -2130,8 +2159,11 @@ impl Engine {
         let Ok(_lock) = FileLock::acquire_within(&self.paths.lock_file(), 20) else { return Ok(0) };
         let mut freed = 0;
         for (id, size) in self.evictable(&sets)? {
-            self.store.evict(&id)?;
-            freed += size;
+            // Unless it's only on its way to the disk there. Then the next sync makes room.
+            if self.store.remotes.iter().all(|r| r.persist(&pack_key(&id)).is_ok()) {
+                self.store.evict(&id)?;
+                freed += size;
+            }
         }
         Ok(freed)
     }
@@ -2999,7 +3031,7 @@ impl Engine {
     fn check_place(&self, remote: &dyn Backend) -> Result<()> {
         let name = remote.label();
         anyhow::ensure!(
-            self.never_synced(remote)? || remote.exists("hibernut.json")?,
+            !self.set_up(remote)? || remote.exists("hibernut.json")?,
             "{}",
             crate::t!(
                 "{name} 里没有备份了。请检查它是否已连接；如果换了新的磁盘或文件夹，请移除这个备份位置再重新添加。",
@@ -3013,10 +3045,15 @@ impl Engine {
         Ok(self.index.kv_get(&format!("sync:{}", remote.label()))?.is_none())
     }
 
+    /// Whether hibernut has been at a destination before, if only to add it.
+    fn set_up(&self, remote: &dyn Backend) -> Result<bool> {
+        Ok(!self.never_synced(remote)? || self.index.kv_get(&format!("added:{}", remote.label()))?.is_some())
+    }
+
     /// Whether a destination answers, and still has the backups it had.
     fn reachable(&self, i: usize) -> bool {
         let r = self.store.remotes[i].as_ref();
-        r.exists("hibernut.json").is_ok_and(|there| there || self.never_synced(r).unwrap_or(false))
+        r.exists("hibernut.json").is_ok_and(|there| there || !self.set_up(r).unwrap_or(true))
     }
 
     /// Whether a destination is there, and the same one as at the last sync.
@@ -3031,7 +3068,7 @@ impl Engine {
         let mut out = vec![];
         for d in &self.cfg.destinations {
             let there = match self.store.remotes.iter().find(|r| r.label() == d.name) {
-                Some(r) => self.never_synced(r.as_ref())? || r.exists("hibernut.json").unwrap_or(false),
+                Some(r) => !self.set_up(r.as_ref())? || r.exists("hibernut.json").unwrap_or(false),
                 None => false,
             };
             if !there {
@@ -3872,6 +3909,7 @@ impl Engine {
 
     fn repack_flush(&mut self, packer: &mut Packer, retired: &mut Vec<String>, rep: &mut PruneReport) -> Result<()> {
         if let Some(p) = packer.flush(&self.store)? {
+            [pack_key(&p.id), format!("index/{}", p.id)].iter().try_for_each(|k| self.store.local.persist(k))?;
             // Once the old packs are recorded as deleted, adding the new one
             // moves their chunks to it.
             self.record_deleted(retired)?;
