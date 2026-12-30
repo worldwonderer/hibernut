@@ -163,7 +163,12 @@ fn full_lifecycle() {
 
     let o = a.overview().unwrap();
     assert_eq!(o.sessions, 4);
-    assert_eq!(o.archivable, 4);
+    assert_eq!(a.cfg.old_after_days, 30);
+    assert_eq!(a.cfg.auto_archive_days, Some(30));
+    assert_eq!(o.archivable, 0, "10-day-old sessions stay on hand under the 30-day default policy");
+    a.cfg.old_after_days = 7;
+    assert_eq!(a.overview().unwrap().archivable, 4);
+    a.cfg.old_after_days = 30;
 
     let claude_key = format!("claude:{CLAUDE_ID}");
     let row = a.index.session(&claude_key).unwrap().unwrap();
@@ -3893,4 +3898,533 @@ fn memory_double_secret_redaction_everywhere_and_surfaces() {
     let recall_json: serde_json::Value = serde_json::from_str(&recall_body).unwrap();
     assert!(!recall_json["hits"].as_array().unwrap().is_empty());
     assert!(recall_json["hits"][0]["text"].as_str().unwrap().contains("marker_second_pass_probe"));
+}
+
+// ------------------------------------------------------------------ Butler Simplification E2E
+
+struct KillChild(std::process::Child);
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn web_http_call(
+    port: u16,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    use std::io::{Read, Write};
+
+    let payload = body.map(|v| serde_json::to_string(v).unwrap()).unwrap_or_default();
+    let ct = if payload.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nCookie: hibernut={token}\r\n{ct}Content-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (head, raw_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let parsed = serde_json::from_str(raw_body).unwrap_or_else(|_| serde_json::Value::String(raw_body.to_string()));
+    (status, parsed)
+}
+
+fn wait_web_job(port: u16, token: &str) -> serde_json::Value {
+    for _ in 0..200 {
+        let (code, job) = web_http_call(port, token, "GET", "/api/job", None);
+        assert_eq!(code, 200, "job status HTTP {code}: {job}");
+        if job["running"] == false {
+            return job;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for /api/job to finish");
+}
+
+fn wait_web_scan_idle(port: u16, token: &str) -> serde_json::Value {
+    for _ in 0..200 {
+        let (code, ov) = web_http_call(port, token, "GET", "/api/overview?scan=0", None);
+        assert_eq!(code, 200, "overview HTTP {code}: {ov}");
+        if ov["scanning"]["running"] == false && ov["month_usage"]["ready"] == true {
+            return ov;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let (_, ov) = web_http_call(port, token, "GET", "/api/overview?scan=0", None);
+    ov
+}
+
+/// Default 30-day automatic Butler policy, onboarding dismissal persistence,
+/// policy toggle persistence (`None` across TOML reload), local-only safe compression
+/// without requiring a backup destination, and plain-number Overview reporting
+/// (`put_away_sessions`, `freed_bytes`, `put_away_ready_*`, `month_usage`).
+#[test]
+fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
+    use hibernut::config::PutAwayMode;
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let w = World::new();
+    let empty_models = w.base.join("empty-models");
+    std::fs::create_dir_all(&empty_models).unwrap();
+    let _guard = MemoryEnvGuard::new(true, &empty_models);
+
+    let home = w.base.join("butler-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths { config_file: home.join("config.toml"), data_dir: home.join("data") };
+    let (claude_dir, codex_dir, agy_cli_dir, agy_ide_dir) = w.agent_dirs("a");
+
+    // 1. Verify fresh Engine defaults out of the box (zero destinations configured).
+    {
+        let e = Engine::open_at(paths.clone()).unwrap();
+        assert_eq!(e.cfg.old_after_days, 30);
+        assert_eq!(e.cfg.auto_archive_days, Some(30));
+        assert_eq!(e.cfg.put_away_mode, PutAwayMode::Auto);
+        assert!(!e.cfg.onboarding_done);
+        assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
+
+        let ov = e.overview().unwrap();
+        assert!(ov.onboarding_needed);
+        assert!(!ov.onboarding_done);
+        assert!(ov.auto_put_away_enabled);
+        assert_eq!(ov.auto_put_away_days, 30);
+        assert_eq!(ov.put_away_sessions, 0);
+        assert_eq!(ov.freed_bytes, 0);
+    }
+
+    // Seed two 35-day-old compressible sessions (ready to put away) + one 3-day-old recent session
+    // with recent token usage within the 30-day ledger window.
+    let proj = w.base.join("work/ledger-service");
+    std::fs::create_dir_all(&proj).unwrap();
+    let proj_str = proj.to_string_lossy().to_string();
+    let claude_pdir = claude_dir.join(hibernut::agents::claude::project_dir_name(&proj_str));
+
+    let old_claude_id = "91919191-1111-4222-8333-111111111111";
+    let old_ts = (chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let recent_ts = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let repeated = "压测吞吐与幂等账本校验记录 ".repeat(240);
+    let old_claude_body = [
+        json!({"type":"user","cwd":proj_str,"sessionId":old_claude_id,"timestamp":old_ts,"message":{"role":"user","content":"梳理月度账本批处理检查点"}}),
+        json!({"type":"assistant","cwd":proj_str,"sessionId":old_claude_id,"timestamp":old_ts,"requestId":"req-old-c1","message":{"id":"msg-old-c1","model":"claude-opus-5-5","usage":{"input_tokens":1200,"cache_read_input_tokens":8400,"cache_creation_input_tokens":0,"output_tokens":600},"content":[{"type":"text","text":format!("已完成批处理设计：{repeated}")}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    let old_claude_file = write(&claude_pdir.join(format!("{old_claude_id}.jsonl")), old_claude_body.as_bytes());
+    age_file(&old_claude_file, 35);
+
+    let old_codex_id = "019c1111-2222-7333-8444-555555555555";
+    let old_codex_body = [
+        json!({"timestamp":old_ts,"type":"session_meta","payload":{"id":old_codex_id,"cwd":"/w/codex-job","model_provider":"openai"}}),
+        json!({"timestamp":old_ts,"type":"turn_context","payload":{"model":"gpt-5.5-codex","cwd":"/w/codex-job"}}),
+        json!({"timestamp":old_ts,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"优化离线归档压缩率"}]}}),
+        json!({"timestamp":old_ts,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":format!("采用 zstd 分块去重：{repeated}")}]}}),
+        json!({"timestamp":old_ts,"type":"token_usage_record","payload":{"response_id":"resp-old-x1","usage":{"input_tokens":800,"cached_input_tokens":400,"output_tokens":350,"reasoning_output_tokens":50,"total_tokens":1150}}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    let old_codex_file = write(
+        &codex_dir.join(format!("sessions/2026/11/20/rollout-2026-11-20T09-00-00-{old_codex_id}.jsonl")),
+        old_codex_body.as_bytes(),
+    );
+    age_file(&old_codex_file, 36);
+
+    let fresh_claude_id = "92929292-1111-4222-8333-222222222222";
+    let fresh_claude_body = [
+        json!({"type":"user","cwd":proj_str,"sessionId":fresh_claude_id,"timestamp":recent_ts,"message":{"role":"user","content":"本周新增接口耗时验证"}}),
+        json!({"type":"assistant","cwd":proj_str,"sessionId":fresh_claude_id,"timestamp":recent_ts,"requestId":"req-new-c2","message":{"id":"msg-new-c2","model":"claude-sonnet-4-5","usage":{"input_tokens":500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":0,"output_tokens":250},"content":[{"type":"text","text":"P99 稳定在 14ms。"}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    let fresh_claude_file = write(&claude_pdir.join(format!("{fresh_claude_id}.jsonl")), fresh_claude_body.as_bytes());
+    age_file(&fresh_claude_file, 3);
+
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    {
+        let mut cfg = Config::load_or_init(&paths).unwrap();
+        cfg.agents.claude_dir = Some(claude_dir.clone());
+        cfg.agents.codex_dir = Some(codex_dir);
+        cfg.agents.agy_cli_dir = Some(agy_cli_dir);
+        cfg.agents.agy_ide_dir = Some(agy_ide_dir);
+        cfg.compression_level = 3;
+        cfg.web.port = port;
+        cfg.save(&paths).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+    let web_child = Command::new(bin)
+        .args(["web", "--no-open"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _web = KillChild(web_child);
+
+    for _ in 0..80 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let token = hibernut::web::load_token(&paths).unwrap();
+
+    // Kick initial scan via /api/overview and wait for scan + usage accounting to finish.
+    let _ = web_http_call(port, &token, "GET", "/api/overview", None);
+    let ov0 = wait_web_scan_idle(port, &token);
+    assert_eq!(ov0["onboarding_needed"], true);
+    assert_eq!(ov0["onboarding_done"], false);
+    assert_eq!(ov0["auto_put_away_enabled"], true);
+    assert_eq!(ov0["auto_put_away_days"], 30);
+    assert_eq!(ov0["effective_put_away_mode"], "keep");
+    assert_eq!(ov0["put_away_ready_sessions"], 2, "two 35+ day sessions ready; 3-day session stays on hand");
+    assert!(ov0["put_away_ready_freed"].as_u64().unwrap() > 0, "expected positive estimated freed bytes: {ov0}");
+    assert!(ov0["month_usage"]["tokens"].as_u64().unwrap() >= 3000, "30d tokens populated: {}", ov0["month_usage"]);
+    assert_eq!(ov0["month_usage"]["calls"], 3);
+    assert_eq!(ov0["month_usage"]["ready"], true);
+
+    // 2. Dismiss onboarding (`onboarding_done = true`) and verify persistence across reload.
+    let (st, _) = web_http_call(
+        port,
+        &token,
+        "POST",
+        "/api/settings",
+        Some(&json!({"key": "onboarding_done", "value": true})),
+    );
+    assert_eq!(st, 200);
+    let (_, ov1) = web_http_call(port, &token, "GET", "/api/overview?scan=0", None);
+    assert_eq!(ov1["onboarding_done"], true);
+    assert_eq!(ov1["onboarding_needed"], false);
+    assert!(Config::load_or_init(&paths).unwrap().onboarding_done);
+
+    // 3. Toggle automatic policy OFF and back ON, verifying TOML persistence of `None`!
+    let (st, _) = web_http_call(
+        port,
+        &token,
+        "POST",
+        "/api/settings",
+        Some(&json!({"key": "auto_archive_days", "value": null})),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(Config::load_or_init(&paths).unwrap().auto_archive_days, None);
+    let (_, ov_off) = web_http_call(port, &token, "GET", "/api/overview?scan=0", None);
+    assert_eq!(ov_off["auto_put_away_enabled"], false);
+
+    let (st, _) = web_http_call(
+        port,
+        &token,
+        "POST",
+        "/api/settings",
+        Some(&json!({"key": "auto_archive_days", "value": 30})),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(Config::load_or_init(&paths).unwrap().auto_archive_days, Some(30));
+    let (_, ov_on) = web_http_call(port, &token, "GET", "/api/overview?scan=0", None);
+    assert_eq!(ov_on["auto_put_away_enabled"], true);
+    assert_eq!(ov_on["auto_put_away_days"], 30);
+
+    // 4. Local-only policy-driven put-away (`POST /api/archive` `{}` with NO backup destination)
+    // compresses locally safely and updates `put_away_sessions` & `freed_bytes` (> 0) while preserving `month_usage`.
+    let tokens_before = ov0["month_usage"]["tokens"].as_u64().unwrap();
+    let (st, _) = web_http_call(port, &token, "POST", "/api/archive", Some(&json!({})));
+    assert_eq!(st, 200);
+    let arch_job = wait_web_job(port, &token);
+    assert_eq!(arch_job["error"], "", "archive job failed: {arch_job}");
+    assert_eq!(arch_job["result"]["archived"].as_array().unwrap().len(), 2);
+    assert!(!old_claude_file.exists() && !old_codex_file.exists());
+    assert!(fresh_claude_file.exists(), "recent session untouched on hand");
+
+    let (_, ov2) = web_http_call(port, &token, "GET", "/api/overview?scan=0", None);
+    assert_eq!(ov2["put_away_sessions"], 2);
+    assert_eq!(ov2["here"], 1);
+    assert_eq!(ov2["put_away_ready_sessions"], 0);
+    assert!(ov2["freed_bytes"].as_u64().unwrap() > 0, "expected freed_bytes > 0 after local compression: {ov2}");
+    assert_eq!(ov2["month_usage"]["tokens"].as_u64().unwrap(), tokens_before, "30d ledger preserved after put-away");
+
+    // 5. Verify `put_away_mode = "backup"` without destination still falls back safely to `Keep` in `run_scheduled`,
+    // and adding a destination under `"auto"` offloads via `Move`.
+    drop(_web);
+    age_file(&fresh_claude_file, 35);
+    {
+        let mut e = Engine::open_at(paths.clone()).unwrap();
+        e.cfg.put_away_mode = PutAwayMode::Backup;
+        e.save_config().unwrap();
+        assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
+        let sched = e.run_scheduled(false, &no_progress).unwrap();
+        assert_eq!(sched["archive"]["archived"].as_array().unwrap().len(), 1);
+        assert_eq!(e.index.session(&format!("claude:{fresh_claude_id}")).unwrap().unwrap().state, State::Archived);
+    }
+
+    let nas = w.base.join("nas-dest");
+    let offload_id = "93939393-1111-4222-8333-333333333333";
+    let offload_file = write(&claude_pdir.join(format!("{offload_id}.jsonl")), old_claude_body.replace(old_claude_id, offload_id).as_bytes());
+    age_file(&offload_file, 40);
+    {
+        let mut e = Engine::open_at(paths.clone()).unwrap();
+        e.cfg.put_away_mode = PutAwayMode::Auto;
+        e.cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas } });
+        e.save_config().unwrap();
+    }
+    let mut e = Engine::open_at(paths).unwrap();
+    assert_eq!(e.effective_put_away_mode(), ArchiveMode::Move);
+    let sched = e.run_scheduled(false, &no_progress).unwrap();
+    assert_eq!(sched["archive"]["archived"].as_array().unwrap().len(), 1);
+    assert!(!offload_file.exists());
+    assert_eq!(e.index.session(&format!("claude:{offload_id}")).unwrap().unwrap().state, State::Moved);
+    assert_eq!(e.overview().unwrap().put_away_sessions, 4);
+}
+
+/// Unified Search/Recall across BOTH `Local` (`在手边`) and `Archived`/`Moved` (`收起来了`)
+/// sessions (returning `key`, `state`, `is_put_away`, and `resume`), plus 1-step Wake via both
+/// `POST /api/wake` (including idempotent local wake and `PathGone` folder-relocation recovery)
+/// and `hibernut wake` CLI subprocess.
+#[test]
+fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+
+    let w = World::new();
+    let empty_models = w.base.join("empty-models");
+    std::fs::create_dir_all(&empty_models).unwrap();
+    let _guard = MemoryEnvGuard::new(true, &empty_models);
+
+    let home = w.base.join("wake-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let paths = Paths { config_file: home.join("config.toml"), data_dir: home.join("data") };
+    let (claude_dir, codex_dir, agy_cli_dir, agy_ide_dir) = w.agent_dirs("a");
+    let nas = w.base.join("nas-wake");
+
+    // Seed 3 sessions sharing `unified_raft_lease_marker` across Claude Code, Codex, and Antigravity.
+    let claude_proj = w.base.join("work/raft-kv");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    let claude_cwd = claude_proj.to_string_lossy().to_string();
+    let claude_pdir = claude_dir.join(hibernut::agents::claude::project_dir_name(&claude_cwd));
+    let claude_id = "a4a4a4a4-1111-4222-8333-444444444444";
+    let claude_body = [
+        json!({"type":"user","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-11-15T10:00:00Z","message":{"role":"user","content":"为什么读写一致性选 unified_raft_lease_marker 而不是每次走心跳仲裁？"}}),
+        json!({"type":"assistant","cwd":claude_cwd,"sessionId":claude_id,"timestamp":"2026-11-15T10:01:00Z","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"采用 unified_raft_lease_marker 本地时钟有界租约可省去一轮跨机房 RTT。"}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    let claude_file = write(&claude_pdir.join(format!("{claude_id}.jsonl")), claude_body.as_bytes());
+    let claude_att = write(&claude_pdir.join(claude_id).join("tool-results/lease.txt"), b"lease_ms=250");
+    age_file(&claude_file, 35);
+    age_file(&claude_att, 35);
+
+    let codex_proj = w.base.join("work/raft-cli");
+    std::fs::create_dir_all(&codex_proj).unwrap();
+    let codex_cwd = codex_proj.to_string_lossy().to_string();
+    let codex_id = "019d4444-5555-7666-8777-888888888888";
+    let codex_body = [
+        json!({"timestamp":"2026-11-16T11:00:00Z","type":"session_meta","payload":{"id":codex_id,"cwd":codex_cwd,"model_provider":"openai"}}),
+        json!({"timestamp":"2026-11-16T11:00:02Z","type":"turn_context","payload":{"model":"gpt-5.5-codex","cwd":codex_cwd}}),
+        json!({"timestamp":"2026-11-16T11:00:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"验证 unified_raft_lease_marker 在时钟漂移下的回退策略"}]}}),
+        json!({"timestamp":"2026-11-16T11:00:10Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"当漂移超过阈值自动退回 ReadIndex 校验 unified_raft_lease_marker。"}]}}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    let codex_file = write(
+        &codex_dir.join(format!("sessions/2026/11/16/rollout-2026-11-16T11-00-00-{codex_id}.jsonl")),
+        codex_body.as_bytes(),
+    );
+    age_file(&codex_file, 36);
+
+    let agy_id = "b5b5b5b5-2222-4333-8444-999999999999";
+    let agy_db = agy_cli_dir.join(format!("conversations/{agy_id}.db"));
+    std::fs::create_dir_all(agy_db.parent().unwrap()).unwrap();
+    {
+        let c = rusqlite::Connection::open(&agy_db).unwrap();
+        c.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE steps(i INTEGER, data BLOB); INSERT INTO steps VALUES(1, X'CAFE');").unwrap();
+    }
+    let agy_tr = [
+        json!({"type":"USER_INPUT","content":"Draft runbook for unified_raft_lease_marker failover alerts","created_at":"2026-12-27T09:00:00Z"}),
+        json!({"type":"PLANNER_RESPONSE","model":"gemini-3-pro","content":"Runbook covers unified_raft_lease_marker lease expiry metrics and alert thresholds.","created_at":"2026-12-27T09:00:20Z"}),
+    ]
+    .iter()
+    .map(|l| l.to_string() + "\n")
+    .collect::<String>();
+    let agy_tr_file = write(&agy_cli_dir.join(format!("brain/{agy_id}/.system_generated/logs/transcript_full.jsonl")), agy_tr.as_bytes());
+    age_file(&agy_db, 2);
+    age_file(&agy_tr_file, 2);
+
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    {
+        let mut cfg = Config::load_or_init(&paths).unwrap();
+        cfg.agents.claude_dir = Some(claude_dir.clone());
+        cfg.agents.codex_dir = Some(codex_dir);
+        cfg.agents.agy_cli_dir = Some(agy_cli_dir);
+        cfg.agents.agy_ide_dir = Some(agy_ide_dir);
+        cfg.destinations.push(Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas } });
+        cfg.compression_level = 3;
+        cfg.web.port = port;
+        cfg.save(&paths).unwrap();
+    }
+
+    let claude_key = format!("claude:{claude_id}");
+    let codex_key = format!("codex:{codex_id}");
+    let agy_key = format!("agy-cli:{agy_id}");
+
+    // Put Claude away locally (`State::Archived`), offload Codex to NAS (`State::Moved`), and keep Antigravity `State::Local`.
+    {
+        let mut e = Engine::open_at(paths.clone()).unwrap();
+        e.backup(None, "manual", &no_progress).unwrap();
+        e.sync(&no_progress).unwrap();
+        assert_eq!(e.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap().archived, vec![claude_key.clone()]);
+        assert_eq!(e.archive(std::slice::from_ref(&codex_key), ArchiveMode::Move, false, &no_progress).unwrap().archived, vec![codex_key.clone()]);
+        e.sync(&no_progress).unwrap();
+        assert!(!claude_file.exists() && !claude_att.exists() && !codex_file.exists());
+        assert!(agy_db.exists());
+    }
+
+    let bin = env!("CARGO_BIN_EXE_hibernut");
+    let web_child = Command::new(bin)
+        .args(["web", "--no-open"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _web = KillChild(web_child);
+
+    for _ in 0..80 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let token = hibernut::web::load_token(&paths).unwrap();
+    let _ = wait_web_scan_idle(port, &token);
+
+    // 1. Unified recall returns hits across Local (`在手边`), Archived (`收起来了`), AND Moved (`收起来了`) together!
+    let (st, rec) = web_http_call(port, &token, "GET", "/api/memory/recall?query=unified_raft_lease_marker&limit=10", None);
+    assert_eq!(st, 200, "{rec}");
+    let hits = rec["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3, "expected all 3 sessions in unified recall: {rec}");
+
+    let find_hit = |k: &str| hits.iter().find(|h| h["key"] == k).unwrap_or_else(|| panic!("missing hit {k} in {hits:?}"));
+    let h_claude = find_hit(&claude_key);
+    assert_eq!(h_claude["state"], "archived");
+    assert_eq!(h_claude["is_put_away"], true);
+    assert!(h_claude["resume"].as_str().unwrap().contains(&format!("claude --resume {claude_id}")));
+
+    let h_codex = find_hit(&codex_key);
+    assert_eq!(h_codex["state"], "moved");
+    assert_eq!(h_codex["is_put_away"], true);
+    assert!(h_codex["resume"].as_str().unwrap().contains(&format!("codex resume {codex_id}")));
+
+    let h_agy = find_hit(&agy_key);
+    assert_eq!(h_agy["state"], "local");
+    assert_eq!(h_agy["is_put_away"], false);
+
+    // State filters (`on_hand` vs `put_away`) also partition cleanly on both `/api/memory/recall` and `/api/sessions`.
+    let (_, rec_on_hand) = web_http_call(port, &token, "GET", "/api/memory/recall?query=unified_raft_lease_marker&state=on_hand", None);
+    assert_eq!(rec_on_hand["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(rec_on_hand["hits"][0]["key"], agy_key);
+
+    let (_, rec_put_away) = web_http_call(port, &token, "GET", "/api/memory/recall?query=unified_raft_lease_marker&state=put_away", None);
+    assert_eq!(rec_put_away["hits"].as_array().unwrap().len(), 2);
+
+    // 2. Web `POST /api/wake` wakes put-away Claude session in 1 step, and succeeds idempotently when already local!
+    let (st, _) = web_http_call(port, &token, "POST", "/api/wake", Some(&json!({"key": claude_key})));
+    assert_eq!(st, 200);
+    let j_wake = wait_web_job(port, &token);
+    assert_eq!(j_wake["error"], "", "wake error: {j_wake}");
+    assert_eq!(j_wake["result"]["woken"], true);
+    assert_eq!(j_wake["result"]["already_local"], false);
+    assert!(j_wake["result"]["resume"].as_str().unwrap().contains(&format!("claude --resume {claude_id}")));
+    assert_eq!(std::fs::read_to_string(&claude_file).unwrap(), claude_body);
+    assert_eq!(std::fs::read(&claude_att).unwrap(), b"lease_ms=250");
+
+    // Calling `/api/wake` again on the now-local Claude session succeeds idempotently without rewriting files.
+    let mtime_before = std::fs::metadata(&claude_file).unwrap().modified().unwrap();
+    let (st, _) = web_http_call(port, &token, "POST", "/api/wake", Some(&json!({"key": claude_key})));
+    assert_eq!(st, 200);
+    let j_idem = wait_web_job(port, &token);
+    assert_eq!(j_idem["error"], "");
+    assert_eq!(j_idem["result"]["woken"], false);
+    assert_eq!(j_idem["result"]["already_local"], true);
+    assert!(j_idem["result"]["resume"].as_str().unwrap().contains(&format!("claude --resume {claude_id}")));
+    assert_eq!(std::fs::metadata(&claude_file).unwrap().modified().unwrap(), mtime_before);
+
+    // 3. CLI `hibernut wake <short-id>` wakes the offloaded (`State::Moved`) Codex session in 1 step
+    // and prints a ready `codex resume` command; running it again succeeds idempotently!
+    let wake_cli = Command::new(bin)
+        .args(["wake", "019d4444"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .output()
+        .unwrap();
+    assert!(wake_cli.status.success(), "stderr: {}", String::from_utf8_lossy(&wake_cli.stderr));
+    let wake_stdout = String::from_utf8_lossy(&wake_cli.stdout);
+    assert!(wake_stdout.contains(&format!("codex resume {codex_id}")), "unexpected CLI output:\n{wake_stdout}");
+    assert_eq!(std::fs::read_to_string(&codex_file).unwrap(), codex_body);
+
+    let wake_cli_idem = Command::new(bin)
+        .args(["wake", "019d4444"])
+        .env("HIBERNUT_HOME", &home)
+        .env("HIBERNUT_MODEL_DIR", &empty_models)
+        .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+        .output()
+        .unwrap();
+    assert!(wake_cli_idem.status.success());
+    assert!(String::from_utf8_lossy(&wake_cli_idem.stdout).contains(&format!("codex resume {codex_id}")));
+
+    // 4. `PathGone` relocation recovery on `/api/wake`: put Claude away again, move its project folder,
+    // verify `/api/wake` surfaces `path_gone`, and retry with `project_dir` restores cleanly into the new path!
+    let (st, _) = web_http_call(port, &token, "POST", "/api/archive", Some(&json!({"keys": [claude_key]})));
+    assert_eq!(st, 200);
+    let j_put = wait_web_job(port, &token);
+    assert_eq!(j_put["error"], "");
+    assert!(!claude_file.exists());
+
+    let relocated_proj = w.base.join("work/raft-kv-relocated");
+    std::fs::rename(&claude_proj, &relocated_proj).unwrap();
+
+    let (st, _) = web_http_call(port, &token, "POST", "/api/wake", Some(&json!({"key": claude_key})));
+    assert_eq!(st, 200);
+    let j_gone = wait_web_job(port, &token);
+    assert!(j_gone["error"].as_str().unwrap().contains("path_gone"), "expected path_gone: {j_gone}");
+
+    let (st, _) = web_http_call(
+        port,
+        &token,
+        "POST",
+        "/api/wake",
+        Some(&json!({"key": claude_key, "project_dir": relocated_proj.to_string_lossy()})),
+    );
+    assert_eq!(st, 200);
+    let j_reloc = wait_web_job(port, &token);
+    assert_eq!(j_reloc["error"], "", "relocated wake failed: {j_reloc}");
+    assert_eq!(j_reloc["result"]["woken"], true);
+    let relocated_file = claude_dir
+        .join(hibernut::agents::claude::project_dir_name(&relocated_proj.to_string_lossy()))
+        .join(format!("{claude_id}.jsonl"));
+    assert!(relocated_file.exists(), "restored into relocated project dir");
 }
