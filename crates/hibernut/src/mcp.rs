@@ -554,8 +554,10 @@ fn agy_config() -> std::path::PathBuf {
     dirs::home_dir().unwrap_or_default().join(".gemini").join("config").join("mcp_config.json")
 }
 
-fn agy_snippet(exe: &str) -> Value {
-    json!({"mcpServers": {"hibernut": {"command": exe, "args": ["mcp"]}}})
+/// Written out, as the usual order of the keys is easier to read.
+fn agy_snippet(exe: &str) -> String {
+    let exe = Value::from(exe);
+    format!("{{\n  \"mcpServers\": {{\n    \"hibernut\": {{\n      \"command\": {exe},\n      \"args\": [\"mcp\"]\n    }}\n  }}\n}}")
 }
 
 /// For the settings page: how to connect by hand, and what the tools may do.
@@ -565,7 +567,7 @@ pub fn info() -> Result<Value> {
     let tools: Vec<Value> = tools.as_array().into_iter().flatten().map(|t| json!({"name": t["name"], "asks_first": ASKS_FIRST.iter().any(|n| t["name"] == *n)})).collect();
     Ok(json!({
         "command": exe,
-        "antigravity": {"file": agy_config(), "json": serde_json::to_string_pretty(&agy_snippet(&exe))?},
+        "antigravity": {"file": agy_config(), "json": agy_snippet(&exe)},
         "tools": tools
     }))
 }
@@ -633,8 +635,8 @@ pub fn install(targets: &[String], dry_run: bool) -> Result<Vec<Installed>> {
                 let snippet = agy_snippet(&exe);
                 done.push(
                     crate::t!(
-                        "Antigravity：把下面这段加进 {}\n  {snippet}",
-                        "Antigravity: add this to {}\n  {snippet}",
+                        "Antigravity：把下面这段加进 {}\n{snippet}",
+                        "Antigravity: add this to {}\n{snippet}",
                         agy_config().display()
                     )
                     .into(),
