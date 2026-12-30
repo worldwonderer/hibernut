@@ -6,10 +6,11 @@
 
 use crate::agents::{self, AgentKind};
 use crate::config::{Config, Destination, DestinationKind, Paths};
-use crate::engine::{ArchiveMode, Engine, PathGone, RestoreOpts};
+use crate::crypto::KeyError;
+use crate::engine::{ArchiveMode, ArchiveReport, ArchiveSelect, Engine, PathGone, Progress, RestoreOpts};
 use crate::i18n::s;
 use crate::index::{Filter, State};
-use crate::usage::{self, Range, RequestFilter, Sort};
+use crate::usage::{self, Range, RequestFilter, Scope, Sort};
 use crate::util::now_ms;
 use anyhow::{Context, Result};
 use axum::{
@@ -37,6 +38,9 @@ const APP_CSS: &str = include_str!("../ui/app.css");
 pub struct Job {
     pub running: bool,
     pub kind: String,
+    /// The stages this job goes through, in order (only for archiving). With
+    /// many sessions it goes through them more than once.
+    pub steps: Vec<&'static str>,
     pub stage: String,
     pub done: usize,
     pub total: usize,
@@ -45,6 +49,8 @@ pub struct Job {
     pub finished: i64,
     pub result: Value,
     pub error: String,
+    /// What kind of error, as in `ApiError`; empty for most.
+    pub code: String,
 }
 
 pub struct App {
@@ -96,13 +102,16 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             s.done = done;
             s.total = total;
         };
-        let res = Engine::open_at(paths).and_then(|mut e| {
+        let res = no_panic(|| {
+            let mut e = Engine::open_at(paths)?;
             // The first scan is what the window is waiting for; later ones
             // just keep the list fresh and shouldn't make the machine feel slow.
             if e.index.kv_get("last_scan")?.is_some() && e.usage_ready() {
                 crate::util::background_thread();
             }
             e.scan(&progress)?;
+            // Search can start on the sessions while their usage is counted.
+            kick_memory(&app, 8);
             e.index.kv_set("last_scan", &now_ms().to_string())?;
             e.scan_usage(&progress)?;
             Ok(())
@@ -115,32 +124,29 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
         s.last = now_ms();
         drop(s);
         crate::util::release_memory();
-        kick_memory_backfill(&app, 8);
+        kick_memory(&app, 8);
     });
 }
 
-/// Gently index a small bounded batch of sessions on background thread priority
-/// when not paused, without blocking UI requests or blasting fans.
-fn kick_memory_backfill(app: &Shared, batch: usize) {
+/// Make what is new searchable, unless paused: the text of every session right
+/// away, on one thread and in small writes so requests aren't held up; then
+/// the vectors of up to `batch` sessions, when nothing else is going on.
+fn kick_memory(app: &Shared, batch: usize) {
     if app.backfill_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return;
-    }
-    if app.job.lock().unwrap().running || app.scan.lock().unwrap().running {
-        app.backfill_running.store(false, Ordering::SeqCst);
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        crate::util::background_thread();
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
-        let res = Engine::open_at(paths).and_then(|mut e| {
-            let mem_paused = e.index.kv_get("memory_paused")?.as_deref() == Some("1");
-            if e.cfg.paused || mem_paused {
+        let res = no_panic(|| {
+            let mut e = Engine::open_at(paths)?;
+            if crate::memory::paused(&e)? {
                 return Ok(());
             }
-            let st = e.memory_status()?;
-            if !st.paused && st.pending_sessions > 0 {
-                let _ = e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
+            crate::memory::catch_up(&e, std::time::Duration::MAX, || !crate::memory::paused(&e).unwrap_or(true))?;
+            let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
+            if !busy && !crate::memory::paused(&e)? && e.memory_status()?.unembedded_sessions > 0 {
+                e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
             }
             Ok(())
         });
@@ -165,7 +171,6 @@ pub fn load_token(paths: &Paths) -> Result<String> {
     }
     let t = hex::encode(rand::random::<[u8; 24]>());
     crate::util::write_atomic(&f, t.as_bytes())?;
-    crate::config::restrict_permissions(&f);
     Ok(t)
 }
 
@@ -247,9 +252,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/overview", get(overview))
         .route("/api/usage", get(usage_report))
         .route("/api/usage/requests", get(usage_requests))
+        .route("/api/usage/projects", get(usage_projects))
         .route("/api/sessions", get(sessions))
         .route("/api/session/:key", get(session_detail))
         .route("/api/session/:key/transcript", get(transcript))
+        .route("/api/session/:key/locate", get(locate_request))
         .route("/api/session/:key/export", get(export_md))
         .route("/api/job", get(job_status))
         .route("/api/backup", post(start_backup))
@@ -271,12 +278,17 @@ pub fn router(app: Shared) -> Router {
         .route("/api/update/check", post(update_check))
         .route("/api/update/install", post(update_install))
         .route("/api/pick-folder", post(pick_folder))
+        .route("/api/key/file", get(key_file))
         .route("/api/key/saved", post(key_saved))
+        .route("/api/key/passphrase", get(get_passphrase).post(set_passphrase))
         .route("/api/requests", get(list_requests))
         .route("/api/requests/:id/:action", post(decide_request))
         .route("/api/devices", get(devices))
         .route("/api/mcp/install", post(mcp_install))
+        .route("/api/mcp/info", get(mcp_info))
         .route("/api/memory/status", get(memory_status))
+        .route("/api/memory/suggestions", get(memory_suggestions))
+        .route("/api/projects", get(projects))
         .route("/api/memory/recall", get(memory_recall_get).post(memory_recall_post))
         .route("/api/memory/enable", post(start_memory_enable))
         .route("/api/memory/backfill", post(start_memory_backfill))
@@ -356,21 +368,40 @@ async fn index() -> impl IntoResponse {
 
 // ---------------------------------------------------------------- helpers
 
-struct ApiError(StatusCode, String);
+/// Status, text, and what kind of error it is where the page acts on that.
+struct ApiError(StatusCode, String, Option<&'static str>);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        let mut body = json!({"error": self.1});
+        if let Some(c) = self.2 {
+            body["code"] = json!(c);
+        }
+        (self.0, Json(body)).into_response()
     }
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         if let Some(g) = e.downcast_ref::<PathGone>() {
-            return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string());
+            return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string(), None);
         }
-        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        ApiError(StatusCode::BAD_REQUEST, crate::archive::plain(&e), KeyError::of(&e).map(KeyError::code))
     }
 }
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
+
+/// Something that panics fails like anything else: whoever waits for it is told.
+fn no_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("{}", s("hibernut 内部出错，这一步没有完成", "Something went wrong inside hibernut, and this didn't finish"))))
+}
+
+/// Run what doesn't need the shared engine, or may take long: nobody else waits for it.
+async fn aside<F>(f: F) -> ApiResult
+where
+    F: FnOnce() -> Result<Value> + Send + 'static,
+{
+    let r = tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
+    Ok(Json(r?))
+}
 
 /// Run a read against the shared engine on a blocking thread.
 async fn read<F>(app: &Shared, f: F) -> ApiResult
@@ -387,7 +418,7 @@ where
         f(&mut e)
     })
     .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(r?))
 }
 
@@ -399,31 +430,40 @@ where
     {
         let mut j = app.job.lock().unwrap();
         if j.running {
-            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label(&j.kind))));
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label(&j.kind)), None));
         }
         *j = Job { running: true, kind: kind.into(), started: now_ms(), ..Default::default() };
     }
+    let archiving = kind == "archive";
     let app2 = app.clone();
     std::thread::spawn(move || {
         let paths = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let progress = |stage: &str, done: usize, total: usize, detail: &str| {
+            // Which way data goes to a backup location is a detail here.
+            let stage = if archiving && matches!(stage, "upload" | "download") { "sync" } else { stage };
             let mut j = app2.job.lock().unwrap();
             j.stage = stage.into();
             j.done = done;
             j.total = total;
             j.detail = detail.into();
         };
-        let res = Engine::open_at(paths).and_then(|mut e| f(&mut e, &progress));
+        let res = no_panic(|| f(&mut Engine::open_at(paths)?, &progress));
         crate::util::release_memory();
         let mut j = app2.job.lock().unwrap();
         j.running = false;
         j.finished = now_ms();
         match res {
-            Ok(v) => j.result = v,
+            Ok(v) => {
+                // Automatic work goes on after a step that failed.
+                let failed = v["errors"].as_array().into_iter().flatten().filter_map(|e| e["error"].as_str());
+                j.error = failed.collect::<Vec<_>>().join("\n");
+                j.result = v;
+            }
             Err(e) => {
+                j.code = KeyError::of(&e).map(KeyError::code).unwrap_or_default().into();
                 j.error = match e.downcast_ref::<PathGone>() {
                     Some(g) => json!({"path_gone": g.project}).to_string(),
-                    None => format!("{e:#}"),
+                    None => crate::archive::plain(&e),
                 }
             }
         }
@@ -444,7 +484,8 @@ fn job_label(k: &str) -> &'static str {
         "update" => s("更新", "updating"),
         "memory-enable" => s("启用语义检索", "enabling semantic search"),
         "memory-backfill" => s("建立语义索引", "indexing sessions"),
-        "memory-rebuild" => s("重建记忆索引", "rebuilding memory index"),
+        "memory-rebuild" => s("重建搜索索引", "rebuilding the search index"),
+        "request" => s("处理 AI 的请求", "carrying out an AI request"),
         _ => s("工作", "working"),
     }
 }
@@ -473,7 +514,9 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         v["lang"] = json!(crate::i18n::code());
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
+        v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
         if let Ok(ms) = build_memory_status(e, &app_for_mem) {
+            v["coverage"] = ms["coverage"].clone();
             v["memory"] = ms;
         }
         Ok(v)
@@ -488,10 +531,15 @@ struct UsageQ {
     agent: Option<String>,
     /// One session's key.
     session: Option<String>,
+    /// A project folder, exactly as the sessions have it.
+    project: Option<String>,
     // Below: only for the list of requests.
     model: Option<String>,
-    /// "newest" (default), "tokens" or "slowest"
+    unpriced: Option<bool>,
+    /// "newest" (default), "tokens", "slowest" or "cost"
     sort: Option<String>,
+    /// "desc" (default) or "asc"
+    dir: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -501,18 +549,36 @@ fn usage_range(q: &UsageQ) -> Result<Range> {
     Range::parse(range).with_context(|| crate::t!("不认识的时间范围 {range}", "Unknown range {range}"))
 }
 
+/// What to count. A tool nobody knows is an error: counting them all instead
+/// would show numbers for something other than what was asked.
+fn usage_scope(q: &UsageQ) -> Result<Scope<'_>> {
+    fn given(v: &Option<String>) -> Option<&str> {
+        v.as_deref().filter(|s| !s.is_empty())
+    }
+    let agent = match given(&q.agent) {
+        Some(a) => Some(AgentKind::parse(a).with_context(|| crate::t!("不认识的工具 {a}", "Unknown tool {a}"))?),
+        None => None,
+    };
+    Ok(Scope { agent, session: given(&q.session), project: given(&q.project) })
+}
+
 async fn usage_requests(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
     read(&app, move |e| {
+        let scope = usage_scope(&q)?;
         let f = RequestFilter {
             range: Some(usage_range(&q)?),
-            agent: q.agent.as_deref().and_then(AgentKind::parse),
-            session: q.session.filter(|s| !s.is_empty()),
-            model: q.model,
+            agent: scope.agent,
+            session: scope.session.map(str::to_string),
+            project: scope.project.map(str::to_string),
+            model: q.model.clone(),
+            unpriced: q.unpriced.unwrap_or(false),
             sort: match q.sort.as_deref() {
                 Some("tokens") => Sort::Tokens,
                 Some("slowest") => Sort::Slowest,
+                Some("cost") => Sort::Cost,
                 _ => Sort::Newest,
             },
+            asc: q.dir.as_deref() == Some("asc"),
             limit: q.limit.unwrap_or(50).min(500),
             offset: q.offset.unwrap_or(0),
         };
@@ -525,12 +591,31 @@ async fn usage_requests(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) 
 async fn usage_report(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
     kick_scan(&app);
     read(&app, move |e| {
-        let range = usage_range(&q)?;
-        let agent = q.agent.as_deref().and_then(AgentKind::parse);
-        let session = q.session.as_deref().filter(|s| !s.is_empty());
-        let mut v = serde_json::to_value(usage::report(&e.index, range, agent, session, now_ms())?)?;
+        let mut v = serde_json::to_value(usage::report_on(&e.index, usage_range(&q)?, usage_scope(&q)?, now_ms())?)?;
         v["ready"] = json!(e.usage_ready());
         Ok(v)
+    })
+    .await
+}
+
+/// Projects to filter by, within the same range and filters.
+async fn usage_projects(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
+    read(&app, move |e| Ok(json!({"items": usage::projects(&e.index, usage_range(&q)?, usage_scope(&q)?, now_ms())?}))).await
+}
+
+#[derive(Deserialize)]
+struct LocateQ {
+    /// A request's `ts` (ms).
+    ts: i64,
+    version: Option<String>,
+}
+
+/// Which message of the conversation a request wrote (see `usage::locate`).
+async fn locate_request(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<LocateQ>) -> ApiResult {
+    read(&app, move |e| {
+        let (row, turns) = e.transcript(&key, q.version.as_deref())?;
+        let found = usage::locate(row.agent, &turns, &e.index.usage_times(&key)?, q.ts);
+        Ok(json!({"message_index": found.map(|f| f.0), "exact": found.is_some_and(|f| f.1), "role": found.map(|f| turns[f.0].role)}))
     })
     .await
 }
@@ -542,38 +627,61 @@ struct SessQ {
     q: Option<String>,
     device: Option<String>,
     account: Option<String>,
+    /// Exactly this folder, as `/api/projects` has it.
+    project: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     sort: Option<String>,
     idle_days: Option<i64>,
+    /// `can_archive=1`: just what archiving old sessions would take now.
+    can_archive: Option<u8>,
+}
+
+/// The states a filter in the UI stands for (empty: any).
+fn states(filter: Option<&str>) -> Vec<State> {
+    match filter.map(str::trim) {
+        Some("local" | "on_hand" | "active") => vec![State::Local],
+        Some("put_away") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
+        Some("archived") => vec![State::Archived],
+        Some("moved") => vec![State::Moved],
+        Some("gone") => vec![State::Gone],
+        Some("remote") => vec![State::Remote],
+        _ => vec![],
+    }
+}
+
+async fn projects(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, move |e| Ok(json!({"projects": e.index.projects()?}))).await
 }
 
 async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiResult {
     read(&app, move |e| {
-        let states = match p.state.as_deref() {
-            Some("local" | "on_hand" | "active") => vec![State::Local],
-            Some("put_away") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
-            Some("archived") => vec![State::Archived],
-            Some("moved") => vec![State::Moved],
-            Some("remote") => vec![State::Remote],
-            _ => vec![],
-        };
         let f = Filter {
             agent: p.agent.as_deref().and_then(AgentKind::parse),
-            states,
+            states: states(p.state.as_deref()),
             device: p.device.filter(|s| !s.is_empty()),
             account: p.account.filter(|s| !s.is_empty()),
+            project: p.project.filter(|s| !s.is_empty()),
             query: p.q.clone().filter(|s| !s.trim().is_empty()),
-            idle_ms: p.idle_days.map(|d| d * 86_400_000),
+            idle_ms: p.idle_days.map(crate::util::days_ms),
             limit: Some(p.limit.unwrap_or(100).min(500)),
             offset: p.offset.unwrap_or(0),
             sort_size: p.sort.as_deref() == Some("size"),
         };
-        let (rows, total) = e.index.list_sessions(&f)?;
+        let (rows, total) = if p.can_archive == Some(1) {
+            let sel = ArchiveSelect { agent: f.agent, device: f.device, account: f.account, query: f.query, idle_ms: f.idle_ms.or(Some(e.default_idle_ms())), sort_size: f.sort_size, ..Default::default() };
+            let picked = e.select_archive(&sel)?;
+            (picked.candidates.into_iter().skip(f.offset).take(f.limit.unwrap_or(100)).collect(), picked.total)
+        } else {
+            let (mut rows, total) = e.index.list_sessions(&f)?;
+            e.mark_protected(&mut rows)?;
+            (rows, total)
+        };
         let items: Vec<Value> = rows
-            .iter()
+            .into_iter()
+            .map(|r| r.masked())
             .map(|r| {
-                let mut v = serde_json::to_value(r).unwrap_or_default();
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
                 v["account_label"] = json!(e.account_label(r.agent, &r.meta));
                 v["device_label"] = json!(e.device_label(&r.device));
                 v["here"] = json!(r.device == e.cfg.device_id);
@@ -594,7 +702,8 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
 
 async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
     read(&app, move |e| {
-        let r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?;
+        let mut r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?.masked();
+        e.mark_protected(std::slice::from_mut(&mut r))?;
         let versions = e.index.versions_of(&r.root, &r.session_id, &e.cfg.device_id)?;
         let mut v = serde_json::to_value(&r)?;
         v["account_label"] = json!(e.account_label(r.agent, &r.meta));
@@ -614,18 +723,35 @@ async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<Strin
 struct TrQ {
     version: Option<String>,
     tools: Option<bool>,
+    /// Just this message, and all of it.
+    message: Option<usize>,
 }
+
+/// How much of a message comes with the whole conversation, and how much when
+/// it is asked for by itself.
+const MESSAGE_CLIP: usize = 20_000;
+const ONE_MESSAGE_CLIP: usize = 2_000_000;
 
 async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<TrQ>) -> ApiResult {
     read(&app, move |e| {
-        let (_, turns) = e.transcript(&key, q.version.as_deref())?;
+        let (_, messages) = e.transcript(&key, q.version.as_deref())?;
         let tools = q.tools.unwrap_or(false);
-        let turns: Vec<Value> = turns
-            .into_iter()
-            .filter(|t| tools || t.role != crate::transcript::Role::Tool)
-            .map(|t| json!({"role": t.role, "text": crate::redact::strip_blobs(&crate::util::clip(&t.text, 20_000)), "ts": t.ts}))
+        let hide = e.cfg.ai.mask_secrets;
+        let numbers = crate::transcript::turn_numbers(&messages);
+        let max = if q.message.is_some() { ONE_MESSAGE_CLIP } else { MESSAGE_CLIP };
+        let turns: Vec<Value> = messages
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| q.message.map_or(tools || t.role != crate::transcript::Role::Tool, |m| m == *i))
+            .map(|(i, t)| {
+                // Masked before it's cut, or part of a secret could be left.
+                let all = crate::redact::for_output(&t.text, hide);
+                let clipped = all.trim().chars().nth(max).is_some();
+                let text = crate::redact::clip(&all, max);
+                json!({"index": i, "turn": numbers[i], "role": t.role, "text": text, "clipped": clipped, "ts": t.ts})
+            })
             .collect();
-        Ok(json!({"turns": turns}))
+        Ok(json!({"turns": turns, "messages_total": messages.len(), "turns_total": numbers.last().copied().unwrap_or(0), "masked": hide}))
     })
     .await
 }
@@ -635,8 +761,8 @@ async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -
     let r = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
         let e = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (row, turns) = e.transcript(&key, None)?;
-        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0 });
-        Ok((agents::short_id(&row.session_id).to_string(), crate::redact::mask(&crate::redact::strip_blobs(&md))))
+        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        Ok((agents::short_id(&row.session_id).to_string(), md))
     })
     .await;
     match r {
@@ -649,7 +775,7 @@ async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -
         )
             .into_response(),
         Ok(Err(e)) => ApiError::from(e).into_response(),
-        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None).into_response(),
     }
 }
 
@@ -667,42 +793,79 @@ async fn start_backup(AxState(app): AxState<Shared>) -> ApiResult {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct ArchiveReq {
     keys: Option<Vec<String>>,
+    /// `keys` were ticked in the preview: whatever is in use, was just restored
+    /// or doesn't qualify any more by now is reported instead of archived.
+    batch: bool,
     older_than_days: Option<i64>,
     agent: Option<String>,
-    #[serde(default)]
+    account: Option<String>,
+    query: Option<String>,
+    project: Option<String>,
+    limit: Option<usize>,
     mode: Option<ArchiveMode>,
     /// Every hibernating session (to move them all out).
-    #[serde(default)]
     hibernated: bool,
 }
 
-fn archive_keys(e: &Engine, r: &ArchiveReq) -> Result<Vec<String>> {
-    if let Some(k) = &r.keys {
-        return Ok(k.clone());
+impl ArchiveReq {
+    fn days(&self, e: &Engine) -> i64 {
+        self.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64).max(0)
     }
-    if r.hibernated {
-        return e.hibernated_keys();
+
+    /// Dry or not, the same request picks the same sessions.
+    fn run(&self, e: &mut Engine, mode: ArchiveMode, dry_run: bool, p: Progress) -> Result<ArchiveReport> {
+        if self.hibernated && self.keys.is_none() {
+            let keys = e.hibernated_keys()?;
+            return e.archive(&keys, mode, dry_run, p);
+        }
+        let some = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
+        let named = self.keys.is_some() && !self.batch;
+        let agent = match some(&self.agent) {
+            Some(a) => Some(AgentKind::parse(&a).with_context(|| crate::t!("不认识的工具：{a}（可选 claude、codex、agy）", "Unknown tool: {a} (choose claude, codex, or agy)"))?),
+            None => None,
+        };
+        let sel = ArchiveSelect {
+            agent,
+            account: some(&self.account),
+            query: some(&self.query),
+            project: some(&self.project),
+            idle_ms: self.older_than_days.or((!named).then(|| self.days(e))).map(crate::util::days_ms),
+            ids: self.keys.clone(),
+            batch: self.batch,
+            limit: self.limit,
+            ..Default::default()
+        };
+        // One the user picked just now: no filters, only the safety checks.
+        if named && sel.agent.is_none() && sel.account.is_none() && sel.query.is_none() && sel.project.is_none() && sel.idle_ms.is_none() {
+            return e.archive(self.keys.as_deref().unwrap_or_default(), mode, dry_run, p);
+        }
+        e.archive_selected(&sel, mode, dry_run, p)
     }
-    let days = r.older_than_days.unwrap_or(e.cfg.old_after_days.max(1) as i64);
-    let agent = r.agent.as_deref().and_then(AgentKind::parse);
-    Ok(e.archive_candidates(days * 86_400_000)?.into_iter().filter(|s| agent.map(|a| a == s.agent).unwrap_or(true)).map(|s| s.key).collect())
 }
 
 async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
     read(&app, move |e| {
-        let keys = archive_keys(e, &r)?;
-        let eff_mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
-        let plan = e.archive(&keys, eff_mode, true, &crate::engine::no_progress)?;
-        let raw: u64 = plan.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).map(|r| r.size).sum();
+        let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
+        let plan = r.run(e, mode, true, &crate::engine::no_progress)?;
+        let items = e.archive_rows(&plan.archived, mode)?;
+        let raw: u64 = items.iter().filter_map(|i| i["size"].as_u64()).sum();
         Ok(json!({
-            "sessions": plan.archived.len(),
+            "sessions": items.len(),
             "keys": plan.archived,
+            "items": items,
             "raw": raw,
             "freed": plan.freed,
-            "effective_mode": eff_mode,
+            "effective_mode": mode,
+            "destination": e.archive_place(mode),
+            "not_connected": if mode == ArchiveMode::Move { e.not_connected()? } else { vec![] },
+            "older_than_days": r.days(e),
+            "free_bytes": crate::util::free_space(&e.paths.data_dir),
             "skipped_in_use": plan.skipped_in_use,
+            "skipped_grace": plan.skipped_grace,
+            "skipped": plan.skipped,
             "ratio_estimate": e.ratio_or_estimate()
         }))
     })
@@ -710,14 +873,38 @@ async fn archive_preview(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq
 }
 
 async fn start_archive(AxState(app): AxState<Shared>, Json(r): Json<ArchiveReq>) -> ApiResult {
-    start_job(&app, "archive", move |e, p| {
-        let keys = archive_keys(e, &r)?;
-        let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
-        let rep = e.archive(&keys, mode, false, p)?;
-        if !e.cfg.destinations.is_empty() {
-            let _ = e.sync(p);
+    // Asked before it starts: the page has to show the recovery key first.
+    let r = std::sync::Arc::new(r);
+    let ask = r.clone();
+    let _ = read(&app, move |e| {
+        if !e.cfg.recovery_key_saved {
+            let mode = ask.mode.unwrap_or_else(|| e.effective_put_away_mode());
+            let plan = ask.run(e, mode, true, &crate::engine::no_progress)?;
+            e.check_recovery_key(&plan.archived)?;
         }
-        Ok(serde_json::to_value(rep)?)
+        Ok(Value::Null)
+    })
+    .await?;
+    let app2 = app.clone();
+    start_job(&app, "archive", move |e, p| {
+        let mode = r.mode.unwrap_or_else(|| e.effective_put_away_mode());
+        app2.job.lock().unwrap().steps = match mode {
+            // It has to be in the backup location before the original goes.
+            ArchiveMode::Move => vec!["scan", "backup", "sync", "verify", "archive"],
+            ArchiveMode::Keep if e.cfg.destinations.is_empty() => vec!["scan", "backup", "verify", "archive"],
+            ArchiveMode::Keep => vec!["scan", "backup", "verify", "archive", "sync"],
+        };
+        let rep = r.run(e, mode, false, p)?;
+        let mut v = serde_json::to_value(rep)?;
+        // What was archived stays archived, also if this fails.
+        (v["sync"], v["sync_error"]) = match if e.cfg.destinations.is_empty() { Ok(vec![]) } else { e.sync(p) } {
+            Ok(reps) => {
+                let bad = crate::archive::sync_problems(&reps);
+                (json!(reps), if bad.is_empty() { Value::Null } else { json!(bad.join("\n")) })
+            }
+            Err(e) => (json!([]), json!(format!("{e:#}"))),
+        };
+        Ok(v)
     })
 }
 
@@ -740,17 +927,12 @@ struct RestoreReq {
 }
 
 async fn start_restore(AxState(app): AxState<Shared>, Json(r): Json<RestoreReq>) -> ApiResult {
-    start_job(&app, "restore", move |e, _| {
-        let row = e.index.session(&r.key)?.context(s("找不到会话", "Session not found"))?;
-        let map = r.project_dir.filter(|d| !d.is_empty()).map(|d| (row.meta.project.clone(), d));
-        let opts = RestoreOpts {
-            snapshot: r.version,
-            map,
-            as_new: r.as_new.unwrap_or(false),
-            force: r.force.unwrap_or(false),
-            dry_run: false,
-        };
-        Ok(serde_json::to_value(e.restore(&r.key, &opts)?)?)
+    start_job(&app, "restore", move |e, p| {
+        p("restore", 0, 1, &r.key);
+        let opts = RestoreOpts { snapshot: r.version, project_dir: r.project_dir, as_new: r.as_new.unwrap_or(false), force: r.force.unwrap_or(false), ..Default::default() };
+        let rep = e.restore(&r.key, &opts)?;
+        p("restore", 1, 1, &r.key);
+        Ok(serde_json::to_value(rep)?)
     })
 }
 
@@ -762,8 +944,10 @@ struct WakeReq {
 }
 
 async fn start_wake(AxState(app): AxState<Shared>, Json(r): Json<WakeReq>) -> ApiResult {
-    start_job(&app, "wake", move |e, _| {
+    start_job(&app, "wake", move |e, p| {
+        p("restore", 0, 1, &r.key);
         let rep = e.wake(&r.key, r.project_dir.as_deref(), r.force.unwrap_or(false))?;
+        p("restore", 1, 1, &r.key);
         Ok(serde_json::to_value(rep)?)
     })
 }
@@ -802,7 +986,8 @@ async fn get_settings(AxState(app): AxState<Shared>) -> ApiResult {
         v["paths"] = json!({"config": e.paths.config_file, "data": e.paths.data_dir});
         v["roots"] = json!(e.roots().iter().map(|r| json!({"label": r.label, "agent": r.agent, "path": r.path, "exists": r.path.exists()})).collect::<Vec<_>>());
         v["effective_put_away_mode"] = json!(e.effective_put_away_mode());
-        v["onboarding_needed"] = json!(e.cfg.destinations.is_empty() && !e.cfg.onboarding_done);
+        v["onboarding_needed"] = json!(e.cfg.onboarding_pending());
+        v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
         Ok(v)
     })
     .await
@@ -841,16 +1026,20 @@ struct DestReq {
     access_key_id: Option<String>,
     secret_access_key: Option<String>,
     root: Option<String>,
+    /// The backup passphrase: a new one, or that of the backups there. Only
+    /// needed if the answer without it says so (`KeyError`).
+    passphrase: Option<String>,
 }
 
 async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiResult {
-    read(&app, move |e| {
+    let paths = app_paths(&app);
+    aside(move || {
+        let e = &mut Engine::open_at(paths)?;
         let v = |o: &Option<String>| o.clone().unwrap_or_default();
         let (default_name, kind) = match r.kind.as_str() {
             "folder" => {
                 let p = std::path::PathBuf::from(v(&r.path));
                 anyhow::ensure!(p.is_absolute(), "{}", s("请填写完整的文件夹路径", "Enter the folder's full path"));
-                std::fs::create_dir_all(&p)?;
                 (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(s("文件夹", "Folder").into()), DestinationKind::Folder { path: p })
             }
             "webdav" => (
@@ -883,14 +1072,7 @@ async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiR
             "{}",
             crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name.")
         );
-        let d = Destination { name: name.clone(), kind };
-        let b = crate::backend::open_destination(&d)?;
-        b.put("hibernut-check", b"ok").context(s("写入测试失败，请检查地址、账号和权限", "Write test failed. Check address, credentials, and permissions."))?;
-        b.delete("hibernut-check")?;
-        let joined = e.adopt_key_from(b.as_ref())?;
-        e.forget_destination(&d.name)?;
-        e.cfg.destinations.push(d);
-        e.save_config()?;
+        let joined = e.add_destination(Destination { name: name.clone(), kind }, r.passphrase.as_deref())?;
         Ok(json!({"ok": true, "name": name, "joined": joined}))
     })
     .await
@@ -909,11 +1091,38 @@ async fn get_key(AxState(app): AxState<Shared>) -> ApiResult {
         .await
 }
 
+/// The recovery key as a file, the same as `key export` writes. Having got it
+/// is no proof that it was kept, so it doesn't count as saved.
+async fn key_file(AxState(app): AxState<Shared>) -> impl IntoResponse {
+    let key = read(&app, |e| Ok(json!(format!("{}\n", e.store.keys().recovery_key())))).await?;
+    let headers = [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CONTENT_DISPOSITION, "attachment; filename=\"hibernut-recovery-key.txt\"")];
+    std::result::Result::<_, ApiError>::Ok((headers, key.0.as_str().unwrap_or_default().to_string()))
+}
+
 async fn key_saved(AxState(app): AxState<Shared>) -> ApiResult {
     read(&app, |e| {
-        e.cfg.recovery_key_saved = true;
-        e.save_config()?;
+        e.confirm_recovery_key()?;
         Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn get_passphrase(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |e| Ok(json!({"set": e.passphrase_set()}))).await
+}
+
+#[derive(Deserialize)]
+struct PassphraseReq {
+    passphrase: String,
+}
+
+/// Set or change it. On an engine of its own: a location that doesn't answer
+/// would hold up every other request.
+async fn set_passphrase(AxState(app): AxState<Shared>, Json(r): Json<PassphraseReq>) -> ApiResult {
+    let paths = app_paths(&app);
+    aside(move || {
+        let rep = Engine::open_at(paths)?.set_passphrase(&r.passphrase)?;
+        Ok(json!({"ok": rep.iter().all(|d| d.error.is_none()), "destinations": rep}))
     })
     .await
 }
@@ -924,12 +1133,21 @@ async fn list_requests(AxState(app): AxState<Shared>) -> ApiResult {
 
 async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxPath<(String, String)>) -> ApiResult {
     if action == "deny" {
+        // One that is being carried out can't be taken back any more.
+        if app.job.lock().is_ok_and(|j| j.running && j.kind == "request") {
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label("request")), None));
+        }
         return read(&app, move |e| {
-            e.index.set_request(&id, "denied", "")?;
+            crate::mcp::deny_request(e, &id)?;
             Ok(json!({"ok": true}))
         })
         .await;
     }
+    if action != "approve" {
+        return Err(ApiError(StatusCode::NOT_FOUND, s("没有这个操作", "No such action").into(), None));
+    }
+    let ask = id.clone();
+    let _ = read(&app, move |e| crate::mcp::check_recovery_key(e, &ask).map(|()| Value::Null)).await?;
     start_job(&app, "request", move |e, _| Ok(json!({"result": crate::mcp::execute_request(e, &id)?})))
 }
 
@@ -951,15 +1169,20 @@ struct McpReq {
     targets: Vec<String>,
 }
 
-async fn mcp_install(AxState(app): AxState<Shared>, Json(r): Json<McpReq>) -> ApiResult {
-    read(&app, move |_| Ok(json!({"lines": crate::mcp::install(&r.targets, false)?}))).await
+async fn mcp_install(Json(r): Json<McpReq>) -> ApiResult {
+    // It runs the tool's own program.
+    aside(move || Ok(json!({"results": crate::mcp::install(&r.targets, false)?}))).await
+}
+
+/// What the page needs to explain the connection, and to add it by hand.
+async fn mcp_info(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |_| crate::mcp::info()).await
 }
 
 // ------------------------------------------------------------------ memory
 
 fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     let st = e.memory_status()?;
-    let mem_paused = e.index.kv_get("memory_paused")?.as_deref() == Some("1");
     let job_running = {
         let j = app.job.lock().unwrap();
         j.running && j.kind.starts_with("memory-")
@@ -968,7 +1191,6 @@ fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     let mut v = serde_json::to_value(&st)?;
     v["indexed_chunks"] = json!(st.total_chunks);
     v["backfill_running"] = json!(backfill_running);
-    v["paused"] = json!(st.paused || e.cfg.paused || mem_paused);
     Ok(v)
 }
 
@@ -977,12 +1199,26 @@ async fn memory_status(AxState(app): AxState<Shared>) -> ApiResult {
     read(&app, move |e| build_memory_status(e, &app2)).await
 }
 
+async fn memory_suggestions(AxState(app): AxState<Shared>) -> ApiResult {
+    let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+    // Trying them takes a few searches: with its own engine, so that nothing
+    // else waits for it.
+    let r = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let e = Engine::open_at(paths)?;
+        Ok(json!({"suggestions": crate::memory::suggestions(&e)?, "coverage": crate::memory::engine_coverage(&e)?}))
+    })
+    .await;
+    Ok(Json(r.map_err(anyhow::Error::from)??))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct MemoryRecallReq {
     #[serde(default, alias = "q")]
     query: String,
     agent: Option<String>,
     project: Option<String>,
+    /// A computer's id, as in `/api/devices`.
+    device: Option<String>,
     state: Option<String>,
     since: Option<String>,
     since_days: Option<i64>,
@@ -1010,6 +1246,9 @@ async fn memory_recall_post(
             if b.project.is_none() {
                 b.project = qreq.project;
             }
+            if b.device.is_none() {
+                b.device = qreq.device;
+            }
             if b.state.is_none() {
                 b.state = qreq.state;
             }
@@ -1034,7 +1273,7 @@ async fn memory_recall_post(
 
 async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
     kick_scan(&app);
-    let scanning = app.scan.lock().unwrap().running;
+    let app2 = app.clone();
     read(&app, move |e| {
         let q = req.query.trim();
         anyhow::ensure!(!q.is_empty(), "{}", s("请输入要回忆的问题或关键词", "Enter a question or keywords to recall"));
@@ -1046,7 +1285,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
             None => None,
         };
         let since_ms = if let Some(days) = req.since_days.filter(|&d| d > 0) {
-            Some(now_ms() - days * 86_400_000)
+            Some(now_ms() - crate::util::days_ms(days))
         } else if let Some(raw) = req.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match raw.to_ascii_lowercase().as_str() {
                 "all" => None,
@@ -1056,65 +1295,26 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         } else {
             None
         };
-        if !scanning {
-            if let Ok(st) = e.memory_status() {
-                let mem_paused = e.index.kv_get("memory_paused").ok().flatten().as_deref() == Some("1");
-                if st.total_chunks == 0 && !st.paused && !mem_paused && st.total_sessions > 0 {
-                    let _ = e.memory_backfill(Some(16), &crate::engine::no_progress);
-                }
-            }
-        }
-        let requested_limit = req.limit.unwrap_or(8).clamp(1, 50);
-        let state_filter = req
-            .state
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-        let fetch_limit = if state_filter.is_some() { (requested_limit * 3).clamp(1, 50) } else { requested_limit };
         let rq = crate::memory::RecallQuery {
             query: q.to_string(),
             agent,
-            project: req.project.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            project: None,
+            project_exact: req.project.filter(|s| !s.is_empty()),
+            device: req.device.filter(|s| !s.is_empty()),
+            states: states(req.state.as_deref()),
             since_ms,
-            limit: fetch_limit,
+            limit: req.limit.unwrap_or(8).clamp(1, 50),
             neighbors: req.neighbors.unwrap_or(1).min(3),
         };
-        let mut res = e.recall(&rq)?;
-        if let Some(sf) = state_filter {
-            res.hits.retain(|h| match sf {
-                "local" | "on_hand" | "active" => h.state == State::Local,
-                "put_away" => h.state.is_put_away(),
-                "archived" => h.state == State::Archived,
-                "moved" => h.state == State::Moved,
-                "gone" => h.state == State::Gone,
-                "remote" => h.state == State::Remote,
-                _ => true,
-            });
-            res.hits.truncate(requested_limit);
-        }
-        let clean = |text: &str| crate::redact::mask(&crate::redact::strip_blobs(text));
-        for h in &mut res.hits {
-            h.title = clean(&h.title);
-            h.project = clean(&h.project);
-            h.text = clean(&h.text);
-            h.is_put_away = h.state.is_put_away();
-            h.resume = agents::resume_command(h.agent, &h.session_id, &h.project);
-            for nb in &mut h.before {
-                nb.text = clean(&nb.text);
-            }
-            for nb in &mut h.after {
-                nb.text = clean(&nb.text);
-            }
+        let res = e.recall(&rq)?;
+        if !res.coverage.complete {
+            kick_memory(&app2, 8);
         }
         let mut v = serde_json::to_value(&res)?;
         v["took_ms"] = json!(res.elapsed_ms);
         v["total"] = json!(res.hits.len());
         if let Some(arr) = v.get_mut("hits").and_then(Value::as_array_mut) {
             for (item, hit) in arr.iter_mut().zip(res.hits.iter()) {
-                item["key"] = json!(hit.key);
-                item["state"] = json!(hit.state);
-                item["is_put_away"] = json!(hit.is_put_away);
-                item["resume"] = json!(hit.resume);
                 item["short_id"] = json!(agents::short_id(&hit.session_id));
                 item["agent_name"] = json!(hit.agent.name());
             }
@@ -1130,7 +1330,7 @@ async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
         let dl = e.memory_download_model(p)?;
         let _ = e.scan(p);
         let mut bf = e.memory_backfill(None, p)?;
-        if !bf.paused && bf.failed.is_empty() && e.memory_status().map(|s| s.pending_sessions > 0).unwrap_or(false) {
+        if !bf.paused && bf.failed.is_empty() && e.memory_status().map(|s| s.pending_sessions + s.unembedded_sessions > 0).unwrap_or(false) {
             let extra = e.memory_backfill(None, p)?;
             bf.indexed_sessions += extra.indexed_sessions;
             bf.chunks_written += extra.chunks_written;
@@ -1185,11 +1385,14 @@ struct MemoryPauseReq {
 }
 
 async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPauseReq>) -> ApiResult {
+    let app2 = app.clone();
     read(&app, move |e| {
         if r.paused {
             e.index.kv_set("memory_paused", "1")?;
         } else {
             e.index.kv_remove("memory_paused")?;
+            // Go on now, not at the next scan.
+            kick_memory(&app2, 8);
         }
         Ok(json!({"ok": true, "paused": r.paused}))
     })
@@ -1198,67 +1401,111 @@ async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPau
 
 // -------------------------------------------------------------- scheduler
 
+/// How often the scheduler looks whether something is due.
+const TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn scheduler_loop(app: Shared) {
+    use crate::scheduler::{self, Heartbeat};
+    let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
     let mut last_backup = 0i64;
     let mut last_prune = 0i64;
+    let soon = || now_ms() + TICK.as_millis() as i64;
+    let mut hb = Heartbeat { working: false, reason: String::new(), next_check: soon(), ..Heartbeat::load(&paths) };
+    hb.beat(&paths);
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+        std::thread::sleep(TICK);
+        hb.beat(&paths);
         let Ok(cfg) = Config::load_or_init(&paths) else { continue };
         if cfg.check_updates && crate::update::due(&paths) {
             crate::update::check(&paths);
         }
         if !cfg.paused {
-            kick_memory_backfill(&app, 12);
+            kick_memory(&app, 12);
         }
+        hb.next_check = (last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000).max(soon());
         let has_backup_work = cfg.auto_backup && !cfg.destinations.is_empty();
-        let has_archive_work = cfg.auto_archive_days.is_some();
-        if cfg.paused || (!has_backup_work && !has_archive_work) {
+        if cfg.paused || !scheduler::has_work(&cfg) {
+            hb.beat(&paths);
             continue;
         }
         if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
+            hb.beat(&paths);
             continue;
         }
-        if app.job.lock().unwrap().running || app.scan.lock().unwrap().running {
+        let do_prune = now_ms() - last_prune > 86_400_000;
+        let job_kind = if has_backup_work { "backup" } else { "archive" };
+        let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
+        // Its own way to get the result: once it's done, `app.job` may soon
+        // hold what the user started next.
+        let (send, result) = std::sync::mpsc::channel();
+        let started = !busy
+            && start_job(&app, job_kind, move |e, p| {
+                // Scheduled work shouldn't make the machine feel slow.
+                crate::util::background_thread();
+                let r = e.run_scheduled(do_prune, p);
+                let _ = send.send(match &r {
+                    Ok(v) => (v.clone(), String::new()),
+                    Err(e) => (Value::Null, format!("{e:#}")),
+                });
+                r
+            })
+            .is_ok();
+        if !started {
+            // Not skipped until the next round: it's still due.
+            hb.reason = scheduler::WAITING_FOR_JOB.into();
+            hb.beat(&paths);
             continue;
         }
         last_backup = now_ms();
-        let do_prune = now_ms() - last_prune > 86_400_000;
         if do_prune {
             last_prune = now_ms();
         }
-        let job_kind = if has_backup_work { "backup" } else { "archive" };
-        let r = start_job(&app, job_kind, move |e, p| {
-            // Scheduled work shouldn't make the machine feel slow.
-            crate::util::background_thread();
-            e.run_scheduled(do_prune, p)
-        });
-        if r.is_err() {
-            continue;
-        }
+        hb.reason.clear();
+        hb.working = true;
+        hb.next_check = last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000;
+        hb.beat(&paths);
         // Wait for it so the log line has the result.
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let j = app.job.lock().unwrap().clone();
-            if !j.running {
-                let summary = if j.error.is_empty() {
-                    if j.result.get("backup").is_some() {
-                        let b = &j.result["backup"];
-                        format!("scheduled ok: {} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0)))
-                    } else if let Some(a) = j.result.get("archive") {
-                        let n = a["archived"].as_array().map(Vec::len).unwrap_or(0);
-                        format!("scheduled archive ok: {n} sessions, {} freed", crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0)))
-                    } else {
-                        "scheduled check ok".to_string()
-                    }
-                } else {
-                    format!("error: {}", j.error)
-                };
-                eprintln!("[{}] {summary}", chrono::Local::now().format("%F %T"));
-                break;
+        let (result, error) = loop {
+            match result.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => hb.beat(&paths),
+                // It never came to `run_scheduled`; the job says why in a moment.
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let why = Some(app.job.lock().unwrap().error.clone()).filter(|e| !e.is_empty());
+                    break (Value::Null, why.unwrap_or_else(|| s("没能完成", "Didn't finish").into()));
+                }
             }
+        };
+        hb.finished(&result, &error);
+        hb.beat(&paths);
+        eprintln!("[{}] {}", chrono::Local::now().format("%F %T"), scheduled_summary(&result, &error));
+    }
+}
+
+/// The daemon's log line about a finished round.
+fn scheduled_summary(result: &Value, error: &str) -> String {
+    let mut parts = vec![];
+    if let Some(b) = result.get("backup") {
+        parts.push(format!("{} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0))));
+    }
+    if let Some(a) = result.get("archive") {
+        let n = |k: &str| a[k].as_array().map(Vec::len).unwrap_or(0);
+        parts.push(format!("archived {} sessions, {} freed", n("archived"), crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0))));
+        for f in a["failed"].as_array().into_iter().flatten() {
+            parts.push(format!("not archived ({}): {}", f["code"].as_str().unwrap_or_default(), f["key"].as_str().unwrap_or_default()));
         }
     }
+    if let Some(why) = result["archive_skipped"].as_str() {
+        parts.push(format!("archive skipped ({why})"));
+    }
+    let bad = crate::scheduler::problems(result, error);
+    let head = if bad.is_empty() { "scheduled ok" } else { "scheduled with problems" };
+    parts.extend(bad.into_iter().map(|b| format!("error: {b}")));
+    if parts.is_empty() {
+        return head.to_string();
+    }
+    format!("{head}: {}", parts.join("; "))
 }
 
 // ------------------------------------------------------- Google Drive OAuth
@@ -1426,7 +1673,7 @@ async fn reveal(AxState(app): AxState<Shared>, Json(r): Json<RevealReq>) -> ApiR
             "data" => e.paths.data_dir.clone(),
             _ => anyhow::bail!("unknown folder"),
         };
-        std::fs::create_dir_all(&p)?;
+        crate::util::private_dir(&p)?;
         crate::util::open_folder(&p);
         Ok(json!({"ok": true}))
     })
@@ -1434,15 +1681,23 @@ async fn reveal(AxState(app): AxState<Shared>, Json(r): Json<RevealReq>) -> ApiR
 }
 
 async fn volumes() -> ApiResult {
-    let v = tokio::task::spawn_blocking(crate::util::backup_volumes).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let v = tokio::task::spawn_blocking(crate::util::backup_volumes).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(json!(v.into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect::<Vec<_>>())))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PickReq {
+    /// For a session whose project folder has moved, not for a backup location.
+    project: bool,
 }
 
 /// The system folder picker. Runs without holding the engine, since the
 /// dialog stays open as long as you like.
-async fn pick_folder() -> ApiResult {
-    let prompt = s("选择备份位置", "Choose a backup location").to_string();
-    let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+async fn pick_folder(body: std::result::Result<Json<PickReq>, axum::extract::rejection::JsonRejection>) -> ApiResult {
+    let project = body.is_ok_and(|Json(b)| b.project);
+    let prompt = if project { s("选择项目文件夹", "Choose the project folder") } else { s("选择备份位置", "Choose a backup location") }.to_string();
+    let p = tokio::task::spawn_blocking(move || crate::util::pick_folder(&prompt)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(json!({"path": p})))
 }
 
@@ -1472,7 +1727,7 @@ async fn update_status(AxState(app): AxState<Shared>) -> ApiResult {
 
 async fn update_check(AxState(app): AxState<Shared>) -> ApiResult {
     let paths = app_paths(&app);
-    let st = tokio::task::spawn_blocking(move || crate::update::check(&paths)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let st = tokio::task::spawn_blocking(move || crate::update::check(&paths)).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
     Ok(Json(serde_json::to_value(st).map_err(anyhow::Error::from)?))
 }
 
@@ -1510,7 +1765,8 @@ mod tests {
         cfg.agents.agy_ide_dir = Some(base.join("agy-ide"));
         cfg.compression_level = 3;
         cfg.save(&paths).unwrap();
-        let engine = Engine::open_at(paths).unwrap();
+        let mut engine = Engine::open_at(paths).unwrap();
+        engine.confirm_recovery_key().unwrap();
         let app = Arc::new(App {
             reader: Mutex::new(engine),
             job: Default::default(),
@@ -1572,7 +1828,7 @@ mod tests {
     }
 
     async fn wait_job(app: &Shared) -> Job {
-        for _ in 0..200 {
+        for _ in 0..3000 {
             let j = app.job.lock().unwrap().clone();
             if !j.running {
                 return j;
@@ -1681,7 +1937,7 @@ mod tests {
         assert_eq!(st, 200);
         let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "auto_archive_days", "value": 30}))).await;
         assert_eq!(st, 200);
-        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "backup"}))).await;
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "auto"}))).await;
         assert_eq!(st, 200);
         {
             let mut e = app.reader.lock().unwrap();
@@ -1742,6 +1998,9 @@ mod tests {
         // Rename project dir to verify PathGone propagates cleanly, then wake with new project_dir!
         let moved_proj = tmp.path().join("work/butler-demo-moved");
         std::fs::rename(&proj, &moved_proj).unwrap();
+        // The temporary folder is behind a link on macOS.
+        #[cfg(unix)]
+        let moved_proj = moved_proj.canonicalize().unwrap();
         let (st, _, _) = call_api(port, &app, "POST", "/api/wake", Some(json!({"key": format!("claude:{claude_id}")}))).await;
         assert_eq!(st, 200);
         let j_gone = wait_job(&app).await;
@@ -1819,7 +2078,7 @@ mod tests {
                 let (code, _, _) = http_call(port, &app.token, "POST", "/api/memory/enable", Some(json!({})));
                 assert_eq!(code, 200);
                 let mut fin = Job::default();
-                for _ in 0..400 {
+                for _ in 0..4000 {
                     let j = app.job.lock().unwrap().clone();
                     if !j.running {
                         fin = j;
@@ -1849,6 +2108,72 @@ mod tests {
         assert_eq!(st_after["pending_sessions"], 0);
         assert!(st_after["embedded_chunks"].as_u64().unwrap() >= 70);
 
+        srv.abort();
+    }
+
+    /// Otherwise everything would be "busy" until hibernut is started again.
+    #[tokio::test]
+    async fn a_job_that_panics_is_over() {
+        let (_tmp, app) = test_app(0);
+        assert!(start_job(&app, "backup", |_, _| panic!("boom")).is_ok());
+        let j = wait_job(&app).await;
+        assert!(!j.error.is_empty() && j.finished > 0, "{}", j.error);
+        assert!(start_job(&app, "backup", |_, _| Ok(json!(1))).is_ok());
+        let j = wait_job(&app).await;
+        assert!(j.error.is_empty() && j.result == json!(1), "{}", j.error);
+    }
+
+    /// "Denied" would be a lie while it is being carried out.
+    #[tokio::test]
+    async fn a_request_being_carried_out_cant_be_denied() {
+        let (_tmp, app) = test_app(0);
+        app.reader.lock().unwrap().index.add_request("r-12345678", "archive", "{}", "x").unwrap();
+        let deny = || decide_request(AxState(app.clone()), AxPath(("r-12345678".into(), "deny".into())));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(start_job(&app, "request", move |_, _| Ok(json!(wait.recv().is_ok()))).is_ok());
+        assert_eq!(deny().await.err().map(|e| e.0), Some(StatusCode::CONFLICT));
+        go.send(()).unwrap();
+        wait_job(&app).await;
+        assert!(deny().await.is_ok());
+        assert_eq!(app.reader.lock().unwrap().index.request("r-12345678").unwrap().unwrap().status, "denied");
+    }
+
+    /// The rest of the page works on while a backup location doesn't answer, or
+    /// another program is slow.
+    #[cfg(feature = "remote")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_things_hold_nobody_up() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_tmp, app) = test_app(port);
+        let app_srv = app.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app_srv)).await;
+        });
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        // Takes connections, and never says anything.
+        let silent = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", silent.local_addr().unwrap());
+        let app2 = app.clone();
+        let adding = tokio::spawn(async move {
+            call_api(port, &app2, "POST", "/api/destinations", Some(json!({"type": "webdav", "endpoint": endpoint, "username": "u", "password": "p", "passphrase": "correct horse battery"}))).await.0
+        });
+        let wait = std::time::Duration::from_secs(30);
+        let conn = tokio::time::timeout(wait, silent.accept()).await.expect("nobody came").unwrap();
+        let answer = tokio::time::timeout(wait, call_api(port, &app, "GET", "/api/requests", None)).await;
+        assert_eq!(answer.expect("this waited for the backup location").0, 200);
+        assert!(!adding.is_finished());
+        drop((silent, conn));
+        assert_eq!(adding.await.unwrap(), 400);
+
+        let held = app.clone();
+        let (code, _, v) = tokio::task::spawn_blocking(move || {
+            let _reader = held.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            http_call(port, &held.token, "POST", "/api/mcp/install", Some(json!({"targets": ["agy"]})))
+        })
+        .await
+        .unwrap();
+        assert_eq!((code, v["results"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
         srv.abort();
     }
 

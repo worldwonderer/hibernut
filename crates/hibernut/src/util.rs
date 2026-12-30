@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,17 +60,76 @@ pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
         "w" => 7 * 86_400_000,
         _ => anyhow::bail!("{}", crate::t!("不支持时长单位 {unit}，可用 m、h、d、w", "Invalid duration unit: {unit}. Use m, h, d, or w.")),
     };
-    Ok(n * mult)
+    n.checked_mul(mult).with_context(|| crate::t!("时长太长：{s}", "Duration too long: {s}"))
 }
 
-/// Write a file atomically (temp file + rename) and create parent dirs.
-pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// Days in milliseconds. A number from outside may be negative or absurd.
+pub fn days_ms(days: i64) -> i64 {
+    days.max(0).saturating_mul(86_400_000)
+}
+
+/// For every file hibernut makes for itself: only this user can read it, from
+/// the first byte. Disks that know no such modes (exFAT, SMB) ignore it, and
+/// so does Windows, where the user's folders are private already.
+pub fn private_file() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = std::fs::File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// `create_dir_all`, but what it makes is only for this user.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(path)
+}
+
+/// Write a private file that must not exist yet, and create parent dirs.
+pub fn write_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        private_dir(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    let mut f = private_file().write(true).create_new(true).open(path)?;
+    f.write_all(data).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+/// Write a private file atomically (temp file + rename) and create parent dirs.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    // A name of its own each time: threads here and other computers may be
+    // writing the same file.
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+    let tmp = path.with_file_name(name);
+    write_new(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Wait until a file is on the disk itself. Only one that is lost is an error:
+/// some network drives don't know how to do this, and are taken at their word.
+pub fn sync_file(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    // Windows wants it open for writing.
+    let f = std::fs::File::options().read(true).write(cfg!(windows)).open(path)?;
+    let io_error = if cfg!(windows) { 1117 } else { 5 };
+    match f.sync_all() {
+        Err(e) if matches!(e.kind(), StorageFull | QuotaExceeded) || e.raw_os_error() == Some(io_error) => return Err(e),
+        _ => {}
+    }
+    // Its name too.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 /// Truncate a string to at most `max` chars, adding an ellipsis.
@@ -333,6 +393,8 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
+        assert!(parse_duration_ms("99999999999999d").is_err());
+        assert_eq!((days_ms(2), days_ms(-1), days_ms(i64::MAX)), (2 * 86_400_000, 0, i64::MAX));
         assert_eq!(parse_duration_ms("12h").unwrap(), 12 * 3_600_000);
         assert!(parse_duration_ms("x").is_err());
     }

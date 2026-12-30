@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// File size, modification time (`mtime_ns` when `2` is `Some(digest)`, or legacy `mtime_ms`
-/// when `2` is `None` from a v0.1.x `[size, mtime_ms]` unfinished note), and `blake3` digest.
-#[derive(Debug, Clone, Copy)]
+/// File size, modification time, and a `blake3` digest. The time is in ns, but
+/// in ms without a digest: for a file that can't be opened right now.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Stamp(pub u64, pub i64, pub Option<u64>);
 
 impl Stamp {
@@ -48,46 +48,6 @@ impl PartialEq for Stamp {
 }
 
 impl Eq for Stamp {}
-
-impl Serialize for Stamp {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeTuple;
-        match self.2 {
-            Some(digest) => {
-                let mut tup = serializer.serialize_tuple(3)?;
-                tup.serialize_element(&self.0)?;
-                tup.serialize_element(&self.1)?;
-                tup.serialize_element(&digest)?;
-                tup.end()
-            }
-            None => {
-                let mut tup = serializer.serialize_tuple(2)?;
-                tup.serialize_element(&self.0)?;
-                tup.serialize_element(&self.1)?;
-                tup.end()
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Stamp {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        struct StampVisitor;
-        impl<'de> serde::de::Visitor<'de> for StampVisitor {
-            type Value = Stamp;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a 2-element [size, mtime_ms] or 3-element [size, mtime_ns, digest] stamp")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Stamp, A::Error> {
-                let size: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                let time: i64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                let digest: Option<u64> = seq.next_element()?;
-                Ok(Stamp(size, time, digest))
-            }
-        }
-        deserializer.deserialize_seq(StampVisitor)
-    }
-}
 
 fn mtime_ns(m: &std::fs::Metadata) -> i64 {
     m.modified()
@@ -239,6 +199,18 @@ impl Step {
         self.path.to_str().is_some_and(|p| p.ends_with(".db-shm"))
     }
 
+    /// Whether what was there, now at `at`, isn't as it was: someone is using
+    /// it. SQLite writes the index of a log through memory, and the system sets
+    /// the file's time when it gets to that, maybe long after. So for an index
+    /// the time says nothing; the content does, and whether a process has it.
+    fn changed(&self, at: &Path) -> bool {
+        let now = size_and_time(at);
+        match (now, self.was) {
+            (Some(Stamp(size, _, Some(digest))), Some(Stamp(was_size, _, Some(was_digest)))) if self.is_shm() => (size, digest) != (was_size, was_digest) || is_held(at),
+            _ => now != self.was,
+        }
+    }
+
     fn failed(&self, e: std::io::Error) -> anyhow::Error {
         anyhow::Error::new(e).context(if self.new.is_some() {
             crate::t!("写入失败：{}", "Couldn't write {}", self.path.display())
@@ -276,12 +248,17 @@ fn can_move(path: &Path) -> bool {
     std::fs::OpenOptions::new().access_mode(DELETE).share_mode(7).open(path).is_ok()
 }
 
-/// Whether another process has a database open: SQLite then holds a lock in its
-/// index ("deadman switch"), which goes with the process.
-#[cfg(unix)]
+/// Whether another process has a database open.
 fn is_open(db: &Path) -> bool {
+    is_held(&with_end(db, "-shm"))
+}
+
+/// SQLite holds a lock in the index of a database that is open ("deadman
+/// switch"), which goes with the process.
+#[cfg(unix)]
+fn is_held(shm: &Path) -> bool {
     use std::os::fd::AsRawFd;
-    let Ok(f) = std::fs::File::open(with_end(db, "-shm")) else { return false };
+    let Ok(f) = std::fs::File::open(shm) else { return false };
     let mut lock: libc::flock = unsafe { std::mem::zeroed() };
     lock.l_type = libc::F_WRLCK as _;
     lock.l_whence = libc::SEEK_SET as _;
@@ -294,7 +271,7 @@ fn is_open(db: &Path) -> bool {
 
 /// `can_move` tells.
 #[cfg(not(unix))]
-fn is_open(_: &Path) -> bool {
+fn is_held(_: &Path) -> bool {
     false
 }
 
@@ -307,7 +284,7 @@ fn can_move(path: &Path) -> bool {
 }
 
 fn in_use() -> std::io::Error {
-    std::io::Error::other(crate::t!("正在使用中，先跳过", "In use; skipped"))
+    crate::archive::in_use_error()
 }
 
 fn with_end(db: &Path, end: &str) -> PathBuf {
@@ -431,7 +408,7 @@ impl Swap {
         } else if strict || s.path.exists() {
             mv(&s.path, old)?;
         }
-        if strict && (size_and_time(old) != s.was || self.new_log(&s.path)) {
+        if strict && (s.changed(old) || self.new_log(&s.path)) {
             return Err(in_use());
         }
         Ok(())
@@ -441,7 +418,7 @@ impl Swap {
     fn swap_database(&self, db: &Path, strict: bool) -> Result<()> {
         let (it, logs) = self.steps_of(db);
         if strict && is_open(db) {
-            anyhow::bail!("{}", crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first"));
+            return Err(crate::archive::why(crate::archive::IN_USE, crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first")));
         }
         for s in it.iter().chain(&logs).filter(|s| s.path.exists()) {
             if !can_move(&s.path) {
@@ -483,7 +460,7 @@ impl Swap {
             }
         }
         mv(new, &l.path)?;
-        if strict && l.old.as_deref().is_some_and(|old| size_and_time(old) != l.was) {
+        if strict && l.old.as_deref().is_some_and(|old| l.changed(old)) {
             return Err(in_use());
         }
         Ok(())
@@ -580,7 +557,7 @@ impl Swap {
             put.map_err(|e| s.failed(e))?;
         }
         // The tool may have gone on with one that was taken away first.
-        if self.steps.iter().any(|s| s.new.is_none() && s.old.as_ref().is_some_and(|old| s.path.exists() || size_and_time(old) != s.was || self.new_log(&s.path))) {
+        if self.steps.iter().any(|s| s.new.is_none() && s.old.as_ref().is_some_and(|old| s.path.exists() || s.changed(old) || self.new_log(&s.path))) {
             return Err(in_use().into());
         }
         Ok(())
@@ -723,7 +700,7 @@ impl Swap {
     pub fn settle(&mut self) -> Result<()> {
         if self.stage == Stage::Renaming {
             // A tool that had a file open goes on in what was set aside.
-            let goes_on = |s: &Step| s.old.as_deref().and_then(size_and_time).is_some_and(|now| Some(now) != s.was);
+            let goes_on = |s: &Step| s.old.as_deref().is_some_and(|old| size_and_time(old).is_some() && s.changed(old));
             if self.steps.iter().any(goes_on) || self.steps.iter().all(|s| s.new.is_none()) {
                 self.undo()?;
             } else {
@@ -1412,6 +1389,68 @@ mod tests {
                 add(&tool, "goes on");
                 assert_eq!(steps(&db).len(), 61);
             }
+        }
+
+        /// SQLite writes the index of a log through memory, and the system sets
+        /// the file's time whenever it gets to that, on a busy machine right in
+        /// the middle: that alone is nobody using it. Waking and hibernating go
+        /// on, and so does what was stopped. Other content still counts.
+        #[test]
+        fn the_index_gets_its_time_late() {
+            let shm_of = |db: &Path| with_end(db, "-shm");
+            let late = |shm: &Path| {
+                let f = std::fs::File::options().write(true).open(shm).unwrap();
+                f.set_modified(f.metadata().unwrap().modified().unwrap() + std::time::Duration::from_millis(174)).unwrap();
+            };
+            for wake in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (db, tool, mut swap) = older_over(dir.path());
+                if !wake {
+                    swap.drop_new();
+                    swap = Swap::new([shm_of(&db), with_end(&db, "-wal"), db.clone()].map(|f| (f.clone(), false, size_and_time(&f))));
+                    swap.ready();
+                }
+                late(&shm_of(&db));
+                swap.run().unwrap_or_else(|e| panic!("wake {wake}: {e:#}"));
+                swap.clean().unwrap();
+                assert_eq!(all_steps(dir.path()).iter().map(Vec::len).collect::<Vec<_>>(), if wake { vec![3] } else { vec![] }, "wake {wake}");
+                assert_eq!(files_left(dir.path()), 0);
+                drop(tool);
+            }
+            // Stopped with the index set aside: waking is still finished.
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let (db, tool, mut swap) = older_over(dir.path());
+                let done = stop_after(n, || swap.run());
+                let index = swap.steps.iter().find(|s| s.is_shm()).unwrap();
+                late(if index.aside() { index.old.as_ref().unwrap() } else { &index.path });
+                swap.recover().unwrap();
+                assert_eq!((steps(&db).len(), all_steps(dir.path()).len(), files_left(dir.path())), (3, 1, 0), "stopped after {n}");
+                drop(tool);
+                if done {
+                    break;
+                }
+            }
+            // Only opened, in another process: the lock tells, not the time.
+            let dir = tempfile::tempdir().unwrap();
+            let (db, _) = databases(dir.path());
+            let mut other = start_another(&db);
+            let swap = Swap::new([(shm_of(&db), false, size_and_time(&shm_of(&db)))]);
+            assert!(swap.steps[0].changed(&shm_of(&db)));
+            other.kill().unwrap();
+            other.wait().unwrap();
+            late(&shm_of(&db));
+            assert!(!swap.steps[0].changed(&shm_of(&db)));
+            // Written to since: someone is using it.
+            let dir = tempfile::tempdir().unwrap();
+            let (db, tool, mut swap) = older_over(dir.path());
+            let mut index = std::fs::read(shm_of(&db)).unwrap();
+            index[100] ^= 1;
+            std::fs::write(shm_of(&db), index).unwrap();
+            assert!(swap.run().is_err());
+            swap.drop_new();
+            assert_eq!((steps(&db).len(), files_left(dir.path())), (61, 0));
+            drop(tool);
         }
 
         /// The tool has the session open where that means its files can't be

@@ -3,7 +3,7 @@
 //! computer → prune → reindex → MCP, checking bytes at every step.
 
 use hibernut::config::{Config, Destination, DestinationKind, Paths};
-use hibernut::engine::{no_progress, ArchiveMode, Engine, RestoreOpts};
+use hibernut::engine::{no_progress, ArchiveMode, ArchiveSelect, Engine, RestoreOpts};
 use hibernut::index::{Filter, State};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,9 @@ impl World {
         cfg.agents.agy_ide_dir = Some(ai);
         cfg.compression_level = 3;
         cfg.save(&paths).unwrap();
-        Engine::open_at(paths).unwrap()
+        let mut e = Engine::open_at(paths).unwrap();
+        e.confirm_recovery_key().unwrap();
+        e
     }
 
     fn paths(&self, who: &str) -> Paths {
@@ -186,10 +188,10 @@ fn full_lifecycle() {
     assert_eq!(a.resolve("2c81").unwrap().key, claude_key);
 
     // ---- archive everything older than 7 days
-    let keys: Vec<String> = a.archive_candidates(7 * 86_400_000).unwrap().into_iter().map(|r| r.key).collect();
+    let keys: Vec<String> = a.select_archive(&ArchiveSelect { idle_ms: Some(7 * 86_400_000), ..Default::default() }).unwrap().keys();
     assert_eq!(keys.len(), 4);
     let ar = a.archive(&keys, ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(ar.archived.len(), 4, "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived.len(), 4, "{:?}", ar.failed);
     for f in &files {
         assert!(!f.exists(), "{} should be gone", f.display());
     }
@@ -231,6 +233,7 @@ fn full_lifecycle() {
     // ---- restore into a moved project folder
     let moved = w.base.join("elsewhere/data-pipeline");
     std::fs::create_dir_all(&moved).unwrap();
+    let moved = as_seen(&moved);
     let r = a
         .restore(
             &claude_key,
@@ -261,7 +264,7 @@ fn full_lifecycle() {
 
     // ---- in-use sessions are never archived
     let ar = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(ar.skipped_in_use, vec![claude_key.clone()]);
+    assert_eq!(ar.skipped_in_use.iter().map(|i| &i.key).collect::<Vec<_>>(), [&claude_key]);
     assert!(main.exists());
 
     // ---- MCP
@@ -280,7 +283,7 @@ fn full_lifecycle() {
     hibernut::mcp::execute_request(&mut a, &req[0].id).unwrap();
     assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Archived);
     let out = hibernut::mcp::call(&mut a, "check_request", &json!({"request_id": req[0].id})).unwrap();
-    assert!(out.contains("已收起"));
+    assert!(out.contains("已归档"));
 
     // ---- sync to a folder, then a second computer reads it
     let shared = w.base.join("nas");
@@ -316,15 +319,12 @@ fn full_lifecycle() {
         std::fs::read(codex_b.join(format!("sessions/2026/11/02/rollout-2026-11-02T09-00-00-{CODEX_ID}.jsonl"))).unwrap(),
         originals[3].1
     );
-    // A new computer that just adds the same folder picks up the key kept
-    // there, with nothing to type.
+    // A new computer that adds the same folder picks up the key kept there,
+    // with the backup passphrase.
     let mut d = w.engine("d");
     let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: shared.clone() } };
-    let backend = hibernut::backend::open_destination(&dest).unwrap();
-    assert!(d.adopt_key_from(backend.as_ref()).unwrap(), "switches to the key stored in the backup location");
-    assert!(!d.adopt_key_from(backend.as_ref()).unwrap(), "same key now");
-    d.cfg.destinations.push(dest);
-    d.save_config().unwrap();
+    a.set_passphrase("correct horse battery").unwrap();
+    assert!(d.add_destination(dest, Some("correct horse battery")).unwrap(), "switches to the key stored in the backup location");
     let mut d = w.engine("d");
     let s = d.sync(&no_progress).unwrap();
     assert!(s[0].error.is_none(), "{:?}", s[0].error);
@@ -411,7 +411,7 @@ fn keep_move_delete() {
 
     // ---- 收起: compressed copy lives here
     let ar = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(ar.archived, vec![claude_key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived, vec![claude_key.clone()], "{:?}", ar.failed);
     assert!(!files[0].exists());
     assert!(pack_files(&local_store) > 0, "收起 keeps its packs here");
     a.sync(&no_progress).unwrap();
@@ -422,7 +422,7 @@ fn keep_move_delete() {
     let codex_key = format!("codex:{CODEX_ID}");
     let codex_file = files.iter().find(|f| f.to_string_lossy().contains(CODEX_ID)).unwrap().clone();
     let ar = a.archive(std::slice::from_ref(&codex_key), ArchiveMode::Move, false, &no_progress).unwrap();
-    assert_eq!(ar.archived, vec![codex_key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived, vec![codex_key.clone()], "{:?}", ar.failed);
     assert!(!codex_file.exists());
     assert_eq!(a.index.session(&codex_key).unwrap().unwrap().state, State::Moved);
     a.scan(&no_progress).unwrap();
@@ -446,18 +446,18 @@ fn keep_move_delete() {
     // ---- 收起 → 移走 → 存回本机 → 放回: the compressed copy changes place,
     // the session stays put away the whole time.
     let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(r.archived.len(), 1, "{:?}", r.failed);
     assert!(pack_files(&local_store) > 0, "hibernated: compressed copy here");
     assert_eq!(a.hibernated_keys().unwrap(), vec![claude_key.clone()]);
     let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Move, false, &no_progress).unwrap();
-    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(r.archived.len(), 1, "{:?}", r.failed);
     assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Moved);
     assert_eq!(pack_files(&local_store), 0, "moved out: nothing left here");
     assert!(r.freed > 0);
     let again = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Move, false, &no_progress).unwrap();
-    assert!(again.archived.is_empty() && again.skipped_other.len() == 1, "already moved out");
+    assert!(again.archived.is_empty() && again.skipped.len() == 1, "already moved out");
     let r = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(r.archived.len(), 1, "{:?}", r.skipped_other);
+    assert_eq!(r.archived.len(), 1, "{:?}", r.failed);
     assert_eq!(a.index.session(&claude_key).unwrap().unwrap().state, State::Archived);
     assert!(pack_files(&local_store) > 0, "kept here again");
     // It wakes from the local copy even with the NAS gone.
@@ -555,7 +555,7 @@ fn usage_outlives_the_files() {
 
     // Hibernated: the originals are gone, the numbers aren't.
     let ar = a.archive(std::slice::from_ref(&claude_key), ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(ar.archived, vec![claude_key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived, vec![claude_key.clone()], "{:?}", ar.failed);
     assert!(!files[0].exists() && !sub.exists());
     a.scan_usage(&no_progress).unwrap();
     assert_eq!(numbers(&totals(&a, None, None)), all);
@@ -622,7 +622,7 @@ fn switched_off_tools_are_counted_before_hibernating() {
     a.cfg.agents.claude = false;
     let key = format!("claude:{CLAUDE_ID}");
     let ar = a.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
-    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.failed);
     let calls = report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls;
     assert_eq!(calls, 1);
 }
@@ -679,7 +679,7 @@ fn scanning_while_hibernating() {
         let keys: Vec<String> = ids.iter().map(|id| format!("claude:{id}")).collect();
         for two in keys.chunks(2) {
             let ar = a.archive(two, ArchiveMode::Keep, false, &no_progress).unwrap();
-            assert_eq!(ar.archived.len(), 2, "{:?}", ar.skipped_other);
+            assert_eq!(ar.archived.len(), 2, "{:?}", ar.failed);
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         scans.join().unwrap();
@@ -711,7 +711,7 @@ fn counted_before_a_hibernated_session_moves_out() {
     assert_eq!(a.archive(keys, ArchiveMode::Keep, false, &no_progress).unwrap().archived, vec![key.clone()]);
     a.index.conn.execute_batch("DELETE FROM usage_events; DELETE FROM usage_files;").unwrap();
     let ar = a.archive(keys, ArchiveMode::Move, false, &no_progress).unwrap();
-    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived, vec![key.clone()], "{:?}", ar.failed);
     assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Moved);
     assert_eq!(report(&a.index, Range::All, None, Some(&key), hibernut::util::now_ms()).unwrap().total.calls, 1);
 }
@@ -819,7 +819,7 @@ fn waking_while_shifting() {
             .unwrap();
         assert!(file.exists());
         assert!(rep.archived.is_empty(), "{:?}", rep.archived);
-        assert_eq!(rep.skipped_other.len(), 1);
+        assert_eq!(rep.failed.iter().map(|f| f.code).collect::<Vec<_>>(), ["changed_meanwhile"]);
         assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
         assert!(!a.index.change_state(&key, State::Archived, State::Moved).unwrap());
         assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Local);
@@ -1588,7 +1588,13 @@ fn with_places(w: &World, mut e: Engine, who: &str, names: &[&str]) -> Engine {
 
 fn hibernate(e: &mut Engine, key: &str, mode: ArchiveMode) {
     let r = e.archive(std::slice::from_ref(&key.to_string()), mode, false, &no_progress).unwrap();
-    assert_eq!(r.archived, [key], "{:?}", r.skipped_other);
+    assert_eq!(r.archived, [key], "{:?}", r.failed);
+}
+
+/// A folder as a tool started in it sees it: the temporary one is behind a
+/// link on macOS.
+fn as_seen(p: &Path) -> PathBuf {
+    if cfg!(windows) { p.components().collect() } else { p.canonicalize().unwrap() }
 }
 
 /// Wakes a session and gives back its text.
@@ -1609,9 +1615,7 @@ fn an_unplugged_drives_folder_isnt_the_drive() {
         std::fs::rename(&nas, &away).unwrap();
         std::fs::create_dir_all(nas.join("hibernut-store")).unwrap();
         if claimed_before {
-            for f in ["hibernut.json", "hibernut-key"] {
-                std::fs::copy(away.join("hibernut-store").join(f), nas.join("hibernut-store").join(f)).unwrap();
-            }
+            std::fs::copy(away.join("hibernut-store/hibernut.json"), nas.join("hibernut-store/hibernut.json")).unwrap();
         }
         let file = session(&w, "a", NEW, "written meanwhile", 9);
         assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
@@ -2098,7 +2102,7 @@ fn an_unfinished_session_isnt_deleted() {
     let (key, file) = (format!("claude:{OLD}"), w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl")));
     let dir = file.parent().unwrap();
     let meta = file.metadata().unwrap();
-    let was = (meta.len(), meta.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64);
+    let was = (meta.len(), meta.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64, serde_json::Value::Null);
     let old = dir.join(".hibernut-0-old");
     std::fs::rename(&file, &old).unwrap();
     let note = json!({"stage":"renaming","steps":[{"path":file,"new":null,"old":old,"was":was}]});
@@ -2266,9 +2270,7 @@ fn a_place_noted_by_the_older_version() {
             // The folder it was mounted at looks the same by its hibernut.json.
             std::fs::rename(&nas, &away).unwrap();
             std::fs::create_dir_all(&nas).unwrap();
-            for f in ["hibernut.json", "hibernut-key"] {
-                std::fs::copy(away.join(f), nas.join(f)).unwrap();
-            }
+            std::fs::copy(away.join("hibernut.json"), nas.join("hibernut.json")).unwrap();
             assert!(a.sync(&no_progress).unwrap()[0].error.is_some());
             assert!(a.archive(&[format!("claude:{NEW}")], ArchiveMode::Move, false, &no_progress).unwrap().archived.is_empty());
             std::fs::remove_dir_all(&nas).unwrap();
@@ -2553,7 +2555,7 @@ fn an_unfinished_session_on_a_drive_that_is_away() {
     let old = file.with_file_name(".hibernut-1-0-old");
     let m = file.metadata().unwrap();
     let time = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    let note = json!({"stage": "renaming", "steps": [{"path": file, "new": null, "old": old, "was": [m.len(), time]}]});
+    let note = json!({"stage": "renaming", "steps": [{"path": file, "new": null, "old": old, "was": [m.len(), time, null]}]});
     a.index.kv_set(&format!("unfinished:{key}"), &note.to_string()).unwrap();
     std::fs::rename(&file, &old).unwrap();
     std::fs::rename(&sessions, w.base.join("away")).unwrap();
@@ -3439,7 +3441,7 @@ fn memory_verbatim_recall_across_tools_and_archive_states() {
     assert_eq!(ar_keep.archived, vec![claude_key.clone()]);
     let move_keys = vec![codex_key.clone(), agy_key.clone()];
     let ar_move = a.archive(&move_keys, ArchiveMode::Move, false, &no_progress).unwrap();
-    assert_eq!(ar_move.archived.len(), 2, "{:?}", ar_move.skipped_other);
+    assert_eq!(ar_move.archived.len(), 2, "{:?}", ar_move.failed);
     for f in &files {
         assert!(!f.exists(), "raw session file {} must be removed from local disk", f.display());
     }
@@ -3540,7 +3542,7 @@ fn memory_bounded_backfill_and_cross_device_encrypted_sync() {
     a.backup(None, "manual", &no_progress).unwrap();
     let core_keys = vec![claude_key.clone(), codex_key.clone(), agy_key.clone()];
     let ar = a.archive(&core_keys, ArchiveMode::Move, false, &no_progress).unwrap();
-    assert_eq!(ar.archived.len(), 3, "{:?}", ar.skipped_other);
+    assert_eq!(ar.archived.len(), 3, "{:?}", ar.failed);
     let s_a = a.sync(&no_progress).unwrap();
     assert!(s_a[0].error.is_none(), "{:?}", s_a[0].error);
 
@@ -3573,10 +3575,8 @@ fn memory_bounded_backfill_and_cross_device_encrypted_sync() {
     // (both hybrid semantic vector search and BM25 + ±1 neighbors) without waking/restoring!
     let mut b = w.engine("b");
     let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } };
-    let backend = hibernut::backend::open_destination(&dest).unwrap();
-    assert!(b.adopt_key_from(backend.as_ref()).unwrap(), "Device B adopts key from NAS");
-    b.cfg.destinations.push(dest);
-    b.save_config().unwrap();
+    a.set_passphrase("correct horse battery").unwrap();
+    assert!(b.add_destination(dest, Some("correct horse battery")).unwrap(), "Device B adopts key from NAS");
     let mut b = w.engine("b");
     let s_b = b.sync(&no_progress).unwrap();
     assert!(s_b[0].error.is_none(), "{:?}", s_b[0].error);
@@ -4069,6 +4069,7 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
         cfg.compression_level = 3;
         cfg.web.port = port;
         cfg.save(&paths).unwrap();
+        Engine::open_at(paths.clone()).unwrap().confirm_recovery_key().unwrap();
     }
 
     let bin = env!("CARGO_BIN_EXE_hibernut");
@@ -4163,13 +4164,12 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
     assert!(ov2["freed_bytes"].as_u64().unwrap() > 0, "expected freed_bytes > 0 after local compression: {ov2}");
     assert_eq!(ov2["month_usage"]["tokens"].as_u64().unwrap(), tokens_before, "30d ledger preserved after put-away");
 
-    // 5. Verify legacy `put_away_mode = "backup"` maps seamlessly to `PutAwayMode::Auto` (falling back safely to `Keep`
-    // without destination), `PutAwayMode::Local` keeps an offline copy even with a destination, and `"auto"` offloads via `Move`.
+    // 5. `PutAwayMode::Auto` falls back safely to `Keep` without destination, `PutAwayMode::Local` keeps an offline copy even with a destination, and `"auto"` offloads via `Move`.
     drop(_web);
     age_file(&fresh_claude_file, 35);
     {
         let mut e = Engine::open_at(paths.clone()).unwrap();
-        e.cfg.set_key("put_away_mode", "backup").unwrap();
+        e.cfg.set_key("put_away_mode", "auto").unwrap();
         assert_eq!(e.cfg.put_away_mode, PutAwayMode::Auto);
         e.save_config().unwrap();
         assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
@@ -4288,6 +4288,7 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
         cfg.compression_level = 3;
         cfg.web.port = port;
         cfg.save(&paths).unwrap();
+        Engine::open_at(paths.clone()).unwrap().confirm_recovery_key().unwrap();
     }
 
     let claude_key = format!("claude:{claude_id}");
@@ -4412,6 +4413,7 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
 
     let relocated_proj = w.base.join("work/raft-kv-relocated");
     std::fs::rename(&claude_proj, &relocated_proj).unwrap();
+    let relocated_proj = as_seen(&relocated_proj);
 
     let (st, _) = web_http_call(port, &token, "POST", "/api/wake", Some(&json!({"key": claude_key})));
     assert_eq!(st, 200);
@@ -4436,11 +4438,11 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
 }
 
 #[test]
-fn cli_version_reports_0_2_0() {
+fn cli_version_is_the_crates() {
     let bin = env!("CARGO_BIN_EXE_hibernut");
     let out = std::process::Command::new(bin).arg("--version").output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hibernut 0.2.0");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), concat!("hibernut ", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -4613,7 +4615,8 @@ fn codex_discovery_short_ids_uuidv7_and_dir_layout_symmetry() {
             .unwrap();
         assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
         let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let mut ids: Vec<String> = rows
+        assert_eq!(rows["total"], 3);
+        let mut ids: Vec<String> = rows["items"]
             .as_array()
             .unwrap()
             .iter()

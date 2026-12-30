@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -38,6 +38,10 @@ impl Paths {
     pub fn identity_file(&self) -> PathBuf {
         self.data_dir.join("identity.txt")
     }
+    /// This computer's copy of the key wrapped with the backup passphrase.
+    pub fn wrapped_key_file(&self) -> PathBuf {
+        self.data_dir.join(crate::store::WRAPPED_KEY_FILE)
+    }
     pub fn store_dir(&self) -> PathBuf {
         self.data_dir.join("store")
     }
@@ -63,10 +67,8 @@ impl Paths {
 pub enum PutAwayMode {
     /// Offload encrypted to backup freeing 100% local space when a backup destination is set; compress locally otherwise.
     #[default]
-    #[serde(alias = "backup", alias = "move", alias = "offload")]
     Auto,
     /// Always keep an offline compressed copy on this computer, even when synced to backup.
-    #[serde(alias = "keep")]
     Local,
 }
 
@@ -79,8 +81,8 @@ impl PutAwayMode {
     }
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "auto" | "backup" | "move" | "offload" => Some(PutAwayMode::Auto),
-            "local" | "keep" => Some(PutAwayMode::Local),
+            "auto" => Some(PutAwayMode::Auto),
+            "local" => Some(PutAwayMode::Local),
             _ => None,
         }
     }
@@ -105,16 +107,17 @@ pub struct Config {
     pub auto_backup: bool,
     /// Minutes between automatic backups.
     pub backup_interval_min: u64,
-    /// Sessions not opened for this many days count as old.
+    /// Sessions not modified for this many days count as old.
     pub old_after_days: u32,
-    /// Automatically put away sessions not opened for this many days (`None` = off).
+    /// Automatically put away sessions not modified for this many days (`None` = off).
     /// TOML omits `None` on save, so field-level `#[serde(default)]` preserves `None` on reload.
     #[serde(default, deserialize_with = "deserialize_auto_archive_days")]
     pub auto_archive_days: Option<u32>,
     /// Where archived sessions live: "auto" (default: free local space when backup is set, else compress locally) or "local" (keep local offline copy).
     #[serde(default)]
     pub put_away_mode: PutAwayMode,
-    /// Whether the first-run optional backup question has been completed or skipped.
+    /// Whether the user has chosen how old sessions are archived (first-run question, `hibernut init`,
+    /// or setting auto-archive). Until then the default above is only a suggestion.
     #[serde(default)]
     pub onboarding_done: bool,
     /// Sessions modified within this many minutes count as "in use" and are never archived.
@@ -131,7 +134,8 @@ pub struct Config {
     pub account_labels: BTreeMap<String, String>,
     /// Pause automatic work (set from the tray / settings).
     pub paused: bool,
-    /// The recovery key was exported (copied, downloaded or saved) at least once.
+    /// The user has confirmed that the recovery key is saved. Nothing is
+    /// archived before that. For the current key: another one resets it.
     pub recovery_key_saved: bool,
     pub language: String,
     /// Look for a new version once a day (asks GitHub for the latest release).
@@ -274,21 +278,30 @@ impl Config {
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let text = toml::to_string_pretty(self)?;
+        // Settings may hold cloud credentials: `write_atomic` makes it private.
         crate::util::write_atomic(&paths.config_file, text.as_bytes())?;
-        restrict_permissions(&paths.config_file);
         Ok(())
+    }
+
+    /// Nobody has said yet what should happen to old sessions, so nothing may
+    /// be archived automatically. A backup location is no answer to that:
+    /// backing up leaves the originals where they are.
+    pub fn onboarding_pending(&self) -> bool {
+        !self.onboarding_done
     }
 
     /// Set a setting from a JSON value (supports bool, number, null, and string).
     pub fn set_value(&mut self, key: &str, value: &serde_json::Value) -> Result<()> {
         match key {
-            "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => match value {
+            "auto-archive" | "auto_archive" | "auto_archive_days" => match value {
                 serde_json::Value::Null | serde_json::Value::Bool(false) => {
                     self.auto_archive_days = None;
+                    self.onboarding_done = true;
                     Ok(())
                 }
                 serde_json::Value::Bool(true) => {
                     self.auto_archive_days = Some(self.old_after_days.max(1));
+                    self.onboarding_done = true;
                     Ok(())
                 }
                 serde_json::Value::Number(n) => {
@@ -303,10 +316,11 @@ impl Config {
                         self.auto_archive_days = Some(d);
                         self.old_after_days = d;
                     }
+                    self.onboarding_done = true;
                     Ok(())
                 }
                 serde_json::Value::String(s) => self.set_key(key, s),
-                _ => anyhow::bail!("{}", crate::t!("无效的自动收起设置", "Invalid auto put-away value")),
+                _ => anyhow::bail!("{}", crate::t!("无效的自动归档设置", "Invalid auto-archive value")),
             },
             _ => match value {
                 serde_json::Value::String(s) => self.set_key(key, s),
@@ -346,7 +360,7 @@ impl Config {
                     self.auto_archive_days = Some(d);
                 }
             }
-            "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => {
+            "auto-archive" | "auto_archive" | "auto_archive_days" => {
                 let trimmed = value.trim();
                 self.auto_archive_days = match trimmed.to_ascii_lowercase().as_str() {
                     "" | "0" | "0d" | "null" | "none" | "off" | "manual" | "false" => None,
@@ -362,12 +376,13 @@ impl Config {
                                 Some(d)
                             }
                         } else {
-                            let d = (crate::util::parse_duration_ms(trimmed)? / 86_400_000).max(1) as u32;
+                            let d = (crate::util::parse_duration_ms(trimmed)? / 86_400_000).clamp(1, u32::MAX as i64) as u32;
                             self.old_after_days = d;
                             Some(d)
                         }
                     }
-                }
+                };
+                self.onboarding_done = true;
             }
             "put-away-mode" | "put_away_mode" => {
                 self.put_away_mode = PutAwayMode::parse(value)
@@ -414,17 +429,6 @@ fn default_device_name() -> String {
     host.trim_end_matches(".local").replace('-', " ")
 }
 
-/// chmod 600 on Unix; settings may hold cloud credentials.
-pub fn restrict_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,20 +457,11 @@ mod tests {
         c.set_value("auto_archive_days", &json!(null)).unwrap();
         assert_eq!(c.auto_archive_days, None);
 
-        c.set_value("put_away_mode", &json!("backup")).unwrap();
-        assert_eq!(c.put_away_mode, PutAwayMode::Auto);
-        c.set_key("put-away-mode", "offload").unwrap();
-        assert_eq!(c.put_away_mode, PutAwayMode::Auto);
-        c.set_key("put-away-mode", "local").unwrap();
-        assert_eq!(c.put_away_mode, PutAwayMode::Local);
-        c.set_key("put-away-mode", "keep").unwrap();
+        c.set_value("put_away_mode", &json!("local")).unwrap();
         assert_eq!(c.put_away_mode, PutAwayMode::Local);
         c.set_key("put-away-mode", "auto").unwrap();
         assert_eq!(c.put_away_mode, PutAwayMode::Auto);
-        let legacy: Config = toml::from_str("put_away_mode = \"backup\"\n").unwrap();
-        assert_eq!(legacy.put_away_mode, PutAwayMode::Auto);
-        let legacy_keep: Config = toml::from_str("put_away_mode = \"keep\"\n").unwrap();
-        assert_eq!(legacy_keep.put_away_mode, PutAwayMode::Local);
+        assert!(c.set_key("put-away-mode", "keep").is_err());
         c.set_value("onboarding_done", &json!(true)).unwrap();
         assert!(c.onboarding_done);
 

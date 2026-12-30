@@ -6,6 +6,7 @@
 //! again. So the owner also keeps `hibernut.lock-owner` locked through the
 //! system, which lets go of it when the process ends, however that happens.
 
+use crate::util::private_file;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -81,7 +82,7 @@ impl FileLock {
             return Ok(Some((FileLock { path }, false)));
         }
         for _ in 0..2 {
-            match File::options().write(true).create_new(true).open(&path) {
+            match private_file().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
                     let _ = write!(f, "{}", std::process::id());
                     held.insert(path.clone(), Held { times: 1, owner: claim(&path), open });
@@ -137,7 +138,7 @@ fn owner_file(path: &Path) -> PathBuf {
 /// Show that the owner is alive. None where the disk can't lock files; then
 /// the pid has to do.
 fn claim(path: &Path) -> Option<File> {
-    let mut f = File::options().read(true).write(true).create(true).truncate(false).open(owner_file(path)).ok()?;
+    let mut f = private_file().read(true).write(true).create(true).truncate(false).open(owner_file(path)).ok()?;
     // Someone checking on the previous owner has it for a moment.
     for _ in 0..50 {
         match f.try_lock() {
@@ -188,7 +189,7 @@ fn left_behind(path: &Path) -> bool {
 /// Remove a lock whose process is gone. One process at a time: a second one
 /// would remove the new lock of the first.
 fn clear(path: &Path) -> Result<bool> {
-    let guard = File::create(path.with_extension("lock-takeover"))?;
+    let guard = private_file().write(true).create(true).truncate(true).open(path.with_extension("lock-takeover"))?;
     // Where the disk can't lock files, go on without.
     let _ = guard.lock();
     let stale = left_behind(path);
@@ -203,7 +204,7 @@ fn clear(path: &Path) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return false };
     // SAFETY: signal 0 only checks whether the process exists.
     let there = unsafe { libc::kill(pid, 0) } == 0;
@@ -212,7 +213,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     use std::ffi::c_void;
     #[link(name = "kernel32")]
     extern "system" {
@@ -239,7 +240,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn pid_alive(_: u32) -> bool {
+pub(crate) fn pid_alive(_: u32) -> bool {
     true
 }
 

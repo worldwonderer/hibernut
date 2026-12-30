@@ -4,12 +4,41 @@
 //! token counts of sessions whose files are gone (`usage_events`).
 
 use crate::agents::{AgentKind, Meta};
-use crate::usage::{Event, RequestFilter, Sort};
+use crate::usage::{Event, RequestFilter, Scope, Sort};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// The condition (on `usage_events u`) for requests in `span` (ms, end excluded)
+/// that `scope` lets through, and its arguments.
+fn usage_where((from, to): (i64, i64), scope: Scope) -> (String, Vec<rusqlite::types::Value>) {
+    let mut cond = String::from("1");
+    let mut args: Vec<rusqlite::types::Value> = vec![];
+    let mut add = |sql: &str, arg: rusqlite::types::Value| {
+        cond.push_str(sql);
+        args.push(arg);
+    };
+    // Without a start, reading the table in its own order is many times
+    // faster than going through the index on `ts`.
+    if from > i64::MIN {
+        add(" AND u.ts>=?", from.into());
+    }
+    if to < i64::MAX {
+        add(" AND u.ts<?", to.into());
+    }
+    if let Some(a) = scope.agent {
+        add(" AND u.agent=?", a.slug().to_string().into());
+    }
+    if let Some(s) = scope.session {
+        add(" AND u.session=?", s.to_string().into());
+    }
+    if let Some(p) = scope.project {
+        add(" AND u.session IN (SELECT key FROM sessions WHERE project=?)", p.to_string().into());
+    }
+    (cond, args)
+}
 
 pub struct Index {
     pub conn: Connection,
@@ -52,7 +81,7 @@ impl State {
     pub fn label(&self) -> &'static str {
         match self {
             State::Local => crate::i18n::s("在本机", "Here"),
-            State::Archived => crate::i18n::s("已收起", "Hibernating"),
+            State::Archived => crate::i18n::s("已归档", "Archived"),
             State::Moved => crate::i18n::s("已移走", "Moved out"),
             State::Gone => crate::i18n::s("只在备份里", "In backup"),
             State::Remote => crate::i18n::s("在另一台", "Elsewhere"),
@@ -60,13 +89,6 @@ impl State {
     }
     pub fn is_put_away(&self) -> bool {
         !matches!(self, State::Local)
-    }
-    pub fn butler_label(&self) -> &'static str {
-        if self.is_put_away() {
-            crate::i18n::s("收起来了", "Put away")
-        } else {
-            crate::i18n::s("在手边", "On hand")
-        }
     }
 }
 
@@ -86,10 +108,25 @@ pub struct SessionRow {
     pub snapshot: String,
     pub backed_up: i64,
     pub archived_at: i64,
+    /// Just restored: automatic and batch archiving leave it alone until then
+    /// (ms). The engine fills it in, see `Engine::mark_protected`.
+    pub protected_until: Option<i64>,
+}
+
+impl SessionRow {
+    /// For showing: masked once more, whatever got into the index.
+    pub fn masked(mut self) -> SessionRow {
+        let m = &mut self.meta;
+        for t in [&mut m.title, &mut m.project, &mut m.first_user, &mut m.last_reply] {
+            *t = crate::redact::for_output(t, true);
+        }
+        self
+    }
 }
 
 /// The few columns of a session the overview needs.
 pub struct SessionStat {
+    pub key: String,
     pub agent: AgentKind,
     pub state: State,
     pub device: String,
@@ -119,16 +156,40 @@ pub struct Filter {
     pub device: Option<String>,
     pub account: Option<String>,
     pub query: Option<String>,
-    /// Only sessions not opened for at least this long (ms).
+    /// Exactly this folder (`ProjectRow::project`).
+    pub project: Option<String>,
+    /// Only sessions not modified for at least this long (ms).
     pub idle_ms: Option<i64>,
     pub limit: Option<usize>,
     pub offset: usize,
     pub sort_size: bool,
 }
 
+/// A project sessions ran in.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectRow {
+    /// Its folder, as sessions have it: what `Filter::project` takes.
+    pub project: String,
+    /// The folder's own name, for display.
+    pub name: String,
+    pub sessions: u64,
+    pub last_active: i64,
+}
+
+/// Bump when what is searched is made or kept differently. An index of another
+/// version loses it, and the next scan makes it again from the sessions.
+const SCHEMA_VERSION: i64 = 2;
+const DROP_SEARCH: &str = "
+DROP TABLE IF EXISTS fts;
+DROP TABLE IF EXISTS fts_keys;
+DROP TABLE IF EXISTS memory_fts_terms;
+DROP TABLE IF EXISTS memory_fts;
+DROP TABLE IF EXISTS memory_sources;
+DROP TABLE IF EXISTS memory_chunks;
+DROP TABLE IF EXISTS memory_vectors;
+";
+
 const SCHEMA: &str = r#"
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_pack ON chunks(pack);
 CREATE TABLE IF NOT EXISTS packs(id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, raw INTEGER NOT NULL, device TEXT NOT NULL, created INTEGER NOT NULL);
@@ -165,16 +226,17 @@ CREATE TABLE IF NOT EXISTS deleted(id TEXT PRIMARY KEY, record TEXT NOT NULL) WI
 CREATE TABLE IF NOT EXISTS memory_sources(
   key TEXT PRIMARY KEY, agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
   fingerprint TEXT NOT NULL, snapshot TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '',
-  chunk_count INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
+  chunk_count INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL, unreadable INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS memory_chunks(
   id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
   agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
   title TEXT NOT NULL, project TEXT NOT NULL, ts INTEGER NOT NULL,
-  turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,
-  body TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
+  turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL, msg_start INTEGER NOT NULL, msg_end INTEGER NOT NULL,
+  body TEXT NOT NULL, segs TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
 CREATE INDEX IF NOT EXISTS memory_chunks_key ON memory_chunks(key, chunk_idx);
 CREATE INDEX IF NOT EXISTS memory_chunks_filter ON memory_chunks(agent, ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.''');
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_terms USING fts5vocab(memory_fts, row);
 CREATE TABLE IF NOT EXISTS memory_vectors(
   chunk_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
   scale REAL NOT NULL, vec BLOB NOT NULL);
@@ -203,6 +265,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
             first_user: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
             last_reply: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
             started: r.get::<_, Option<i64>>(15)?.unwrap_or(0),
+            title_derived: false,
         },
         size: r.get::<_, i64>(16)? as u64,
         mtime: r.get(17)?,
@@ -211,6 +274,7 @@ fn row_to_session(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
         snapshot: r.get(20)?,
         backed_up: r.get(21)?,
         archived_at: r.get(22)?,
+        protected_until: None,
     })
 }
 
@@ -221,39 +285,45 @@ pub fn session_key(root: &str, id: &str) -> String {
 impl Index {
     pub fn open(path: &Path) -> Result<Index> {
         if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
+            crate::util::private_dir(p)?;
+        }
+        // Made here, as SQLite would let everyone read it. Its -wal and -shm
+        // take the mode of the database. Never opened if it's there: closing it
+        // again would drop the locks other connections of this process have.
+        match crate::util::private_file().write(true).create_new(true).open(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.execute_batch(SCHEMA)?;
-        let index = Index { conn };
-        index.migrate_fts_keys()?;
-        Ok(index)
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        Index::set_up(conn)
     }
 
-    /// `fts.key` is UNINDEXED, so `WHERE key=?` on it reads every row of the
-    /// table. `fts_keys` maps a session key to its fts rowid instead; fill it
-    /// once for indexes made before it existed (dropping duplicate rows).
-    fn migrate_fts_keys(&self) -> Result<()> {
-        if self.kv_get("fts_keys")?.as_deref() == Some("1") {
-            return Ok(());
-        }
-        self.conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             DELETE FROM fts_keys;
-             INSERT OR REPLACE INTO fts_keys(key, rid) SELECT key, rowid FROM fts ORDER BY rowid;
-             DELETE FROM fts WHERE rowid NOT IN (SELECT rid FROM fts_keys);
-             INSERT INTO kv(k,v) VALUES('fts_keys','1') ON CONFLICT(k) DO UPDATE SET v='1';
-             COMMIT;",
-        )?;
-        Ok(())
+    /// From now on, wait until what is written is on the disk itself. Otherwise
+    /// a power cut may take back the last of it.
+    pub fn durable(&self, on: bool) -> Result<()> {
+        Ok(self.conn.execute_batch(if on { "PRAGMA synchronous=FULL;" } else { "PRAGMA synchronous=NORMAL;" })?)
     }
 
     pub fn open_memory() -> Result<Index> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
+        Index::set_up(Connection::open_in_memory()?)
+    }
+
+    fn set_up(conn: Connection) -> Result<Index> {
         let index = Index { conn };
-        index.migrate_fts_keys()?;
+        let version = || index.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version()? == SCHEMA_VERSION {
+            return Ok(index);
+        }
+        let tx = index.begin()?;
+        // Another process may have just done it.
+        if version()? != SCHEMA_VERSION {
+            tx.execute_batch(DROP_SEARCH)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(&format!("UPDATE sessions SET meta_fp=''; DELETE FROM kv WHERE k LIKE 'mem-imported:%'; PRAGMA user_version={SCHEMA_VERSION};"))?;
+        }
+        tx.commit()?;
         Ok(index)
     }
 
@@ -482,7 +552,11 @@ impl Index {
 
     /// Find sessions whose id starts with `prefix` (or whose key equals it).
     pub fn find_sessions(&self, prefix: &str) -> Result<Vec<SessionRow>> {
-        let like = format!("{}%", prefix.replace('%', "").replace('_', "\\_"));
+        let start = prefix.replace('%', "");
+        if start.is_empty() {
+            return Ok(vec![]); // an unset variable in a script must not mean "whichever there is"
+        }
+        let like = format!("{}%", start.replace('_', "\\_"));
         let mut st = self.conn.prepare(&format!(
             "SELECT {SESSION_COLS} FROM sessions WHERE key=?1 OR session_id LIKE ?2 ESCAPE '\\' ORDER BY mtime DESC LIMIT 20"
         ))?;
@@ -520,12 +594,14 @@ impl Index {
         Ok(())
     }
 
+    /// Secrets are masked on the way in, here and in `set_text`, whoever calls.
     pub fn set_meta(&self, key: &str, m: &Meta, meta_fp: Option<&str>) -> Result<()> {
+        let clean = crate::redact::sanitize_memory;
         self.conn.execute(
             "UPDATE sessions SET title=?2, project=?3, model=?4, account=?5, provider=?6, origin=?7, turns=?8,
              first_user=?9, last_reply=?10, started=?11, meta_fp=COALESCE(?12, meta_fp) WHERE key=?1",
             params![
-                key, m.title, m.project, m.model, m.account, m.provider, m.origin, m.turns as i64, m.first_user, m.last_reply,
+                key, clean(&m.title), clean(&m.project), m.model, m.account, m.provider, m.origin, m.turns as i64, clean(&m.first_user), clean(&m.last_reply),
                 m.started, meta_fp
             ],
         )?;
@@ -611,7 +687,7 @@ impl Index {
 
     /// Just what the overview counts, for every session (no text columns).
     pub fn session_stats(&self) -> Result<Vec<SessionStat>> {
-        let mut st = self.conn.prepare_cached("SELECT agent, state, device, size, mtime FROM sessions")?;
+        let mut st = self.conn.prepare_cached("SELECT agent, state, device, size, mtime, key FROM sessions")?;
         let rows = st.query_map([], |r| {
             Ok(SessionStat {
                 agent: AgentKind::parse(&r.get::<_, String>(0)?).unwrap_or(AgentKind::Claude),
@@ -619,6 +695,7 @@ impl Index {
                 device: r.get(2)?,
                 size: r.get::<_, i64>(3)? as u64,
                 mtime: r.get(4)?,
+                key: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -646,6 +723,10 @@ impl Index {
             wh.push("(account=? OR provider=?)".into());
             args.push(Box::new(a.clone()));
             args.push(Box::new(a.clone()));
+        }
+        if let Some(p) = &f.project {
+            wh.push("project=?".into());
+            args.push(Box::new(p.clone()));
         }
         if let Some(ms) = f.idle_ms {
             wh.push("mtime < ?".into());
@@ -684,11 +765,22 @@ impl Index {
                 row_to_session(r)
             })?
             .collect::<Result<_, _>>()?;
-        // A page past the end has no row to carry the total.
-        if rows.is_empty() && f.offset > 0 {
+        // A page past the end, or of no rows, has none to carry the total.
+        if rows.is_empty() && (f.offset > 0 || f.limit == Some(0)) {
             total = self.conn.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {where_sql}"), params.as_slice(), |r| r.get(0))?;
         }
         Ok((rows, total as usize))
+    }
+
+    /// Every project there are sessions of, the latest used first.
+    pub fn projects(&self) -> Result<Vec<ProjectRow>> {
+        let mut st = self.conn.prepare("SELECT project, COUNT(*), MAX(mtime) FROM sessions WHERE project<>'' GROUP BY project ORDER BY MAX(mtime) DESC, project")?;
+        let rows = st.query_map([], |r| {
+            let project: String = r.get(0)?;
+            let name = Meta { project: project.clone(), ..Default::default() }.project_name();
+            Ok(ProjectRow { name, project, sessions: r.get::<_, i64>(1)? as u64, last_active: r.get(2)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn text_rowid(&self, key: &str) -> Result<Option<i64>> {
@@ -723,9 +815,10 @@ impl Index {
     }
 
     pub fn set_text(&self, key: &str, title: &str, body: &str) -> Result<()> {
+        let (title, body) = (crate::redact::sanitize_memory(title), crate::redact::sanitize_memory(body));
         self.atomically(|| {
             self.delete_text_inner(key)?;
-            self.conn.prepare_cached("INSERT INTO fts(key, title, body) VALUES(?,?,?)")?.execute([key, title, body])?;
+            self.conn.prepare_cached("INSERT INTO fts(key, title, body) VALUES(?,?,?)")?.execute([key, &title, &body])?;
             let rid = self.conn.last_insert_rowid();
             self.conn.prepare_cached("INSERT INTO fts_keys(key, rid) VALUES(?,?)")?.execute(params![key, rid])?;
             Ok(())
@@ -807,29 +900,14 @@ impl Index {
         Ok(())
     }
 
-    /// Hand every request since `from` (ms) to `f`, optionally of one agent or session.
-    pub fn each_usage(&self, from: i64, agent: Option<AgentKind>, session: Option<&str>, mut f: impl FnMut(AgentKind, &Event)) -> Result<()> {
-        let mut sql = String::from(
-            "SELECT agent, ts, model, input, cache_read, cache_write, cache_write_1h, output, reasoning, fast FROM usage_events WHERE 1",
+    /// Hand every request in `span` (ms, end excluded) that `scope` lets through to `f`.
+    pub fn each_usage(&self, span: (i64, i64), scope: Scope, mut f: impl FnMut(AgentKind, &Event)) -> Result<()> {
+        let (cond, args) = usage_where(span, scope);
+        let sql = format!(
+            "SELECT u.agent, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning, u.fast FROM usage_events u WHERE {cond}"
         );
-        let slug = agent.map(|a| a.slug());
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![];
-        // Without a start, reading the table in its own order is many times
-        // faster than going through the index on `ts`.
-        if from > i64::MIN {
-            sql.push_str(" AND ts>=?");
-            args.push(&from);
-        }
-        if let Some(a) = &slug {
-            sql.push_str(" AND agent=?");
-            args.push(a);
-        }
-        if let Some(s) = &session {
-            sql.push_str(" AND session=?");
-            args.push(s);
-        }
         let mut st = self.conn.prepare_cached(&sql)?;
-        let mut rows = st.query(args.as_slice())?;
+        let mut rows = st.query(rusqlite::params_from_iter(&args))?;
         while let Some(r) = rows.next()? {
             let n = |i| r.get::<_, i64>(i).map(|v| v as u64);
             let e = Event {
@@ -857,30 +935,16 @@ impl Index {
         Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|(a, m)| Some((AgentKind::parse(&a)?, m))).collect())
     }
 
-    /// Single requests since `from` (agent, session, its title, the request) and
-    /// how many match in all. `models`: only these names (see `usage_models`).
+    /// Single requests in `span` (agent, session, its title and project, the request)
+    /// and how many match in all. `models`: only these names (see `usage_models`).
     #[allow(clippy::type_complexity)]
     pub fn usage_requests(
         &self,
-        from: i64,
+        span: (i64, i64),
         f: &RequestFilter,
         models: Option<&[(AgentKind, String)]>,
-    ) -> Result<(Vec<(AgentKind, String, Option<String>, Event)>, u64)> {
-        use rusqlite::types::Value;
-        let mut cond = String::from("1");
-        let mut args: Vec<Value> = vec![];
-        if from > i64::MIN {
-            cond.push_str(" AND u.ts>=?");
-            args.push(from.into());
-        }
-        if let Some(a) = f.agent {
-            cond.push_str(" AND u.agent=?");
-            args.push(a.slug().to_string().into());
-        }
-        if let Some(s) = &f.session {
-            cond.push_str(" AND u.session=?");
-            args.push(s.clone().into());
-        }
+    ) -> Result<(Vec<(AgentKind, String, Option<String>, Option<String>, Event)>, u64)> {
+        let (mut cond, mut args) = usage_where(span, f.scope());
         if let Some(models) = models {
             let each = vec!["(u.agent=? AND u.model=?)"; models.len()].join(" OR ");
             cond.push_str(&format!(" AND ({})", if each.is_empty() { "0" } else { &each }));
@@ -889,19 +953,32 @@ impl Index {
                 args.push(m.clone().into());
             }
         }
+        // Prices live in the program, not in the database: only it can sort by them.
+        let price = if f.unpriced || f.sort == Sort::Cost {
+            self.add_usage_cost()?;
+            "usage_cost(u.agent, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.fast, u.ts)"
+        } else {
+            "NULL"
+        };
+        if f.unpriced {
+            cond.push_str(&format!(" AND {price} IS NULL"));
+        }
         let total: i64 =
             self.conn.query_row(&format!("SELECT COUNT(*) FROM usage_events u WHERE {cond}"), rusqlite::params_from_iter(&args), |r| r.get(0))?;
+        let dir = if f.asc { "ASC" } else { "DESC" };
         let order = match f.sort {
-            // `+`: walking the index on `ts` looking for a rare model is slow.
-            Sort::Newest if from == i64::MIN && (f.agent.is_some() || models.is_some()) => "+u.ts DESC",
-            Sort::Newest => "u.ts DESC",
-            Sort::Tokens => "u.input+u.cache_write+u.output DESC, u.ts DESC",
-            Sort::Slowest => "u.ms DESC, u.ts DESC",
+            // `+`: walking the index on `ts` looking for a rare match is slow.
+            Sort::Newest if span.0 == i64::MIN && (f.agent.is_some() || f.project.is_some() || f.unpriced || models.is_some()) => format!("+u.ts {dir}"),
+            Sort::Newest => format!("u.ts {dir}"),
+            Sort::Tokens => format!("u.input+u.cache_write+u.output {dir}, u.ts DESC"),
+            // Those without a time or a price go last either way.
+            Sort::Slowest => format!("u.ms=0, u.ms {dir}, u.ts DESC"),
+            Sort::Cost => format!("cost IS NULL, cost {dir}, u.ts DESC"),
         };
         let mut st = self.conn.prepare(&format!(
-            "SELECT u.agent, u.session, s.title, u.id, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning,
+            "SELECT u.agent, u.session, s.title, s.project, u.id, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning,
                u.fast, u.effort, u.kind, u.request, u.ms
-             FROM (SELECT * FROM usage_events u WHERE {cond} ORDER BY {order}, u.id LIMIT {} OFFSET {}) u
+             FROM (SELECT u.*, {price} AS cost FROM usage_events u WHERE {cond} ORDER BY {order}, u.id LIMIT {} OFFSET {}) u
              LEFT JOIN sessions s ON s.key=u.session ORDER BY {order}, u.id",
             f.limit.min(i64::MAX as usize),
             f.offset.min(i64::MAX as usize)
@@ -909,29 +986,69 @@ impl Index {
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
             let n = |i| r.get::<_, i64>(i).map(|v| v as u64);
             let e = Event {
-                id: r.get(3)?,
-                ts: r.get(4)?,
-                model: r.get(5)?,
-                input: n(6)?,
-                cache_read: n(7)?,
-                cache_write: n(8)?,
-                cache_write_1h: n(9)?,
-                output: n(10)?,
-                reasoning: n(11)?,
-                fast: r.get(12)?,
-                effort: r.get(13)?,
-                kind: r.get(14)?,
-                request: r.get(15)?,
-                ms: r.get(16)?,
+                id: r.get(4)?,
+                ts: r.get(5)?,
+                model: r.get(6)?,
+                input: n(7)?,
+                cache_read: n(8)?,
+                cache_write: n(9)?,
+                cache_write_1h: n(10)?,
+                output: n(11)?,
+                reasoning: n(12)?,
+                fast: r.get(13)?,
+                effort: r.get(14)?,
+                kind: r.get(15)?,
+                request: r.get(16)?,
+                ms: r.get(17)?,
             };
-            Ok((AgentKind::parse(r.get_ref(0)?.as_str()?).unwrap_or(AgentKind::Claude), r.get(1)?, r.get(2)?, e))
+            Ok((AgentKind::parse(r.get_ref(0)?.as_str()?).unwrap_or(AgentKind::Claude), r.get(1)?, r.get(2)?, r.get(3)?, e))
         })?;
         Ok((rows.collect::<Result<Vec<_>, _>>()?, total as u64))
     }
 
-    /// When the oldest known request was made (ms).
-    pub fn first_usage(&self) -> Result<Option<i64>> {
-        Ok(self.conn.query_row("SELECT MIN(ts) FROM usage_events", [], |r| r.get(0))?)
+    /// Make `usage_cost(…)` available in queries: the list price in USD, or NULL.
+    fn add_usage_cost(&self) -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+        self.conn.create_scalar_function("usage_cost", 9, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+            let n = |i| c.get::<i64>(i).map(|v| v as u64);
+            let e = Event {
+                model: c.get(1)?,
+                input: n(2)?,
+                cache_read: n(3)?,
+                cache_write: n(4)?,
+                cache_write_1h: n(5)?,
+                output: n(6)?,
+                fast: c.get(7)?,
+                ts: c.get(8)?,
+                ..Default::default()
+            };
+            Ok(crate::usage::list_price(AgentKind::parse(c.get_raw(0).as_str()?).unwrap_or(AgentKind::Claude), &e))
+        })?;
+        Ok(())
+    }
+
+    /// When the oldest request `scope` lets through was made, not before `since` (ms).
+    pub fn first_usage(&self, since: i64, scope: Scope) -> Result<Option<i64>> {
+        let (cond, args) = usage_where((since, i64::MAX), scope);
+        Ok(self.conn.query_row(&format!("SELECT MIN(u.ts) FROM usage_events u WHERE {cond}"), rusqlite::params_from_iter(&args), |r| r.get(0))?)
+    }
+
+    /// Projects with requests in `span`: (project, tokens, requests), most tokens first.
+    pub fn usage_projects(&self, span: (i64, i64), scope: Scope) -> Result<Vec<(String, u64, u64)>> {
+        let (cond, args) = usage_where(span, scope);
+        let mut st = self.conn.prepare(&format!(
+            "SELECT s.project, SUM(u.input+u.cache_write+u.output) t, COUNT(*) FROM usage_events u JOIN sessions s ON s.key=u.session
+             WHERE {cond} AND s.project<>'' GROUP BY s.project ORDER BY t DESC, s.project"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(&args), |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When each request of a session was made and its `kind`, oldest first.
+    pub fn usage_times(&self, session: &str) -> Result<Vec<(i64, String)>> {
+        let mut st = self.conn.prepare_cached("SELECT ts, kind FROM usage_events WHERE session=? ORDER BY ts")?;
+        let rows = st.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Files already read for token counts: (root, path) → (size, mtime).
@@ -980,7 +1097,12 @@ impl Index {
         Ok(rows.collect::<Result<_, _>>()?)
     }
     pub fn request(&self, id: &str) -> Result<Option<Request>> {
-        Ok(self.requests(false)?.into_iter().find(|r| r.id == id || r.id.starts_with(id)))
+        let mut all = self.requests(true)?;
+        all.extend(self.requests(false)?);
+        let exact = all.iter().position(|r| r.id == id);
+        // The start of an id is enough, but not nothing at all.
+        let at = exact.or_else(|| all.iter().position(|r| id.len() >= 4 && r.id.starts_with(id)));
+        Ok(at.map(|i| all.swap_remove(i)))
     }
     pub fn set_request(&self, id: &str, status: &str, result: &str) -> Result<()> {
         self.conn.execute("UPDATE requests SET status=?2, result=?3 WHERE id=?1", params![id, status, result])?;
@@ -1059,22 +1181,22 @@ mod tests {
         assert!(ix.has_text("b").unwrap());
     }
 
+    /// Another version's search tables go; sessions and backups stay.
     #[test]
-    fn fts_keys_migration() {
+    fn another_schema_version_is_made_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         {
-            // An index from before fts_keys, with a duplicate row for "a".
             let ix = Index::open(&path).unwrap();
-            ix.conn.execute_batch("DELETE FROM kv WHERE k='fts_keys'; DROP TABLE fts_keys;").unwrap();
-            for (k, b) in [("a", "old"), ("b", "bee"), ("a", "new")] {
-                ix.conn.execute("INSERT INTO fts(key, title, body) VALUES(?,?,?)", [k, "t", b]).unwrap();
-            }
+            ix.upsert_local("claude", AgentKind::Claude, "a", "me", Some(&Meta { title: "t".into(), ..Default::default() }), 1, 1, 1, "fp").unwrap();
+            ix.set_text("claude:a", "t", "old").unwrap();
+            ix.conn.execute_batch("PRAGMA user_version=1; DROP TABLE memory_chunks; CREATE TABLE memory_chunks(id INTEGER)").unwrap();
         }
-        let ix = Index::open(&path).unwrap();
-        let n: i64 = ix.conn.query_row("SELECT COUNT(*) FROM fts", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 2);
-        assert!(ix.snippet("a", "new").unwrap().contains("new"));
-        assert!(ix.has_text("b").unwrap());
+        for _ in 0..2 {
+            let ix = Index::open(&path).unwrap();
+            assert!(!ix.has_text("claude:a").unwrap());
+            assert_eq!(ix.session_meta_fp("claude:a").unwrap().as_deref(), Some(""));
+            assert_eq!(ix.conn.query_row("SELECT COUNT(msg_start) FROM memory_chunks", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
     }
 }

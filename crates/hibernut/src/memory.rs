@@ -3,7 +3,8 @@
 //! Design principles:
 //! 1. Verbatim deterministic chunking over `Engine::transcript` (works identically
 //!    for `Local`, `Archived`, `Moved`, `Gone`, and `Remote` sessions) — zero LLM
-//!    summarization loss, balanced code fences, exact 1-based `turn_start..=turn_end`.
+//!    summarization loss, balanced code fences, and every passage knows which
+//!    messages of the conversation it is made of.
 //! 2. Double secret redaction: `redact::sanitize_memory` (`strip_blobs` + `mask`)
 //!    runs before chunking, FTS tokenization, embedding, SQLite storage, and encrypted
 //!    pack creation, and `redact::mask` runs again before returning any recall hit.
@@ -11,9 +12,11 @@
 //!    `BertModel`) with `int8` L2-normalized vector quantization, graceful BM25-only
 //!    degradation before model download, and deterministic `HIBERNUT_MEMORY_TEST_EMBEDDER=1`
 //!    for fast offline unit/E2E testing.
-//! 4. Hybrid retrieval: `int8` vector cosine search + CJK-bigram & code-identifier
-//!    FTS5 BM25 → Reciprocal Rank Fusion (RRF) → exact-phrase/identifier/proximity
-//!    reranking + recency decay → `chunk_idx ± neighbors` context attachment.
+//! 4. Hybrid retrieval: candidates from FTS5 BM25 (CJK bigrams, code identifiers
+//!    and their parts) and `int8` vector cosine search, then one score for each:
+//!    which words of the query it shows, weighted by how rare they are here, by
+//!    who said them (an answer over a tool's log), and as whole words or only
+//!    as parts; with the passages around it, the phrase, and its meaning.
 //! 5. Encrypted cross-device sync: `age`-encrypted, zstd-compressed `memory/<device>/<pack>`
 //!    objects travel alongside backups so another computer gets instant recall.
 
@@ -29,7 +32,8 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::{bert, xlm_roberta};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -37,14 +41,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// 6-layer XLM-RoBERTa (384d, BF16 safetensors ~223 MB total), CLS pooling.
 pub const DEFAULT_MODEL_ID: &str = "ibm-granite/granite-embedding-107m-multilingual";
 pub const TEST_MODEL_ID: &str = "hibernut-test-v1";
-const MEMORY_PACK_FORMAT: u32 = 1;
-const CHUNK_VERSION: &str = "v1";
+const MEMORY_PACK_FORMAT: u32 = 2;
+const CHUNK_VERSION: &str = "v2";
 
 const TARGET_CHUNK_CHARS: usize = 1350;
 const MAX_CHUNK_CHARS: usize = 2100;
 const MAX_SEQ_TOKENS: usize = 384;
 const EMBED_BATCH_SIZE: usize = 8;
-const CANDIDATE_LIMIT: usize = 120;
+const CANDIDATE_LIMIT: usize = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -80,12 +84,16 @@ pub struct MemoryStatus {
     pub model_downloaded: bool,
     pub model_ready: bool,
     pub test_embedder: bool,
+    /// `hybrid` once any session has vectors.
     pub mode: RecallMode,
+    pub coverage: Coverage,
+    /// The same numbers as in `coverage`.
     pub indexed_sessions: u64,
-    #[serde(default)]
     pub embedded_sessions: u64,
     pub total_sessions: u64,
     pub pending_sessions: u64,
+    /// Without vectors yet (0 without a model).
+    pub unembedded_sessions: u64,
     pub total_chunks: u64,
     pub embedded_chunks: u64,
     pub index_bytes: u64,
@@ -98,7 +106,14 @@ pub struct MemoryStatus {
 pub struct RecallQuery {
     pub query: String,
     pub agent: Option<AgentKind>,
+    /// Part of the project's folder.
     pub project: Option<String>,
+    /// Exactly this folder.
+    pub project_exact: Option<String>,
+    /// Only sessions of this computer (its id).
+    pub device: Option<String>,
+    /// Only sessions in one of these states (any if empty).
+    pub states: Vec<State>,
     pub since_ms: Option<i64>,
     pub limit: usize,
     pub neighbors: usize,
@@ -110,6 +125,9 @@ impl Default for RecallQuery {
             query: String::new(),
             agent: None,
             project: None,
+            project_exact: None,
+            device: None,
+            states: vec![],
             since_ms: None,
             limit: 8,
             neighbors: 1,
@@ -122,7 +140,29 @@ pub struct NeighborChunk {
     pub chunk_idx: u32,
     pub turn_start: u32,
     pub turn_end: u32,
+    pub message_start: u32,
+    pub message_end: u32,
     pub text: String,
+    pub segments: Vec<RecallSegment>,
+}
+
+/// One message's part of a passage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallSegment {
+    pub role: Role,
+    pub tool: bool,
+    pub message_index: u32,
+    pub text: String,
+}
+
+/// The words of the query a passage has, as typed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecallMatch {
+    pub exact: Vec<String>,
+    /// In another form, or only part of the word: `web` in `WebP`.
+    pub partial: Vec<String>,
+    /// How this passage writes them where that differs: `shrank` for `shrink`.
+    pub forms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,19 +173,29 @@ pub struct RecallHit {
     pub title: String,
     pub project: String,
     pub state: State,
-    #[serde(default)]
     pub is_put_away: bool,
-    #[serde(default)]
     pub resume: Option<String>,
     pub device: String,
     pub ts: i64,
     pub chunk_idx: u32,
     pub turn_start: u32,
     pub turn_end: u32,
+    /// The passage's messages, counted from 0 in the whole conversation.
+    pub message_start: u32,
+    pub message_end: u32,
+    /// The one that matches best: where to open the conversation.
+    pub message_index: u32,
+    /// Whose message that is.
+    pub kind: Role,
+    #[serde(rename = "match")]
+    pub matched: RecallMatch,
     pub score: f32,
+    /// 0–1; none if this passage has no vector (yet).
     pub semantic_score: Option<f32>,
-    pub lexical_score: Option<f32>,
+    /// 0–1.
+    pub lexical_score: f32,
     pub text: String,
+    pub segments: Vec<RecallSegment>,
     pub before: Vec<NeighborChunk>,
     pub after: Vec<NeighborChunk>,
 }
@@ -153,13 +203,16 @@ pub struct RecallHit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecallResult {
     pub query: String,
+    /// How this query was answered: `hybrid` only if vectors of the sessions
+    /// searched took part.
     pub mode: RecallMode,
     pub model_id: String,
     pub model_ready: bool,
-    pub indexed_sessions: u64,
-    #[serde(default)]
-    pub embedded_sessions: u64,
-    pub total_sessions: u64,
+    /// Of the whole library.
+    pub coverage: Coverage,
+    /// How many sessions the filters leave, and how many of those have vectors.
+    pub searched_sessions: u64,
+    pub searched_embedded_sessions: u64,
     pub elapsed_ms: u64,
     pub hits: Vec<RecallHit>,
 }
@@ -384,7 +437,7 @@ pub fn model_disk_bytes(dir: &Path) -> u64 {
 /// Short deterministic tag for encrypted memory pack filenames.
 pub fn model_pack_tag(model_id: &str) -> String {
     if model_id.is_empty() {
-        return "bm25".into();
+        return format!("bm25{CHUNK_VERSION}");
     }
     let h = blake3::hash(format!("{CHUNK_VERSION}:{model_id}").as_bytes());
     h.to_hex()[..10].to_string()
@@ -438,7 +491,7 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
     #[cfg(feature = "remote")]
     {
         use std::io::{Read, Write};
-        std::fs::create_dir_all(dir.join("1_Pooling"))?;
+        crate::util::private_dir(&dir.join("1_Pooling"))?;
         let explicit_endpoint = std::env::var("HF_ENDPOINT")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -509,10 +562,10 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
             let file_len = resp.content_length().unwrap_or(0);
             let total_goal = est_total.max(downloaded + file_len).max(1);
             if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
+                crate::util::private_dir(parent)?;
             }
             let tmp = dest.with_extension(format!("part-{}", std::process::id()));
-            let mut out = std::fs::File::create(&tmp)?;
+            let mut out = crate::util::private_file().write(true).create(true).truncate(true).open(&tmp)?;
             let mut reader = resp;
             let mut buf = vec![0u8; 256 * 1024];
             loop {
@@ -785,6 +838,11 @@ pub fn test_embed(text: &str) -> Vec<f32> {
     const DIMS: usize = 384;
     let mut vec = vec![0.0f32; DIMS];
     let mut feats = tokenize_for_fts(text);
+    // A model doesn't take two texts for alike because both ask "how did we".
+    feats.retain(|f| !is_stopword(f));
+    // Nor does a line repeated twelve times drown the rest of a passage.
+    feats.sort_unstable();
+    feats.dedup();
 
     // Lightweight bilingual concept bridges so cross-lingual semantic recall
     // is thoroughly exercised in offline unit/E2E tests too.
@@ -848,14 +906,52 @@ pub fn dot_int8(q_scale: f32, q_bytes: &[u8], d_scale: f32, d_bytes: &[u8]) -> f
 
 // ------------------------------------------------------------------ Verbatim Chunking
 
+/// One message's part of a chunk: `body[start..end]`, without its header line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Seg(pub Role, /** message index */ pub u32, pub u32, pub u32);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChunkRecord {
     pub chunk_idx: u32,
+    /// Counted from 1 (`transcript::turn_numbers`).
     pub turn_start: u32,
     pub turn_end: u32,
+    /// Counted from 0, in the whole conversation including tool messages.
+    pub msg_start: u32,
+    pub msg_end: u32,
     pub ts: i64,
     pub body: String,
-    pub tokens: String,
+    pub segs: Vec<Seg>,
+}
+
+impl ChunkRecord {
+    /// What full-text search sees: the messages, not their headers.
+    fn tokens(&self) -> String {
+        segments(&self.body, &self.segs).iter().flat_map(|(_, t)| tokenize_for_fts(t)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The messages of a chunk. Should the text not be what the offsets were made
+/// for, nothing of it is left out.
+fn segments<'a>(body: &'a str, segs: &[Seg]) -> Vec<(Seg, &'a str)> {
+    let mut at = 0;
+    let ok = segs.iter().all(|s| {
+        let fits = s.2 as usize >= at && s.3 >= s.2 && body.is_char_boundary(s.2 as usize) && body.is_char_boundary(s.3 as usize);
+        at = s.3 as usize;
+        fits
+    });
+    if !ok || segs.is_empty() {
+        let first = segs.first().map(|s| (s.0, s.1)).unwrap_or((Role::Assistant, 0));
+        return vec![(Seg(first.0, first.1, 0, body.len() as u32), body)];
+    }
+    let last = segs.len() - 1;
+    segs.iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let end = if i == last { body.len() } else { s.3 as usize };
+            (Seg(s.0, s.1, s.2, end as u32), &body[s.2 as usize..end])
+        })
+        .collect()
 }
 
 fn role_header(role: Role) -> &'static str {
@@ -866,24 +962,21 @@ fn role_header(role: Role) -> &'static str {
     }
 }
 
-/// Deterministic verbatim chunking over canonical `Engine::transcript` turns.
+/// Deterministic verbatim chunking over canonical `Engine::transcript` messages.
 /// Preserves exact lines, balances Markdown code fences when splitting oversized
-/// turns, and double-masks secrets via `redact::sanitize_memory`.
-pub fn chunk_transcript(turns: &[Turn], fallback_ts: i64) -> Vec<ChunkRecord> {
-    let mut units: Vec<(u32, i64, String)> = Vec::new();
+/// messages, and masks secrets before anything is cut.
+pub fn chunk_transcript(messages: &[Turn], fallback_ts: i64) -> Vec<ChunkRecord> {
+    let turns = crate::transcript::turn_numbers(messages);
+    let mut out: Vec<ChunkRecord> = Vec::new();
+    let mut cur: Option<ChunkRecord> = None;
+    let mut cur_chars = 0usize;
     let mut running_ts = fallback_ts;
 
-    for (idx, t) in turns.iter().enumerate() {
-        let turn_no = (idx + 1) as u32;
-        let ts = {
-            let p = parse_ts(&t.ts);
-            if p > 0 {
-                running_ts = p;
-                p
-            } else {
-                running_ts
-            }
-        };
+    for (idx, t) in messages.iter().enumerate() {
+        let p = parse_ts(&t.ts);
+        if p > 0 {
+            running_ts = p;
+        }
         let clean = crate::redact::sanitize_memory(t.text.trim());
         if clean.is_empty() {
             continue;
@@ -892,75 +985,43 @@ pub fn chunk_transcript(turns: &[Turn], fallback_ts: i64) -> Vec<ChunkRecord> {
         let parts = split_preserving_fences(&clean, MAX_CHUNK_CHARS.saturating_sub(32));
         let multi = parts.len() > 1;
         for (pi, part) in parts.into_iter().enumerate() {
-            let block = if multi {
-                format!("{who} · #{turn_no} ({}/{})\n{}", pi + 1, "…", part)
-            } else {
-                format!("{who} · #{turn_no}\n{part}")
-            };
-            units.push((turn_no, ts, block));
-        }
-    }
-
-    if units.is_empty() {
-        return vec![];
-    }
-
-    let mut out = Vec::new();
-    let mut cur_text = String::new();
-    let mut cur_chars = 0usize;
-    let mut cur_start = units[0].0;
-    let mut cur_end = units[0].0;
-    let mut cur_ts = units[0].1;
-
-    for (turn_no, ts, block) in units {
-        let bchars = block.chars().count();
-        let starts_new_exchange = block.starts_with("**User**") && cur_chars >= TARGET_CHUNK_CHARS / 2;
-        let would_exceed = !cur_text.is_empty() && (cur_chars + 2 + bchars > MAX_CHUNK_CHARS || (cur_chars >= TARGET_CHUNK_CHARS && bchars > 220));
-
-        if !cur_text.is_empty() && (starts_new_exchange || would_exceed) {
-            let body = crate::redact::sanitize_memory(&cur_text);
-            let tokens = tokenize_for_fts(&body).join(" ");
-            out.push(ChunkRecord {
-                chunk_idx: out.len() as u32,
-                turn_start: cur_start,
-                turn_end: cur_end,
-                ts: cur_ts,
-                body,
-                tokens,
+            // A part may look different without the text it was cut from.
+            let part = crate::redact::mask(&part);
+            let header = if multi { format!("{who} · #{} ({}/…)\n", idx + 1, pi + 1) } else { format!("{who} · #{}\n", idx + 1) };
+            let chars = header.chars().count() + part.chars().count();
+            let starts_new_exchange = t.role == Role::User && cur_chars >= TARGET_CHUNK_CHARS / 2;
+            let would_exceed = cur_chars + 2 + chars > MAX_CHUNK_CHARS || (cur_chars >= TARGET_CHUNK_CHARS && chars > 220);
+            if starts_new_exchange || would_exceed {
+                out.extend(cur.take());
+            }
+            let c = cur.get_or_insert_with(|| {
+                cur_chars = 0;
+                ChunkRecord {
+                    chunk_idx: out.len() as u32,
+                    turn_start: turns[idx] as u32,
+                    turn_end: 0,
+                    msg_start: idx as u32,
+                    msg_end: 0,
+                    ts: 0,
+                    body: String::new(),
+                    segs: vec![],
+                }
             });
-            cur_text.clear();
-            cur_chars = 0;
-            cur_start = turn_no;
-            cur_ts = ts;
-        }
-        if cur_text.is_empty() {
-            cur_start = turn_no;
-            cur_ts = ts;
-        } else {
-            cur_text.push_str("\n\n");
-            cur_chars += 2;
-        }
-        cur_text.push_str(&block);
-        cur_chars += bchars;
-        cur_end = turn_no;
-        if ts > 0 {
-            cur_ts = ts;
+            if !c.body.is_empty() {
+                c.body.push_str("\n\n");
+                cur_chars += 2;
+            }
+            c.body.push_str(&header);
+            let start = c.body.len() as u32;
+            c.body.push_str(&part);
+            c.segs.push(Seg(t.role, idx as u32, start, c.body.len() as u32));
+            c.turn_end = turns[idx] as u32;
+            c.msg_end = idx as u32;
+            c.ts = running_ts;
+            cur_chars += chars;
         }
     }
-
-    if !cur_text.is_empty() {
-        let body = crate::redact::sanitize_memory(&cur_text);
-        let tokens = tokenize_for_fts(&body).join(" ");
-        out.push(ChunkRecord {
-            chunk_idx: out.len() as u32,
-            turn_start: cur_start,
-            turn_end: cur_end,
-            ts: cur_ts,
-            body,
-            tokens,
-        });
-    }
-
+    out.extend(cur);
     out
 }
 
@@ -1067,94 +1128,85 @@ fn is_code_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.')
 }
 
-/// Tokenize mixed Chinese + English + code/error strings into FTS5 tokens:
-/// - CJK runs → overlapping bigrams (plus unigram if run length == 1)
-/// - Code/ASCII identifiers → normalized compound (`engine::sync_one`, `sqlite_busy`, `v0.1.6`)
-///   PLUS snake_case / kebab-case / path / camelCase sub-words (`engine`, `sync`, `one`).
-pub fn tokenize_for_fts(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
+/// Go through mixed Chinese, English and code, handing out each token and
+/// whether it is a whole word there or only part of an identifier:
+/// - CJK runs → overlapping bigrams (or the one character);
+/// - `engine::sync_one` → itself, and the words `engine` and `sync_one`, whose
+///   parts `sync` and `one` aren't whole words. Nor is the `web` of `WebP`.
+fn each_token(text: &str, mut f: impl FnMut(&str, bool)) {
+    let mut it = text.char_indices().peekable();
+    while let Some((start, c)) = it.next() {
+        let mut end = start + c.len_utf8();
         if is_cjk(c) {
-            let start = i;
-            while i < chars.len() && is_cjk(chars[i]) {
-                i += 1;
+            let mut prev = start;
+            while let Some(&(i, c)) = it.peek().filter(|(_, c)| is_cjk(*c)) {
+                it.next();
+                end = i + c.len_utf8();
+                f(&text[prev..end], true);
+                prev = i;
             }
-            let run = &chars[start..i];
-            if run.len() == 1 {
-                out.push(run[0].to_string());
-            } else {
-                for w in run.windows(2) {
-                    let mut s = String::with_capacity(6);
-                    s.push(w[0]);
-                    s.push(w[1]);
-                    out.push(s);
-                }
+            if prev == start {
+                f(&text[start..end], true);
             }
         } else if is_code_char(c) {
-            let start = i;
-            while i < chars.len() && is_code_char(chars[i]) {
-                i += 1;
+            while let Some(&(i, c)) = it.peek().filter(|(_, c)| is_code_char(*c) && !is_cjk(*c)) {
+                it.next();
+                end = i + c.len_utf8();
             }
-            let raw: String = chars[start..i]
-                .iter()
-                .collect::<String>()
-                .trim_matches(['.', ':', '-', '_'])
-                .to_string();
-            if raw.is_empty() {
-                continue;
-            }
-            let lower = raw.to_lowercase();
-            if lower.len() >= 2 || lower.chars().all(|ch| ch.is_ascii_digit()) {
-                out.push(lower.clone());
-            }
-            // Split first by namespace/member separators (`::`, `.`) so `Engine::sync_one`
-            // also emits `sync_one`, then split snake_case / kebab-case / camelCase.
+            let raw = text[start..end].trim_matches(['.', ':', '-', '_']);
+            // Lowercasing may change lengths, so find the boundaries first.
+            let mut one = |s: &str, whole: bool| {
+                if s.len() >= 2 || s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+                    if s.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
+                        f(&s.to_lowercase(), whole);
+                    } else {
+                        f(s, whole);
+                    }
+                }
+            };
+            one(raw, true);
             for member in raw.split([':', '.']) {
-                if member.is_empty() {
-                    continue;
+                if member.len() != raw.len() && member.contains('-') {
+                    one(member, true);
                 }
-                let mem_low = member.to_lowercase();
-                if mem_low != lower && mem_low.len() >= 2 {
-                    out.push(mem_low.clone());
-                }
-                for seg in member.split(['_', '-']) {
-                    if seg.is_empty() {
-                        continue;
+                for word in member.split('-') {
+                    if word.len() != raw.len() && word.len() >= 2 {
+                        one(word, true);
                     }
-                    let seg_low = seg.to_lowercase();
-                    if seg_low != lower && seg_low != mem_low && seg_low.len() >= 2 {
-                        out.push(seg_low.clone());
-                    }
-                    for sub in split_camel(seg) {
-                        let sub_low = sub.to_lowercase();
-                        if sub_low.len() >= 2 && sub_low != seg_low && sub_low != mem_low && sub_low != lower {
-                            out.push(sub_low);
+                    for seg in word.split('_') {
+                        if seg.len() != word.len() && seg.len() >= 2 {
+                            one(seg, false);
+                        }
+                        for sub in split_camel(seg) {
+                            if sub.len() >= 2 {
+                                one(sub, false);
+                            }
                         }
                     }
                 }
             }
-        } else {
-            i += 1;
         }
     }
+}
+
+pub fn tokenize_for_fts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    each_token(text, |t, _| out.push(t.to_string()));
     out
 }
 
+/// `readPackIndex` → read, Pack, Index; `HTTPServer` → HTTP, Server; `sha256` → sha, 256.
 fn split_camel(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    if !bytes.is_ascii() {
+    let b = s.as_bytes();
+    if !b.is_ascii() {
         return vec![];
     }
     let mut parts = Vec::new();
     let mut start = 0;
-    for i in 1..bytes.len() {
-        let prev = bytes[i - 1];
-        let cur = bytes[i];
+    for i in 1..b.len() {
+        let (prev, cur) = (b[i - 1], b[i]);
         let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && b.get(i + 1).is_some_and(u8::is_ascii_lowercase))
             || (prev.is_ascii_alphabetic() && cur.is_ascii_digit())
             || (prev.is_ascii_digit() && cur.is_ascii_alphabetic());
         if boundary {
@@ -1162,72 +1214,207 @@ fn split_camel(s: &str) -> Vec<&str> {
             start = i;
         }
     }
-    if start > 0 && start < bytes.len() {
+    if start > 0 {
         parts.push(&s[start..]);
     }
     parts
 }
 
+/// Forms the endings below don't lead back to their word. Only those that rarely
+/// mean something else: not `left`, `saw` or `felt`.
+const IRREGULAR: &[(&str, &[&str])] = &[
+    ("add", &["added", "adding"]), ("become", &["became"]), ("begin", &["began", "begun"]), ("bind", &["bound"]), ("break", &["broke", "broken"]), ("bring", &["brought"]), ("build", &["built"]),
+    ("buy", &["bought"]), ("catch", &["caught"]), ("choose", &["chose", "chosen"]), ("come", &["came"]), ("draw", &["drew", "drawn"]), ("eat", &["ate", "eaten"]), ("fall", &["fell", "fallen"]),
+    ("find", &["found"]), ("fix", &["fixed", "fixing"]), ("forget", &["forgot", "forgotten"]), ("freeze", &["froze", "frozen"]), ("give", &["gave", "given"]), ("go", &["went", "gone", "goes"]),
+    ("grow", &["grew", "grown"]), ("hang", &["hung"]), ("hide", &["hid", "hidden"]), ("hold", &["held"]), ("index", &["indices"]), ("keep", &["kept"]), ("know", &["knew", "known"]),
+    ("lose", &["lost"]), ("overwrite", &["overwrote", "overwritten"]), ("pay", &["paid"]), ("rebuild", &["rebuilt"]), ("rewrite", &["rewrote", "rewritten"]), ("rise", &["rose", "risen"]), ("run", &["ran"]),
+    ("sell", &["sold"]), ("send", &["sent"]), ("shake", &["shook", "shaken"]), ("shrink", &["shrank", "shrunk"]), ("sleep", &["slept"]), ("speak", &["spoke", "spoken"]), ("speed", &["sped"]),
+    ("spend", &["spent"]), ("steal", &["stole", "stolen"]), ("stick", &["stuck"]), ("take", &["took", "taken"]), ("teach", &["taught"]), ("tell", &["told"]), ("think", &["thought"]),
+    ("throw", &["threw", "thrown"]), ("try", &["tried", "tries"]), ("use", &["used", "uses", "using"]), ("wake", &["woke", "woken"]), ("win", &["won"]), ("write", &["wrote", "written"]),
+];
+
+/// `image`, `images` and `imaging` come to the same, as do `shrink` and `shrank`.
+fn stem(t: &str) -> Cow<'_, str> {
+    static BASE: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    let base = BASE.get_or_init(|| IRREGULAR.iter().flat_map(|(b, forms)| forms.iter().map(|f| (*f, *b))).collect());
+    let t = base.get(t).copied().unwrap_or(t);
+    // The settings of an app aren't what is set.
+    if t.len() < 4 || t.starts_with("setting") || !t.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Cow::Borrowed(if t == "settings" { "setting" } else { t });
+    }
+    let cut = |end: &str, min: usize| t.strip_suffix(end).filter(|r| r.len() >= min);
+    let mut s = t;
+    if !t.ends_with("ss") {
+        if let Some(r) = cut("ing", 4).or_else(|| cut("ed", 4)) {
+            // `dropped`, `running`; but `called`, `passed`.
+            let b = r.as_bytes();
+            let twice = b[b.len() - 1] == b[b.len() - 2] && !b"aeiouls".contains(&b[b.len() - 1]);
+            s = &r[..r.len() - usize::from(twice)];
+        } else if let Some(r) = cut("s", 3) {
+            s = r;
+        }
+    }
+    match s.strip_suffix('y') {
+        // `query` and `queries`, `retry` and `retried`.
+        Some(r) if r.len() >= 2 && !r.ends_with(['a', 'e', 'i', 'o', 'u']) => Cow::Owned(format!("{r}i")),
+        _ => Cow::Borrowed(s.strip_suffix('e').filter(|r| r.len() >= 3).unwrap_or(s)),
+    }
+}
+
+/// How the forms of a word may be written, for looking them up in the index.
+fn forms(t: &str) -> Vec<String> {
+    let s = stem(t);
+    let mut out = vec![t.to_string()];
+    if !s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return out;
+    }
+    out.extend(["", "s", "e", "es", "ed", "ing"].map(|end| format!("{s}{end}")));
+    if let Some(r) = s.strip_suffix('i') {
+        out.extend(["y", "ying"].map(|end| format!("{r}{end}")));
+    }
+    if let Some(last) = s.chars().last() {
+        out.extend(["ed", "ing"].map(|end| format!("{s}{last}{end}")));
+    }
+    if let Some((base, more)) = IRREGULAR.iter().find(|(b, _)| stem(b) == s) {
+        out.push(base.to_string());
+        out.extend(more.iter().map(|f| f.to_string()));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Words that say nothing about what is searched for, however rare they are here.
 fn is_stopword(t: &str) -> bool {
     matches!(
         t,
-        "the" | "a" | "an" | "is" | "are" | "was" | "were" | "to" | "of" | "in" | "on" | "for"
-            | "and" | "or" | "with" | "how" | "why" | "what" | "when" | "where" | "did" | "do"
-            | "does" | "we" | "it" | "this" | "that" | "from" | "by"
+        "the" | "a" | "an" | "is" | "are" | "was" | "were" | "be" | "been" | "being" | "am" | "to" | "of" | "in" | "on" | "at" | "for" | "as" | "and" | "or" | "but" | "if" | "so" | "than" | "then" | "with" | "without"
+            | "how" | "why" | "what" | "when" | "where" | "which" | "who" | "whose" | "did" | "do" | "does" | "done" | "doing" | "have" | "has" | "had" | "can" | "could" | "should" | "would" | "will" | "shall" | "may"
+            | "might" | "must" | "i" | "me" | "my" | "we" | "us" | "our" | "you" | "your" | "they" | "them" | "their" | "he" | "she" | "it" | "its" | "this" | "that" | "these" | "those" | "there" | "here" | "from" | "by"
+            | "about" | "into" | "again" | "also" | "just" | "some" | "any" | "all" | "please" | "let" | "get" | "got" | "make" | "made" | "last" | "time"
+            // What is left of `couldn't` and the like.
+            | "aren" | "cannot" | "couldn" | "didn" | "doesn" | "don" | "hadn" | "hasn" | "haven" | "isn" | "ll" | "re" | "shouldn" | "ve" | "wasn" | "weren" | "won" | "wouldn"
     )
 }
 
-fn is_code_like_query_token(raw_query: &str, tok: &str) -> bool {
-    if tok.contains(['_', ':', '.', '-']) || tok.chars().any(|c| c.is_ascii_digit()) {
-        return true;
-    }
-    // CamelCase or ALL_CAPS identifier in the original query.
-    raw_query.split_whitespace().any(|w| {
-        let clean = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-        clean.eq_ignore_ascii_case(tok)
-            && clean.chars().filter(|c| c.is_ascii_uppercase()).count() >= 1
-            && clean.len() >= 3
-            && (clean.chars().skip(1).any(|c| c.is_ascii_uppercase()) || clean.contains('_'))
-    })
+/// Characters most Chinese questions are made of, whatever they are about.
+fn is_stop_char(c: char) -> bool {
+    "的了是在我们你他她它这那哪个么什怎为吗呢吧啊把被就都也还和与或而但如何时候要会能可以有没不很上下里中到从对让给用做说看想问请个次些之前后来去过着得地".contains(c)
 }
 
-fn build_fts_query(raw_query: &str) -> (Option<String>, Vec<String>, Vec<String>) {
-    let all_tokens = tokenize_for_fts(raw_query);
-    let mut seen = HashSet::new();
-    let mut unique: Vec<String> = Vec::new();
-    for t in all_tokens {
-        if seen.insert(t.clone()) {
-            unique.push(t);
+/// How a word of the query may turn up in a text.
+#[derive(Debug)]
+struct Term {
+    /// As typed.
+    show: String,
+    text: String,
+    /// The parts of an identifier.
+    parts: Vec<String>,
+    cjk: bool,
+    /// Two CJK terms next to each other in the query.
+    follows: bool,
+    /// An identifier, error code or version: means one thing only.
+    ident: bool,
+    weight: f32,
+    /// The term before it in the query, small words aside.
+    after: Option<usize>,
+}
+
+fn parse_query(raw: &str) -> Vec<Term> {
+    let mut out: Vec<Term> = vec![];
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        let same = |x: char| if is_cjk(c) { is_cjk(x) } else { is_code_char(x) && !is_cjk(x) };
+        if !same(c) {
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let run = &rest[..rest.find(|x| !same(x)).unwrap_or(rest.len())];
+        rest = &rest[run.len()..];
+        if is_cjk(c) {
+            let mut follows = false;
+            let many = run.chars().count() > 2;
+            each_token(run, |t, _| {
+                let stops = t.chars().filter(|c| is_stop_char(*c)).count();
+                // Overlapping pairs say most things twice.
+                let weight = [if many { 0.6 } else { 1.0 }, 0.12, 0.02][stops.min(2)];
+                out.push(Term { show: t.into(), text: t.into(), parts: vec![], cjk: true, follows, ident: false, weight, after: None });
+                follows = true;
+            });
+            continue;
+        }
+        let run = run.trim_matches(['.', ':', '-', '_']);
+        // `docker-compose` is two words, `v0.1.6` is one.
+        let pieces: Vec<&str> = run.split(['.', ':', '-']).filter(|p| !p.is_empty()).collect();
+        let words = if pieces.iter().all(|p| p.chars().count() >= 2 && p.chars().any(char::is_alphabetic)) { pieces } else { vec![run] };
+        // A file name or a path: as precise in a log as anywhere, unlike its words.
+        let file = words.len() > 1 && run.contains(['.', ':']);
+        for w in words {
+            let text = w.to_lowercase();
+            if text.is_empty() || (text.len() < 2 && !text.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let mut parts: Vec<String> = vec![];
+            each_token(w, |t, whole| {
+                if !whole && !parts.iter().any(|p| p == t) {
+                    parts.push(t.into());
+                }
+            });
+            let upper = w.chars().filter(char::is_ascii_uppercase).count();
+            let ident = w.contains(['_', '.', ':', '-']) || (w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic)) || (w.len() >= 3 && w.chars().skip(1).any(|c| c.is_ascii_uppercase()) && upper < 12);
+            let weight = if is_stopword(&text) { 0.0 } else if ident { 1.5 } else { 1.0 };
+            // `log in` is mostly written `login` where it is a thing, `backed up` `backup`.
+            let joined = matches!(text.as_str(), "in" | "out" | "up" | "down" | "back" | "off" | "over").then(|| out.last()).flatten().filter(|p| !p.cjk && !p.ident && p.weight > 0.0 && !is_stopword(&p.text));
+            let joined = joined.map(|p| format!("{}{text}", stem(&p.text)));
+            out.push(Term { show: w.into(), text, parts, cjk: false, follows: false, ident: ident || file, weight, after: None });
+            if let Some(text) = joined {
+                out.push(Term { show: text.clone(), text, parts: vec![], cjk: false, follows: false, ident: false, weight: 1.0, after: None });
+            }
         }
     }
-    let filtered: Vec<String> = unique.iter().filter(|t| !is_stopword(t)).cloned().collect();
-    let active = if filtered.is_empty() { unique } else { filtered };
-    if active.is_empty() {
-        return (None, vec![], vec![]);
+    let mut seen = HashSet::new();
+    out.retain(|t| seen.insert(t.text.clone()));
+    if out.iter().all(|t| t.weight == 0.0) {
+        // Nothing but small words: then they are what is searched for.
+        out.iter_mut().for_each(|t| t.weight = 1.0);
     }
-    let code_tokens: Vec<String> = active
-        .iter()
-        .filter(|t| is_code_like_query_token(raw_query, t))
-        .cloned()
-        .collect();
-    let expr = active
-        .iter()
-        .take(32)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    (Some(expr), active, code_tokens)
+    out.truncate(48);
+    let mut before = None;
+    for (i, t) in out.iter_mut().enumerate().filter(|(_, t)| t.weight > 0.0) {
+        t.after = before;
+        before = Some(i);
+    }
+    out
+}
+
+/// The full-text query for candidates; `Found` then looks closer.
+fn fts_expr(terms: &[Term]) -> String {
+    let mut any: Vec<String> = vec![];
+    let mut add = |t: &str| {
+        let s = stem(t);
+        // The other forms of a word mostly start the same.
+        let start = (s.len() >= 4 && s.bytes().all(|b| b.is_ascii_lowercase())).then(|| format!("\"{s}\"*"));
+        let rest = forms(t).into_iter().filter(|f| start.is_none() || !f.starts_with(s.as_ref())).map(|f| format!("\"{}\"", f.replace('"', "\"\"")));
+        for q in start.iter().cloned().chain(rest) {
+            if !any.contains(&q) {
+                any.push(q);
+            }
+        }
+    };
+    for t in terms.iter().filter(|t| t.weight > 0.1) {
+        add(&t.text);
+        t.parts.iter().filter(|p| p.len() >= 3).for_each(|p| add(p));
+    }
+    any.join(" OR ")
 }
 
 // ------------------------------------------------------------------ Encrypted Sync Pack
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPackChunk {
-    pub chunk_idx: u32,
-    pub turn_start: u32,
-    pub turn_end: u32,
-    pub ts: i64,
-    pub body: String,
+    #[serde(flatten)]
+    pub chunk: ChunkRecord,
+    /// Empty when this session has no vectors.
     #[serde(default)]
     pub scale: f32,
     #[serde(default)]
@@ -1254,285 +1441,347 @@ pub struct MemoryPack {
 
 // ------------------------------------------------------------------ SQLite Storage & Indexing
 
-pub fn upsert_session_memory(
-    index: &Index,
-    row: &SessionRow,
-    chunks: &[ChunkRecord],
-    model_id: &str,
-    dims: usize,
-    vectors: Option<&[(f32, Vec<u8>)]>,
-) -> Result<()> {
-    let clean_title = crate::redact::sanitize_memory(&row.meta.title);
-    let clean_project = crate::redact::sanitize_memory(&row.meta.project);
-    let title_tokens = tokenize_for_fts(&clean_title).join(" ");
+/// What a passage is embedded with: the title and what was said, tool output
+/// last because the model only reads the first few hundred tokens.
+fn passage(title: &str, body: &str, segs: &[Seg]) -> String {
+    let segs = segments(body, segs);
+    let said = segs.iter().filter(|s| s.0 .0 != Role::Tool).chain(segs.iter().filter(|s| s.0 .0 == Role::Tool));
+    let mut out = title.to_string();
+    for (_, t) in said {
+        out.push('\n');
+        out.push_str(t);
+    }
+    out.trim().to_string()
+}
 
-    index.conn.execute_batch("SAVEPOINT mem_upsert")?;
-    let res = (|| -> Result<()> {
+/// Store a session's text for search, in place of what was there.
+fn store_chunks(index: &Index, row: &SessionRow, chunks: &[ChunkRecord], unreadable: bool) -> Result<()> {
+    let clean = crate::redact::sanitize_memory;
+    let title = clean(&row.meta.title);
+    let project = clean(&row.meta.project);
+    let title_tokens = tokenize_for_fts(&title).join(" ");
+    atomically(index, || {
         delete_session_memory_inner(index, &row.key)?;
-        for (i, ch) in chunks.iter().enumerate() {
-            let safe_body = crate::redact::sanitize_memory(&ch.body);
-            index.conn.prepare_cached(
-                "INSERT INTO memory_chunks(key, chunk_idx, agent, session_id, device, title, project, ts, turn_start, turn_end, body, tokens)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            )?.execute(params![
-                row.key,
-                ch.chunk_idx as i64,
-                row.agent.slug(),
-                row.session_id,
-                row.device,
-                clean_title,
-                clean_project,
-                ch.ts,
-                ch.turn_start as i64,
-                ch.turn_end as i64,
-                safe_body,
-                ch.tokens,
-            ])?;
-            let rowid = index.conn.last_insert_rowid();
+        for ch in chunks {
+            // Whoever made it: a pack may come from another computer.
+            let mut ch = ch.clone();
+            ch.body = clean(&ch.body);
+            let tokens = ch.tokens();
+            index
+                .conn
+                .prepare_cached(
+                    "INSERT INTO memory_chunks(key, chunk_idx, agent, session_id, device, title, project, ts, turn_start, turn_end, msg_start, msg_end, body, segs, tokens)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                )?
+                .execute(params![
+                    row.key, ch.chunk_idx, row.agent.slug(), row.session_id, row.device, title, project, ch.ts, ch.turn_start, ch.turn_end, ch.msg_start, ch.msg_end,
+                    ch.body, serde_json::to_string(&ch.segs)?, tokens
+                ])?;
             index
                 .conn
                 .prepare_cached("INSERT INTO memory_fts(rowid, title, tokens) VALUES(?1,?2,?3)")?
-                .execute(params![rowid, title_tokens, ch.tokens])?;
-            if let Some(vecs) = vectors {
-                if let Some((scale, bytes)) = vecs.get(i) {
-                    if !model_id.is_empty() && !bytes.is_empty() {
-                        index
-                            .conn
-                            .prepare_cached(
-                                "INSERT INTO memory_vectors(chunk_id, model_id, dims, scale, vec) VALUES(?1,?2,?3,?4,?5)",
-                            )?
-                            .execute(params![rowid, model_id, dims as i64, *scale as f64, bytes])?;
-                    }
-                }
-            }
+                .execute(params![index.conn.last_insert_rowid(), title_tokens, tokens])?;
         }
-        let stored_model = if vectors.is_some() { model_id } else { "" };
         index
             .conn
             .prepare_cached(
-                "INSERT OR REPLACE INTO memory_sources(key, agent, session_id, device, fingerprint, snapshot, model_id, chunk_count, updated)
+                "INSERT INTO memory_sources(key, agent, session_id, device, fingerprint, snapshot, chunk_count, updated, unreadable)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             )?
-            .execute(params![
-                row.key,
-                row.agent.slug(),
-                row.session_id,
-                row.device,
-                row.fingerprint,
-                row.snapshot,
-                stored_model,
-                chunks.len() as i64,
-                now_ms(),
-            ])?;
+            .execute(params![row.key, row.agent.slug(), row.session_id, row.device, row.fingerprint, row.snapshot, chunks.len() as i64, now_ms(), unreadable])?;
         Ok(())
-    })();
+    })
+}
 
-    match res {
-        Ok(()) => {
-            index.conn.execute_batch("RELEASE mem_upsert")?;
-            Ok(())
+/// Add vectors to a session's chunks (id, scale, vector), unless its text has
+/// changed since they were read.
+fn store_vectors(index: &Index, key: &str, fingerprint: &str, model_id: &str, dims: usize, vectors: &[(i64, f32, Vec<u8>)]) -> Result<bool> {
+    let mut same = true;
+    atomically(index, || {
+        let n = index.conn.prepare_cached("UPDATE memory_sources SET model_id=?3 WHERE key=?1 AND fingerprint=?2 AND chunk_count=?4")?.execute(params![key, fingerprint, model_id, vectors.len() as i64])?;
+        same = n == 1 && vectors.iter().all(|v| index.conn.prepare_cached("SELECT 1 FROM memory_chunks WHERE id=?1 AND key=?2").and_then(|mut s| s.exists(params![v.0, key])).unwrap_or(false));
+        if !same {
+            index.conn.prepare_cached("UPDATE memory_sources SET model_id='' WHERE key=?1")?.execute([key])?;
+            return Ok(());
         }
+        for (id, scale, vec) in vectors {
+            index
+                .conn
+                .prepare_cached("INSERT OR REPLACE INTO memory_vectors(chunk_id, model_id, dims, scale, vec) VALUES(?1,?2,?3,?4,?5)")?
+                .execute(params![id, model_id, dims as i64, *scale as f64, vec])?;
+        }
+        Ok(())
+    })?;
+    Ok(same)
+}
+
+fn atomically(index: &Index, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    index.conn.execute_batch("SAVEPOINT memory")?;
+    match f() {
+        Ok(()) => Ok(index.conn.execute_batch("RELEASE memory")?),
         Err(e) => {
-            let _ = index.conn.execute_batch("ROLLBACK TO mem_upsert; RELEASE mem_upsert");
+            let _ = index.conn.execute_batch("ROLLBACK TO memory; RELEASE memory");
             Err(e)
         }
     }
 }
 
+/// Its first statement writes, so the write lock is taken before anything is read.
 pub fn delete_session_memory_inner(index: &Index, key: &str) -> Result<()> {
-    let ids: Vec<i64> = {
-        let mut st = index.conn.prepare_cached("SELECT id FROM memory_chunks WHERE key=?")?;
-        let rows = st.query_map([key], |r| r.get(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
+    index.conn.prepare_cached("DELETE FROM memory_sources WHERE key=?")?.execute([key])?;
+    let ids: Vec<i64> = index.conn.prepare_cached("DELETE FROM memory_chunks WHERE key=? RETURNING id")?.query_map([key], |r| r.get(0))?.collect::<Result<_, _>>()?;
     for id in ids {
         index.conn.prepare_cached("DELETE FROM memory_fts WHERE rowid=?")?.execute([id])?;
         index.conn.prepare_cached("DELETE FROM memory_vectors WHERE chunk_id=?")?.execute([id])?;
     }
-    index.conn.prepare_cached("DELETE FROM memory_chunks WHERE key=?")?.execute([key])?;
-    index.conn.prepare_cached("DELETE FROM memory_sources WHERE key=?")?.execute([key])?;
     Ok(())
 }
 
-fn source_state(index: &Index, key: &str) -> Result<Option<(String, String, String)>> {
-    Ok(index
+/// Is what was read of session `s` (its `memory_sources` row `m`) still current?
+const CURRENT: &str = "(m.key IS NOT NULL AND CASE WHEN s.fingerprint<>'' THEN m.fingerprint=s.fingerprint ELSE m.snapshot=s.snapshot END)";
+/// A session that couldn't be read may be readable later: its backup location
+/// is back, or another computer sent its text.
+const RETRY_UNREADABLE_MS: i64 = 6 * 3_600_000;
+
+/// How much of the library search covers. A session is searchable once its text
+/// has been read, and counts as such also when there was nothing in it to read
+/// or it couldn't be read, so `complete` is always reached.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Coverage {
+    /// Every session hibernut lists: here, hibernating, moved out, only in the
+    /// backup, or on another computer.
+    pub discovered_sessions: u64,
+    pub fts_indexed_sessions: u64,
+    /// New or changed since they were read. Always discovered − indexed.
+    pub pending_sessions: u64,
+    /// Those with vectors of the model in use, for search by meaning.
+    pub embedded_sessions: u64,
+    /// Of the indexed ones, those that couldn't be read (retried now and then).
+    pub unreadable_sessions: u64,
+    /// Nothing pending.
+    pub complete: bool,
+}
+
+/// The only place coverage is worked out, so every screen says the same.
+/// `model`: whose vectors count ("" for none).
+pub fn coverage(index: &Index, model: &str) -> Result<Coverage> {
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM({CURRENT}),0), COALESCE(SUM({CURRENT} AND ?1<>'' AND m.model_id=?1),0), COALESCE(SUM({CURRENT} AND m.unreadable),0)
+         FROM sessions s LEFT JOIN memory_sources m ON m.key=s.key"
+    );
+    let c: (i64, i64, i64, i64) = index.conn.prepare_cached(&sql)?.query_row([model], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(Coverage {
+        discovered_sessions: c.0 as u64,
+        fts_indexed_sessions: c.1 as u64,
+        pending_sessions: (c.0 - c.1) as u64,
+        embedded_sessions: c.2 as u64,
+        unreadable_sessions: c.3 as u64,
+        complete: c.0 == c.1,
+    })
+}
+
+/// The model whose vectors are in use, "" without one.
+fn model_in_use(paths: &Paths) -> String {
+    let spec = active_model_spec_for(paths);
+    let ready = is_test_embedder_enabled_for(paths) || is_model_downloaded(&model_dir_for(paths, &spec.id));
+    if ready { spec.id } else { String::new() }
+}
+
+pub fn engine_coverage(engine: &Engine) -> Result<Coverage> {
+    coverage(&engine.index, &model_in_use(&engine.paths))
+}
+
+/// Sessions whose text must be read (`true`) or that only lack vectors of
+/// `model`, the most recent first.
+fn todo(index: &Index, model: &str) -> Result<Vec<(String, bool)>> {
+    let sql = format!(
+        "SELECT s.key, NOT {CURRENT} OR (m.unreadable AND m.updated<?2) AS text FROM sessions s LEFT JOIN memory_sources m ON m.key=s.key
+         WHERE text OR (?1<>'' AND m.model_id<>?1) ORDER BY text DESC, s.mtime DESC"
+    );
+    let mut st = index.conn.prepare_cached(&sql)?;
+    let rows = st.query_map(params![model, now_ms() - RETRY_UNREADABLE_MS], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Read a session (from disk or its backup) and make it searchable by text.
+/// Returns how many passages it has.
+fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
+    let messages = match engine.read_transcript(&row.key, None) {
+        Ok((_, m)) => m,
+        Err(e) => {
+            // Keep what an earlier version of it said, and don't try again at once.
+            let n = engine.index.conn.execute(
+                "UPDATE memory_sources SET fingerprint=?2, snapshot=?3, updated=?4, unreadable=1 WHERE key=?1",
+                params![row.key, row.fingerprint, row.snapshot, now_ms()],
+            )?;
+            if n == 0 {
+                store_chunks(&engine.index, row, &[], true)?;
+            }
+            return Err(e);
+        }
+    };
+    let chunks = chunk_transcript(&messages, if row.mtime > 0 { row.mtime } else { row.meta.started });
+    store_chunks(&engine.index, row, &chunks, false)?;
+    if row.state != State::Local {
+        // `scan` doesn't read these. After the index was lost there is only
+        // the first and last message, from the list of backups.
+        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&messages, 200_000))?;
+    }
+    Ok(chunks.len())
+}
+
+/// Give an indexed session its vectors, from the text already in the index.
+fn embed_session(engine: &Engine, key: &str, embedder: &ActiveEmbedder) -> Result<usize> {
+    let ix = &engine.index;
+    let Some(fp) = ix.conn.prepare_cached("SELECT fingerprint FROM memory_sources WHERE key=?")?.query_row([key], |r| r.get::<_, String>(0)).optional()? else { return Ok(0) };
+    let passages: Vec<(i64, String)> = ix
         .conn
-        .prepare_cached("SELECT fingerprint, snapshot, model_id FROM memory_sources WHERE key=?")?
-        .query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?)
+        .prepare_cached("SELECT id, title, body, segs FROM memory_chunks WHERE key=? ORDER BY chunk_idx")?
+        .query_map([key], |r| {
+            let segs: Vec<Seg> = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
+            Ok((r.get(0)?, passage(&r.get::<_, String>(1)?, &r.get::<_, String>(2)?, &segs)))
+        })?
+        .collect::<Result<_, _>>()?;
+    let (ids, texts): (Vec<i64>, Vec<String>) = passages.into_iter().unzip();
+    let vectors: Vec<(i64, f32, Vec<u8>)> = ids
+        .into_iter()
+        .zip(embedder.embed_passages(&texts)?)
+        .map(|(id, v)| {
+            let (scale, bytes) = quantize_int8(&v);
+            (id, scale, bytes)
+        })
+        .collect();
+    let stored = store_vectors(ix, key, &fp, embedder.model_id(), embedder.dims(), &vectors)?;
+    Ok(if stored { vectors.len() } else { 0 })
 }
 
-fn session_needs_indexing(index: &Index, row: &SessionRow, target_model_id: &str) -> Result<bool> {
-    let Some((fp, snap, mid)) = source_state(index, &row.key)? else {
-        return Ok(true);
-    };
-    let same_revision = (!row.fingerprint.is_empty() && fp == row.fingerprint)
-        || (row.fingerprint.is_empty() && !row.snapshot.is_empty() && snap == row.snapshot);
-    if !same_revision {
-        return Ok(true);
+/// Give a session backed up here the encrypted pack that lets another computer
+/// search it without reading it again. Made from the index, so with vectors if
+/// it has any; without, only if there is no model that would add them soon.
+fn ensure_pack(engine: &Engine, key: &str, embedder: bool) -> Result<bool> {
+    let Some(row) = engine.index.session(key)? else { return Ok(false) };
+    if row.device != engine.cfg.device_id || row.snapshot.is_empty() {
+        return Ok(false);
     }
-    if !target_model_id.is_empty() && mid != target_model_id {
-        return Ok(true);
+    let sql = format!("SELECT m.model_id FROM sessions s JOIN memory_sources m ON m.key=s.key WHERE s.key=? AND NOT m.unreadable AND {CURRENT}");
+    let Some(model_id) = engine.index.conn.prepare_cached(&sql)?.query_row([key], |r| r.get::<_, String>(0)).optional()? else { return Ok(false) };
+    if model_id.is_empty() && embedder {
+        return Ok(false);
     }
-    Ok(false)
-}
-
-/// Index a single session (reading its transcript from disk or backup) and,
-/// when backed up on this device, emit an `age`-encrypted memory sync pack.
-pub fn index_one_session(
-    engine: &Engine,
-    row: &SessionRow,
-    embedder: Option<&ActiveEmbedder>,
-) -> Result<(usize, usize, bool)> {
-    let sanitized_row = SessionRow {
-        meta: crate::agents::Meta {
-            title: crate::redact::sanitize_memory(&row.meta.title),
-            project: crate::redact::sanitize_memory(&row.meta.project),
-            ..row.meta.clone()
-        },
-        ..row.clone()
-    };
-    let (_, turns) = engine.transcript(&row.key, None)?;
-    let fallback_ts = if row.mtime > 0 { row.mtime } else { row.meta.started };
-    let chunks = chunk_transcript(&turns, fallback_ts);
-
-    let (model_id, dims, vectors) = if let Some(emb) = embedder {
-        if chunks.is_empty() {
-            (emb.model_id().to_string(), emb.dims(), Some(vec![]))
-        } else {
-            let texts: Vec<String> = chunks
-                .iter()
-                .map(|c| {
-                    if sanitized_row.meta.title.is_empty() {
-                        c.body.clone()
-                    } else {
-                        format!("{}\n{}", sanitized_row.meta.title, c.body)
-                    }
-                })
-                .collect();
-            let floats = emb.embed_passages(&texts)?;
-            let quant: Vec<(f32, Vec<u8>)> = floats.iter().map(|v| quantize_int8(v)).collect();
-            (emb.model_id().to_string(), emb.dims(), Some(quant))
-        }
-    } else {
-        (String::new(), 0, None)
-    };
-
-    let embedded_cnt = vectors.as_ref().map(|v| v.len()).unwrap_or(0);
-    upsert_session_memory(&engine.index, &sanitized_row, &chunks, &model_id, dims, vectors.as_deref())?;
-
-    let mut wrote_pack = false;
-    if row.device == engine.cfg.device_id && !row.snapshot.is_empty() {
-        let tag = model_pack_tag(&model_id);
-        let pack_id = format!("{}-{tag}", row.snapshot);
-        let mem_key = format!("memory/{}/{pack_id}", engine.cfg.device_id);
-        if !engine.store.local.exists(&mem_key).unwrap_or(false) {
-            let pack_chunks: Vec<MemoryPackChunk> = chunks
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let (scale, vec) = vectors
-                        .as_ref()
-                        .and_then(|vs| vs.get(i))
-                        .cloned()
-                        .unwrap_or((0.0, vec![]));
-                    MemoryPackChunk {
-                        chunk_idx: c.chunk_idx,
-                        turn_start: c.turn_start,
-                        turn_end: c.turn_end,
-                        ts: c.ts,
-                        body: crate::redact::sanitize_memory(&c.body),
-                        scale,
-                        vec,
-                    }
-                })
-                .collect();
-            let pack = MemoryPack {
-                format: MEMORY_PACK_FORMAT,
-                key: row.key.clone(),
-                root: row.root.clone(),
-                agent: row.agent.slug().to_string(),
-                session_id: row.session_id.clone(),
-                device: row.device.clone(),
-                snapshot: row.snapshot.clone(),
-                fingerprint: row.fingerprint.clone(),
-                title: sanitized_row.meta.title.clone(),
-                project: sanitized_row.meta.project.clone(),
-                model_id: model_id.clone(),
-                dims,
-                created: now_ms(),
-                chunks: pack_chunks,
-            };
-            // Remove older model-tag pack for the same snapshot if we upgraded BM25 → neural.
-            let _ = engine.store.delete_other_memory_packs(&engine.cfg.device_id, &row.snapshot, &pack_id);
-            let raw = serde_json::to_vec(&pack)?;
-            engine.store.write_memory_pack(&engine.cfg.device_id, &pack_id, &raw)?;
-            wrote_pack = true;
-        }
+    let pack_id = format!("{}-{}", row.snapshot, model_pack_tag(&model_id));
+    if engine.store.local.exists(&format!("memory/{}/{pack_id}", engine.cfg.device_id)).unwrap_or(false) {
+        return Ok(false);
     }
-
-    Ok((chunks.len(), embedded_cnt, wrote_pack))
+    let mut dims = 0;
+    let chunks: Vec<MemoryPackChunk> = engine
+        .index
+        .conn
+        .prepare_cached(
+            "SELECT c.chunk_idx, c.turn_start, c.turn_end, c.msg_start, c.msg_end, c.ts, c.body, c.segs, v.scale, v.vec, v.dims
+             FROM memory_chunks c LEFT JOIN memory_vectors v ON v.chunk_id=c.id AND v.model_id=?2 WHERE c.key=?1 ORDER BY c.chunk_idx",
+        )?
+        .query_map([key, &model_id], |r| {
+            dims = r.get::<_, Option<i64>>(10)?.unwrap_or(dims as i64) as usize;
+            Ok(MemoryPackChunk {
+                chunk: ChunkRecord {
+                    chunk_idx: r.get(0)?,
+                    turn_start: r.get(1)?,
+                    turn_end: r.get(2)?,
+                    msg_start: r.get(3)?,
+                    msg_end: r.get(4)?,
+                    ts: r.get(5)?,
+                    body: crate::redact::sanitize_memory(&r.get::<_, String>(6)?),
+                    segs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                },
+                scale: r.get::<_, Option<f64>>(8)?.unwrap_or(0.0) as f32,
+                vec: r.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let pack = MemoryPack {
+        format: MEMORY_PACK_FORMAT,
+        key: row.key,
+        root: row.root,
+        agent: row.agent.slug().to_string(),
+        session_id: row.session_id,
+        device: row.device,
+        snapshot: row.snapshot.clone(),
+        fingerprint: row.fingerprint,
+        title: crate::redact::sanitize_memory(&row.meta.title),
+        project: crate::redact::sanitize_memory(&row.meta.project),
+        model_id,
+        dims,
+        created: now_ms(),
+        chunks,
+    };
+    // The one without vectors, or of another model.
+    let _ = engine.store.delete_other_memory_packs(&engine.cfg.device_id, &row.snapshot, &pack_id);
+    engine.store.write_memory_pack(&engine.cfg.device_id, &pack_id, &serde_json::to_vec(&pack)?)?;
+    Ok(true)
 }
 
 /// Import an `age`-encrypted memory pack fetched during `Engine::sync` or `reindex`.
 pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        format: u32,
+    }
+    let done = || engine.index.kv_set(&format!("mem-imported:{object_key}"), "1");
     let plain = engine.store.open_memory_pack(sealed)?;
-    let pack: MemoryPack = serde_json::from_slice(&plain)?;
-    if pack.format != MEMORY_PACK_FORMAT {
+    if serde_json::from_slice::<Head>(&plain).map(|h| h.format).unwrap_or(0) != MEMORY_PACK_FORMAT {
+        // Another version's: nothing here can read it, now or on the next sync.
+        done()?;
         return Ok(false);
     }
+    let pack: MemoryPack = serde_json::from_slice(&plain)?;
     if engine.index.is_deleted(&pack.snapshot)? {
         return Ok(false);
     }
     let Some(mut row) = engine.index.session(&pack.key)? else {
         return Ok(false);
     };
-    // Only apply to the session's active snapshot (or if the session has no memory yet).
-    if let Some((fp, snap, existing_model)) = source_state(&engine.index, &pack.key)? {
-        let same = (!row.snapshot.is_empty() && snap == row.snapshot) || (!row.fingerprint.is_empty() && fp == row.fingerprint);
-        if same && (!existing_model.is_empty() || pack.model_id.is_empty()) {
-            engine.index.kv_set(&format!("mem-imported:{object_key}"), "1")?;
-            return Ok(false);
+    // An older version's text would pass for the current one's.
+    let current = row.snapshot.is_empty() || pack.snapshot == row.snapshot || (!row.fingerprint.is_empty() && pack.fingerprint == row.fingerprint);
+    if !current {
+        if engine.index.has_snapshot(&pack.snapshot)? {
+            done()?;
         }
-        if !row.snapshot.is_empty() && !pack.snapshot.is_empty() && row.snapshot != pack.snapshot {
+        return Ok(false);
+    }
+    let known = engine
+        .index
+        .conn
+        .prepare_cached("SELECT fingerprint, snapshot, model_id FROM memory_sources WHERE key=? AND NOT unreadable")?
+        .query_row([&pack.key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .optional()?;
+    if let Some((fp, snap, model)) = known {
+        let same = (!row.snapshot.is_empty() && snap == row.snapshot) || (!row.fingerprint.is_empty() && fp == row.fingerprint);
+        if same && (!model.is_empty() || pack.model_id.is_empty()) {
+            done()?;
             return Ok(false);
         }
     }
     if row.meta.title.is_empty() {
-        row.meta.title = pack.title.clone();
+        row.meta.title = pack.title;
     }
     if row.meta.project.is_empty() {
-        row.meta.project = pack.project.clone();
+        row.meta.project = pack.project;
     }
-    let mut chunks = Vec::with_capacity(pack.chunks.len());
-    let mut vecs = Vec::with_capacity(pack.chunks.len());
-    let mut has_vecs = !pack.model_id.is_empty() && pack.dims > 0;
-    for pc in &pack.chunks {
-        let safe_body = crate::redact::sanitize_memory(&pc.body);
-        let tokens = tokenize_for_fts(&safe_body).join(" ");
-        chunks.push(ChunkRecord {
-            chunk_idx: pc.chunk_idx,
-            turn_start: pc.turn_start,
-            turn_end: pc.turn_end,
-            ts: pc.ts,
-            body: safe_body,
-            tokens,
-        });
-        if has_vecs && pc.vec.len() == pack.dims {
-            vecs.push((pc.scale, pc.vec.clone()));
-        } else {
-            has_vecs = false;
-        }
+    // Chunks are numbered in order: `store_vectors` counts on it.
+    let (chunks, vecs): (Vec<ChunkRecord>, Vec<(f32, Vec<u8>)>) = pack.chunks.into_iter().map(|c| (c.chunk, (c.scale, c.vec))).unzip();
+    store_chunks(&engine.index, &row, &chunks, false)?;
+    if row.state != State::Local {
+        // As in `index_text`: it won't be read here again.
+        let said: Vec<Turn> = chunks.iter().flat_map(|c| segments(&c.body, &c.segs)).map(|(s, t)| Turn { role: s.0, text: t.to_string(), ts: String::new() }).collect();
+        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&said, 200_000))?;
     }
-    upsert_session_memory(
-        &engine.index,
-        &row,
-        &chunks,
-        if has_vecs { &pack.model_id } else { "" },
-        if has_vecs { pack.dims } else { 0 },
-        has_vecs.then_some(vecs.as_slice()),
-    )?;
-    engine.index.kv_set(&format!("mem-imported:{object_key}"), "1")?;
+    if !pack.model_id.is_empty() && vecs.iter().all(|v| v.1.len() == pack.dims) {
+        let ids: Vec<i64> = engine.index.conn.prepare_cached("SELECT id FROM memory_chunks WHERE key=? ORDER BY id")?.query_map([&row.key], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let vecs: Vec<_> = ids.into_iter().zip(vecs).map(|(id, (scale, vec))| (id, scale, vec)).collect();
+        store_vectors(&engine.index, &row.key, &row.fingerprint, &pack.model_id, pack.dims, &vecs)?;
+    }
+    done()?;
     Ok(true)
 }
 
@@ -1551,58 +1800,13 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
     } else {
         spec.expected_bytes
     };
-
-    let total_sessions: i64 = engine.index.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-    let indexed_sessions: i64 = engine
-        .index
-        .conn
-        .query_row("SELECT COUNT(*) FROM memory_sources s WHERE EXISTS(SELECT 1 FROM sessions x WHERE x.key=s.key)", [], |r| r.get(0))?;
-    let embedded_sessions: i64 = if model_ready {
-        engine.index.conn.query_row(
-            "SELECT COUNT(*) FROM memory_sources s WHERE s.model_id = ?1 AND EXISTS(SELECT 1 FROM sessions x WHERE x.key=s.key)",
-            [&spec.id],
-            |r| r.get(0),
-        )?
-    } else {
-        0
-    };
-    let total_chunks: i64 = engine.index.conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))?;
-    let embedded_chunks: i64 = if model_ready {
-        engine
-            .index
-            .conn
-            .query_row("SELECT COUNT(*) FROM memory_vectors WHERE model_id=?", [&spec.id], |r| r.get(0))?
-    } else {
-        0
-    };
-
-    let pending_sessions: i64 = if model_ready {
-        engine.index.conn.query_row(
-            "SELECT COUNT(*) FROM sessions s LEFT JOIN memory_sources m ON m.key=s.key
-             WHERE m.key IS NULL OR (s.fingerprint<>'' AND m.fingerprint<>s.fingerprint) OR m.model_id<>?1",
-            [&spec.id],
-            |r| r.get(0),
-        )?
-    } else {
-        engine.index.conn.query_row(
-            "SELECT COUNT(*) FROM sessions s LEFT JOIN memory_sources m ON m.key=s.key
-             WHERE m.key IS NULL OR (s.fingerprint<>'' AND m.fingerprint<>s.fingerprint)",
-            [],
-            |r| r.get(0),
-        )?
-    };
-
-    let text_bytes: i64 = engine
-        .index
-        .conn
-        .query_row("SELECT COALESCE(SUM(length(body) + length(tokens) + length(title) + 64), 0) FROM memory_chunks", [], |r| r.get(0))?;
-    let vec_bytes: i64 = engine
-        .index
-        .conn
-        .query_row("SELECT COALESCE(SUM(length(vec) + 24), 0) FROM memory_vectors", [], |r| r.get(0))?;
+    let coverage = coverage(&engine.index, if model_ready { &spec.id } else { "" })?;
+    let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| engine.index.conn.query_row(sql, p, |r| r.get::<_, i64>(0)).map(|n| n.max(0) as u64);
+    let total_chunks = count("SELECT COUNT(*) FROM memory_chunks", &[])?;
+    let embedded_chunks = if model_ready { count("SELECT COUNT(*) FROM memory_vectors WHERE model_id=?", &[&spec.id])? } else { 0 };
+    let text_bytes = count("SELECT COALESCE(SUM(length(body) + length(tokens) + length(title) + 64), 0) FROM memory_chunks", &[])?;
+    let vec_bytes = count("SELECT COALESCE(SUM(length(vec) + 24), 0) FROM memory_vectors", &[])?;
     let synced_packs = engine.store.local.list("memory").map(|v| v.len() as u64).unwrap_or(0);
-
-    let mode = if model_ready { RecallMode::Hybrid } else { RecallMode::Bm25 };
 
     Ok(MemoryStatus {
         model_id: spec.id,
@@ -1613,104 +1817,132 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
         model_downloaded,
         model_ready,
         test_embedder,
-        mode,
-        indexed_sessions: indexed_sessions.max(0) as u64,
-        embedded_sessions: embedded_sessions.max(0) as u64,
-        total_sessions: total_sessions.max(0) as u64,
-        pending_sessions: pending_sessions.max(0) as u64,
-        total_chunks: total_chunks.max(0) as u64,
-        embedded_chunks: embedded_chunks.max(0) as u64,
-        index_bytes: (text_bytes + vec_bytes).max(0) as u64,
+        mode: if coverage.embedded_sessions > 0 { RecallMode::Hybrid } else { RecallMode::Bm25 },
+        indexed_sessions: coverage.fts_indexed_sessions,
+        embedded_sessions: coverage.embedded_sessions,
+        total_sessions: coverage.discovered_sessions,
+        pending_sessions: coverage.pending_sessions,
+        unembedded_sessions: if model_ready { coverage.discovered_sessions - coverage.embedded_sessions } else { 0 },
+        coverage,
+        total_chunks,
+        embedded_chunks,
+        index_bytes: text_bytes + vec_bytes,
         synced_packs,
-        paused: engine.cfg.paused,
+        paused: paused(engine)?,
     })
 }
 
-pub fn backfill(
-    engine: &mut Engine,
-    max_sessions: Option<usize>,
-    respect_pause: bool,
-    progress: Progress,
-) -> Result<BackfillReport> {
-    crate::util::background_thread();
+/// Drop what is kept of sessions that no longer exist.
+fn drop_orphans(engine: &Engine) -> Result<usize> {
+    let orphans: Vec<String> = engine
+        .index
+        .conn
+        .prepare("SELECT m.key FROM memory_sources m WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.key=m.key)")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for k in &orphans {
+        atomically(&engine.index, || delete_session_memory_inner(&engine.index, k))?;
+    }
+    Ok(orphans.len())
+}
+
+/// Whether indexing in the background is paused, by itself or with everything else.
+pub fn paused(engine: &Engine) -> Result<bool> {
+    Ok(engine.cfg.paused || engine.index.kv_get("memory_paused")?.as_deref() == Some("1"))
+}
+
+/// How long a search started from the command line or by an AI may first spend
+/// on sessions that aren't searchable yet. Beyond that the answer says so.
+pub const CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Make new and changed sessions searchable by text, the most recent first and
+/// for `budget` at most: a few ms each, so a normal library is done within
+/// seconds. `go_on` is asked before each. Vectors are left to `backfill`.
+/// Says how many are done; `coverage` how many are left.
+pub fn catch_up(engine: &Engine, budget: std::time::Duration, mut go_on: impl FnMut() -> bool) -> Result<usize> {
+    let t0 = std::time::Instant::now();
+    let mut done = 0;
+    for (key, _) in todo(&engine.index, "")? {
+        if t0.elapsed() > budget || !go_on() {
+            break;
+        }
+        let Some(row) = engine.index.session(&key)? else { continue };
+        // One that can't be read is noted as such.
+        let _ = index_text(engine, &row);
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// Bring up to `max_sessions` sessions up to date: first the text of all of
+/// them, then their vectors if there is a model.
+pub fn backfill(engine: &mut Engine, max_sessions: Option<usize>, respect_pause: bool, progress: Progress) -> Result<BackfillReport> {
     let _ = engine.reload();
     if respect_pause && engine.cfg.paused {
-        return Ok(BackfillReport {
-            paused: true,
-            mode: status(engine)?.mode,
-            ..Default::default()
-        });
+        return Ok(BackfillReport { paused: true, mode: status(engine)?.mode, ..Default::default() });
     }
-
-    // Remove orphan memory sources whose session no longer exists.
-    let orphans: Vec<String> = {
-        let mut st = engine
-            .index
-            .conn
-            .prepare("SELECT m.key FROM memory_sources m WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.key=m.key)")?;
-        let rows = st.query_map([], |r| r.get(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-    for k in &orphans {
-        delete_session_memory_inner(&engine.index, k)?;
-    }
-
+    let removed_sessions = drop_orphans(engine)?;
     let embedder = ActiveEmbedder::try_load(&engine.paths);
-    let model_ready = embedder.is_some();
-    let stage = if model_ready { "embed" } else { "index" };
-    let target_model = embedder.as_ref().map(|e| e.model_id().to_string()).unwrap_or_default();
-    let mode = if model_ready { RecallMode::Hybrid } else { RecallMode::Bm25 };
-
-    let (all_rows, _) = engine.index.list_sessions(&crate::index::Filter::default())?;
+    let mut todo = todo(&engine.index, embedder.as_ref().map(|e| e.model_id()).unwrap_or(""))?;
+    let total: i64 = engine.index.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+    let cap = max_sessions.unwrap_or(todo.len()).min(todo.len());
     let mut rep = BackfillReport {
-        removed_sessions: orphans.len(),
-        mode,
+        removed_sessions,
+        skipped_unchanged: (total as usize).saturating_sub(todo.len()),
+        remaining_sessions: todo.len() - cap,
+        mode: if embedder.is_some() { RecallMode::Hybrid } else { RecallMode::Bm25 },
         ..Default::default()
     };
+    todo.truncate(cap);
+    let paused = |i: usize| respect_pause && i % 4 == 3 && crate::config::Config::load_or_init(&engine.paths).is_ok_and(|c| c.paused);
 
-    let mut todo = Vec::new();
-    for row in all_rows {
-        if session_needs_indexing(&engine.index, &row, &target_model)? {
-            todo.push(row);
-        } else {
-            rep.skipped_unchanged += 1;
-        }
+    let texts: Vec<&String> = todo.iter().filter(|t| t.1).map(|t| &t.0).collect();
+    let mut failed: HashSet<&String> = HashSet::new();
+    if !texts.is_empty() || embedder.is_none() {
+        progress("index", 0, texts.len(), "");
     }
-
-    let cap = max_sessions.unwrap_or(todo.len()).min(todo.len());
-    rep.remaining_sessions = todo.len().saturating_sub(cap);
-    progress(stage, 0, cap, "");
-
-    for (i, row) in todo.into_iter().take(cap).enumerate() {
-        if respect_pause && i > 0 && i % 4 == 0 {
-            if let Ok(cfg) = crate::config::Config::load_or_init(&engine.paths) {
-                if cfg.paused {
-                    rep.paused = true;
-                    rep.remaining_sessions += cap - i;
-                    break;
-                }
+    for (i, key) in texts.iter().enumerate() {
+        if paused(i) {
+            rep.paused = true;
+            rep.remaining_sessions += cap - i;
+            return Ok(rep);
+        }
+        let Some(row) = engine.index.session(key)? else { continue };
+        match index_text(engine, &row) {
+            Ok(n) => {
+                rep.chunks_written += n;
+                rep.indexed_sessions += embedder.is_none() as usize;
+                rep.packs_written += ensure_pack(engine, key, embedder.is_some()).unwrap_or(false) as usize;
+            }
+            Err(e) => {
+                // One that is only elsewhere can't be read here until its memory
+                // pack is synced: note it without failing the rest.
+                failed.insert(key);
+                rep.failed.push((key.to_string(), format!("{e:#}")));
             }
         }
-        progress(stage, i, cap, &row.key);
-        match index_one_session(engine, &row, embedder.as_ref()) {
-            Ok((c, e, packed)) => {
-                rep.indexed_sessions += 1;
-                rep.chunks_written += c;
-                rep.chunks_embedded += e;
-                if packed {
-                    rep.packs_written += 1;
-                }
-            }
-            Err(err) => {
-                // A remote moved-out session without raw packs here cannot be re-parsed
-                // locally unless its memory pack was synced; record without failing the batch.
-                rep.failed.push((row.key.clone(), format!("{err:#}")));
-            }
-        }
-        progress(stage, i + 1, cap, &row.key);
+        progress("index", i + 1, texts.len(), key);
     }
-    if !rep.paused {
-        progress(stage, cap, cap, "");
+    let Some(embedder) = &embedder else { return Ok(rep) };
+
+    // This takes a while and all the cores it gets: let everything else go first.
+    crate::util::background_thread();
+    progress("embed", 0, cap, "");
+    for (i, (key, _)) in todo.iter().enumerate() {
+        if paused(i) {
+            rep.paused = true;
+            rep.remaining_sessions += cap - i;
+            return Ok(rep);
+        }
+        match embed_session(engine, key, embedder) {
+            Ok(n) => {
+                rep.chunks_embedded += n;
+                rep.indexed_sessions += !failed.contains(key) as usize;
+                rep.packs_written += ensure_pack(engine, key, true).unwrap_or(false) as usize;
+            }
+            Err(e) => rep.failed.push((key.clone(), format!("{e:#}"))),
+        }
+        progress("embed", i + 1, cap, key);
     }
     Ok(rep)
 }
@@ -1743,483 +1975,600 @@ pub fn index_keys_incremental(engine: &Engine, keys: &[String]) -> Result<()> {
         return Ok(());
     }
     let embedder = ActiveEmbedder::try_load(&engine.paths);
-
-    // Keep synchronous neural embedding bounded during huge initial backups (>32 sessions)
-    // so backup stays snappy while BM25 + small batches embed immediately.
-    let mut neural_budget = 32usize;
-
-    for key in keys {
+    let model = embedder.as_ref().map(|e| e.model_id()).unwrap_or("");
+    let due: HashMap<String, bool> = todo(&engine.index, model)?.into_iter().collect();
+    for key in keys.iter().filter(|k| due.get(*k) == Some(&true)) {
         let Some(row) = engine.index.session(key)? else { continue };
-        let avail_emb = if embedder.is_some() && neural_budget > 0 {
-            embedder.as_ref()
-        } else {
-            None
-        };
-        let target_model = avail_emb.map(|e| e.model_id()).unwrap_or("");
-        let need_db = session_needs_indexing(&engine.index, &row, target_model)?;
-        let existing_model = if !need_db {
-            source_state(&engine.index, &row.key)?
-                .map(|(_, _, mid)| mid)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let effective_pack_model = if !target_model.is_empty() {
-            target_model
-        } else {
-            existing_model.as_str()
-        };
-        let expected_tag = model_pack_tag(effective_pack_model);
-        let need_pack = row.device == engine.cfg.device_id
-            && !row.snapshot.is_empty()
-            && !engine
-                .store
-                .local
-                .exists(&format!("memory/{}/{}-{expected_tag}", engine.cfg.device_id, row.snapshot))
-                .unwrap_or(false)
-            // Never overwrite existing neural vectors with a BM25-only pass just to emit a pack.
-            && (avail_emb.is_some() || existing_model.is_empty());
-        if !need_db && !need_pack {
-            continue;
+        let _ = index_text(engine, &row);
+    }
+    // Keep a huge first backup snappy: the rest get their vectors, and with
+    // them their pack, in the background.
+    const EMBED_NOW: usize = 32;
+    if let Some(emb) = &embedder {
+        for key in keys.iter().filter(|k| due.contains_key(*k)).take(EMBED_NOW) {
+            let _ = embed_session(engine, key, emb);
         }
-        if avail_emb.is_some() {
-            neural_budget -= 1;
-        }
-        let _ = index_one_session(engine, &row, avail_emb);
+    }
+    for key in keys {
+        let _ = ensure_pack(engine, key, embedder.is_some());
     }
     Ok(())
 }
 
 // ------------------------------------------------------------------ Hybrid Recall
 
-#[derive(PartialEq)]
-struct ScoredId(f32, i64);
-impl Eq for ScoredId {}
-impl PartialOrd for ScoredId {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+/// A session recall may look at.
+struct Allowed {
+    row: SessionRow,
+    embedded: bool,
 }
-impl Ord for ScoredId {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse order so BinaryHeap acts as a min-heap of top-K highest scores.
-        other.0.total_cmp(&self.0).then_with(|| other.1.cmp(&self.1))
+
+/// The sessions a query is about. Worked out first, so that filters never eat
+/// into the candidates.
+fn allowed_sessions(engine: &Engine, q: &RecallQuery, model: &str) -> Result<HashMap<String, Allowed>> {
+    let project = q.project.as_ref().map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
+    let f = crate::index::Filter { agent: q.agent, states: q.states.clone(), project: q.project_exact.clone(), device: q.device.clone(), ..Default::default() };
+    let sql = format!("SELECT s.key FROM sessions s JOIN memory_sources m ON m.key=s.key WHERE ?1<>'' AND m.model_id=?1 AND {CURRENT}");
+    let embedded: HashSet<String> = engine.index.conn.prepare_cached(&sql)?.query_map([model], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let rows = engine.index.list_sessions(&f)?.0;
+    Ok(rows
+        .into_iter()
+        .filter(|r| project.as_ref().is_none_or(|p| r.meta.project.to_lowercase().contains(p)))
+        .map(|row| (row.key.clone(), Allowed { embedded: embedded.contains(&row.key), row }))
+        .collect())
+}
+
+struct Candidate {
+    id: i64,
+    key: String,
+    chunk: ChunkRecord,
+    /// For each term: how well this chunk shows it (0–1), by itself and with
+    /// what is around it.
+    own: Vec<f32>,
+    with_near: Vec<f32>,
+    exact: Vec<bool>,
+    partial: Vec<bool>,
+    /// For each term: does it follow the one before it, as in the query?
+    pairs: Vec<f32>,
+    /// The best single message, as a share of the whole query.
+    message: f32,
+    /// The message to open.
+    best: Option<(Role, u32)>,
+    phrase: bool,
+    cos: Option<f32>,
+}
+
+const EXACT: f32 = 1.0;
+const INFLECTED: f32 = 0.85;
+/// `timeout` for `busy_timeout`, `WebP` for `web`: maybe something else entirely.
+const SUBWORD: f32 = 0.35;
+
+fn role_weight(role: Role, ident: bool) -> f32 {
+    match role {
+        // Where decisions and explanations are.
+        Role::Assistant => 1.0,
+        Role::User => 0.85,
+        // Logs and listings hold every common word there is; a precise error
+        // code in one is still what was looked for.
+        Role::Tool => if ident { 0.75 } else { 0.3 },
     }
 }
 
-struct RawCandidate {
-    id: i64,
-    key: String,
-    chunk_idx: u32,
-    agent: AgentKind,
-    session_id: String,
-    device: String,
-    title: String,
-    project: String,
-    ts: i64,
-    turn_start: u32,
-    turn_end: u32,
-    body: String,
+/// How well one text shows each term, from 0 to 1, and whether as itself.
+struct Found {
+    score: Vec<f32>,
+    exact: Vec<bool>,
+    pairs: Vec<bool>,
+}
+
+impl Found {
+    fn look(terms: &[Term], needles: &Needles, text: &str) -> Found {
+        let mut exact = vec![0u32; terms.len()];
+        let mut inflected = vec![false; terms.len()];
+        let mut sub = vec![false; terms.len()];
+        let mut parts: Vec<u64> = vec![0; terms.len()];
+        let mut pairs = vec![false; terms.len()];
+        let mut before = None;
+        each_token(text, |tok, whole| {
+            let Some(hits) = needles.get(stem(tok).as_ref()) else {
+                if whole && !is_stopword(tok) {
+                    before = None;
+                }
+                return;
+            };
+            for &(t, part) in hits {
+                if whole && part.is_none() && terms[t].weight > 0.0 {
+                    pairs[t] |= before.is_some() && before == terms[t].after;
+                    before = Some(t);
+                }
+                match part {
+                    Some(p) => parts[t] |= 1 << p.min(63),
+                    None if whole && terms[t].text == tok => exact[t] += 1,
+                    None if whole => inflected[t] = true,
+                    None => sub[t] = true,
+                }
+            }
+        });
+        let score = terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if exact[i] > 0 {
+                    // Said more than once: more likely what it is about.
+                    EXACT * (0.88 + 0.04 * exact[i].min(3) as f32)
+                } else if inflected[i] {
+                    INFLECTED
+                } else {
+                    let of = t.parts.len().max(1) as f32;
+                    let part = parts[i].count_ones() as f32 / of;
+                    let part = if part >= 0.5 { part * 0.5 } else { 0.0 };
+                    part.max(if sub[i] { SUBWORD } else { 0.0 })
+                }
+            })
+            .collect();
+        Found { score, exact: exact.iter().map(|n| *n > 0).collect(), pairs }
+    }
+}
+
+/// By stem: the term, and which of its parts if only that.
+type Needles<'a> = HashMap<Cow<'a, str>, Vec<(usize, Option<usize>)>>;
+
+fn needles(terms: &[Term]) -> Needles<'_> {
+    let mut m = Needles::new();
+    for (i, t) in terms.iter().enumerate() {
+        m.entry(stem(&t.text)).or_default().push((i, None));
+        for (p, part) in t.parts.iter().enumerate() {
+            m.entry(stem(part)).or_default().push((i, Some(p)));
+        }
+    }
+    m
+}
+
+/// How much finding each term tells: rare ones a lot, common ones little. From
+/// this library's own passages, so `table` means little to who writes Go tests
+/// all day.
+fn term_weights(index: &Index, terms: &[Term], n: i64) -> Result<Vec<f32>> {
+    let mut st = index.conn.prepare_cached("SELECT doc FROM memory_fts_terms WHERE term=?")?;
+    let mut df = |t: &str| -> Result<i64> { Ok(st.query_row([t], |r| r.get(0)).optional()?.unwrap_or(0)) };
+    terms
+        .iter()
+        .map(|t| {
+            let mut d = df(&t.text)?;
+            if !t.cjk && t.parts.is_empty() {
+                for form in forms(&t.text) {
+                    d = d.max(df(&form)?);
+                }
+            }
+            // One that is nowhere can't tell passages apart. Counted as the rarest
+            // of all, it would only leave the text little say next to the vectors.
+            let there = if d > 0 || t.parts.iter().map(|p| df(p)).sum::<Result<i64>>()? > 0 { 1.0 } else { 0.25 };
+            let (n, d) = (n as f32, d as f32);
+            Ok(there * t.weight * (1.0 + ((n - d).max(0.0) + 0.5) / (d + 0.5)).ln())
+        })
+        .collect()
 }
 
 pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
     let t0 = std::time::Instant::now();
-    let st = status(engine)?;
-    let clean_query = crate::redact::sanitize_memory(q.query.trim());
+    let spec = active_model_spec_for(&engine.paths);
+    let model = model_in_use(&engine.paths);
+    let query = crate::redact::sanitize_memory(q.query.trim());
     let limit = q.limit.clamp(1, 50);
     let neighbors = q.neighbors.min(3);
-
-    if clean_query.is_empty() {
-        return Ok(RecallResult {
-            query: String::new(),
-            mode: st.mode,
-            model_id: st.model_id,
-            model_ready: st.model_ready,
-            indexed_sessions: st.indexed_sessions,
-            embedded_sessions: st.embedded_sessions,
-            total_sessions: st.total_sessions,
-            elapsed_ms: 0,
-            hits: vec![],
-        });
+    let allowed = allowed_sessions(engine, q, &model)?;
+    let mut res = RecallResult {
+        query: query.clone(),
+        mode: RecallMode::Bm25,
+        model_id: spec.id,
+        model_ready: !model.is_empty(),
+        coverage: coverage(&engine.index, &model)?,
+        searched_sessions: allowed.len() as u64,
+        searched_embedded_sessions: allowed.values().filter(|a| a.embedded).count() as u64,
+        elapsed_ms: 0,
+        hits: vec![],
+    };
+    if query.is_empty() || allowed.is_empty() {
+        return Ok(res);
     }
-
-    // If `memory_chunks` is completely empty on a cold first CLI/MCP call before
-    // backup or backfill ran, opportunistically index up to 24 recent local sessions
-    // for instant out-of-the-box recall.
-    if st.total_chunks == 0 && st.total_sessions > 0 {
-        let (rows, _) = engine.index.list_sessions(&crate::index::Filter {
-            limit: Some(24),
-            ..Default::default()
-        })?;
-        let keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
-        let _ = index_keys_incremental(engine, &keys);
-    }
-
-    let project_filter = q.project.as_ref().map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
-    let agent_slug = q.agent.map(|a| a.slug().to_string());
     let since_ms = q.since_ms.unwrap_or(i64::MIN);
+    let terms = parse_query(&query);
+    let all_chunks: i64 = engine.index.conn.query_row("SELECT COUNT(*) FROM memory_chunks", [], |r| r.get(0))?;
+    let weights = term_weights(&engine.index, &terms, all_chunks)?;
+    let total_weight: f32 = weights.iter().sum::<f32>().max(1e-6);
 
-    // 1. Lexical channel (FTS5 BM25 over CJK bigrams + code identifiers).
-    let (fts_expr, query_tokens, code_tokens) = build_fts_query(&clean_query);
-    let mut lex_ranks: HashMap<i64, (usize, f32)> = HashMap::new();
-    if let Some(expr) = &fts_expr {
-        let mut st_fts = engine.index.conn.prepare_cached(
-            "SELECT c.id, -bm25(memory_fts, 3.0, 1.0) AS bscore, c.agent, c.project, c.ts
-             FROM memory_fts
-             JOIN memory_chunks c ON c.id = memory_fts.rowid
-             WHERE memory_fts MATCH ?1
-             ORDER BY bm25(memory_fts, 3.0, 1.0) ASC
-             LIMIT ?2",
+    // 1. Candidates by text.
+    let mut ids: Vec<i64> = vec![];
+    let expr = fts_expr(&terms);
+    if !expr.is_empty() {
+        let mut st = engine.index.conn.prepare_cached(
+            "SELECT c.id, c.key, c.ts FROM memory_fts JOIN memory_chunks c ON c.id = memory_fts.rowid
+             WHERE memory_fts MATCH ?1 ORDER BY bm25(memory_fts, 3.0, 1.0)",
         )?;
-        let rows = st_fts.query_map(params![expr, (CANDIDATE_LIMIT * 4) as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, f64>(1)? as f32,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        let mut rank = 0usize;
-        for item in rows {
-            let (id, bscore, ag, proj, ts) = item?;
-            if let Some(want_ag) = &agent_slug {
-                if &ag != want_ag {
-                    continue;
-                }
-            }
-            if ts < since_ms {
-                continue;
-            }
-            if let Some(pf) = &project_filter {
-                if !proj.to_lowercase().contains(pf) {
-                    continue;
-                }
-            }
-            rank += 1;
-            lex_ranks.insert(id, (rank, bscore.max(0.0)));
-            if rank >= CANDIDATE_LIMIT {
-                break;
-            }
-        }
-    }
-
-    // 2. Semantic channel (int8 quantized L2-normalized cosine similarity).
-    let embedder = ActiveEmbedder::try_load(&engine.paths);
-    let mut sem_ranks: HashMap<i64, (usize, f32)> = HashMap::new();
-    let mut used_semantic = false;
-
-    if let Some(emb) = &embedder {
-        let active_mid = emb.model_id();
-        let has_vecs: bool = engine
-            .index
-            .conn
-            .query_row("SELECT 1 FROM memory_vectors WHERE model_id=? LIMIT 1", [active_mid], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        if has_vecs {
-            if let Ok(qvec) = emb.embed_query(&clean_query) {
-                used_semantic = true;
-                let (q_scale, q_bytes) = quantize_int8(&qvec);
-                let mut heap: BinaryHeap<ScoredId> = BinaryHeap::with_capacity(CANDIDATE_LIMIT + 1);
-
-                let mut st_vec = engine.index.conn.prepare_cached(
-                    "SELECT v.chunk_id, v.scale, v.vec, c.agent, c.project, c.ts
-                     FROM memory_vectors v
-                     JOIN memory_chunks c ON c.id = v.chunk_id
-                     WHERE v.model_id = ?1",
-                )?;
-                let mut rows = st_vec.query([active_mid])?;
-                while let Some(r) = rows.next()? {
-                    let ag_ref = r.get_ref(3)?.as_str().unwrap_or("");
-                    if let Some(want_ag) = &agent_slug {
-                        if ag_ref != want_ag {
-                            continue;
-                        }
-                    }
-                    let ts: i64 = r.get(5)?;
-                    if ts < since_ms {
-                        continue;
-                    }
-                    if let Some(pf) = &project_filter {
-                        let proj_ref = r.get_ref(4)?.as_str().unwrap_or("");
-                        if !proj_ref.to_lowercase().contains(pf) {
-                            continue;
-                        }
-                    }
-                    let id: i64 = r.get(0)?;
-                    let d_scale = r.get::<_, f64>(1)? as f32;
-                    let d_bytes = r.get_ref(2)?.as_bytes().unwrap_or(&[]);
-                    let cos = dot_int8(q_scale, &q_bytes, d_scale, d_bytes);
-                    if heap.len() < CANDIDATE_LIMIT {
-                        heap.push(ScoredId(cos, id));
-                    } else if let Some(top) = heap.peek() {
-                        if cos > top.0 {
-                            heap.pop();
-                            heap.push(ScoredId(cos, id));
-                        }
-                    }
-                }
-
-                let mut top_sem: Vec<(i64, f32)> = heap.into_iter().map(|ScoredId(s, id)| (id, s)).collect();
-                top_sem.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                for (idx, (id, cos)) in top_sem.into_iter().enumerate() {
-                    sem_ranks.insert(id, (idx + 1, cos));
+        let mut rows = st.query([&expr])?;
+        while let Some(r) = rows.next()? {
+            if r.get::<_, i64>(2)? >= since_ms && allowed.contains_key(r.get_ref(1)?.as_str()?) {
+                ids.push(r.get(0)?);
+                if ids.len() >= CANDIDATE_LIMIT {
+                    break;
                 }
             }
         }
     }
 
-    let mut candidate_ids: Vec<i64> = lex_ranks.keys().chain(sem_ranks.keys()).copied().collect();
-    candidate_ids.sort_unstable();
-    candidate_ids.dedup();
-
-    let actual_mode = if used_semantic { RecallMode::Hybrid } else { RecallMode::Bm25 };
-    let refreshed = status(engine)?;
-    if candidate_ids.is_empty() {
-        return Ok(RecallResult {
-            query: clean_query,
-            mode: actual_mode,
-            model_id: refreshed.model_id,
-            model_ready: refreshed.model_ready,
-            indexed_sessions: refreshed.indexed_sessions,
-            embedded_sessions: refreshed.embedded_sessions,
-            total_sessions: refreshed.total_sessions,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            hits: vec![],
-        });
+    // 2. Every vector, by meaning. Only if any of the searched sessions has some.
+    let mut cosines: HashMap<i64, f32> = HashMap::new();
+    let embedder = if res.searched_embedded_sessions > 0 { ActiveEmbedder::try_load(&engine.paths) } else { None };
+    // What counts as close depends on the model: most texts have something in
+    // common. So it is judged against the whole library, once there is enough.
+    let (mut all, mut sum, mut squares) = (0.0f32, 0.0f32, 0.0f32);
+    if let Some(qvec) = embedder.and_then(|e| e.embed_query(&query).ok()) {
+        let (q_scale, q_bytes) = quantize_int8(&qvec);
+        let mut st = engine.index.conn.prepare_cached(
+            "SELECT v.chunk_id, v.scale, v.vec, c.key, c.ts FROM memory_vectors v JOIN memory_chunks c ON c.id = v.chunk_id WHERE v.model_id = ?1",
+        )?;
+        let mut rows = st.query([&model])?;
+        while let Some(r) = rows.next()? {
+            let cos = dot_int8(q_scale, &q_bytes, r.get::<_, f64>(1)? as f32, r.get_ref(2)?.as_blob()?);
+            all += 1.0;
+            sum += cos;
+            squares += cos * cos;
+            if r.get::<_, i64>(4)? >= since_ms && allowed.contains_key(r.get_ref(3)?.as_str()?) {
+                cosines.insert(r.get(0)?, cos);
+            }
+        }
+        if !cosines.is_empty() {
+            res.mode = RecallMode::Hybrid;
+            let mut top: Vec<(i64, f32)> = cosines.iter().map(|(id, c)| (*id, *c)).collect();
+            top.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            ids.extend(top.into_iter().take(CANDIDATE_LIMIT / 2).map(|t| t.0));
+        }
     }
+    ids.sort_unstable();
+    ids.dedup();
+    let mean = sum / all.max(1.0);
+    let spread = ((squares / all.max(1.0) - mean * mean).max(0.0).sqrt() * 4.0).max(0.25);
+    let enough = all / (all + 8.0);
+    let closeness = |cos: f32| enough * ((cos - mean) / spread).clamp(0.0, 1.0) + (1.0 - enough) * cos.clamp(0.0, 1.0);
 
-    // 3. Load candidate rows, apply RRF + rerank + recency boost.
-    let now = now_ms();
-    let q_lower = clean_query.to_lowercase();
-    let check_phrase = q_lower.chars().count() >= 3;
-    let max_lex_bscore = lex_ranks
-        .values()
-        .map(|(_, b)| *b)
-        .fold(0.0f32, f32::max)
-        .max(1e-6);
-
-    let mut scored: Vec<(f32, Option<f32>, Option<f32>, RawCandidate)> = Vec::with_capacity(candidate_ids.len());
-    let mut st_chunk = engine.index.conn.prepare_cached(
-        "SELECT id, key, chunk_idx, agent, session_id, device, title, project, ts, turn_start, turn_end, body
-         FROM memory_chunks WHERE id = ?1",
-    )?;
-
-    for id in candidate_ids {
-        let Some(cand) = st_chunk
-            .query_row([id], |r| {
-                let ag: String = r.get(3)?;
-                Ok(RawCandidate {
-                    id: r.get(0)?,
-                    key: r.get(1)?,
-                    chunk_idx: r.get::<_, i64>(2)? as u32,
-                    agent: AgentKind::parse(&ag).unwrap_or(AgentKind::Claude),
-                    session_id: r.get(4)?,
-                    device: r.get(5)?,
-                    title: r.get(6)?,
-                    project: r.get(7)?,
-                    ts: r.get(8)?,
-                    turn_start: r.get::<_, i64>(9)? as u32,
-                    turn_end: r.get::<_, i64>(10)? as u32,
-                    body: r.get(11)?,
-                })
-            })
-            .optional()?
-        else {
-            continue;
-        };
-
-        let hay = format!("{}\n{}", cand.title, cand.body).to_lowercase();
-        let exact_phrase = if check_phrase && hay.contains(&q_lower) { 1.0f32 } else { 0.0f32 };
-        let token_cov = if query_tokens.is_empty() {
-            0.0
-        } else {
-            let matched = query_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-            matched as f32 / query_tokens.len() as f32
-        };
-        let code_cov = if code_tokens.is_empty() {
-            0.0
-        } else {
-            let matched = code_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-            matched as f32 / code_tokens.len() as f32
-        };
-        let proximity = compute_proximity(&hay, &query_tokens);
-
-        let lex = lex_ranks.get(&id).copied();
-        let sem = sem_ranks.get(&id).copied();
-        let mut rrf = 0.0f32;
-        if let Some((r, bscore)) = lex {
-            let lex_weight = if !used_semantic {
-                1.0
-            } else if !code_tokens.is_empty() && code_cov > 0.0 {
-                1.25
-            } else {
-                // Prevent weak partial bigram matches in same-language distractors from
-                // drowning out high-confidence cross-lingual semantic hits (CN <-> EN).
-                let rel_bm25 = (bscore / max_lex_bscore).clamp(0.0, 1.0).sqrt();
-                (token_cov * 1.5).clamp(0.0, 1.0) * rel_bm25
+    // 3. Look closely at each: which words it has, where, and who said them.
+    let needles = needles(&terms);
+    let lower_query = query.to_lowercase();
+    // One word is found as a term already.
+    let phrase = (terms.len() > 1).then_some(lower_query.as_str());
+    let mut titles: HashMap<&str, Found> = HashMap::new();
+    let mut found: Vec<Candidate> = Vec::with_capacity(ids.len());
+    {
+        let mut st = engine.index.conn.prepare_cached(&format!("SELECT {CHUNK_COLS}, id, key FROM memory_chunks WHERE id = ?1"))?;
+        for id in ids {
+            let Some((chunk, id, key)) = st.query_row([id], |r| Ok((row_to_chunk(r)?, r.get::<_, i64>(CHUNK_COLS_N)?, r.get::<_, String>(CHUNK_COLS_N + 1)?))).optional()? else { continue };
+            let Some((key, a)) = allowed.get_key_value(&key) else { continue };
+            let title = titles.entry(key.as_str()).or_insert_with(|| Found::look(&terms, &needles, &a.row.meta.title));
+            let mut c = Candidate {
+                cos: cosines.get(&id).copied(),
+                id,
+                key: key.clone(),
+                chunk,
+                own: vec![0.0; terms.len()],
+                with_near: vec![],
+                exact: vec![false; terms.len()],
+                partial: vec![false; terms.len()],
+                pairs: title.pairs.iter().map(|p| if *p { 0.6 } else { 0.0 }).collect(),
+                message: 0.0,
+                best: None,
+                phrase: false,
             };
-            rrf += lex_weight / (25.0 + r as f32);
+            let mut best = 0.0;
+            for (seg, text) in segments(&c.chunk.body, &c.chunk.segs) {
+                let f = Found::look(&terms, &needles, text);
+                let mut whole = 0.0;
+                for (i, t) in terms.iter().enumerate() {
+                    let s = f.score[i] * role_weight(seg.0, t.ident);
+                    c.own[i] = c.own[i].max(s);
+                    c.exact[i] |= f.exact[i];
+                    c.partial[i] |= f.score[i] > 0.0;
+                    if f.pairs[i] {
+                        c.pairs[i] = c.pairs[i].max(role_weight(seg.0, t.ident));
+                    }
+                    whole += s * weights[i];
+                }
+                c.phrase |= seg.0 != Role::Tool && phrase.is_some_and(|p| text.to_lowercase().contains(p));
+                c.message = c.message.max(whole / total_weight);
+                // Open at what was said rather than at a log, unless only the log has it.
+                let whole = if seg.0 == Role::Tool { whole * 0.6 } else { whole + 1e-4 };
+                if whole > best {
+                    best = whole;
+                    c.best = Some((seg.0, seg.1));
+                }
+            }
+            for (i, t) in title.score.iter().enumerate() {
+                c.own[i] = c.own[i].max(t * 0.6);
+            }
+            found.push(c);
         }
-        if let Some((r, cos)) = sem {
-            rrf += (1.0 / (20.0 + r as f32)) + 0.065 * cos.max(0.0);
-        }
-
-        let age_days = ((now.saturating_sub(cand.ts)).max(0) as f32) / 86_400_000.0;
-        let recency = 2.0f32.powf(-age_days / 45.0).clamp(0.0, 1.0);
-
-        let final_score = rrf
-            * (1.0 + 0.30 * exact_phrase + 0.35 * code_cov + 0.15 * token_cov + 0.10 * proximity)
-            * (1.0 + 0.06 * recency);
-
-        scored.push((final_score, sem.map(|x| x.1), lex.map(|x| x.1), cand));
     }
 
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.3.ts.cmp(&a.3.ts)).then_with(|| a.3.id.cmp(&b.3.id)));
+    // 4. What the passages right before and after show counts too, by half: an
+    // answer is often split over several.
+    let at: HashMap<(String, u32), usize> = found.iter().enumerate().map(|(i, c)| ((c.key.clone(), c.chunk.chunk_idx), i)).collect();
+    for i in 0..found.len() {
+        let (key, idx) = (found[i].key.clone(), found[i].chunk.chunk_idx);
+        let mut all = found[i].own.clone();
+        for near in [idx.checked_sub(1), Some(idx + 1)].into_iter().flatten() {
+            if let Some(&j) = at.get(&(key.clone(), near)) {
+                all.iter_mut().zip(&found[j].own).for_each(|(a, n)| *a = a.max(n * 0.5));
+            }
+        }
+        found[i].with_near = all;
+    }
 
-    // 4. Select top hits (suppress immediate overlapping chunks when plenty of sessions match)
-    // and attach double-masked `±neighbors` chunks.
-    let distinct_session_count = scored.iter().map(|s| s.3.key.as_str()).collect::<HashSet<_>>().len();
-    let per_session_cap = if distinct_session_count > 2 { 3usize } else { limit };
+    // 5. Two words next to each other, as in the query, tell more than both
+    // somewhere: `container image`. The more so the fewer passages have them.
+    let chunks = all_chunks as f32;
+    let pair_weights: Vec<f32> = (0..terms.len())
+        .map(|i| {
+            let n = found.iter().filter(|c| c.pairs[i] > 0.0).count() as f32;
+            let weight = terms[i].after.map_or(0.0, |b| terms[i].weight.min(terms[b].weight));
+            if n == 0.0 { 0.0 } else { 0.5 * weight * (1.0 + ((chunks - n).max(0.0) + 0.5) / (n + 0.5)).ln() }
+        })
+        .collect();
+    let whole_weight = total_weight + pair_weights.iter().sum::<f32>();
+
+    // 6. One score from it all. How close a passage without a vector is isn't
+    // known, which isn't the same as far: it counts as an average candidate, or
+    // the best answer would sink while the vectors are still being made.
+    let known: Vec<f32> = found.iter().filter_map(|c| c.cos.map(closeness)).collect();
+    let unknown = known.iter().sum::<f32>() / known.len().max(1) as f32;
+    let now = now_ms();
+    let mut scored: Vec<(f32, f32, Option<f32>, Candidate)> = found
+        .into_iter()
+        .map(|c| {
+            let words = c.with_near.iter().zip(&weights).chain(c.pairs.iter().zip(&pair_weights));
+            let cover = words.map(|(s, w)| s * w).sum::<f32>() / whole_weight;
+            let lex = (0.65 * cover + 0.35 * c.message + if c.phrase { 0.12 } else { 0.0 }).clamp(0.0, 1.0);
+            let sem = c.cos.map(closeness);
+            // Either can carry a passage; both together are better than each.
+            // Words weigh more: that they are there is a fact, closeness an estimate.
+            let score = 1.0 - (1.0 - 0.8 * lex) * (1.0 - 0.5 * sem.unwrap_or(unknown));
+            let age_days = (now - c.chunk.ts).max(0) as f32 / 86_400_000.0;
+            (score * (1.0 + 0.04 * 0.5f32.powf(age_days / 45.0)), lex, sem, c)
+        })
+        .filter(|(_, lex, sem, _)| *lex > 0.02 || sem.is_some_and(|s| s > 0.2))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.3.chunk.ts.cmp(&a.3.chunk.ts)).then_with(|| a.3.id.cmp(&b.3.id)));
+
+    // 7. The best ones, not all from one session if others match.
+    let sessions = scored.iter().map(|s| s.3.key.as_str()).collect::<HashSet<_>>().len();
+    let per_session_cap = if sessions > 2 { 3 } else { limit };
     let mut per_session: HashMap<String, usize> = HashMap::new();
-    let mut chosen_chunks: HashSet<(String, u32)> = HashSet::new();
-    let mut hits = Vec::with_capacity(limit);
-
-    for (score, sem_score, lex_score, cand) in scored {
-        if hits.len() >= limit {
+    let mut chosen: HashSet<(String, u32)> = HashSet::new();
+    for (score, lex, sem, c) in scored {
+        if res.hits.len() >= limit {
             break;
         }
-        let count = per_session.entry(cand.key.clone()).or_insert(0);
+        let count = per_session.entry(c.key.clone()).or_insert(0);
         if *count >= per_session_cap {
             continue;
         }
-        // Avoid returning chunk N and chunk N+1 both as primary cards when neighbors>=1 already shows N+1,
-        // unless we don't have enough other candidates.
-        if neighbors >= 1 && distinct_session_count > 1 {
-            let adj_prev = cand.chunk_idx > 0 && chosen_chunks.contains(&(cand.key.clone(), cand.chunk_idx - 1));
-            let adj_next = chosen_chunks.contains(&(cand.key.clone(), cand.chunk_idx + 1));
-            if adj_prev || adj_next {
-                continue;
-            }
+        let idx = c.chunk.chunk_idx;
+        // Shown next to its neighbour already.
+        if neighbors >= 1 && sessions > 1 && [idx.wrapping_sub(1), idx + 1].iter().any(|n| chosen.contains(&(c.key.clone(), *n))) {
+            continue;
         }
         *count += 1;
-        chosen_chunks.insert((cand.key.clone(), cand.chunk_idx));
-
-        let session_row = engine.index.session(&cand.key)?;
-        let state = session_row.as_ref().map(|r| r.state).unwrap_or(State::Remote);
-        let title = session_row
-            .as_ref()
-            .map(|r| r.meta.title.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&cand.title);
-        let project = session_row
-            .as_ref()
-            .map(|r| r.meta.project.as_str())
-            .filter(|p| !p.is_empty())
-            .unwrap_or(&cand.project);
-
-        let (before, after) = if neighbors > 0 {
-            fetch_neighbors(&engine.index, &cand.key, cand.chunk_idx, neighbors as u32)?
-        } else {
-            (vec![], vec![])
-        };
-
-        // Second pass of double secret redaction on all output strings!
-        let masked_project = crate::redact::mask(project);
-        let resume = crate::agents::resume_command(cand.agent, &cand.session_id, &masked_project);
-        hits.push(RecallHit {
-            key: cand.key,
-            agent: cand.agent,
-            session_id: cand.session_id,
-            title: crate::redact::mask(title),
-            project: masked_project,
-            state,
-            is_put_away: state.is_put_away(),
+        chosen.insert((c.key.clone(), idx));
+        let row = &allowed[&c.key].row;
+        let (before, after) = if neighbors > 0 { fetch_neighbors(&engine.index, &c.key, idx, neighbors as u32)? } else { (vec![], vec![]) };
+        let matched = matched_terms(&lower_query, &terms, &c, titles.get(c.key.as_str()));
+        let segs = segments(&c.chunk.body, &c.chunk.segs);
+        // Found by meaning only: open at the answer.
+        let said = |r: Role| segs.iter().find(|s| s.0 .0 == r).map(|s| (s.0 .0, s.0 .1));
+        let (kind, message_index) = c.best.or_else(|| said(Role::Assistant)).or_else(|| said(Role::User)).unwrap_or((segs[0].0 .0, segs[0].0 .1));
+        let text = clean_out(&c.chunk.body);
+        let project = clean_out(&row.meta.project);
+        let resume = crate::agents::resume_command(row.agent, &row.session_id, &project);
+        res.hits.push(RecallHit {
+            segments: segments_out(&c.chunk),
+            key: c.key,
+            agent: row.agent,
+            session_id: row.session_id.clone(),
+            title: clean_out(&row.meta.title),
+            project,
+            state: row.state,
+            is_put_away: row.state.is_put_away(),
             resume,
-            device: cand.device,
-            ts: cand.ts,
-            chunk_idx: cand.chunk_idx,
-            turn_start: cand.turn_start,
-            turn_end: cand.turn_end,
+            device: row.device.clone(),
+            ts: c.chunk.ts,
+            chunk_idx: idx,
+            turn_start: c.chunk.turn_start,
+            turn_end: c.chunk.turn_end,
+            message_start: c.chunk.msg_start,
+            message_end: c.chunk.msg_end,
+            message_index,
+            kind,
+            matched,
             score,
-            semantic_score: sem_score,
-            lexical_score: lex_score,
-            text: crate::redact::mask(&crate::redact::strip_blobs(&cand.body)),
+            semantic_score: sem,
+            lexical_score: lex,
+            text,
             before,
             after,
         });
     }
+    res.elapsed_ms = t0.elapsed().as_millis() as u64;
+    Ok(res)
+}
 
-    Ok(RecallResult {
-        query: clean_query,
-        mode: actual_mode,
-        model_id: refreshed.model_id,
-        model_ready: refreshed.model_ready,
-        indexed_sessions: refreshed.indexed_sessions,
-        embedded_sessions: refreshed.embedded_sessions,
-        total_sessions: refreshed.total_sessions,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        hits,
+const CHUNK_COLS: &str = "chunk_idx, turn_start, turn_end, msg_start, msg_end, ts, body, segs";
+const CHUNK_COLS_N: usize = 8;
+
+fn row_to_chunk(r: &rusqlite::Row) -> rusqlite::Result<ChunkRecord> {
+    Ok(ChunkRecord {
+        chunk_idx: r.get(0)?,
+        turn_start: r.get(1)?,
+        turn_end: r.get(2)?,
+        msg_start: r.get(3)?,
+        msg_end: r.get(4)?,
+        ts: r.get(5)?,
+        body: r.get(6)?,
+        segs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
     })
 }
 
-fn fetch_neighbors(
-    index: &Index,
-    key: &str,
-    center: u32,
-    radius: u32,
-) -> Result<(Vec<NeighborChunk>, Vec<NeighborChunk>)> {
-    let low = center.saturating_sub(radius);
-    let high = center.saturating_add(radius);
-    let mut st = index.conn.prepare_cached(
-        "SELECT chunk_idx, turn_start, turn_end, body
-         FROM memory_chunks
-         WHERE key = ?1 AND chunk_idx >= ?2 AND chunk_idx <= ?3 AND chunk_idx <> ?4
-         ORDER BY chunk_idx ASC",
-    )?;
-    let rows = st.query_map(params![key, low as i64, high as i64, center as i64], |r| {
-        let body: String = r.get(3)?;
-        Ok(NeighborChunk {
-            chunk_idx: r.get::<_, i64>(0)? as u32,
-            turn_start: r.get::<_, i64>(1)? as u32,
-            turn_end: r.get::<_, i64>(2)? as u32,
-            text: crate::redact::mask(&crate::redact::strip_blobs(&body)),
-        })
-    })?;
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    for item in rows {
-        let n = item?;
-        if n.chunk_idx < center {
-            before.push(n);
-        } else {
-            after.push(n);
-        }
-    }
-    Ok((before, after))
+/// What leaves the index is masked once more, whatever got in.
+fn clean_out(text: &str) -> String {
+    crate::redact::for_output(text, true)
 }
 
-fn compute_proximity(hay: &str, query_tokens: &[String]) -> f32 {
-    if query_tokens.len() < 2 {
-        return 0.0;
+fn segments_out(c: &ChunkRecord) -> Vec<RecallSegment> {
+    segments(&c.body, &c.segs)
+        .into_iter()
+        .map(|(s, t)| RecallSegment { role: s.0, tool: s.0 == Role::Tool, message_index: s.1, text: clean_out(t) })
+        .collect()
+}
+
+/// The words of the query this passage (or its title) has, as typed. Chinese
+/// has no spaces: pairs found next to each other are joined again.
+fn matched_terms(query: &str, terms: &[Term], c: &Candidate, title: Option<&Found>) -> RecallMatch {
+    let hay = c.chunk.body.to_lowercase();
+    let mut m = RecallMatch::default();
+    let mut joined = false;
+    for (i, t) in terms.iter().enumerate() {
+        let exact = c.exact[i] || title.is_some_and(|s| s.exact[i]);
+        if t.weight < 0.1 {
+            joined = false;
+            continue;
+        }
+        if !exact {
+            joined = false;
+            if c.partial[i] || title.is_some_and(|s| s.score[i] > 0.0) {
+                m.partial.push(t.show.clone());
+            }
+            continue;
+        }
+        if t.cjk && t.follows && joined {
+            if let (Some(last), Some(end)) = (m.exact.last_mut(), t.text.chars().last()) {
+                let longer = format!("{last}{end}");
+                if query.contains(&longer) && hay.contains(&longer) {
+                    *last = longer;
+                    continue;
+                }
+            }
+        }
+        m.exact.push(t.show.clone());
+        joined = t.cjk;
     }
-    let mut positions: Vec<usize> = query_tokens.iter().take(12).filter_map(|t| hay.find(t.as_str())).collect();
-    if positions.len() < 2 {
-        return 0.0;
+    let stems: HashMap<Cow<str>, &str> = terms.iter().filter(|t| !t.cjk && t.weight >= 0.1).map(|t| (stem(&t.text), t.text.as_str())).collect();
+    let mut other = |tok: &str, whole: bool| {
+        if whole && stems.get(stem(tok).as_ref()).is_some_and(|t| *t != tok) && !m.forms.iter().any(|f| f == tok) {
+            m.forms.push(tok.to_string());
+        }
+    };
+    for (_, text) in segments(&c.chunk.body, &c.chunk.segs) {
+        each_token(text, &mut other);
     }
-    positions.sort_unstable();
-    let mut min_span = usize::MAX;
-    for w in positions.windows(2) {
-        min_span = min_span.min(w[1].saturating_sub(w[0]));
+    m
+}
+
+fn fetch_neighbors(index: &Index, key: &str, center: u32, radius: u32) -> Result<(Vec<NeighborChunk>, Vec<NeighborChunk>)> {
+    let mut st = index.conn.prepare_cached(&format!(
+        "SELECT {CHUNK_COLS} FROM memory_chunks WHERE key = ?1 AND chunk_idx BETWEEN ?2 AND ?3 AND chunk_idx <> ?4 ORDER BY chunk_idx"
+    ))?;
+    let rows = st.query_map(params![key, center.saturating_sub(radius), center.saturating_add(radius), center], row_to_chunk)?;
+    let near = rows.map(|c| {
+        c.map(|c| NeighborChunk {
+            chunk_idx: c.chunk_idx,
+            turn_start: c.turn_start,
+            turn_end: c.turn_end,
+            message_start: c.msg_start,
+            message_end: c.msg_end,
+            text: clean_out(&c.body),
+            segments: segments_out(&c),
+        })
+    });
+    Ok(near.collect::<Result<Vec<_>, _>>()?.into_iter().partition(|n| n.chunk_idx < center))
+}
+
+// ------------------------------------------------------------------ Suggestions
+
+/// Something to search for that is known to work here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub query: String,
+    /// The session it finds first.
+    pub key: String,
+}
+
+const SUGGESTIONS: usize = 3;
+
+/// Up to three short queries made from the titles of the person's own sessions.
+/// Each was tried and finds its session first. None while sessions are still
+/// being read, as it could come out differently a moment later.
+pub fn suggestions(engine: &Engine) -> Result<Vec<Suggestion>> {
+    type Cache = Mutex<HashMap<PathBuf, ((i64, i64, u64), Vec<Suggestion>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let model = model_in_use(&engine.paths);
+    let cov = coverage(&engine.index, &model)?;
+    if !cov.complete {
+        return Ok(vec![]);
     }
-    if min_span <= 64 {
-        1.0
-    } else if min_span <= 180 {
-        0.5
-    } else {
-        0.0
+    // The same index gives the same answer, so it's worked out once.
+    let state: (i64, i64) = engine.index.conn.query_row("SELECT COUNT(*), COALESCE(MAX(updated),0) FROM memory_sources", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let state = (state.0, state.1, cov.embedded_sessions);
+    let cache = CACHE.get_or_init(Default::default);
+    let db = engine.paths.index_db();
+    if let Some((s, list)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&db) {
+        if *s == state {
+            return Ok(list.clone());
+        }
     }
+    let mut out: Vec<Suggestion> = vec![];
+    let mut projects: HashSet<String> = HashSet::new();
+    let (rows, _) = engine.index.list_sessions(&crate::index::Filter { limit: Some(60), ..Default::default() })?;
+    // One per project first, then whatever is left.
+    let (first, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| projects.insert(r.meta.project.clone()));
+    let mut tries = 0;
+    for r in first.into_iter().chain(rest) {
+        if out.len() >= SUGGESTIONS || tries >= 12 {
+            break;
+        }
+        let Some(query) = short_query(&r.meta.title).filter(|q| !out.iter().any(|s| s.query == *q)) else { continue };
+        tries += 1;
+        let found = recall(engine, &RecallQuery { query: query.clone(), limit: 1, neighbors: 0, ..Default::default() })?;
+        if found.hits.first().is_some_and(|h| h.key == r.key) {
+            out.push(Suggestion { query, key: r.key });
+        }
+    }
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(db, (state, out.clone()));
+    Ok(out)
+}
+
+/// The first clause of a title, if it is something one would type into a
+/// search box: a few words, nothing private, not cut off.
+fn short_query(title: &str) -> Option<String> {
+    const MAX: usize = 32;
+    // Titles made from the first message end in "…" where they were cut.
+    let cut = title.ends_with('…');
+    let ends = |c: char| matches!(c, '，' | '。' | '；' | '：' | '？' | '！' | '、' | ',' | ';' | '?' | '!' | '\n' | '（' | '(' | '…');
+    let q = title.trim_start_matches(|c: char| !c.is_alphanumeric()).split(ends).next()?.trim();
+    let whole = q.len() < title.trim_end_matches('…').trim_end().len() || !cut;
+    let mut q = q.to_string();
+    if !whole || crate::util::width(&q) > MAX {
+        // Keep whole words only; without spaces there is no telling where one ends.
+        while crate::util::width(&q) > MAX || !whole {
+            q.truncate(q.rfind(' ')?);
+            if crate::util::width(&q) <= MAX {
+                break;
+            }
+        }
+    }
+    let q = q.trim_end_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let private = q.contains(['/', '\\', '@', '~', '*', '<', '>', '[', '{', '=', '$']) || q.split_whitespace().any(|w| w.chars().count() > 24 || w.bytes().filter(u8::is_ascii_digit).count() > 5);
+    if private || crate::redact::mask(&q) != q {
+        return None;
+    }
+    let terms = parse_query(&q);
+    let telling = terms.iter().filter(|t| t.weight >= if t.cjk { 0.6 } else { 1.0 }).count();
+    (telling >= 2 && crate::util::width(&q) >= 6).then_some(q)
 }
 
 #[cfg(test)]
@@ -2237,6 +2586,32 @@ pub(crate) mod tests {
         assert!(toks.contains(&"sqlite".to_string()));
         assert!(toks.contains(&"readpackindex".to_string()));
         assert!(toks.contains(&"pack".to_string()));
+    }
+
+    #[test]
+    fn forms_of_a_word_come_to_the_same() {
+        for same in [
+            &["shrink", "shrinks", "shrinking", "shrank", "shrunk"][..],
+            &["fix", "fixes", "fixed", "fixing"],
+            &["query", "queries"],
+            &["retry", "retries", "retried", "retrying"],
+            &["cookie", "cookies"],
+            &["drop", "drops", "dropped", "dropping"],
+            &["log", "logs", "logged", "logging"],
+            &["image", "images", "imaging"],
+            &["call", "calls", "called", "calling"],
+            &["pass", "passes", "passed", "passing"],
+            &["setting", "settings"],
+        ] {
+            let all = forms(same[0]);
+            for w in same {
+                assert_eq!(stem(w), stem(same[0]), "{w}");
+                assert!(all.iter().any(|f| f == w), "{w} isn't looked up for {}: {all:?}", same[0]);
+            }
+        }
+        for (a, b) in [("set", "settings"), ("part", "party"), ("factor", "factory"), ("string", "strong"), ("web", "webp"), ("contain", "container")] {
+            assert_ne!(stem(a), stem(b));
+        }
     }
 
     #[test]
@@ -2259,7 +2634,7 @@ pub(crate) mod tests {
         assert!(chunks.len() >= 2);
         for c in &chunks {
             assert!(!c.body.contains("SECRETKEY1234567890"));
-            assert!(!c.tokens.contains("secretkey1234567890"));
+            assert!(!c.tokens().contains("secretkey1234567890"));
             let fences = c.body.matches("```").count();
             assert_eq!(fences % 2, 0, "unbalanced fences in chunk:\n{}", c.body);
             assert!(c.turn_start >= 1 && c.turn_end >= c.turn_start && c.turn_end <= 2);
@@ -2311,7 +2686,9 @@ pub(crate) mod tests {
                 }];
             }
             cfg.save(&paths).unwrap();
-            Engine::open_at(paths).unwrap()
+            let mut e = Engine::open_at(paths).unwrap();
+            e.confirm_recovery_key().unwrap();
+            e
         };
 
         // Seed synthetic Claude, Codex, and Antigravity sessions with embedded secrets.
@@ -2367,6 +2744,7 @@ pub(crate) mod tests {
         let scoped_mem = ScopedTestMemory::new(&base, true, &empty_models);
 
         let mut a = mk_engine("a", true);
+        a.set_passphrase("correct horse battery").unwrap();
         a.backup(None, "manual", &no_progress).unwrap();
 
         let st = a.memory_status().unwrap();
@@ -2430,10 +2808,7 @@ pub(crate) mod tests {
         // 4. Device B adopts key, syncs, and IMMEDIATELY recalls moved-out sessions without waking/restoring!
         let mut b = mk_engine("b", false);
         let dest = Destination { name: "nas".into(), kind: DestinationKind::Folder { path: nas.clone() } };
-        let backend = crate::backend::open_destination(&dest).unwrap();
-        assert!(b.adopt_key_from(backend.as_ref()).unwrap());
-        b.cfg.destinations.push(dest);
-        b.save_config().unwrap();
+        assert!(b.add_destination(dest, Some("correct horse battery")).unwrap());
         let mut b = mk_engine("b", true);
         let srep = b.sync(&no_progress).unwrap();
         assert!(srep[0].error.is_none());
@@ -2522,14 +2897,16 @@ pub(crate) mod tests {
         assert_eq!(st0.pending_sessions, 0);
 
         // 2. Semantic model becomes ready, BEFORE vector backfill runs:
-        // indexed_sessions is 3 (full-text ready), while embedded_sessions MUST be 0 and pending_sessions 3!
+        // all 3 are searchable by text and none by meaning.
         scoped_mem.set_test_embedder(true, &empty_models);
         let st1 = e.memory_status().unwrap();
         assert!(st1.model_ready);
         assert_eq!(st1.indexed_sessions, 3);
         assert_eq!(st1.embedded_sessions, 0);
         assert_eq!(st1.embedded_chunks, 0);
-        assert_eq!(st1.pending_sessions, 3);
+        assert_eq!(st1.pending_sessions, 0, "their text is searchable");
+        assert!(st1.coverage.complete);
+        assert_eq!(st1.unembedded_sessions, 3);
 
         // 3. Partial vector backfill (1 session) reports stage "embed" and increments embedded_sessions to 1.
         stages.lock().unwrap().clear();
@@ -2546,7 +2923,7 @@ pub(crate) mod tests {
         let st2 = e.memory_status().unwrap();
         assert_eq!(st2.indexed_sessions, 3);
         assert_eq!(st2.embedded_sessions, 1);
-        assert_eq!(st2.pending_sessions, 2);
+        assert_eq!(st2.unembedded_sessions, 2);
 
         // 4. Model download reports stage "download" and unbounded backfill embeds all remaining sessions.
         let dl_stages = Mutex::new(Vec::<String>::new());
@@ -2558,7 +2935,7 @@ pub(crate) mod tests {
         let st3 = e.memory_status().unwrap();
         assert_eq!(st3.indexed_sessions, 3);
         assert_eq!(st3.embedded_sessions, 3);
-        assert_eq!(st3.pending_sessions, 0);
+        assert_eq!(st3.unembedded_sessions, 0);
         assert_eq!(st3.embedded_chunks, st3.total_chunks);
     }
 }

@@ -5,16 +5,21 @@ use anyhow::{bail, Context, Result};
 use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::agents::{self, AgentKind};
 use crate::config::{Destination, DestinationKind, Paths};
-use crate::engine::{Engine, PathGone, RestoreOpts};
+use crate::crypto::KeyError;
+use crate::engine::{Engine, PathGone};
 use crate::i18n::s;
-use crate::index::{Filter, State};
+use crate::index::State;
+use crate::prompt;
 use crate::t;
 use crate::util::{ago, human_bytes, parse_duration_ms};
+use sessions::{sync_print, Partly};
 use std::io::Write;
 use std::path::PathBuf;
 
+mod sessions;
+
 #[derive(Parser)]
-#[command(name = "hibernut", version, about = "Archive inactive AI coding sessions, recall verbatim passages, and track token usage.")]
+#[command(name = "hibernut", version, about = "Archive old AI coding sessions, recall verbatim passages, and track token usage.")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -23,11 +28,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// First run: find your sessions and show what to do next
-    Init {
-        /// Only if a backup location has no key file: enter the old recovery key by hand
-        #[arg(long)]
-        recover: bool,
-    },
+    Init,
     /// At a glance: how many sessions, how much space, how much you can free
     Status {
         /// Print JSON
@@ -68,12 +69,12 @@ enum Cmd {
         #[arg(long)]
         agent: Option<String>,
         /// Only archived sessions
-        #[arg(long)]
+        #[arg(long, conflicts_with = "can_archive")]
         archived: bool,
-        /// Only inactive sessions ready to archive (not opened for 30 days by default)
+        /// Only what `hibernut archive` would archive now (not modified for 30 days by default)
         #[arg(long)]
         can_archive: bool,
-        /// Only sessions from this device (device id)
+        /// Only sessions from this computer (its id or name, see `hibernut devices`)
         #[arg(long)]
         device: Option<String>,
         /// Only sessions from this account
@@ -82,9 +83,12 @@ enum Cmd {
         /// Only sessions that match these words
         #[arg(long, short)]
         query: Option<String>,
-        /// Show at most this many
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
+        /// Show at most this many (default: 30 on screen, all with --json)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Show all of them
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
         /// Sort by size
         #[arg(long)]
         by_size: bool,
@@ -110,6 +114,9 @@ enum Cmd {
         /// Show at most this many
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Recall past decisions, bug fixes, and rationale verbatim across tools
     Recall {
@@ -143,22 +150,36 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<MemoryCmd>,
     },
-    /// Archive inactive sessions: compress/back up and verify, then remove originals; restore anytime
-    #[command(alias = "put-away")]
+    /// Archive old sessions: compress/back up and verify, then remove originals; restore anytime
     Archive {
-        /// Sessions to archive (leave out to pick by --older-than or configured old_after_days)
+        /// Sessions to archive (leave out for all that are old enough)
         ids: Vec<String>,
-        /// Sessions not opened for this long, e.g. 30d or 14d (defaults to configured old-after days)
+        /// Sessions not modified for this long, e.g. 30d or 14d (default: the old-after setting)
         #[arg(long)]
         older_than: Option<String>,
         /// Only this tool: claude, codex or agy
         #[arg(long)]
         agent: Option<String>,
+        /// Only sessions from this computer (its id or name); others can't be archived here
+        #[arg(long)]
+        device: Option<String>,
+        /// Only sessions from this account
+        #[arg(long)]
+        account: Option<String>,
+        /// Only sessions that match these words
+        #[arg(long, short)]
+        query: Option<String>,
+        /// Archive at most this many: the first ones `hibernut sessions --can-archive` lists
+        #[arg(long)]
+        limit: Option<usize>,
+        /// With --limit: the largest ones first
+        #[arg(long)]
+        by_size: bool,
         /// Offload to backup locations instead of keeping a compressed copy here
         #[arg(long = "move")]
         move_away: bool,
         /// With --move: offload every locally compressed archived session
-        #[arg(long, requires = "move_away")]
+        #[arg(long, requires = "move_away", conflicts_with_all = ["ids", "older_than", "agent", "device", "account", "query", "limit"])]
         hibernated: bool,
         /// Show what would happen without doing it
         #[arg(long)]
@@ -166,6 +187,9 @@ enum Cmd {
         /// Don't ask before going ahead
         #[arg(long, short)]
         yes: bool,
+        /// Print JSON (needs --yes or --dry-run in a script)
+        #[arg(long)]
+        json: bool,
     },
     /// Delete sessions for good: the originals and every backed-up version
     Delete {
@@ -186,15 +210,21 @@ enum Cmd {
         /// Save as a new session instead of replacing the current one
         #[arg(long)]
         as_new: bool,
-        /// The project moved: OLD_PATH=NEW_PATH
+        /// The project moved: OLD_PATH=NEW_PATH (a folder above it works too)
         #[arg(long)]
         map: Option<String>,
+        /// Project folder on this computer, if the original folder moved
+        #[arg(long, conflicts_with = "map")]
+        project_dir: Option<String>,
         /// Overwrite a different version already here (it is backed up first)
         #[arg(long)]
         force: bool,
         /// Show what would happen without doing it
         #[arg(long)]
         dry_run: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Restore a session in 1 step and print the command to continue it
     #[command(hide = true)]
@@ -236,7 +266,11 @@ enum Cmd {
         cmd: DestCmd,
     },
     /// Sync with all backup locations
-    Sync,
+    Sync {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Clean up old versions by the retention policy and free space
     Prune {
         /// Show what would happen without doing it
@@ -264,7 +298,11 @@ enum Cmd {
         value: Option<String>,
     },
     /// Computers that back up here
-    Devices,
+    Devices {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run in the background: scheduled backups, sync, auto-archive, and the web UI
     Daemon,
     /// Start automatically at login
@@ -336,6 +374,9 @@ enum DestCmd {
         /// Folder to use inside the backup location
         #[arg(long, default_value = "")]
         root: String,
+        /// Read the backup passphrase from stdin (or set HIBERNUT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_stdin: bool,
         /// Google OAuth client id
         #[arg(long, env = "HIBERNUT_GDRIVE_CLIENT_ID")]
         client_id: Option<String>,
@@ -354,12 +395,23 @@ enum DestCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Show the recovery key (it is also stored with your backups)
+    /// Show the recovery key: it opens your backups without the passphrase
     Show,
-    /// Write the recovery key to a file
+    /// Write the recovery key to a file only you can read
     Export {
         /// File to write
         file: PathBuf,
+        /// Replace the file if it exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Use an existing recovery key on this computer (typed in, or piped on stdin)
+    Recover,
+    /// Set or change the backup passphrase. A computer that already opened your backups keeps its access
+    Passphrase {
+        /// Read the backup passphrase from stdin (or set HIBERNUT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Mark the recovery key as saved
     #[command(hide = true)]
@@ -435,13 +487,14 @@ const DRY_RUN_ZH: (&str, &str) = ("dry_run", "只看会怎样，不真的执行"
 const JSON_ZH: (&str, &str) = ("json", "输出 JSON");
 const YES_ZH: (&str, &str) = ("yes", "不再询问，直接执行");
 const AGENT_ZH: (&str, &str) = ("agent", "只看这个工具：claude、codex 或 agy");
+const DEVICE_ZH: (&str, &str) = ("device", "只看这台电脑的（id 或名字，见 `hibernut devices`）");
 
 const CMD_ZH: HelpZh = &[
-    ("init", "第一次使用：找到会话，告诉你下一步", &[("recover", "只在备份位置里没有密钥文件时用：手动输入原来的恢复密钥")]),
+    ("init", "第一次使用：找到会话，告诉你下一步", &[]),
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
     (
         "usage",
-        "Token 用量统计：按模型、工具或日期汇总，并按牌价估算费用",
+        "Token 用量统计：按模型、工具或日期汇总，并按 API 标价折算费用",
         &[
             ("range", "today、7d、30d（任意天数）或 all"),
             AGENT_ZH,
@@ -458,11 +511,12 @@ const CMD_ZH: HelpZh = &[
         &[
             AGENT_ZH,
             ("archived", "只看已归档会话"),
-            ("can_archive", "只看待归档的旧会话（默认 30 天未打开）"),
-            ("device", "只看这台设备的（设备 id）"),
+            ("can_archive", "只看 `hibernut archive` 现在会归档的旧会话（默认 30 天未修改）"),
+            DEVICE_ZH,
             ("account", "只看这个账号的"),
             ("query", "只看包含这些词的"),
-            ("limit", "最多显示多少个"),
+            ("limit", "最多显示多少个（默认屏幕上 30 个，--json 时全部）"),
+            ("all", "全部显示"),
             ("by_size", "按大小排序"),
             JSON_ZH,
         ],
@@ -472,7 +526,7 @@ const CMD_ZH: HelpZh = &[
         "查看一个会话的对话内容",
         &[("id", "会话 id（前几位就够）"), ("tools", "显示工具调用"), ("version", "看某个历史版本（`hibernut versions` 里的序号或 id）")],
     ),
-    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个")]),
+    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个"), JSON_ZH]),
     (
         "recall",
         "会话记忆：搜索历史对话中的技术决策、报错修复与配置记录（含已归档会话）",
@@ -491,12 +545,19 @@ const CMD_ZH: HelpZh = &[
         "archive",
         "归档旧会话：先压缩校验（或存入备份位置），再移除原文件；随时可恢复",
         &[
-            ("ids", "要归档的会话 id（不填则按 --older-than）"),
-            ("older_than", "多久未打开，例如 30d、14d"),
+            ("ids", "要归档的会话 id（不填则归档所有够旧的）"),
+            ("older_than", "多久未修改，例如 30d、14d（默认按 old-after 设置）"),
             AGENT_ZH,
+            ("device", "只看这台电脑的（id 或名字）；其他电脑上的会话不能在这里归档"),
+            ("account", "只看这个账号的"),
+            ("query", "只看包含这些词的"),
+            ("limit", "最多归档多少个：按 `hibernut sessions --can-archive` 列出的顺序"),
+            ("by_size", "配合 --limit：从最大的开始"),
             ("move_away", "归档至外部备份位置并释放本机全部空间"),
+            ("hibernated", "配合 --move：把已压缩在本机的归档会话全部移到备份位置"),
             DRY_RUN_ZH,
             YES_ZH,
+            ("json", "输出 JSON（在脚本里要加 --yes 或 --dry-run）"),
         ],
     ),
     ("delete", "删除：彻底删除会话，原文件和所有备份版本都不留", &[("ids", "要删除的会话 id"), YES_ZH]),
@@ -507,9 +568,11 @@ const CMD_ZH: HelpZh = &[
             ("id", "要恢复的会话 id（前几位就够）"),
             ("version", "恢复某个历史版本"),
             ("as_new", "另存为新会话（不覆盖原来的）"),
-            ("map", "项目换了位置：旧路径=新路径"),
+            ("map", "项目换了位置：旧路径=新路径（也可以是它的上级目录）"),
+            ("project_dir", "项目在这台电脑上的目录（原目录不存在时指定）"),
             ("force", "覆盖本机已有的不同版本（会先备份）"),
             DRY_RUN_ZH,
+            JSON_ZH,
         ],
     ),
     (
@@ -529,13 +592,13 @@ const CMD_ZH: HelpZh = &[
         &[("id", "会话 id"), ("out", "写到这个文件，而不是显示在屏幕上"), ("tools", "包含工具调用"), ("no_mask", "不隐藏 API 密钥、token 等敏感信息")],
     ),
     ("dest", "备份位置（移动硬盘或 NAS 文件夹 / WebDAV / S3、R2 / Google Drive）", &[]),
-    ("sync", "和所有备份位置同步", &[]),
+    ("sync", "和所有备份位置同步", &[JSON_ZH]),
     ("prune", "按保留策略清理旧版本，回收空间", &[DRY_RUN_ZH]),
     ("verify", "检查备份是否完整", &[("deep", "逐块解密校验（较慢）")]),
     ("reindex", "从备份重建本机索引", &[]),
     ("key", "恢复密钥", &[]),
     ("settings", "查看或修改设置", &[("key", "设置名称（不填则列出全部）"), ("value", "新的值")]),
-    ("devices", "有哪些电脑", &[]),
+    ("devices", "有哪些电脑", &[JSON_ZH]),
     ("daemon", "后台运行：定时备份、同步、自动归档，并提供网页界面", &[]),
     ("service", "开机自动运行", &[]),
     ("web", "打开网页界面", &[("no_open", "不自动打开浏览器")]),
@@ -543,6 +606,7 @@ const CMD_ZH: HelpZh = &[
     ("tui", "终端界面", &[]),
     ("approve", "同意 AI 发来的请求（不填 id 则列出待确认的）", &[("id", "请求 id")]),
     ("deny", "拒绝 AI 发来的请求", &[("id", "请求 id")]),
+    ("update", "把 hibernut 更新到最新版本", &[("check", "只检查，不安装"), ("yes", "安装前不再询问")]),
 ];
 
 const DEST_ZH: HelpZh = &[
@@ -559,6 +623,7 @@ const DEST_ZH: HelpZh = &[
             ("access_key_id", "S3 Access Key ID"),
             ("secret_access_key", "S3 Secret Access Key"),
             ("root", "在备份位置里使用的文件夹"),
+            ("passphrase_stdin", "从标准输入读取备份密码（也可以用环境变量 HIBERNUT_PASSPHRASE）"),
             ("client_id", "Google OAuth 客户端 ID"),
             ("client_secret", "Google OAuth 客户端密钥"),
         ],
@@ -568,8 +633,14 @@ const DEST_ZH: HelpZh = &[
 ];
 
 const KEY_ZH: HelpZh = &[
-    ("show", "显示恢复密钥（它也和备份存在一起）", &[]),
-    ("export", "把恢复密钥写到文件", &[("file", "要写入的文件")]),
+    ("show", "显示恢复密钥：不用备份密码也能打开你的备份", &[]),
+    ("export", "把恢复密钥写到文件（只有你能读取）", &[("file", "要写入的文件"), ("force", "文件已存在时覆盖")]),
+    ("recover", "在这台电脑上使用已有的恢复密钥（手动输入，或从标准输入传入）", &[]),
+    (
+        "passphrase",
+        "设置或修改备份密码。已经打开过你备份的电脑仍然可以访问",
+        &[("passphrase_stdin", "从标准输入读取备份密码（也可以用环境变量 HIBERNUT_PASSPHRASE）")],
+    ),
     ("saved", "标记为已保存", &[]),
 ];
 
@@ -667,13 +738,50 @@ pub fn main() {
     let mut cmd = cli_command();
     let matches = cmd.get_matches_mut();
     let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd)).unwrap_or_else(|e| e.exit());
+    let json = cli.cmd.as_ref().is_some_and(wants_json);
     if let Err(e) = run(cli) {
-        if let Some(g) = e.downcast_ref::<PathGone>() {
+        // Whoever reads JSON gets some also when it fails. A report that says
+        // what failed was printed already.
+        if json && !e.is::<Partly>() {
+            println!("{}", serde_json::to_string_pretty(&sessions::error_json(&e)).unwrap_or_default());
+        }
+        if !json && e.is::<Partly>() {
+            eprintln!("✗ {}", s("没有全部完成，原因见上", "Not everything worked; see above"));
+        } else if let Some(g) = e.downcast_ref::<PathGone>() {
             eprintln!("✗ {g}");
         } else {
             eprintln!("✗ {e:#}");
         }
         std::process::exit(1);
+    }
+}
+
+/// Commands that promise JSON on stdout whatever happens.
+fn wants_json(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Status { json }
+        | Cmd::Backup { json }
+        | Cmd::Sessions { json, .. }
+        | Cmd::Search { json, .. }
+        | Cmd::Archive { json, .. }
+        | Cmd::Restore { json, .. }
+        | Cmd::Wake { json, .. }
+        | Cmd::Sync { json }
+        | Cmd::Devices { json }
+        | Cmd::Usage { json, .. }
+        | Cmd::Recall { json, .. }
+        | Cmd::Memory { json, cmd: None } => *json,
+        Cmd::Memory { json, cmd: Some(cmd) } => {
+            *json
+                || match cmd {
+                    MemoryCmd::Status { json }
+                    | MemoryCmd::Enable { json, .. }
+                    | MemoryCmd::Download { json }
+                    | MemoryCmd::Backfill { json, .. }
+                    | MemoryCmd::Rebuild { json } => *json,
+                }
+        }
+        _ => false,
     }
 }
 
@@ -778,179 +886,33 @@ fn run(cli: Cli) -> Result<()> {
         return status(false);
     };
     match cmd {
-        Cmd::Init { recover } => init(recover),
+        Cmd::Init => init(),
         Cmd::Status { json } => status(json),
         Cmd::Usage { range, agent, by, session, limit, json } => usage(&range, agent.as_deref(), &by, session.as_deref(), limit, json),
-        Cmd::Backup { json } => {
-            let mut e = Engine::open()?;
-            e.require_destination()?;
-            let rep = e.backup(None, "manual", &progress)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-                return Ok(());
-            }
-            let snap_noun = en_sessions(rep.snapshots);
-            println!(
-                "{}",
-                t!(
-                    "✓ 备份完成：{} 个会话有变化，新增 {}，压缩加密后 {}",
-                    "✓ Backed up {} changed {snap_noun}: {} new, {} compressed & encrypted",
-                    rep.snapshots,
-                    human_bytes(rep.new_bytes),
-                    human_bytes(rep.stored_bytes)
-                )
-            );
-            for (k, err) in &rep.failed {
-                println!("{}", t!("  ✗ {k}：{err}", "  ✗ {k}: {err}"));
-            }
-            if !e.cfg.destinations.is_empty() {
-                sync_print(&mut e)?;
-            }
-            Ok(())
-        }
-        Cmd::Sessions { agent, archived, can_archive, device, account, query, limit, by_size, json } => {
-            let mut e = Engine::open()?;
-            e.scan(&progress)?;
-            let rows = if can_archive {
-                let days = e.cfg.auto_archive_days.unwrap_or(e.cfg.old_after_days.max(1)) as i64;
-                e.archive_candidates(days * 86_400_000)?
-            } else {
-                let f = Filter {
-                    agent: agent.as_deref().map(parse_agent).transpose()?,
-                    states: if archived { vec![State::Archived, State::Moved, State::Gone, State::Remote] } else { vec![] },
-                    device,
-                    account,
-                    query,
-                    limit: Some(limit),
-                    sort_size: by_size,
-                    ..Default::default()
-                };
-                e.index.list_sessions(&f)?.0
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-                return Ok(());
-            }
-            if rows.is_empty() {
-                println!("{}", s("没有会话。", "No sessions."));
-            }
-            for r in rows.iter().take(limit) {
-                println!(
-                    "{:<9} {} {} {:>9}  {} {}",
-                    agents::short_id(&r.session_id),
-                    agent_mark(r.agent),
-                    crate::util::fit(&r.meta.title, 40),
-                    human_bytes(r.size),
-                    crate::util::fit(&ago(r.mtime), 9),
-                    state_tag(&e, r)
-                );
-            }
-            Ok(())
+        Cmd::Backup { json } => sessions::backup(json),
+        Cmd::Sessions { agent, archived, can_archive, device, account, query, limit, all, by_size, json } => {
+            sessions::sessions(sessions::Pick { agent, device, account, query, limit, by_size }, archived, can_archive, all, json)
         }
         Cmd::Show { id, tools, version } => {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
             let version = version.map(|v| resolve_version(&e, &row, &v)).transpose()?;
             let (row, turns) = e.transcript(&row.key, version.as_deref())?;
-            println!("{} · {} · {}", row.meta.title, row.agent.name(), row.meta.project);
+            let hide = |t: &str| crate::redact::for_output(t, e.cfg.ai.mask_secrets);
+            println!("{} · {} · {}", hide(&row.meta.title), row.agent.name(), hide(&row.meta.project));
             println!("{}", "─".repeat(60));
-            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000 });
+            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000, hide: e.cfg.ai.mask_secrets, first: 0 });
             println!("{md}");
             Ok(())
         }
-        Cmd::Search { query, limit } => {
-            let mut e = Engine::open()?;
-            e.scan(&progress)?;
-            let q = query.join(" ");
-            let f = Filter { query: Some(q.clone()), limit: Some(limit), ..Default::default() };
-            let (rows, total) = e.index.list_sessions(&f)?;
-            let total_noun = en_sessions(total);
-            println!("{}", t!("找到 {total} 个会话", "Found {total} {total_noun}"));
-            for r in rows {
-                println!("{} {}  {}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
-                let snip = e.index.snippet(&r.key, &q)?;
-                if !snip.is_empty() {
-                    println!("    …{snip}…");
-                }
-            }
-            Ok(())
-        }
+        Cmd::Search { query, limit, json } => sessions::search(&query, limit, json),
         Cmd::Recall { query, agent, project, since, limit, neighbors, json } => {
             recall_cmd(&query, agent.as_deref(), project.as_deref(), since.as_deref(), limit, neighbors, json)
         }
         Cmd::Memory { json, cmd } => memory_cmd(cmd, json),
-        Cmd::Archive { ids, older_than, agent, move_away, hibernated, dry_run, yes } => {
-            let mut e = Engine::open()?;
-            let mode = if move_away { crate::engine::ArchiveMode::Move } else { e.effective_put_away_mode() };
-            let offloaded = mode == crate::engine::ArchiveMode::Move;
-            e.scan(&progress)?;
-            let keys: Vec<String> = if hibernated {
-                e.hibernated_keys()?
-            } else if ids.is_empty() {
-                let ms = match &older_than {
-                    Some(d) => parse_duration_ms(d)?,
-                    None => e.cfg.old_after_days.max(1) as i64 * 86_400_000,
-                };
-                let agent = agent.as_deref().map(parse_agent).transpose()?;
-                e.archive_candidates(ms)?.into_iter().filter(|r| agent.map(|a| a == r.agent).unwrap_or(true)).map(|r| r.key).collect()
-            } else {
-                ids.iter().map(|i| e.resolve(i).map(|r| r.key)).collect::<Result<_>>()?
-            };
-            if keys.is_empty() {
-                println!("{}", s("没有待归档的会话。", "No inactive sessions ready to archive."));
-                return Ok(());
-            }
-            let plan = e.archive(&keys, mode, true, &progress)?;
-            let n = plan.archived.len();
-            let noun = en_sessions(n);
-            if plan.freed > 0 {
-                let freed = human_bytes(plan.freed);
-                println!("{}", t!("将归档 {n} 个会话，预计释放 {freed}。", "Will archive {n} {noun}, freeing ~{freed}."));
-            } else {
-                println!("{}", t!("将归档 {n} 个会话。", "Will archive {n} {noun}."));
-            }
-            for k in &plan.skipped_in_use {
-                println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
-            }
-            if dry_run {
-                return Ok(());
-            }
-            if !yes
-                && !confirm(s(
-                    "会先压缩/备份并校验，确认完整后才移除原文件。继续？",
-                    "Sessions will be verified before originals are removed. Continue?",
-                ))?
-            {
-                return Ok(());
-            }
-            let rep = e.archive(&plan.archived, mode, false, &progress)?;
-            let n = rep.archived.len();
-            let noun = en_sessions(n);
-            if rep.freed > 0 {
-                let freed = human_bytes(rep.freed);
-                println!("{}", t!("✓ 已归档 {n} 个会话，释放 {freed}", "✓ Archived {n} {noun}, freeing {freed}"));
-            } else {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 已归档 {n} 个会话（已校验并归档）",
-                        "✓ Archived {n} {noun} (verified & stored in archive)"
-                    )
-                );
-            }
-            if !offloaded {
-                let at = crate::util::tilde(&e.paths.store_dir());
-                println!("{}", t!("  压缩存在 {at}，随时用 hibernut restore <id> 恢复", "  Compressed in {at}; restore anytime with hibernut restore <id>"));
-            } else {
-                println!("{}", s("  已安全存入备份位置，随时用 hibernut restore <id> 恢复", "  Stored in your backup location; restore anytime with hibernut restore <id>"));
-            }
-            for (k, why) in &rep.skipped_other {
-                println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
-            }
-            if !e.cfg.destinations.is_empty() {
-                sync_print(&mut e)?;
-            }
-            Ok(())
+        Cmd::Archive { ids, older_than, agent, device, account, query, limit, by_size, move_away, hibernated, dry_run, yes, json } => {
+            let pick = sessions::Pick { agent, device, account, query, limit, by_size };
+            sessions::archive(sessions::ArchiveArgs { ids, older_than, pick, move_away, hibernated, dry_run, yes, json })
         }
         Cmd::Delete { ids, yes } => {
             let mut e = Engine::open()?;
@@ -994,110 +956,10 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Restore { id, version, as_new, map, force, dry_run } => {
-            let mut e = Engine::open()?;
-            let row = match e.resolve(&id) {
-                Ok(r) => r,
-                Err(_) => {
-                    e.scan(&progress)?;
-                    e.resolve(&id)?
-                }
-            };
-            if version.is_none() && !as_new && map.is_none() && !dry_run && row.state == State::Local && row.snapshot.is_empty() {
-                let rep = e.wake(&row.key, None, force)?;
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 「{}」处于活跃状态（{}）",
-                        "✓ “{}” is already active ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-                if let Some(cmd) = rep.resume {
-                    println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
-                }
-                return Ok(());
-            }
-            let map = map
-                .map(|m| {
-                    let (a, b) = m.split_once('=').context(s("--map 的格式是 旧路径=新路径", "--map takes OLD_PATH=NEW_PATH"))?;
-                    Ok::<_, anyhow::Error>((a.to_string(), b.to_string()))
-                })
-                .transpose()?;
-            let snapshot = match version {
-                Some(v) => Some(resolve_version(&e, &row, &v)?),
-                None => None,
-            };
-            let rep = e.restore(&row.key, &RestoreOpts { snapshot, map, as_new, force, dry_run })?;
-            let fnoun = if rep.files == 1 { "file" } else { "files" };
-            if dry_run {
-                println!(
-                    "{}",
-                    t!(
-                        "将写入 {} 个文件（{}），{} 个已是最新。",
-                        "Would restore {} {fnoun} ({}), {} already up to date.",
-                        rep.files,
-                        human_bytes(rep.bytes),
-                        rep.skipped_same
-                    )
-                );
-            } else if rep.files == 0 && rep.skipped_same > 0 {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 「{}」处于活跃状态（{}）",
-                        "✓ “{}” is already active ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-            } else {
-                println!(
-                    "{}",
-                    t!("✓ 已恢复「{}」：{} 个文件，{}", "✓ Restored “{}”: {} {fnoun}, {}", row.meta.title, rep.files, human_bytes(rep.bytes))
-                );
-            }
-            if let Some(cmd) = rep.resume {
-                println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
-            }
-            Ok(())
+        Cmd::Restore { id, version, as_new, map, project_dir, force, dry_run, json } => {
+            sessions::restore(sessions::RestoreArgs { id, version, as_new, map, project_dir, force, dry_run, json })
         }
-        Cmd::Wake { session, project_dir, force, json } => {
-            let mut e = Engine::open()?;
-            e.scan(&progress)?;
-            let row = e.resolve(&session)?;
-            let rep = e.wake(&row.key, project_dir.as_deref(), force)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-                return Ok(());
-            }
-            if rep.already_local {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 「{}」处于活跃状态（{}）",
-                        "✓ “{}” is already active ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-            } else {
-                println!(
-                    "{}",
-                    t!(
-                        "✓ 已恢复「{}」（{}）",
-                        "✓ Restored “{}” ({})",
-                        row.meta.title,
-                        row.agent.name()
-                    )
-                );
-            }
-            if let Some(cmd) = &rep.resume {
-                println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
-            }
-            Ok(())
-        }
+        Cmd::Wake { session, project_dir, force, json } => sessions::wake(&session, project_dir, force, json),
         Cmd::Versions { id } => {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
@@ -1113,11 +975,12 @@ fn run(cli: Cli) -> Result<()> {
                     "manual" => crate::i18n::s("手动", "manual"),
                     _ => "",
                 };
+                let turns = if s.turns == 1 { "turn " } else { "turns" };
                 println!(
                     "{}",
                     t!(
                         "  {:>2}. {}  {}  {:>4} 轮  {:>9}  {}{}",
-                        "  {:>2}. {}  {}  {:>4} turns  {:>9}  {}{}",
+                        "  {:>2}. {}  {}  {:>4} {turns}  {:>9}  {}{}",
                         i + 1,
                         &s.id[..12.min(s.id.len())],
                         when,
@@ -1142,14 +1005,10 @@ fn run(cli: Cli) -> Result<()> {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
             let (row, turns) = e.transcript(&row.key, None)?;
-            let mut md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0 });
-            md = crate::redact::strip_blobs(&md);
-            if !no_mask {
-                md = crate::redact::mask(&md);
-            }
+            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0, hide: !no_mask, first: 0 });
             match out {
                 Some(p) => {
-                    std::fs::write(&p, md)?;
+                    crate::util::private_file().write(true).create(true).truncate(true).open(&p)?.write_all(md.as_bytes())?;
                     println!("{}", t!("✓ 已导出到 {}", "✓ Exported to {}", p.display()));
                 }
                 None => print!("{md}"),
@@ -1157,20 +1016,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Dest { cmd } => dest(cmd),
-        Cmd::Sync => {
-            let mut e = Engine::open()?;
-            if e.cfg.destinations.is_empty() {
-                println!(
-                    "{}",
-                    s(
-                        "还没有添加备份位置。用 `hibernut dest add folder <路径>` 添加。",
-                        "No backup locations yet. Add one with `hibernut dest add folder <path>`."
-                    )
-                );
-                return Ok(());
-            }
-            sync_print(&mut e)
-        }
+        Cmd::Sync { json } => sessions::sync(json),
         Cmd::Prune { dry_run } => {
             let mut e = Engine::open()?;
             let rep = e.prune(dry_run, &progress)?;
@@ -1222,22 +1068,32 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Key { cmd } => {
+            if matches!(cmd, KeyCmd::Recover) {
+                // Before anything is opened with the key it replaces.
+                return key_recover();
+            }
             let mut e = Engine::open()?;
             match cmd {
+                KeyCmd::Recover => {}
                 KeyCmd::Show => {
                     println!("{}\n", recovery_key_intro());
                     println!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
                 }
-                KeyCmd::Export { file } => {
-                    crate::util::write_atomic(&file, format!("{}\n", e.store.keys().recovery_key()).as_bytes())?;
-                    crate::config::restrict_permissions(&file);
-                    e.cfg.recovery_key_saved = true;
-                    e.save_config()?;
+                KeyCmd::Export { file, force } => {
+                    let text = format!("{}\n", e.store.keys().recovery_key());
+                    let write = if force { crate::util::write_atomic } else { crate::util::write_new };
+                    match write(&file, text.as_bytes()) {
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            bail!("{}", t!("{} 已存在。换个文件名，或加上 --force 覆盖", "{} already exists. Pick another name, or add --force to replace it", file.display()))
+                        }
+                        r => r.with_context(|| t!("写入失败：{}", "Couldn't write {}", file.display()))?,
+                    }
+                    e.confirm_recovery_key()?;
                     println!("{}", t!("✓ 已保存到 {}（请存到安全的地方）", "✓ Saved to {} (store it somewhere safe)", file.display()));
                 }
+                KeyCmd::Passphrase { passphrase_stdin } => set_passphrase(&mut e, passphrase_stdin)?,
                 KeyCmd::Saved => {
-                    e.cfg.recovery_key_saved = true;
-                    e.save_config()?;
+                    e.confirm_recovery_key()?;
                     println!("{}", s("✓ 好的", "✓ Got it"));
                 }
             }
@@ -1251,19 +1107,11 @@ fn run(cli: Cli) -> Result<()> {
                     e.save_config()?;
                     println!("✓ {k} = {v}");
                 }
-                _ => print_settings(&e),
+                (name, _) => print_settings(&e, name.as_deref())?,
             }
             Ok(())
         }
-        Cmd::Devices => {
-            let e = Engine::open()?;
-            for (id, name, os, updated, n) in e.index.devices()? {
-                let me = if id == e.cfg.device_id { s("（这台）", " (this one)") } else { "" };
-                let noun = en_sessions_u64(n);
-                println!("{}", t!("{name}{me}  {os}  {n} 个会话  {}", "{name}{me}  {os}  {n} {noun}  {}", ago(updated)));
-            }
-            Ok(())
-        }
+        Cmd::Devices { json } => sessions::devices(json),
         Cmd::Daemon => crate::web::run_daemon(),
         Cmd::Service { cmd } => service(cmd),
         Cmd::Web { no_open } => crate::web::run_foreground(!no_open),
@@ -1272,8 +1120,15 @@ fn run(cli: Cli) -> Result<()> {
             None => crate::mcp::serve(),
             Some(McpCmd::Install { targets, dry_run }) => {
                 let t = if targets.is_empty() { vec!["claude".into(), "codex".into()] } else { targets };
-                for line in crate::mcp::install(&t, dry_run)? {
-                    println!("{line}");
+                let done = crate::mcp::install(&t, dry_run)?;
+                for r in &done {
+                    println!("{}", r.text);
+                    if let Some(cmd) = &r.command {
+                        println!("  {cmd}");
+                    }
+                }
+                if done.iter().any(|r| !r.ok) {
+                    return Err(Partly(String::new()).into());
                 }
                 Ok(())
             }
@@ -1302,9 +1157,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Deny { id } => {
             let e = Engine::open()?;
-            let r = e.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
-            e.index.set_request(&r.id, "denied", "")?;
-            println!("{}", t!("已拒绝：{}", "Turned down: {}", r.summary));
+            let summary = crate::mcp::deny_request(&e, &id)?;
+            println!("{}", t!("已拒绝：{summary}", "Turned down: {summary}"));
             Ok(())
         }
     }
@@ -1348,65 +1202,153 @@ fn resolve_version(e: &Engine, row: &crate::index::SessionRow, v: &str) -> Resul
         .context(s("找不到这个版本，运行 `hibernut versions` 查看可用版本", "Version not found. Run `hibernut versions` to list them."))
 }
 
+/// Before the first originals go: show the recovery key, and have the user
+/// confirm that it's saved. `yes`: they did, by asking for no questions.
+fn confirm_recovery_key(e: &mut Engine, yes: bool) -> Result<bool> {
+    eprintln!("\n{}\n", recovery_key_intro());
+    eprintln!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
+    eprintln!(
+        "{}",
+        s(
+            "归档会移除原文件。如果这台电脑坏了或丢了，要靠它或备份密码才能打开归档的会话。",
+            "Archiving removes the original files. If this computer breaks or gets lost, only this key or the backup passphrase opens the archived sessions."
+        )
+    );
+    if !yes && !confirm(s("已经把恢复密钥保存好了？", "Have you saved the recovery key?"))? {
+        return Ok(false);
+    }
+    e.confirm_recovery_key()?;
+    Ok(true)
+}
+
+/// `hibernut key passphrase`
+fn set_passphrase(e: &mut Engine, from_stdin: bool) -> Result<()> {
+    let pass = match prompt::given_passphrase(from_stdin)? {
+        Some(p) => p,
+        None if prompt::interactive() => prompt::new_passphrase()?,
+        None => bail!("{}\n{}", KeyError::PassphraseNew, prompt::how_to_give()),
+    };
+    let changed = e.passphrase_set();
+    let rep = e.set_passphrase(&pass)?;
+    println!("{}", if changed { s("✓ 已修改备份密码", "✓ Backup passphrase changed") } else { s("✓ 已设置备份密码", "✓ Backup passphrase set") });
+    for r in &rep {
+        match &r.error {
+            None => println!("  ✓ {}", r.destination),
+            Some(why) => println!("{}", t!("  ✗ {}：{why}", "  ✗ {}: {why}", r.destination)),
+        }
+    }
+    let failed = rep.iter().filter(|r| r.error.is_some()).count();
+    anyhow::ensure!(
+        failed == 0,
+        "{}",
+        t!(
+            "有 {failed} 个备份位置还没有更新，那里仍然要用旧的备份密码。连接后，下次同步会自动更新",
+            "{failed} backup location(s) still have the old passphrase. They get the new one at the next sync once they're connected"
+        )
+    );
+    Ok(())
+}
+
+/// Add a backup location, asking for the passphrase if it needs one and none
+/// came with the command.
+fn add_destination(e: &mut Engine, d: Destination, given: Option<String>) -> Result<bool> {
+    if given.is_some() || !prompt::interactive() {
+        return e.add_destination(d, given.as_deref()).map_err(|err| match KeyError::of(&err) {
+            Some(k @ (KeyError::PassphraseNew | KeyError::PassphraseExisting)) => anyhow::anyhow!("{k}\n{}", prompt::how_to_give()),
+            _ => err,
+        });
+    }
+    let mut pass: Option<String> = None;
+    let mut tries = 0;
+    loop {
+        let err = match e.add_destination(d.clone(), pass.as_deref()) {
+            Ok(joined) => return Ok(joined),
+            Err(err) => err,
+        };
+        match KeyError::of(&err) {
+            Some(KeyError::PassphraseNew) if tries == 0 => {
+                println!(
+                    "{}",
+                    s(
+                        "备份会加密保存。请设置一个备份密码：以后在其他电脑上打开这些备份时，要用它或恢复密钥。密码不会保存在任何地方，忘了无法找回。",
+                        "Backups are encrypted. Set a backup passphrase: opening them on another computer takes it or your recovery key. It isn't stored anywhere, so hibernut can't tell you if you forget it."
+                    )
+                );
+                pass = Some(prompt::new_passphrase()?);
+            }
+            Some(k @ (KeyError::PassphraseExisting | KeyError::PassphraseWrong)) if tries < 3 => {
+                println!("{k}");
+                let p = prompt::hidden(s("备份密码：", "Backup passphrase: "))?;
+                anyhow::ensure!(!p.is_empty(), "{}", s("已取消", "Cancelled"));
+                pass = Some(p);
+            }
+            _ => return Err(err),
+        }
+        tries += 1;
+    }
+}
+
 fn recovery_key_intro() -> &'static str {
     s(
-        "恢复密钥（已和备份存在一起，换电脑时添加同一个备份位置就会自动用上，不用手动输入）：",
-        "Recovery key (stored with your backups — on a new computer, add the same backup location to pick it up automatically):",
+        "恢复密钥（有了它，不用备份密码也能打开你的备份。请存到这台电脑以外的安全地方，不要给别人）：",
+        "Recovery key (it opens your backups without the passphrase. Keep it somewhere safe outside this computer, and don't share it):",
     )
 }
 
-fn init(recover: bool) -> Result<()> {
+/// Take the recovery key from the terminal or stdin and switch to it.
+fn key_recover() -> Result<()> {
     let paths = Paths::resolve()?;
-    if recover {
-        use std::io::IsTerminal;
-        if std::io::stdin().is_terminal() {
-            eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
-            let _ = std::io::stderr().flush();
-        } else {
-            #[cfg(unix)]
-            {
-                let mut pfd = libc::pollfd {
-                    fd: libc::STDIN_FILENO,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: polling STDIN_FILENO with a stack pollfd for up to 200ms so open non-TTY pipes fail fast.
-                let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
-                if ready <= 0 {
-                    bail!(
-                        "{}",
-                        s(
-                            "检测到非交互终端且未通过标准输入传入恢复密钥，请在终端交互运行或通过管道传入密钥。",
-                            "Non-interactive stdin detected with no recovery key provided; pipe the recovery key on stdin or run interactively in a terminal."
-                        )
-                    );
-                }
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
+        let _ = std::io::stderr().flush();
+    } else {
+        #[cfg(unix)]
+        {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // An open pipe that nobody writes to mustn't hang; a password
+            // manager takes a while to be unlocked.
+            // SAFETY: polling STDIN_FILENO with a stack pollfd.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 15_000) };
+            if ready <= 0 {
+                bail!(
+                    "{}",
+                    s(
+                        "检测到非交互终端且未通过标准输入传入恢复密钥，请在终端交互运行或通过管道传入密钥。",
+                        "Non-interactive stdin detected with no recovery key provided; pipe the recovery key on stdin or run interactively in a terminal."
+                    )
+                );
             }
         }
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf)?;
-        if buf.trim().is_empty() {
-            bail!(
-                "{}",
-                s(
-                    "检测到非交互或空输入，未提供恢复密钥；请在终端交互运行或通过管道传入恢复密钥。",
-                    "No recovery key provided on stdin; run interactively in a terminal or pipe your recovery key on stdin."
-                )
-            );
-        }
-        Engine::recover(&paths, &buf)?;
-        let mut e = Engine::open_at(paths)?;
-        e.cfg.recovery_key_saved = true;
-        e.save_config()?;
-        println!(
+    }
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    if buf.trim().is_empty() {
+        bail!(
             "{}",
-            crate::i18n::s(
-                "✓ 恢复密钥已就绪。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
-                "✓ Recovery key restored. Add your backup location (hibernut dest add …) to see your sessions."
+            s(
+                "检测到非交互或空输入，未提供恢复密钥；请在终端交互运行或通过管道传入恢复密钥。",
+                "No recovery key provided on stdin; run interactively in a terminal or pipe your recovery key on stdin."
             )
         );
-        return Ok(());
     }
+    Engine::recover(&paths, &buf)?;
+    println!(
+        "{}",
+        crate::i18n::s(
+            "✓ 恢复密钥已就绪。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
+            "✓ Recovery key restored. Add your backup location (hibernut dest add …) to see your sessions."
+        )
+    );
+    Ok(())
+}
+
+fn init() -> Result<()> {
+    let paths = Paths::resolve()?;
     let mut e = Engine::open_at(paths)?;
     println!("{}", t!("hibernut 已就绪（{}）。", "hibernut is ready ({}).", e.cfg.device_name));
     let rep = e.scan(&progress)?;
@@ -1429,7 +1371,19 @@ fn init(recover: bool) -> Result<()> {
     println!("{}", s("  hibernut backup                  立刻备份一次", "  hibernut backup                   back up now"));
     println!("{}", s("  hibernut service install         开机自动在后台备份", "  hibernut service install          back up in the background at login"));
     println!("{}", s("  hibernut web                     打开界面", "  hibernut web                      open the web UI"));
+    // Running this counts as choosing how old sessions are archived.
+    let first = !e.cfg.onboarding_done;
+    e.cfg.onboarding_done = true;
     e.save_config()?;
+    if let Some(days) = e.cfg.auto_archive_days.filter(|_| first) {
+        println!(
+            "\n{}",
+            t!(
+                "后台运行时，超过 {days} 天未修改的会话会自动归档（校验后才移除原文件，随时可恢复）。不想要：hibernut settings auto-archive off",
+                "While it runs in the background, sessions not modified for {days} days are archived automatically (verified first, restorable anytime). To turn that off: hibernut settings auto-archive off"
+            )
+        );
+    }
     Ok(())
 }
 
@@ -1453,17 +1407,16 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
         }
         let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
         let line = |at: &str, model: &str, cells: [&str; 5], title: &str| {
-            let cells: String = cells.iter().map(|c| right(c, 10)).collect();
+            let cells: String = cells.iter().zip([10, 10, 10, 10, 13]).map(|(c, w)| right(c, w)).collect();
             println!("  {} {} {cells}  {}", crate::util::fit(at, 14), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
         };
-        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("牌价", "Cost")], s("会话", "Session"));
+        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("折算", "Cost")], s("会话", "Session"));
         for r in &list {
             let at = chrono::DateTime::from_timestamp_millis(r.ts).map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
             let model = [r.model.as_str(), r.effort.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
             let took = r.ms.map_or("—".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
-            let cost = if r.sum.unpriced_calls > 0 { "—".to_string() } else { format!("${:.4}", r.sum.cost) };
             let title = r.title.as_deref().unwrap_or(&r.session);
-            line(&at.unwrap_or_default(), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &cost], title);
+            line(&at.unwrap_or_default(), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &r.sum.cost_amount(4)], title);
         }
         println!();
         println!("{}", t!("  共 {total} 个请求，列出 {} 个。", "  Showing {} of {total}.", list.len()));
@@ -1478,20 +1431,15 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
         println!("{}", s("这段时间没有 token 记录。", "No tokens recorded in this period."));
         return Ok(());
     }
-    // "≥" when some of the calls have no known price.
-    let money = |x: &Sum| match (x.unpriced_calls, x.calls) {
-        (n, all) if n == all => "—".to_string(),
-        (0, _) => format!("${:.2}", x.cost),
-        _ => format!("≥${:.2}", x.cost),
-    };
     let pct = |x: &Sum| format!("{:.0}%", x.hit_rate() * 100.0);
     let row = |name: &str, x: &Sum| {
-        let cells = [count(x.input), count(x.output), count(x.cache_read), pct(x), x.calls.to_string(), money(x)];
-        println!("  {} {}", crate::util::fit(name, 24), cells.iter().map(|c| format!("{c:>10}")).collect::<String>());
+        let cells = [count(x.input), count(x.output), count(x.cache_read), pct(x), x.calls.to_string()];
+        let note = x.unpriced_note().map(|n| format!(" · {n}")).unwrap_or_default();
+        println!("  {} {}{:>13}{note}", crate::util::fit(name, 24), cells.iter().map(|c| format!("{c:>10}")).collect::<String>(), x.cost_amount(2));
     };
-    let right = |c: &str| format!("{}{c}", " ".repeat(10usize.saturating_sub(crate::util::width(c))));
-    let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests"), s("牌价", "Cost")];
-    println!("  {} {}", " ".repeat(24), head.iter().map(|c| right(c)).collect::<String>());
+    let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
+    let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests")];
+    println!("  {} {}{}", " ".repeat(24), head.iter().map(|c| right(c, 10)).collect::<String>(), right(s("折算", "Cost"), 13));
     match by {
         "tool" => r.agents.iter().for_each(|a| row(a.name, &a.sum)),
         "day" => {
@@ -1509,10 +1457,10 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
     }
     row(s("合计", "Total"), &r.total);
     println!();
-    println!("{}", s("  输入不含缓存读取。费用按各家 API 牌价估算，订阅用户不会真的付这笔钱。", "  Input leaves out cache reads. Cost is an estimate at API list prices, not what a subscription charges."));
+    println!("{}", s("  输入不含缓存读取。费用按各家 API 标价折算，订阅用户不会真的付这笔钱。", "  Input leaves out cache reads. Cost is an estimate at API list prices, not what a subscription charges."));
     let unknown: Vec<&str> = r.models.iter().filter(|m| m.sum.unpriced_calls > 0 && !m.model.is_empty()).map(|m| m.model.as_str()).collect();
     if !unknown.is_empty() {
-        println!("{}", t!("  没有牌价、未计入费用：{}", "  No list price, not in the cost: {}", unknown.join(s("、", ", "))));
+        println!("{}", t!("  没有公开标价、未计入费用：{}", "  No list price, not in the cost: {}", unknown.join(s("、", ", "))));
     }
     Ok(())
 }
@@ -1520,9 +1468,14 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
 fn status(json: bool) -> Result<()> {
     let mut e = Engine::open()?;
     e.scan(&progress)?;
+    // The usage below must say what `hibernut usage` and the web page say.
+    e.scan_usage(&progress)?;
     let o = e.overview()?;
+    let scheduler = crate::scheduler::status(&e.paths, &e.cfg);
     if json {
-        println!("{}", serde_json::to_string_pretty(&o)?);
+        let mut v = serde_json::to_value(&o)?;
+        v["scheduler"] = serde_json::to_value(&scheduler)?;
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     println!("hibernut · {}", e.cfg.device_name);
@@ -1571,18 +1524,21 @@ fn status(json: bool) -> Result<()> {
             )
         );
     }
+    let req_noun = if o.month_usage.sum.calls == 1 { "request" } else { "requests" };
     println!(
         "{}",
         t!(
-            "  近 30 天用量：{} tokens · ≈ ${:.2}（{} 次请求）",
-            "  30-day usage: {} tokens · ≈ ${:.2} ({} requests)",
+            "  近 30 天用量：{} tokens · {} 次请求 · {}",
+            "  Last 30 days usage: {} tokens · {} {req_noun} · {}",
             crate::usage::human_count(o.month_usage.tokens),
-            o.month_usage.cost,
-            o.month_usage.calls
+            o.month_usage.sum.calls,
+            o.month_usage.sum.cost_text()
         )
     );
-    let policy = if o.auto_put_away_enabled {
-        t!("自动归档已开启 · {} 天未打开", "Auto-archive on · {}d inactive", o.auto_put_away_days)
+    let policy = if o.auto_put_away_enabled && o.onboarding_needed {
+        t!("自动归档：等你选择（建议 {} 天未修改）", "Auto-archive: waiting for your choice (suggested: not modified for {}d)", o.auto_put_away_days)
+    } else if o.auto_put_away_enabled {
+        t!("自动归档已开启 · {} 天未修改", "Auto-archive on · not modified for {}d", o.auto_put_away_days)
     } else {
         s("自动归档：已关闭", "Auto-archive: off").to_string()
     };
@@ -1590,10 +1546,14 @@ fn status(json: bool) -> Result<()> {
         s("本地存储（未设外部备份盘）", "local store (no backup drive)").to_string()
     } else {
         let names = o.destinations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(s("、", ", "));
-        let when = if o.last_backup > 0 { ago(o.last_backup) } else { s("还没同步", "not synced yet").into() };
+        // A computer that has nothing of its own syncs without backing up.
+        let read = o.destinations.iter().map(|d| d.last_sync).max().filter(|_| o.here == 0);
+        let last = if o.last_backup > 0 { o.last_backup } else { read.unwrap_or(0) };
+        let when = if last > 0 { ago(last) } else { s("还没有备份过", "nothing backed up yet").into() };
         t!("备份盘：{names}（{when}）", "backup: {names} ({when})")
     };
     println!("  {policy} · {backup}");
+    println!("  {}", crate::scheduler::status_line(&scheduler));
     println!();
     for a in &o.agents {
         let put_away_tool = if a.archived > 0 {
@@ -1639,16 +1599,16 @@ fn status(json: bool) -> Result<()> {
             println!(
                 "{}",
                 t!(
-                    "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
-                    "\n  {n} {noun} inactive for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
+                    "\n  有 {n} 个超过 {days} 天未修改的旧会话可归档（预计释放 {est}）：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                    "\n  {n} {noun} not modified for {days} days ready to archive (~{est} freed): hibernut archive (restore anytime with hibernut restore <id>)"
                 )
             );
         } else {
             println!(
                 "{}",
                 t!(
-                    "\n  有 {n} 个超过 {days} 天未打开的旧会话可归档：hibernut archive（随时用 hibernut restore <id> 恢复）",
-                    "\n  {n} {noun} inactive for {days} days ready to archive: hibernut archive (restore anytime with hibernut restore <id>)"
+                    "\n  有 {n} 个超过 {days} 天未修改的旧会话可归档：hibernut archive（随时用 hibernut restore <id> 恢复）",
+                    "\n  {n} {noun} not modified for {days} days ready to archive: hibernut archive (restore anytime with hibernut restore <id>)"
                 )
             );
         }
@@ -1656,63 +1616,44 @@ fn status(json: bool) -> Result<()> {
     Ok(())
 }
 
-fn sync_print(e: &mut Engine) -> Result<()> {
-    for r in e.sync_fully(&progress)? {
-        let (damaged, newer) = (r.damaged, r.newer);
-        match r.error {
-            Some(err) => println!("{}", t!("  ✗ {}：{err}", "  ✗ {}: {err}", r.destination)),
-            None => println!(
-                "{}",
-                t!(
-                    "  ✓ {}：上传 {} 个（{}），获取 {} 个版本",
-                    "  ✓ {}: uploaded {} ({}), fetched {} versions",
-                    r.destination,
-                    r.uploaded,
-                    human_bytes(r.uploaded_bytes),
-                    r.imported_snapshots
-                )
-            ),
-        }
-        if damaged > 0 {
-            println!("    {}", crate::engine::damaged_text(damaged));
-        }
-        if newer > 0 {
-            println!("    {}", crate::engine::newer_text(newer));
-        }
-    }
-    Ok(())
-}
-
-fn print_settings(e: &Engine) {
+/// All settings, or only the one named.
+fn print_settings(e: &Engine, only: Option<&str>) -> Result<()> {
     let c = &e.cfg;
+    let mut lines: Vec<String> = vec![];
     let onoff = |b: bool| if b { s("开", "on") } else { s("关", "off") };
-    println!("device-name      {}", c.device_name);
-    println!("{}", t!("auto-backup      {}（每 {} 分钟）", "auto-backup      {} (every {} min)", onoff(c.auto_backup), c.backup_interval_min));
-    println!("old-after        {}d", c.old_after_days);
-    println!(
+    lines.push(format!("device-name      {}", c.device_name));
+    lines.push(t!("auto-backup      {}（每 {} 分钟）", "auto-backup      {} (every {} min)", onoff(c.auto_backup), c.backup_interval_min));
+    lines.push(format!("old-after        {}d", c.old_after_days));
+    lines.push(format!(
         "auto-archive     {}",
-        c.auto_archive_days.map(|d| t!("超过 {d} 天未打开自动归档", "archive after {d} days inactive")).unwrap_or(s("关（手动）", "off (manual)").into())
-    );
-    println!("put-away-mode    {}", c.put_away_mode.as_str());
-    println!("compression      {}", c.compression_level);
-    println!(
-        "{}",
-        t!(
-            "retention        每天 {} / 每周 {} / 每月 {}",
-            "retention        daily {} / weekly {} / monthly {}",
-            c.retention.daily,
-            c.retention.weekly,
-            c.retention.monthly
-        )
-    );
-    println!("agent.claude     {}", onoff(c.agents.claude));
-    println!("agent.codex      {}", onoff(c.agents.codex));
-    println!("agent.agy        {}", onoff(c.agents.agy));
-    println!("ai               {}", onoff(c.ai.enabled));
-    println!("ai-mask          {}", onoff(c.ai.mask_secrets));
-    println!("web-port         {}", c.web.port);
-    println!("paused           {}", onoff(c.paused));
-    println!("language         {}", c.language);
+        c.auto_archive_days.map(|d| t!("超过 {d} 天未修改自动归档", "archive after {d} days without changes")).unwrap_or(s("关（手动）", "off (manual)").into())
+    ));
+    lines.push(format!("put-away-mode    {}", c.put_away_mode.as_str()));
+    lines.push(format!("compression      {}", c.compression_level));
+    lines.push(t!(
+        "retention        每天 {} / 每周 {} / 每月 {}",
+        "retention        daily {} / weekly {} / monthly {}",
+        c.retention.daily,
+        c.retention.weekly,
+        c.retention.monthly
+    ));
+    lines.push(format!("agent.claude     {}", onoff(c.agents.claude)));
+    lines.push(format!("agent.codex      {}", onoff(c.agents.codex)));
+    lines.push(format!("agent.agy        {}", onoff(c.agents.agy)));
+    lines.push(format!("ai               {}", onoff(c.ai.enabled)));
+    lines.push(format!("ai-mask          {}", onoff(c.ai.mask_secrets)));
+    lines.push(format!("web-port         {}", c.web.port));
+    lines.push(format!("paused           {}", onoff(c.paused)));
+    lines.push(format!("language         {}", c.language));
+    lines.push(format!("check-updates    {}", onoff(c.check_updates)));
+    if let Some(name) = only {
+        let name = name.trim().replace('_', "-");
+        let name = if name == "backup-interval" { "auto-backup".into() } else { name }; // said on that line
+        let line = lines.iter().find(|l| l.split_whitespace().next() == Some(name.as_str()));
+        println!("{}", line.with_context(|| t!("没有这个设置：{name}。运行 `hibernut settings` 列出全部", "No such setting: {name}. Run `hibernut settings` to list them"))?);
+        return Ok(());
+    }
+    println!("{}", lines.join("\n"));
     println!(
         "{}",
         s(
@@ -1720,6 +1661,7 @@ fn print_settings(e: &Engine) {
             "\nChange a setting: hibernut settings <name> <value>, e.g. hibernut settings auto-archive 14d"
         )
     );
+    Ok(())
 }
 
 fn dest(cmd: DestCmd) -> Result<()> {
@@ -1749,13 +1691,13 @@ fn dest(cmd: DestCmd) -> Result<()> {
             e.remove_destination(&name)?;
             println!("{}", t!("✓ 已移除 {name}（已有的备份文件会保留）", "✓ Removed {name} (existing backups are kept intact)"));
         }
-        DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret } => {
+        DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret, passphrase_stdin } => {
+            let given = prompt::given_passphrase(passphrase_stdin)?;
             let arg = |i: usize, missing: &'static str| args.get(i).cloned().context(missing);
             let (default_name, k) = match kind.as_str() {
                 "folder" | "dir" | "nas" => {
                     let p = PathBuf::from(arg(0, s("缺少文件夹路径", "Missing the folder path"))?);
                     let p = if p.is_absolute() { p } else { std::env::current_dir()?.join(p) };
-                    std::fs::create_dir_all(&p).with_context(|| t!("无法使用 {}", "Can't use {}", p.display()))?;
                     let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(s("文件夹", "folder").into());
                     (n, DestinationKind::Folder { path: p })
                 }
@@ -1788,6 +1730,10 @@ fn dest(cmd: DestCmd) -> Result<()> {
                         "Google Drive needs your own OAuth client: pass --client-id and --client-secret (see README)",
                     ))?;
                     let secret = client_secret.context(s("缺少 --client-secret", "Missing --client-secret"))?;
+                    // Signing in waits for the browser. Say what's missing before that.
+                    if given.is_none() && !prompt::interactive() && !e.passphrase_set() {
+                        bail!("{}\n{}", KeyError::PassphraseNew, prompt::how_to_give());
+                    }
                     let token = crate::web::google_oauth(&cid, &secret)?;
                     ("Google Drive".to_string(), DestinationKind::Gdrive { refresh_token: token, client_id: cid, client_secret: secret, root: root.clone() })
                 }
@@ -1799,15 +1745,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
                 t!("已有叫 {name} 的备份位置，请用 --name 换个名字", "Backup location {name} already exists. Use --name to pick another.")
             );
             let d = Destination { name: name.clone(), kind: k };
-            // Check it works before saving.
-            let b = crate::backend::open_destination(&d)?;
-            b.put("hibernut-check", b"ok").context(s("写入测试失败", "Write test failed"))?;
-            anyhow::ensure!(b.get("hibernut-check")? == b"ok", s("读回测试失败", "Read-back test failed"));
-            b.delete("hibernut-check")?;
-            let joined = e.adopt_key_from(b.as_ref())?;
-            e.forget_destination(&d.name)?;
-            e.cfg.destinations.push(d);
-            e.save_config()?;
+            let joined = add_destination(&mut e, d, given)?;
             if joined {
                 println!("{}", t!("✓ 已添加 {name}，发现之前的备份，正在读取…", "✓ Added {name}. Found existing backups — loading them…"));
             } else {
@@ -1815,6 +1753,9 @@ fn dest(cmd: DestCmd) -> Result<()> {
             }
             let mut e = Engine::open()?;
             sync_print(&mut e)?;
+            if e.index.kv_get("last_backup")?.is_none() {
+                println!("{}", s("  运行 `hibernut backup` 把这台电脑上的会话备份到那里。", "  Run `hibernut backup` to back up this computer's sessions there."));
+            }
         }
     }
     Ok(())
@@ -1854,6 +1795,8 @@ fn service(cmd: ServiceCmd) -> Result<()> {
                     log.display()
                 );
                 crate::util::write_atomic(&plist, body.as_bytes())?;
+                // launchd would make a log that everyone can read.
+                let _ = crate::util::private_file().append(true).create(true).open(&log);
                 let _ = std::process::Command::new("launchctl").args(["unload", &plist.to_string_lossy()]).output();
                 let st = std::process::Command::new("launchctl").args(["load", "-w", &plist.to_string_lossy()]).status()?;
                 anyhow::ensure!(st.success(), s("launchctl load 失败，请检查系统日志或重试", "launchctl load failed — check system logs and retry"));
@@ -1920,24 +1863,9 @@ fn parse_since_ms(since: Option<&str>) -> Result<Option<i64>> {
     }
 }
 
-fn sanitize_hit(h: &mut crate::memory::RecallHit) {
-    h.title = crate::redact::mask(&crate::redact::strip_blobs(&h.title));
-    h.text = crate::redact::mask(&crate::redact::strip_blobs(&h.text));
-    for nb in &mut h.before {
-        nb.text = crate::redact::mask(&crate::redact::strip_blobs(&nb.text));
-    }
-    for nb in &mut h.after {
-        nb.text = crate::redact::mask(&crate::redact::strip_blobs(&nb.text));
-    }
-}
-
-fn fmt_turn_range(start: u32, end: u32) -> String {
-    match (start, end) {
-        (0, 0) => String::new(),
-        (a, b) if a == b || b == 0 => t!("第 {a} 轮", "turn {a}"),
-        (0, b) => t!("第 {b} 轮", "turn {b}"),
-        (a, b) => t!("第 {a}-{b} 轮", "turns {a}-{b}"),
-    }
+/// Which messages, numbered as `hibernut show` does.
+fn fmt_messages(first: u32, last: u32) -> String {
+    if first == last { format!("#{}", first + 1) } else { format!("#{}-{}", first + 1, last + 1) }
 }
 
 fn print_indented(prefix: &str, text: &str) {
@@ -1963,13 +1891,11 @@ fn recall_cmd(
     let agent = agent.map(parse_agent).transpose()?;
     let since_ms = parse_since_ms(since)?;
     let mut e = Engine::open()?;
-    if let Ok(st) = e.memory_status() {
-        if st.total_chunks == 0 && !st.paused {
-            if st.total_sessions == 0 {
-                let _ = e.scan(&crate::engine::no_progress);
-            }
-            let _ = e.memory_backfill(Some(32), &crate::engine::no_progress);
-        }
+    // What is new since is part of the library too: without it, coverage would
+    // claim to be complete.
+    e.scan(&crate::engine::no_progress)?;
+    if !crate::memory::paused(&e)? {
+        crate::memory::catch_up(&e, crate::memory::CATCH_UP, || true)?;
     }
     let rq = crate::memory::RecallQuery {
         query: q.to_string(),
@@ -1978,36 +1904,39 @@ fn recall_cmd(
         since_ms,
         limit: limit.clamp(1, 50),
         neighbors: neighbors.min(3),
+        ..Default::default()
     };
-    let mut res = e.recall(&rq)?;
-    for h in &mut res.hits {
-        sanitize_hit(h);
-    }
+    let res = e.recall(&rq)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
     let mode_desc = match res.mode {
         crate::memory::RecallMode::Hybrid => s("语义 + 全文", "Semantic + Full-text"),
+        crate::memory::RecallMode::Bm25 if res.model_ready => s("全文检索（语义索引还没建好）", "Full-text (semantic index not built yet)"),
         crate::memory::RecallMode::Bm25 => s(
             "全文检索（运行 `hibernut memory enable` 启用本地双语语义理解）",
             "Full-text (run `hibernut memory enable` for local bilingual semantic search)",
         ),
     };
-    if res.hits.is_empty() {
-        println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
-        if res.indexed_sessions < res.total_sessions {
-            let idx_noun = en_sessions_u64(res.total_sessions);
+    let covered = || {
+        let c = &res.coverage;
+        if !c.complete {
+            let noun = en_sessions_u64(c.discovered_sessions);
             println!(
                 "{}",
                 t!(
-                    "  提示：已索引 {}/{} 个会话，可运行 `hibernut memory backfill` 建立更多记忆索引。",
-                    "  Tip: {}/{} {idx_noun} indexed — run `hibernut memory backfill` to index more.",
-                    res.indexed_sessions,
-                    res.total_sessions
+                    "  提示：目前只索引了 {}/{} 个会话，结果可能不全。运行 `hibernut memory backfill` 可索引其余会话。",
+                    "  Tip: only {}/{} {noun} indexed so far, so this may be incomplete — run `hibernut memory backfill` to index the rest.",
+                    c.fts_indexed_sessions,
+                    c.discovered_sessions
                 )
             );
         }
+    };
+    if res.hits.is_empty() {
+        println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
+        covered();
         return Ok(());
     }
     let hit_noun = if res.hits.len() == 1 { "passage" } else { "passages" };
@@ -2021,6 +1950,7 @@ fn recall_cmd(
             res.elapsed_ms
         )
     );
+    covered();
     for (i, h) in res.hits.iter().enumerate() {
         let when = chrono::DateTime::from_timestamp_millis(h.ts)
             .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
@@ -2030,22 +1960,20 @@ fn recall_cmd(
         } else {
             crate::util::tilde(std::path::Path::new(&h.project))
         };
-        let turns = fmt_turn_range(h.turn_start, h.turn_end);
         let state_note = match h.state {
             State::Local => String::new(),
             State::Remote => format!(" · {}", t!("已归档（{}）", "Archived ({})", e.device_label(&h.device))),
             _ => format!(" · {}", s("已归档", "Archived")),
         };
-        let turns_part = if turns.is_empty() { String::new() } else { format!(" · {turns}") };
         println!(
-            "\n[{}] {} {} · {} · {} · {}{} · {:.2}{}",
+            "\n[{}] {} {} · {} · {} · {} · {} · {:.2}{}",
             i + 1,
             agent_mark(h.agent),
             h.agent.name(),
             proj,
             when,
             agents::short_id(&h.session_id),
-            turns_part,
+            fmt_messages(h.message_start, h.message_end),
             h.score,
             state_note
         );
@@ -2053,16 +1981,12 @@ fn recall_cmd(
             println!("    {}", h.title);
         }
         for nb in &h.before {
-            let nt = fmt_turn_range(nb.turn_start, nb.turn_end);
-            let head = if nt.is_empty() { s("上文", "before").to_string() } else { format!("{} · {nt}", s("上文", "before")) };
-            println!("    ┌ [{head}]");
+            println!("    ┌ [{} · {}]", s("上文", "before"), fmt_messages(nb.message_start, nb.message_end));
             print_indented("    │ ", &nb.text);
         }
         print_indented("    ┃ ", &h.text);
         for nb in &h.after {
-            let nt = fmt_turn_range(nb.turn_start, nb.turn_end);
-            let head = if nt.is_empty() { s("下文", "after").to_string() } else { format!("{} · {nt}", s("下文", "after")) };
-            println!("    └ [{head}]");
+            println!("    └ [{} · {}]", s("下文", "after"), fmt_messages(nb.message_start, nb.message_end));
             print_indented("    │ ", &nb.text);
         }
     }
@@ -2185,10 +2109,11 @@ fn memory_status_cmd(json: bool) -> Result<()> {
                 "  Semantic index:  {} / {} {total_noun} ({} pending)",
                 st.embedded_sessions,
                 st.total_sessions,
-                st.pending_sessions
+                st.unembedded_sessions
             )
         );
-    } else if st.pending_sessions > 0 {
+    }
+    if st.pending_sessions > 0 {
         let pend_noun = en_sessions_u64(st.pending_sessions);
         println!(
             "{}",
@@ -2223,7 +2148,7 @@ fn memory_status_cmd(json: bool) -> Result<()> {
                 "  Tip: Keyword & code recall works now. Run `hibernut memory enable` for local bilingual semantic recall (runs 100% locally)."
             )
         );
-    } else if st.pending_sessions > 0 {
+    } else if st.pending_sessions + st.unembedded_sessions > 0 {
         println!(
             "\n{}",
             s(
@@ -2340,7 +2265,13 @@ mod tests {
         crate::i18n::set("zh");
         let mut zh = cli_command();
         let zh_help = zh.render_help().to_string();
-        zh.debug_assert();
+        zh.clone().debug_assert();
+        fn untranslated(c: &Command) -> Vec<String> {
+            let han = |t: String| t.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            let own = c.get_about().is_none_or(|a| !han(a.to_string())).then(|| c.get_name().to_string());
+            own.into_iter().chain(c.get_subcommands().filter(|c| c.get_name() != "help").flat_map(untranslated)).collect()
+        }
+        assert_eq!(untranslated(&zh), Vec::<String>::new());
         assert!(zh_help.contains("restore") && !zh_help.contains("\n  wake "), "wake must be hidden in zh --help:\n{zh_help}");
         crate::i18n::set("en");
         let mut en = cli_command();
@@ -2388,6 +2319,14 @@ mod tests {
         assert!(Cli::try_parse_from(["hibernut", "wake", "2c81d0e4", "--project-dir", "/tmp/proj", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "restore", "2c81d0e4", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "archive", "--dry-run"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "put-away", "--dry-run"]).is_ok());
+
+        assert!(Cli::try_parse_from(["hibernut", "dest", "add", "folder", "/tmp/x", "--passphrase-stdin"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "key", "export", "/tmp/x", "--force"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "key", "recover"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "key", "passphrase", "--passphrase-stdin"]).is_ok());
+        // A passphrase on the command line would end up in the shell's history.
+        for args in [vec!["dest", "add", "folder", "/tmp/x", "--passphrase", "p"], vec!["key", "passphrase", "p"], vec!["key", "passphrase", "--passphrase", "p"]] {
+            assert!(Cli::try_parse_from(["hibernut"].into_iter().chain(args)).is_err());
+        }
     }
 }

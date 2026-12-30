@@ -153,7 +153,7 @@ fn first_run_autostart(paths: &Paths) {
             let _ = a.enable();
         }
     }
-    let _ = std::fs::write(marker, b"1");
+    let _ = hibernut::util::write_atomic(&marker, b"1");
 }
 
 #[cfg(target_os = "macos")]
@@ -278,13 +278,16 @@ fn main() -> anyhow::Result<()> {
     let show_flag = paths.data_dir.join("desktop-show");
     // macOS: a lock file (must be an absolute path we can write); Windows: a named mutex; Linux: a socket name.
     let lock_name = if cfg!(target_os = "macos") {
-        paths.data_dir.join("desktop.lock").to_string_lossy().to_string()
+        let lock = paths.data_dir.join("desktop.lock");
+        // Made here, so that only this user can read it.
+        let _ = hibernut::util::private_file().write(true).create(true).truncate(false).open(&lock);
+        lock.to_string_lossy().to_string()
     } else {
         format!("hibernut-desktop-{}", hibernut_hash(&paths.data_dir.to_string_lossy()))
     };
     let instance = single_instance::SingleInstance::new(&lock_name)?;
     if !instance.is_single() {
-        let _ = std::fs::write(&show_flag, b"1");
+        let _ = hibernut::util::write_atomic(&show_flag, b"1");
         return Ok(());
     }
     let _ = std::fs::remove_file(&show_flag);
@@ -314,7 +317,8 @@ fn main() -> anyhow::Result<()> {
     let mut wb = WindowBuilder::new()
         .with_title("hibernut") // still used by Mission Control / the window switcher
         .with_inner_size(LogicalSize::new(1120.0, 760.0))
-        .with_min_inner_size(LogicalSize::new(860.0, 560.0))
+        // Up to 720 wide the page has its sidebar on top (app.css), down to a phone's width.
+        .with_min_inner_size(LogicalSize::new(390.0, 560.0))
         .with_visible(false)
         .with_window_icon(tao::window::Icon::from_rgba(rgba, w, h).ok());
     // macOS: the page draws its own 52px title bar; the traffic lights sit inside it.
@@ -556,7 +560,7 @@ fn status_text(port: u16, token: &str) -> String {
                 let freed = o["freed_bytes"].as_u64().unwrap_or(0);
                 let recalled = o["memory"]["indexed_sessions"].as_u64().unwrap_or(0);
                 let tokens = o["month_usage"]["tokens"].as_u64().unwrap_or(0);
-                let cost = o["month_usage"]["cost"].as_f64().unwrap_or(0.0);
+                let sum: hibernut::usage::Sum = serde_json::from_value(o["month_usage"].clone()).unwrap_or_default();
 
                 let mut text = hibernut::t!("活跃 {here} · 已归档 {put_away}", "{here} active · {put_away} archived");
                 if freed > 0 {
@@ -567,9 +571,10 @@ fn status_text(port: u16, token: &str) -> String {
                 }
                 if tokens > 0 {
                     text.push_str(&hibernut::t!(
-                        " · 近 30 天用量 {} (${cost:.0})",
-                        " · 30d usage {} (${cost:.0})",
-                        hibernut::usage::human_count(tokens)
+                        " · 近 30 天用量 {}（{}）",
+                        " · 30d usage {} ({})",
+                        hibernut::usage::human_count(tokens),
+                        sum.cost_text()
                     ));
                 }
                 text

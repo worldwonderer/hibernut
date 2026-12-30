@@ -323,6 +323,7 @@ pub fn describe(root: &Root, found: &Found, names: &HashMap<String, String>) -> 
     let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&f.rel), crate::transcript::SUMMARY_BUDGET)?;
     if let Some(name) = names.get(&found.id) {
         parsed.meta.title = name.clone();
+        parsed.meta.title_derived = false;
     }
     let text = crate::transcript::search_text(&parsed.turns, 200_000);
     Ok((parsed.meta, text))

@@ -4,10 +4,11 @@
 
 # hibernut
 
-**Local session archiver, verbatim recall index, and deduplicated token ledger**<br>
+**Archive old AI coding sessions, search all of them, and see your token usage**<br>
 **for Claude Code, Codex, and Antigravity.**
 
-Auto‑archive 30‑day inactive sessions (`age`‑encrypted, freeing tens of GBs), search every past fix offline, and restore any conversation in one click.
+Old sessions are encrypted and compressed, by hand or automatically. They stay searchable offline and can be restored to continue where you left off.<br>
+Works on your computer alone: no external drive, account, or server needed.
 
 [![Release](https://img.shields.io/github/v/release/worldwonderer/hibernut?label=release&color=18181B)](https://github.com/worldwonderer/hibernut/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-18181B)](LICENSE)
@@ -19,7 +20,7 @@ Auto‑archive 30‑day inactive sessions (`age`‑encrypted, freeing tens of GB
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-en-dark.png">
-  <img src="assets/readme/overview-en-light.png" width="880" alt="hibernut Overview: auto-archive summary, verbatim memory index, monthly deduplicated token ledger, and sessions across Claude Code, Codex, and Antigravity">
+  <img src="assets/readme/overview-en-light.png" width="880" alt="hibernut Overview: archived sessions and freed space, session memory, usage of the last 30 days, and sessions by tool">
 </picture>
 
 </div>
@@ -28,25 +29,20 @@ Auto‑archive 30‑day inactive sessions (`age`‑encrypted, freeing tens of GB
 
 ## Why hibernut?
 
-AI coding sessions pile up quietly. Every transcript, tool output, and inline base64 screenshot stays on disk — across **Claude Code**, **Codex**, and **Antigravity**, a few months of daily work easily reaches 20–30 GB. Yet inside those sessions are the exact fixes you need next week: how you resolved a blank screen after a production build, which environment variables made local OAuth work, or where hundreds of millions of tokens actually went.
+AI coding tools keep every session on disk: the conversation, tool output, and pasted screenshots. With daily work in **Claude Code**, **Codex**, and **Antigravity** that grows to many gigabytes. The same files also hold answers you will need again: how you fixed a blank page after a production build, which environment variables made the local login work, or where your tokens went.
 
 In **hibernut**, every session is either **Active** or **Archived**:
 
-- **30‑day auto‑archive** compresses and `age`‑encrypts inactive sessions automatically, freeing tens of gigabytes without asking you to babysit storage tiers.
-- **Verbatim cross‑tool memory** keeps every turn searchable offline in milliseconds — even after the raw session files have been archived and removed locally.
-- **Deduplicated token ledger** audits input, output, cache reads, and offline API list‑price equivalents across tools and sub‑agents, with a 1‑click `2×` Retina **Usage Share Card** PNG export.
-- **1‑click Restore** (`hibernut restore` / clicking **Restore & resume**) puts the full transcript and sub‑agent history back in place so `claude --resume` and `codex resume` work immediately.
-
-Everything runs locally on your machine: no server, no account, and zero cloud LLM API calls.
+- **Archive** old sessions yourself, or let hibernut archive those not modified for 30 days. You choose on the first screen, and nothing is archived before that.
+- **Search** active and archived sessions together, offline, by keyword or by meaning.
+- **Restore** a session to its original folder and continue it with `claude --resume` or `codex resume`.
+- **Usage** counts every request once, sub‑agents and `codex exec` runs included, and keeps the numbers after sessions are archived. You can export them as an image.
 
 ## How it works
 
-1. **Install & configure once** — Run purely locally out of the box, or optionally point hibernut at a backup folder on an external drive, NAS, WebDAV, S3‑compatible bucket, or Google Drive. Sessions unopened for **30 days** are automatically archived:
-   > *"Archived 402 inactive sessions, freeing 18.2 GB. Restore anytime in one click."*
-2. **See memory & monthly ledger** — Open **Overview** to two numbers at a glance:
-   - **Verbatim Memory** — deterministic local full‑text and multilingual semantic search across Claude Code, Codex, and Antigravity (zero LLM summarization loss, zero API cost).
-   - **Monthly Usage Ledger** — request‑deduplicated tokens, cache hit rate, and offline list‑price equivalent, plus an editorial **Usage Share Card** PNG rendered locally on `<canvas>` (zero paths, hostnames, or session titles).
-3. **Find & Restore** — One unified search bar (`⌘K` / `/`) ranks **Active** and **Archived** sessions together. Search a bug you fixed, an env var that worked, or a forgotten command, and click **Restore & resume** whenever you want to pick up the thread.
+1. **Choose what happens to old sessions.** Archive only by hand, or automatically once a session hasn't been modified for 30 days. A backup location (external drive, NAS, WebDAV, S3‑compatible storage, Google Drive) is optional.
+2. **Review and archive.** hibernut lists the old sessions, you untick what should stay. Each one is backed up and checked before its original is removed.
+3. **Find and restore.** One search box (`⌘K` or `/`) covers all tools and both states. A result opens the conversation at the matching message. **Restore** puts the files back and shows a receipt: where they are, that they match the backup, and the command to continue.
 
 ## Quick start
 
@@ -58,80 +54,146 @@ Everything runs locally on your machine: no server, no account, and zero cloud L
 | **Windows 10/11** | [hibernut-windows-setup.exe](https://github.com/worldwonderer/hibernut/releases/latest/download/hibernut-windows-setup.exe) (per‑user, no admin rights) |
 | **CLI** (macOS / Linux) | `curl -fsSL https://hibernut.com/install.sh \| sh` |
 
-<sub>hibernut is not notarized by Apple yet. If macOS says it cannot verify hibernut, open System Settings → Privacy & Security and click Open Anyway once. The Windows installer also adds `hibernut` to your PATH. Checksums are published on [Releases](https://github.com/worldwonderer/hibernut/releases).</sub>
+Every release comes with SHA‑256 checksums: [SHA256SUMS.txt](https://github.com/worldwonderer/hibernut/releases/latest/download/SHA256SUMS.txt). To compare, run `shasum -a 256 hibernut-macos.dmg`, or `Get-FileHash hibernut-windows-setup.exe` in PowerShell.
 
-**2 · Optional backup location (or skip in one click)** — On first launch, select a folder on an external drive/NAS to reclaim 100% of archived raw session space and sync across machines, or click **Skip (local store)** to start immediately. Full‑text search works right away; clicking **Enable semantic search** downloads the local multilingual embedding model once in the background.
+> [!NOTE]
+> **First start on macOS.** The app is not notarized by Apple, so macOS blocks it the first time. This is needed once:
+> 1. Drag hibernut to Applications, open it, and close the warning.
+> 2. Open **System Settings → Privacy & Security**, scroll down to Security, and click **Open Anyway** next to hibernut. The button is there for about an hour after you tried to open the app.
+> 3. Confirm with **Open Anyway** (or **Open**) and your password.
+>
+> On macOS 11 and 12 the button is in **System Preferences → Security & Privacy → General**. The command‑line version doesn't need this.
 
-**3 · CLI workflow**
+The Windows installer also adds the `hibernut` command to your PATH. The macOS app doesn't: for the commands below, run the install line from the table as well.
+
+**2 · First screen** — Pick **Manual archive only** or **Auto‑archive sessions not modified for 30+ days**, and add a backup location if you want one. Without one, archived sessions stay on this computer, encrypted and compressed. They restore offline, but there is no second copy elsewhere. Full‑text search works right away; **semantic search** is optional and downloads a 223 MB model once.
+
+**3 · Command line**
 
 ```sh
-# 1. Configure optional encrypted archive location & background service
-hibernut                                                # overview: active, archived, freed GB & 30d token ledger
-hibernut dest add folder /Volumes/Backup                # optional: offload & age-encrypt to drive/NAS/webdav/s3/gdrive
-hibernut memory enable                                  # download local bilingual embedding model once (223.1 MB)
-hibernut mcp install claude codex                       # register read-only recall_memory MCP for Claude Code & Codex
-hibernut service install                                # run 30-day auto-archive & background indexing automatically
-hibernut archive --yes                                  # batch archive immediately (--yes / -y for scripts & CI; --dry-run to preview)
+# See what is there
+hibernut status                              # sessions, space, usage of the last 30 days
+hibernut sessions --can-archive              # what archiving would take now
 
-# 2. Inspect memory index & deduplicated token ledger
-hibernut memory                                         # searchable sessions, verbatim passages & compact index size
-hibernut usage                                          # 30-day tokens, cache hit rate & list-price equiv. by model
-hibernut usage --by request                             # audit individual requests with model, duration & session
+# Archive
+hibernut settings auto-archive off           # only by hand; or 30d, 14d, …
+hibernut key export ~/hibernut-key.txt       # save the recovery key, then move it off this computer
+hibernut archive --dry-run                   # show what would happen
+hibernut archive                             # asks before it starts; --yes for scripts
 
-# 3. Unified recall across Active + Archived sessions & 1-step Restore
-hibernut recall "How did we fix the blank screen after production build?"
-hibernut recall "CORS SameSite cookie" --agent agy      # filter by --agent, --project, --since 30d
-hibernut restore 4b9e                                   # 1-step restore -> puts transcript back & prints resume command
+# Search and restore
+hibernut recall "blank page after production build"
+hibernut recall "SameSite cookie" --agent codex --since 30d
+hibernut show 4b9e1c2a                       # read a conversation
+hibernut restore 4b9e1c2a                    # put it back; prints the command to continue
+
+# Usage
+hibernut usage                               # last 30 days by model
+hibernut usage --range today --by request    # single requests
+
+# Optional
+hibernut dest add folder /Volumes/Backup     # backup location; asks for a backup passphrase
+hibernut backup                              # back up now
+hibernut memory enable                       # semantic search: download the model and index
+hibernut mcp install claude codex            # let your AI tools search past sessions
+hibernut service install                     # background backup and auto-archive, starts at login
 ```
 
-Custom archive schedule? Adjust the inactivity window (`7`, `14`, `30`, or `90` days) or toggle auto‑archive anytime in **Settings → Auto‑Archive** (`hibernut settings auto-archive off`). Run `hibernut --help` for `search`, `show`, `sync`, `export`, `versions`, `verify`, `tui`, and `update`.
+Automatic archiving needs hibernut running in the background (the desktop app, or `hibernut service install`) and starts once you have saved the recovery key. `hibernut init` lists your sessions and also counts as choosing auto‑archive after 30 days, unless you have set `auto-archive` before. `4b9e1c2a` stands for the start of a session id, as listed by `hibernut sessions`.
+
+<details>
+<summary><strong>In scripts</strong></summary>
+
+`status`, `sessions`, `search`, `recall`, `archive`, `restore`, `backup`, `sync`, `devices`, `usage`, and `memory status` take `--json`. Progress and questions go to stderr.
+
+```sh
+hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.size)"'
+hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
+```
+
+`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. The first `archive --yes` prints the recovery key to stderr and counts it as saved, so in CI run `hibernut key export <file>` before it to keep the key out of the log. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
+
+</details>
+
+Run `hibernut --help` for the rest, such as `export`, `versions`, `verify`, `prune`, and `tui`.
 
 ## Under the hood
 
-### 1 · Verbatim cross‑tool memory (even after archiving)
+### 1 · Session memory
 
-LLM‑summarized memory tools smooth over exact error codes, config flags, and trade‑offs while burning extra API tokens. hibernut indexes your actual conversation turns deterministically on your own CPU:
+hibernut indexes the conversations themselves, without an LLM summary, so error codes, flags, and reasons stay as they were written.
 
-- **Semantic + Full‑text retrieval**: Combines `int8`‑quantized multilingual vectors with CJK‑ and code‑identifier‑aware SQLite `FTS5` ranking, fused via Reciprocal Rank Fusion (RRF), exact‑phrase reranking, and gentle recency weighting. Search in English, Chinese, or paste an error code across Claude Code, Codex, and Antigravity.
-- **Exact provenance & `±1` surrounding turns**: Every hit includes `tool · project · date · session id · turn range` plus neighboring turns so you see both the original symptom and the verified fix — whether the session is **Active** or **Archived**.
-- **`< 0.8%` disk footprint**: Inline base64 screenshots are stripped before indexing, keeping double‑redacted text, `FTS5` postings, and `int8` vectors in a compact SQLite index (`~86 MB` full SQLite index and `12.7 MB` `int8` vector table for `11.74 GB` / `27,827` chunks of raw sessions). Queries complete in **`18–56 ms` `p50`** on Apple silicon (**`0.5 ms` `p50`** in full‑text mode).
-- **5.2 MB macOS DMG (~14 MB CLI binary), quiet fans**: Pure Rust with zero bundled weights or external C++ runtime dylibs. Full‑text search works instantly; `hibernut memory enable` downloads `ibm-granite/granite-embedding-107m-multilingual` (`223.1 MB`, Apache‑2.0) once and embeds on `PRIO_DARWIN_BG` efficiency cores without blocking queries.
+- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese and code identifiers, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
+- **Where it came from**: tool, project, date, session id, and message numbers, with the passages before and after.
+- **Honest coverage**: while sessions are still being read, hibernut says how many of them are searchable.
+- **Local**: the model (`ibm-granite/granite-embedding-107m-multilingual`, 223 MB, Apache‑2.0) runs on your CPU in low‑priority background threads. You can pause indexing. Searching doesn't use the network.
 
-### 2 · Cross‑tool memory for your AI agents (MCP)
+### 2 · For your AI tools (MCP)
 
 ```sh
 hibernut mcp install claude codex
 ```
 
-Registers hibernut's local MCP server (`claude`, `codex`, or `agy`), exposing read‑only, double‑redacted `recall_memory`, `search_sessions`, `read_session`, and `session_stats` tools so Codex can check how Claude Code configured OAuth last month, or Antigravity can pull up the exact Dockerfile diff from an archived session. Any file‑changing MCP request requires explicit user confirmation inside hibernut.
+This registers hibernut's local MCP server with Claude Code and Codex. For Antigravity, add this to `~/.gemini/config/mcp_config.json`; `hibernut mcp install agy` prints it with the full path of your `hibernut`, and **Settings → Connect AI tools** has a copy button:
 
-### 3 · Deduplicated usage ledger & Editorial Usage Share Card
+```json
+{
+  "mcpServers": {
+    "hibernut": {
+      "command": "/Users/you/.local/bin/hibernut",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
-The **Usage** tab (and `hibernut usage`) aggregates input, output, cache reads, cache hit rate, and request counts by model, tool, day, or individual request (`hibernut usage --by request`), using built‑in offline API list prices. Every request is deduplicated and counted once — sub‑agents and `codex exec` runs included — and remains intact after sessions are archived.
-
-Click **Usage Share Card** on **Overview** or **Usage** to export a `1200×675` (`2×` Retina) PNG in **Dark Obsidian** or **Warm Paper** (`7d` / `30d` / `All`), rendered locally on `<canvas>` with **zero directory paths, hostnames, emails, or session titles**.
-
-### 4 · 30‑day auto‑archive, 1‑step restore & multi‑computer sync
-
-- **Automatic 30‑day archive policy**:
-  - **With a backup destination**: Inactive sessions are split into content‑addressed chunks, deduplicated across sessions, `zstd`‑compressed, `age` (X25519)‑encrypted, verified hash‑for‑hash on readback, and removed locally — **freeing 100% of raw session files** while keeping local recall and usage stats instant offline.
-  - **Local store mode (no external drive required)**: Losslessly compresses older sessions in place so auto‑archive works out of the box and restores offline.
-  - **Safe by design**: Sessions modified in the last 30 minutes are skipped. Permanent deletion never appears on main cards or lists — it is isolated behind the transcript detail `⋯` menu with mandatory two‑step confirmation.
-- **1‑step Restore (`hibernut restore <id>`)**: Restores transcripts, tool outputs, sub‑agent rollouts, and Antigravity `brain` directories to the exact path each tool expects (supporting `--map OLD=NEW` if a project moved) and prints the ready `claude --resume <id>` or `codex resume <id>` command.
-- **Multi‑computer memory & archive sync**: Point a second machine at the same backup folder and hibernut adopts the `age` key stored there and syncs encrypted memory packs (`hibernut sync`), enabling full `hibernut recall` across workstations without downloading gigabytes of raw screenshots first.
-
-## Benchmarks
-
-Empirical measurements on **Apple M4 Pro** across a real‑world `11.74 GB` multi‑tool corpus (`280` sessions, `51,136` turns, `27,827` chunks across Claude Code, Codex, and Antigravity) using `ibm-granite/granite-embedding-107m-multilingual` (`384d` `int8`‑quantized, pure‑Rust `candle` CPU inference):
-
-| Metric | Measured on M4 Pro (`11.74 GB` / `27,827` chunks) |
+| Tool | |
 | :-- | :-- |
-| **App & model footprint** | `5.2 MB` macOS `.dmg` (`~14 MB` CLI binary); `223.1 MB` neural model downloaded once on demand |
-| **Initial full‑text index (`FTS5`)** | **`3.2 s`** cold build (`280` sessions immediately searchable) |
-| **Background neural vector backfill** | **`~9–10 chunks/s`** on `PRIO_DARWIN_BG` efficiency cores (non‑blocking, pausable anytime) |
-| **Vector & total index overhead** | **`12.7 MB`** `int8` vector table (**`0.11%`** of raw) · **`~86 MB`** total SQLite index (**`< 0.8%`** of raw) |
-| **Query latency (`p50`)** | **`18–56 ms`** hybrid (`Semantic + Full-text`) · **`0.5 ms`** `Full-text` only |
-| **Recall accuracy (`Hit@3`)** | **`10 / 10`** across bilingual (EN + 简体中文) conceptual queries and exact error/code identifiers |
+| `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | Only read, answer directly |
+| `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it in hibernut |
+
+You can turn AI access off in Settings.
+
+### 3 · Usage and share card
+
+**Usage** and `hibernut usage` show input, output, cache reads, hit rate, and requests by model, tool, day, or single request, for today, 7 days, 30 days, or all time. Costs use a built‑in table of API list prices. They are an equivalent, not your bill. Models without a public price are counted as "unpriced" instead of $0.
+
+The **share card** is a 2400×1350 PNG of what you have filtered: period, tool, project, or session. It is drawn on your computer. It shows totals, tool names, and the model names you tick. A project or session name appears only if you filtered by it, and you can leave it off. Paths, host names, and e‑mail addresses in model names are cut.
+
+### 4 · Archive, restore, sync
+
+- **What happens to a session**: it is split into chunks, deduplicated, compressed with `zstd`, and encrypted with `age` (X25519). The stored copy is read back and compared by BLAKE3 hash. Only then is the original removed. If anything fails, the original stays and hibernut says why.
+- **Where it goes**: with a backup location, archived sessions are stored only there and take no space here apart from the search index. Restoring one, or reading all of it, then needs that location. **Settings → Where archived sessions go** can keep a compressed copy on this computer too. Without a location, they stay here, encrypted and compressed.
+- **What is left alone**: sessions modified in the last 30 minutes. A restored session isn't archived automatically for 30 minutes.
+- **Restore** writes the conversation, tool output, sub‑agent files, and Antigravity's `brain` folder to where the tool expects them, and compares each file with the backup by BLAKE3. If the project moved, use `--project-dir DIR` or `--map OLD=NEW`.
+- **Several computers**: point them at the same backup location. They see each other's sessions and can search and restore them. Add the location before you archive or back up anything on the second computer: two separate sets of backups can't be merged.
+
+### 5 · Backup passphrase and recovery key
+
+Backups are encrypted with a key that is made on your computer. There are two ways to open them elsewhere:
+
+| | Backup passphrase | Recovery key |
+| :-- | :-- | :-- |
+| What it is | You choose it when you add the first backup location, at least 8 characters | The key itself, `AGE-SECRET-KEY-…` |
+| What it opens | Unlocks the copy of the key in the backup location, so another computer can join | Opens the backups without a passphrase |
+| Where to use it | When you add the same location on the other computer | `hibernut key recover` on the other computer, then add the location |
+| Change or show | `hibernut key passphrase` | `hibernut key show`, `hibernut key export <file>` |
+
+The backup location never holds the key in readable form. hibernut asks you to save the recovery key before it removes the first original.
+
+If you lose both, the computer that made the backups can still open them, and you can set a new passphrase there. If that computer is gone too, nobody can open them.
+
+## Measured
+
+Release build of 0.2.1 on an Apple M1 Pro, with an invented library: 600 sessions, 1.1 GB with pasted screenshots, 7,826 passages in English and Chinese.
+
+| | Full‑text | Full‑text + semantic |
+| :-- | :-- | :-- |
+| Search in the app, already open (median) | about 17 ms | about 40 ms |
+| `hibernut recall`, each time a new process (median) | about 42 ms | about 430 ms |
+| First MCP call after an AI tool starts hibernut (median) | about 40 ms | about 400 ms |
+
+A new process has to open the index, look for new sessions, and load the model if semantic search is on. The first full‑text index of this library took about 4 seconds. The command‑line program is 15 MB on Apple silicon; the semantic model is a separate 223 MB download.
 
 ## Supported tools
 
@@ -141,58 +203,60 @@ Empirical measurements on **Apple M4 Pro** across a real‑world `11.74 GB` mult
 | **Codex** (app, IDE & CLI) | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume <id>` |
 | **Antigravity** (app & `agy`) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` | open in Antigravity |
 
-Only user‑facing conversations are listed as sessions: headless `codex exec` runs and helper threads stay untouched on disk while still being counted accurately in **Usage**.
+Only conversations of your own are listed as sessions. Sub‑agent threads are archived together with the session that started them. Headless `codex exec` runs stay where they are. Both count in **Usage**.
 
 ## Privacy and safety
 
-- **Read‑only on active tool directories**: Scanning, usage accounting, and memory indexing never mutate live session files. Archiving removes originals only after the compressed or encrypted backup copy is read back and verified hash‑for‑hash.
-- **Never touches credentials**: hibernut never reads, indexes, or copies sign‑in files (`~/.codex/auth.json`, OAuth tokens, `~/.claude.json` account fields).
-- **100% local embedding inference**: `hibernut memory enable` downloads `ibm-granite/granite-embedding-107m-multilingual` (~223 MB, Apache‑2.0; configurable via `HIBERNUT_MEMORY_MODEL`, `HF_ENDPOINT`, and `HIBERNUT_MODEL_DIR`) once and runs CPU inference locally in pure Rust (`candle`). **Zero session text, vectors, or queries ever leave your computer.**
-- **Double secret redaction**: Inline base64 blobs are stripped and credentials (`sk-ant-…`, `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `AGE-SECRET-KEY-…`, `Bearer …`, JWTs, PEM private keys, URL credentials, and `api_key`/`password`/`secret` assignments) are masked with `***` **before** writing to SQLite or sync packs — and verified a **second time** before `hibernut recall`, the UI, or MCP `recall_memory` returns text.
-- **`age` (X25519) encryption off‑device**: Both archived session packs and synced memory packs are encrypted locally with `age` (X25519) before upload.
-- **Zero servers & privacy‑clean Share Cards**: Usage Share Cards render locally on `<canvas>` with zero directory paths, hostnames, emails, or session titles. Optional daily GitHub release checks send no personal data and verify SHA‑256 checksums.
+- **Scanning only reads.** Listing, searching, and counting usage never change session files. Archiving removes an original only after the stored copy was verified.
+- **Sign‑in files are not touched**: `~/.codex/auth.json`, `~/.claude.json`, and OAuth tokens are not read or backed up.
+- **What is encrypted**: archived sessions and the memory packs that are synced, on this computer and in backup locations.
+- **What is not**: the search index `index.db` on your computer. It holds the text of your sessions with secrets masked, and is readable only by your user account. Use FileVault, BitLocker, or LUKS if the disk itself should be protected.
+- **Masking**: passwords, API keys, tokens, private keys, and credentials in URLs are replaced with `***` before text goes into the index, and again before it is shown or given to an AI. It goes by names and known formats, so it can miss some, for example a password in a plain sentence ("my password is correcthorsebattery"). The archived sessions themselves are not masked: you get back exactly what you had.
+- **Network**: hibernut talks to the backup locations you add, GitHub for a daily update check (can be turned off), and Hugging Face or its mirror when you enable semantic search. No telemetry. Updates are checked against the release's SHA‑256 checksums.
 
 ## FAQ
 
 <details>
-<summary><strong>Can I still search fixes and decisions inside archived sessions?</strong></summary>
+<summary><strong>Can I still search archived sessions?</strong></summary>
 
-Yes. Archiving a session removes the bulky raw files while keeping its double‑redacted text passages and quantized vectors in your compact local recall index (and encrypted sync packs). **Find**, `hibernut recall`, and MCP `recall_memory` search **Active** and **Archived** sessions together in milliseconds. You only need to **Restore** a session when you want to continue chatting in it.
-
-</details>
-
-<details>
-<summary><strong>Do I need an external drive or NAS to use hibernut?</strong></summary>
-
-No. Skipping the backup folder runs hibernut in local store mode: sessions unopened for 30 days are losslessly compressed in place on your machine and restore offline in one click. Whenever you want to reclaim 100% of raw disk space (often 15–30 GB of screenshot‑heavy transcripts) or sync across computers, add a folder, NAS, WebDAV, S3 bucket, or Google Drive in **Settings**.
+Yes. Their text stays in the search index on your computer, so **Find**, `hibernut recall`, and your AI tools search active and archived sessions together. You can also open one and read it, as long as the backup location it is stored in is connected. Restore one only to continue it in its tool.
 
 </details>
 
 <details>
-<summary><strong>Can I customize the 30‑day auto‑archive window or disable it?</strong></summary>
+<summary><strong>Do I need an external drive or NAS?</strong></summary>
 
-Yes. Open **Settings → Auto‑Archive** to select `7`, `14`, `30`, or `90` inactive days, choose your storage policy (**Free local space** vs. **Keep local offline copy**), or turn auto‑archive off (`hibernut settings auto-archive off`).
-
-</details>
-
-<details>
-<summary><strong>Does semantic search bloat the installer or spin up laptop fans?</strong></summary>
-
-No. The binary stays ~14 MB and sub‑millisecond full‑text search works immediately. Opting into semantic search (`hibernut memory enable`) caches the ~223 MB multilingual model once and embeds in small batches on low‑priority efficiency cores (pausable anytime).
+No. Without a backup location, archived sessions stay on this computer, encrypted and compressed, and restore offline. How much space that frees depends on the content: text shrinks a lot, screenshots hardly. There is no second copy, so a broken disk takes them with it. You can add a location later in **Settings**.
 
 </details>
 
 <details>
-<summary><strong>How do I restore my sessions and memory on a new computer?</strong></summary>
+<summary><strong>Can I change the 30 days or turn auto‑archive off?</strong></summary>
 
-Install hibernut and point it at the same backup destination. It automatically adopts the `age` key stored next to your archives, syncs your encrypted memory packs so `hibernut recall` searches your entire history immediately, and lists every archived session ready to restore on demand.
+Yes, in **Settings → Archiving**: 7, 14, 30, or 90 days, or off. On the command line: `hibernut settings auto-archive 14d` or `off`. Age counts from when the session file was last modified. Viewing a session doesn't reset it.
 
 </details>
 
 <details>
-<summary><strong>How do I configure Google Drive, and where is local data stored?</strong></summary>
+<summary><strong>Does semantic search make the app bigger or the laptop hot?</strong></summary>
 
-For Google Drive, create a "Desktop app" OAuth client in the [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable the Drive API, and run `hibernut dest add gdrive --client-id … --client-secret …` (`drive.file` scope only). Local index data and model weights live in `~/Library/Application Support/hibernut` (macOS), `%LOCALAPPDATA%\hibernut` (Windows), or `~/.config/hibernut` and `~/.local/share/hibernut` (Linux), overridable via `HIBERNUT_HOME` and `HIBERNUT_MODEL_DIR`.
+The model is not part of the app. `hibernut memory enable` downloads it once (223 MB), and indexing runs in small batches at low priority. A large history can take a while; full‑text search works in the meantime.
+
+</details>
+
+<details>
+<summary><strong>How do I move to a new computer?</strong></summary>
+
+Install hibernut, add the same backup location before you archive anything there, and enter the backup passphrase. All sessions are listed and searchable after the first sync. Restore the ones you want to continue. If you forgot the passphrase, run `hibernut key recover` first and enter the recovery key.
+
+</details>
+
+<details>
+<summary><strong>How do I set up Google Drive, and where is local data stored?</strong></summary>
+
+For Google Drive, create a "Desktop app" OAuth client in the [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable the Drive API, and run `hibernut dest add gdrive --client-id … --client-secret …` in a terminal. hibernut only gets access to files it created (`drive.file`).
+
+Local data is in `~/Library/Application Support/hibernut` (macOS), `%LOCALAPPDATA%\hibernut` (Windows), or `~/.config/hibernut` and `~/.local/share/hibernut` (Linux). `HIBERNUT_HOME` and `HIBERNUT_MODEL_DIR` change that.
 
 </details>
 

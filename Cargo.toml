@@ -5,7 +5,7 @@ members = ["crates/hibernut", "crates/hibernut-desktop"]
 default-members = ["crates/hibernut"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/worldwonderer/hibernut"
@@ -67,6 +67,11 @@ opt-level = 3
 [profile.release.package.age]
 opt-level = 3
 [profile.release.package.age-core]
+opt-level = 3
+# One second of work to try a backup passphrase, not three.
+[profile.release.package.scrypt]
+opt-level = 3
+[profile.release.package.salsa20]
 opt-level = 3
 [profile.release.package.chacha20]
 opt-level = 3

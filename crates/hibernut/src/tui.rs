@@ -65,8 +65,8 @@ pub fn run() -> Result<()> {
 impl Ui {
     fn reload(&mut self) -> Result<()> {
         self.rows = if self.filter == 3 {
-            let days = self.engine.cfg.auto_archive_days.unwrap_or(self.engine.cfg.old_after_days.max(1)) as i64;
-            self.engine.archive_candidates(days * 86_400_000)?
+            let sel = crate::engine::ArchiveSelect { idle_ms: Some(self.engine.default_idle_ms()), ..Default::default() };
+            self.engine.select_archive(&sel)?.candidates
         } else {
             let f = Filter {
                 states: match self.filter {
@@ -167,7 +167,7 @@ impl Ui {
                                         _ => ("AI", Color::Rgb(59, 111, 224)),
                                     };
                                     lines.push(Line::from(Span::styled(who, Style::default().fg(color).add_modifier(Modifier::BOLD))));
-                                    for l in crate::util::clip(&t.text, 6000).lines() {
+                                    for l in crate::redact::clip(&crate::redact::for_output(&t.text, self.engine.cfg.ai.mask_secrets), 6000).lines() {
                                         lines.push(Line::from(l.to_string()));
                                     }
                                     lines.push(Line::from(""));
@@ -220,11 +220,11 @@ impl Ui {
             'a' => {
                 let mode = self.engine.effective_put_away_mode();
                 let rep = self.engine.archive(&[key.to_string()], mode, false, &no_progress)?;
-                if let Some(k) = rep.skipped_in_use.first() {
-                    return Ok(crate::t!("{k} 正在使用，请先关闭再归档", "{k} is in use — close it first to archive"));
+                if let Some(i) = rep.skipped_in_use.first() {
+                    return Ok(crate::t!("「{}」正在使用，请先关闭再归档", "\"{}\" is in use — close it first to archive", i.title));
                 }
-                if let Some((_, why)) = rep.skipped_other.first() {
-                    anyhow::bail!("{why}");
+                if let Some(i) = rep.not_archived().next() {
+                    anyhow::bail!("{}", i.reason);
                 }
                 if rep.freed > 0 {
                     Ok(crate::t!("✓ 已归档，释放 {}", "✓ Archived, freeing {}", human_bytes(rep.freed)))
