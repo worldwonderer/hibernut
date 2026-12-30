@@ -2371,7 +2371,9 @@ async function confirmPermanentDelete(r) {
     extra: [
       facts(),
       h("div", {}, h("p", {}, L("会删除：", "This removes:")), h("ul", { class: "plain" }, gone.map((x) => h("li", {}, x)))),
-      h("p", {}, L("删除后无法恢复。只是想腾出空间的话，归档就够了：仍能搜索，也能恢复。", "It can't be undone. If you only need space, archive it instead: it stays searchable and restorable.")),
+      h("p", {}, r.state === "local"
+        ? L("删除后无法恢复。只是想腾出空间的话，归档就够了：仍能搜索，也能恢复。", "It can't be undone. If you only need space, archive it instead: it stays searchable and restorable.")
+        : L("删除后无法恢复。", "It can't be undone.")),
     ],
     ok: L("继续删除…", "Continue to delete…"),
     ghostDanger: true,
@@ -4110,7 +4112,7 @@ async function setKey(key, value) {
 async function removeDest(name) {
   const yes = await ask({
     title: L(`移除备份位置「${name}」？`, `Remove backup location “${name}”?`),
-    body: L("备份盘上已有的加密文件不会删除。若有仅存于该备份盘的已归档会话，建议先恢复到本地。", "Existing encrypted files on the destination will not be deleted. Restore any sessions stored only there first."),
+    body: L("备份位置里已有的加密文件不会删除。如果有已归档的会话只存在那里，要先恢复或删除它们才能移除。", "The encrypted files already there are not deleted. If archived sessions exist only there, you have to restore or delete them before you can remove it."),
     ok: L("移除", "Remove"),
     danger: true,
   });

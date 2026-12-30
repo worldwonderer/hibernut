@@ -720,7 +720,15 @@ fn a_restore_from_an_unplugged_drive_says_which_one() {
         assert!(text(&v["error"]).starts_with("This session is stored only in the backup location “usb”"), "{v}");
     }
     assert!(!file.exists());
+    // Nor does it pass for an empty conversation, neither to a reader nor to the search index.
+    let shown = pc.run(&["show", A]);
+    assert!(!shown.status.success() && String::from_utf8_lossy(&shown.stderr).contains("stored only in the backup location “usb”"));
+    std::fs::remove_dir_all(pc.dir("home/data/store/memory")).unwrap();
+    pc.run(&["memory", "rebuild"]);
+    let m = pc.json(&["memory", "status"]).1;
+    assert_eq!(m["coverage"]["unreadable_sessions"], 1, "{m}");
     std::fs::rename(tmp.path().join("drawer"), &usb).unwrap();
+    assert!(pc.ok(&["show", A]).contains("alpha question"));
     assert!(pc.json(&["restore", A]).0);
     assert_eq!(std::fs::read(&file).unwrap(), was);
 }

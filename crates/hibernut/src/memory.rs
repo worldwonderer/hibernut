@@ -1540,7 +1540,7 @@ fn todo(index: &Index, model: &str) -> Result<Vec<(String, bool)>> {
 /// Read a session (from disk or its backup) and make it searchable by text.
 /// Returns how many passages it has.
 fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
-    let messages = match engine.transcript(&row.key, None) {
+    let messages = match engine.read_transcript(&row.key, None) {
         Ok((_, m)) => m,
         Err(e) => {
             // Keep what an earlier version of it said, and don't try again at once.
