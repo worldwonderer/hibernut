@@ -10,7 +10,7 @@ use crate::crypto::KeyError;
 use crate::engine::{ArchiveMode, ArchiveReport, ArchiveSelect, Engine, PathGone, Progress, RestoreOpts};
 use crate::i18n::s;
 use crate::index::{Filter, State};
-use crate::usage::{self, Range, RequestFilter, Sort};
+use crate::usage::{self, Range, RequestFilter, Scope, Sort};
 use crate::util::now_ms;
 use anyhow::{Context, Result};
 use axum::{
@@ -250,9 +250,11 @@ pub fn router(app: Shared) -> Router {
         .route("/api/overview", get(overview))
         .route("/api/usage", get(usage_report))
         .route("/api/usage/requests", get(usage_requests))
+        .route("/api/usage/projects", get(usage_projects))
         .route("/api/sessions", get(sessions))
         .route("/api/session/:key", get(session_detail))
         .route("/api/session/:key/transcript", get(transcript))
+        .route("/api/session/:key/locate", get(locate_request))
         .route("/api/session/:key/export", get(export_md))
         .route("/api/job", get(job_status))
         .route("/api/backup", post(start_backup))
@@ -510,10 +512,15 @@ struct UsageQ {
     agent: Option<String>,
     /// One session's key.
     session: Option<String>,
+    /// A project folder, exactly as the sessions have it.
+    project: Option<String>,
     // Below: only for the list of requests.
     model: Option<String>,
-    /// "newest" (default), "tokens" or "slowest"
+    unpriced: Option<bool>,
+    /// "newest" (default), "tokens", "slowest" or "cost"
     sort: Option<String>,
+    /// "desc" (default) or "asc"
+    dir: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -523,18 +530,36 @@ fn usage_range(q: &UsageQ) -> Result<Range> {
     Range::parse(range).with_context(|| crate::t!("不认识的时间范围 {range}", "Unknown range {range}"))
 }
 
+/// What to count. A tool nobody knows is an error: counting them all instead
+/// would show numbers for something other than what was asked.
+fn usage_scope(q: &UsageQ) -> Result<Scope<'_>> {
+    fn given(v: &Option<String>) -> Option<&str> {
+        v.as_deref().filter(|s| !s.is_empty())
+    }
+    let agent = match given(&q.agent) {
+        Some(a) => Some(AgentKind::parse(a).with_context(|| crate::t!("不认识的工具 {a}", "Unknown tool {a}"))?),
+        None => None,
+    };
+    Ok(Scope { agent, session: given(&q.session), project: given(&q.project) })
+}
+
 async fn usage_requests(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
     read(&app, move |e| {
+        let scope = usage_scope(&q)?;
         let f = RequestFilter {
             range: Some(usage_range(&q)?),
-            agent: q.agent.as_deref().and_then(AgentKind::parse),
-            session: q.session.filter(|s| !s.is_empty()),
-            model: q.model,
+            agent: scope.agent,
+            session: scope.session.map(str::to_string),
+            project: scope.project.map(str::to_string),
+            model: q.model.clone(),
+            unpriced: q.unpriced.unwrap_or(false),
             sort: match q.sort.as_deref() {
                 Some("tokens") => Sort::Tokens,
                 Some("slowest") => Sort::Slowest,
+                Some("cost") => Sort::Cost,
                 _ => Sort::Newest,
             },
+            asc: q.dir.as_deref() == Some("asc"),
             limit: q.limit.unwrap_or(50).min(500),
             offset: q.offset.unwrap_or(0),
         };
@@ -547,12 +572,31 @@ async fn usage_requests(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) 
 async fn usage_report(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
     kick_scan(&app);
     read(&app, move |e| {
-        let range = usage_range(&q)?;
-        let agent = q.agent.as_deref().and_then(AgentKind::parse);
-        let session = q.session.as_deref().filter(|s| !s.is_empty());
-        let mut v = serde_json::to_value(usage::report(&e.index, range, agent, session, now_ms())?)?;
+        let mut v = serde_json::to_value(usage::report_on(&e.index, usage_range(&q)?, usage_scope(&q)?, now_ms())?)?;
         v["ready"] = json!(e.usage_ready());
         Ok(v)
+    })
+    .await
+}
+
+/// Projects to filter by, within the same range and filters.
+async fn usage_projects(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
+    read(&app, move |e| Ok(json!({"items": usage::projects(&e.index, usage_range(&q)?, usage_scope(&q)?, now_ms())?}))).await
+}
+
+#[derive(Deserialize)]
+struct LocateQ {
+    /// A request's `ts` (ms).
+    ts: i64,
+    version: Option<String>,
+}
+
+/// Which message of the conversation a request wrote (see `usage::locate`).
+async fn locate_request(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<LocateQ>) -> ApiResult {
+    read(&app, move |e| {
+        let (row, turns) = e.transcript(&key, q.version.as_deref())?;
+        let found = usage::locate(row.agent, &turns, &e.index.usage_times(&key)?, q.ts);
+        Ok(json!({"message_index": found.map(|f| f.0), "exact": found.is_some_and(|f| f.1), "role": found.map(|f| turns[f.0].role)}))
     })
     .await
 }

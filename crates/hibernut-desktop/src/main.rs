@@ -559,7 +559,7 @@ fn status_text(port: u16, token: &str) -> String {
                 let freed = o["freed_bytes"].as_u64().unwrap_or(0);
                 let recalled = o["memory"]["indexed_sessions"].as_u64().unwrap_or(0);
                 let tokens = o["month_usage"]["tokens"].as_u64().unwrap_or(0);
-                let cost = o["month_usage"]["cost"].as_f64().unwrap_or(0.0);
+                let sum: hibernut::usage::Sum = serde_json::from_value(o["month_usage"].clone()).unwrap_or_default();
 
                 let mut text = hibernut::t!("活跃 {here} · 已归档 {put_away}", "{here} active · {put_away} archived");
                 if freed > 0 {
@@ -570,9 +570,10 @@ fn status_text(port: u16, token: &str) -> String {
                 }
                 if tokens > 0 {
                     text.push_str(&hibernut::t!(
-                        " · 近 30 天用量 {} (${cost:.0})",
-                        " · 30d usage {} (${cost:.0})",
-                        hibernut::usage::human_count(tokens)
+                        " · 近 30 天用量 {}（{}）",
+                        " · 30d usage {} ({})",
+                        hibernut::usage::human_count(tokens),
+                        sum.cost_text()
                     ));
                 }
                 text
