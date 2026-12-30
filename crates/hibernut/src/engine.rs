@@ -626,7 +626,7 @@ impl Engine {
         }
         let mut out = json!({});
         let mut errors = vec![];
-        let mut failed = |step: &str, e: anyhow::Error| errors.push(json!({"step": step, "error": format!("{e:#}"), "code": code_of(&e)}));
+        let mut failed = |step: &str, e: anyhow::Error| errors.push(json!({"step": step, "error": archive::plain(&e), "code": code_of(&e)}));
         let do_auto_backup = self.cfg.auto_backup && !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty();
         if do_auto_backup {
             match self.backup(None, "auto", progress) {
@@ -2311,6 +2311,42 @@ impl Engine {
     }
 
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
+        self.restore_files(key, opts).map_err(|e| self.out_of_reach(key, opts, e))
+    }
+
+    /// Why a restore failed, if it is because the only copy is in a place that
+    /// isn't connected: plug it in, instead of the name of a missing pack.
+    fn out_of_reach(&self, key: &str, opts: &RestoreOpts, e: anyhow::Error) -> anyhow::Error {
+        if code_of(&e) != archive::OTHER || e.is::<PathGone>() {
+            return e;
+        }
+        let away = || -> Result<Vec<String>> {
+            let snap = match &opts.snapshot {
+                Some(s) => s.clone(),
+                None => self.index.session(key)?.map(|r| r.snapshot).unwrap_or_default(),
+            };
+            let at_hand = |p: &String| self.store.pack_is_local(p) || self.store.remotes.iter().any(|r| r.exists(&crate::store::pack_key(p)).unwrap_or(false));
+            if self.packs_of(&self.manifest(&snap)?)?.iter().all(at_hand) {
+                return Ok(vec![]);
+            }
+            self.not_connected()
+        };
+        match away() {
+            Ok(names) if !names.is_empty() => {
+                let names = names.join(crate::i18n::s("、", ", "));
+                why(
+                    archive::UNREACHABLE,
+                    crate::t!(
+                        "这个会话只存在备份位置「{names}」，现在连不上它。接好硬盘或检查网络，再试一次。",
+                        "This session is stored only in the backup location “{names}”, which can't be reached. Connect the drive or check the network, then try again."
+                    ),
+                )
+            }
+            _ => e,
+        }
+    }
+
+    fn restore_files(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
         let _lock = self.lock()?;
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         let snap_id = match &opts.snapshot {
@@ -2638,12 +2674,12 @@ impl Engine {
                     rep
                 }
                 Err(e) => {
-                    self.index.kv_set(&format!("sync-error:{name}"), &format!("{e:#}"))?;
+                    self.index.kv_set(&format!("sync-error:{name}"), &archive::plain(&e))?;
                     let code = match code_of(&e) {
                         archive::OTHER if !self.reachable(i) => archive::UNREACHABLE,
                         c => c,
                     };
-                    SyncReport { destination: name, error: Some(format!("{e:#}")), code: Some(code), ..Default::default() }
+                    SyncReport { destination: name, error: Some(archive::plain(&e)), code: Some(code), ..Default::default() }
                 }
             };
             out.push(rep);

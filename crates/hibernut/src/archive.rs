@@ -65,17 +65,29 @@ pub fn code_of(e: &anyhow::Error) -> &'static str {
             if let Some(w) = io.get_ref().and_then(|i| i.downcast_ref::<Why>()) {
                 return w.code;
             }
-            if matches!(io.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
-                return DISK_FULL;
-            }
         }
-        if let Some(rusqlite::Error::SqliteFailure(f, _)) = c.downcast_ref::<rusqlite::Error>() {
-            if f.code == rusqlite::ErrorCode::DiskFull {
-                return DISK_FULL;
-            }
+        if says_full(c) {
+            return DISK_FULL;
         }
     }
     OTHER
+}
+
+/// The system's own word that a disk is full.
+fn says_full(e: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        return matches!(io.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded);
+    }
+    matches!(e.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if f.code == rusqlite::ErrorCode::DiskFull)
+}
+
+/// An error in words. For a full disk the system's are English and technical
+/// ("os error 28", "Error code 13"), and somebody short of space is sure to
+/// meet it, so that one says what to do instead.
+pub fn plain(e: &anyhow::Error) -> String {
+    let Some(at) = e.chain().position(says_full) else { return format!("{e:#}") };
+    let before = e.chain().take(at).map(|c| format!("{c}: ")).collect::<String>();
+    before + &crate::t!("磁盘空间不够。清空废纸篓或删掉一些大文件，再试一次。", "The disk is full. Empty the trash or delete some large files, then try again.")
 }
 
 /// A session that stayed as it was, and why.
@@ -421,6 +433,19 @@ mod tests {
         assert_eq!(code_of(&r.unwrap_err()), OTHER);
         #[cfg(unix)]
         assert_eq!(code_of(&std::io::Error::from_raw_os_error(28).into()), DISK_FULL);
+    }
+
+    #[test]
+    fn a_full_disk_is_said_in_plain_words() {
+        let io = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        let sqlite = anyhow::Error::new(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), Some("database or disk is full".into())));
+        for e in [io, sqlite] {
+            assert_eq!(code_of(&e), DISK_FULL);
+            let said = plain(&e);
+            assert!(said == "The disk is full. Empty the trash or delete some large files, then try again." || said.starts_with("磁盘空间不够"), "{said}");
+            assert_eq!(plain(&e.context("packs/x")), format!("packs/x: {said}"));
+        }
+        assert_eq!(plain(&anyhow::anyhow!("no idea").context("more")), "more: no idea");
     }
 
     #[test]
