@@ -3906,16 +3906,33 @@ fn web_http_call(
     use std::io::{Read, Write};
 
     let payload = body.map(|v| serde_json::to_string(v).unwrap()).unwrap_or_default();
-    let ct = if payload.is_empty() { "" } else { "Content-Type: application/json\r\n" };
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(
-        s,
-        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nCookie: hibernut={token}\r\n{ct}Content-Length: {}\r\n\r\n{payload}",
-        payload.len()
-    )
-    .unwrap();
+    let headers = if payload.is_empty() {
+        String::new()
+    } else {
+        format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len())
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nCookie: hibernut={token}\r\n{headers}\r\n{payload}"
+    );
     let mut resp = String::new();
-    s.read_to_string(&mut resp).unwrap();
+    for attempt in 0..4 {
+        resp.clear();
+        let res = (|| -> std::io::Result<()> {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+            s.write_all(req.as_bytes())?;
+            s.flush()?;
+            s.read_to_string(&mut resp)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => break,
+            Err(e) if attempt < 3 => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("web_http_call {method} {path} failed: {e}"),
+        }
+    }
     let (head, raw_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
     let status: u16 = head
         .lines()

@@ -1526,16 +1526,33 @@ mod tests {
 
     fn http_call(port: u16, token: &str, method: &str, uri: &str, body: Option<Value>) -> (u16, String, Value) {
         let payload = body.map(|v| serde_json::to_string(&v).unwrap()).unwrap_or_default();
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let ct = if payload.is_empty() { "" } else { "Content-Type: application/json\r\n" };
-        write!(
-            s,
-            "{method} {uri} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nx-hibernut-token: {token}\r\n{ct}Content-Length: {}\r\n\r\n{payload}",
-            payload.len()
-        )
-        .unwrap();
+        let headers = if payload.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len())
+        };
+        let req = format!(
+            "{method} {uri} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nx-hibernut-token: {token}\r\n{headers}\r\n{payload}"
+        );
         let mut raw = String::new();
-        s.read_to_string(&mut raw).unwrap();
+        for attempt in 0..4 {
+            raw.clear();
+            let res = (|| -> std::io::Result<()> {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+                s.write_all(req.as_bytes())?;
+                s.flush()?;
+                s.read_to_string(&mut raw)?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => break,
+                Err(e) if attempt < 3 => {
+                    let _ = e;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("http_call {method} {uri} failed: {e}"),
+            }
+        }
         let (head, body_str) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
         let code: u16 = head
             .lines()
@@ -1572,7 +1589,7 @@ mod tests {
         let _ = router(app);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn butler_overview_settings_policy_wake_and_recall() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1762,7 +1779,7 @@ mod tests {
         srv.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn memory_enable_embeds_beyond_64_sessions_and_exposes_embedded_sessions() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1771,6 +1788,7 @@ mod tests {
         let srv = tokio::spawn(async move {
             let _ = axum::serve(listener, router(app_srv)).await;
         });
+        tokio::task::yield_now().await;
 
         // Seed 70 Claude sessions (>64 old batch cap) and BM25-index them first.
         let claude_dir = tmp.path().join("claude/projects/-w-bulk");
