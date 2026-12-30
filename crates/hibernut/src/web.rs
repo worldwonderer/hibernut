@@ -102,7 +102,8 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             s.done = done;
             s.total = total;
         };
-        let res = Engine::open_at(paths).and_then(|mut e| {
+        let res = no_panic(|| {
+            let mut e = Engine::open_at(paths)?;
             // The first scan is what the window is waiting for; later ones
             // just keep the list fresh and shouldn't make the machine feel slow.
             if e.index.kv_get("last_scan")?.is_some() && e.usage_ready() {
@@ -137,7 +138,8 @@ fn kick_memory(app: &Shared, batch: usize) {
     let app = app.clone();
     std::thread::spawn(move || {
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
-        let res = Engine::open_at(paths).and_then(|mut e| {
+        let res = no_panic(|| {
+            let mut e = Engine::open_at(paths)?;
             if crate::memory::paused(&e)? {
                 return Ok(());
             }
@@ -388,6 +390,20 @@ impl From<anyhow::Error> for ApiError {
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
 
 /// Run a read against the shared engine on a blocking thread.
+/// Something that panics fails like anything else: whoever waits for it is told.
+fn no_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow::anyhow!("{}", s("hibernut 内部出错，这一步没有完成", "Something went wrong inside hibernut, and this didn't finish"))))
+}
+
+/// Run what doesn't need the shared engine, or may take long: nobody else waits for it.
+async fn aside<F>(f: F) -> ApiResult
+where
+    F: FnOnce() -> Result<Value> + Send + 'static,
+{
+    let r = tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
+    Ok(Json(r?))
+}
+
 async fn read<F>(app: &Shared, f: F) -> ApiResult
 where
     F: FnOnce(&mut Engine) -> Result<Value> + Send + 'static,
@@ -431,7 +447,7 @@ where
             j.total = total;
             j.detail = detail.into();
         };
-        let res = Engine::open_at(paths).and_then(|mut e| f(&mut e, &progress));
+        let res = no_panic(|| f(&mut Engine::open_at(paths)?, &progress));
         crate::util::release_memory();
         let mut j = app2.job.lock().unwrap();
         j.running = false;
@@ -1015,7 +1031,9 @@ struct DestReq {
 }
 
 async fn add_dest(AxState(app): AxState<Shared>, Json(r): Json<DestReq>) -> ApiResult {
-    read(&app, move |e| {
+    let paths = app_paths(&app);
+    aside(move || {
+        let e = &mut Engine::open_at(paths)?;
         let v = |o: &Option<String>| o.clone().unwrap_or_default();
         let (default_name, kind) = match r.kind.as_str() {
             "folder" => {
@@ -1101,10 +1119,11 @@ struct PassphraseReq {
 /// would hold up every other request.
 async fn set_passphrase(AxState(app): AxState<Shared>, Json(r): Json<PassphraseReq>) -> ApiResult {
     let paths = app_paths(&app);
-    let rep = tokio::task::spawn_blocking(move || Engine::open_at(paths)?.set_passphrase(&r.passphrase))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))??;
-    Ok(Json(json!({"ok": rep.iter().all(|d| d.error.is_none()), "destinations": rep})))
+    aside(move || {
+        let rep = Engine::open_at(paths)?.set_passphrase(&r.passphrase)?;
+        Ok(json!({"ok": rep.iter().all(|d| d.error.is_none()), "destinations": rep}))
+    })
+    .await
 }
 
 async fn list_requests(AxState(app): AxState<Shared>) -> ApiResult {
@@ -1118,6 +1137,9 @@ async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxP
             Ok(json!({"ok": true}))
         })
         .await;
+    }
+    if action != "approve" {
+        return Err(ApiError(StatusCode::NOT_FOUND, s("没有这个操作", "No such action").into(), None));
     }
     let ask = id.clone();
     let _ = read(&app, move |e| crate::mcp::check_recovery_key(e, &ask).map(|()| Value::Null)).await?;
@@ -1142,8 +1164,9 @@ struct McpReq {
     targets: Vec<String>,
 }
 
-async fn mcp_install(AxState(app): AxState<Shared>, Json(r): Json<McpReq>) -> ApiResult {
-    read(&app, move |_| Ok(json!({"results": crate::mcp::install(&r.targets, false)?}))).await
+async fn mcp_install(Json(r): Json<McpReq>) -> ApiResult {
+    // It runs the tool's own program.
+    aside(move || Ok(json!({"results": crate::mcp::install(&r.targets, false)?}))).await
 }
 
 /// What the page needs to explain the connection, and to add it by hand.
@@ -1800,7 +1823,7 @@ mod tests {
     }
 
     async fn wait_job(app: &Shared) -> Job {
-        for _ in 0..200 {
+        for _ in 0..3000 {
             let j = app.job.lock().unwrap().clone();
             if !j.running {
                 return j;
@@ -2080,6 +2103,57 @@ mod tests {
         assert_eq!(st_after["pending_sessions"], 0);
         assert!(st_after["embedded_chunks"].as_u64().unwrap() >= 70);
 
+        srv.abort();
+    }
+
+    /// Otherwise everything would be "busy" until hibernut is started again.
+    #[tokio::test]
+    async fn a_job_that_panics_is_over() {
+        let (_tmp, app) = test_app(0);
+        assert!(start_job(&app, "backup", |_, _| panic!("boom")).is_ok());
+        let j = wait_job(&app).await;
+        assert!(!j.error.is_empty() && j.finished > 0, "{}", j.error);
+        assert!(start_job(&app, "backup", |_, _| Ok(json!(1))).is_ok());
+        let j = wait_job(&app).await;
+        assert!(j.error.is_empty() && j.result == json!(1), "{}", j.error);
+    }
+
+    /// The rest of the page works on while a backup location doesn't answer, or
+    /// another program is slow.
+    #[cfg(feature = "remote")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_things_hold_nobody_up() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_tmp, app) = test_app(port);
+        let app_srv = app.clone();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app_srv)).await;
+        });
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        // Takes connections, and never says anything.
+        let silent = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}", silent.local_addr().unwrap());
+        let app2 = app.clone();
+        let adding = tokio::spawn(async move {
+            call_api(port, &app2, "POST", "/api/destinations", Some(json!({"type": "webdav", "endpoint": endpoint, "username": "u", "password": "p", "passphrase": "correct horse battery"}))).await.0
+        });
+        let wait = std::time::Duration::from_secs(30);
+        let conn = tokio::time::timeout(wait, silent.accept()).await.expect("nobody came").unwrap();
+        let answer = tokio::time::timeout(wait, call_api(port, &app, "GET", "/api/requests", None)).await;
+        assert_eq!(answer.expect("this waited for the backup location").0, 200);
+        assert!(!adding.is_finished());
+        drop((silent, conn));
+        assert_eq!(adding.await.unwrap(), 400);
+
+        let held = app.clone();
+        let (code, _, v) = tokio::task::spawn_blocking(move || {
+            let _reader = held.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            http_call(port, &held.token, "POST", "/api/mcp/install", Some(json!({"targets": ["agy"]})))
+        })
+        .await
+        .unwrap();
+        assert_eq!((code, v["results"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
         srv.abort();
     }
 

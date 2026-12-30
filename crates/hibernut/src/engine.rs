@@ -474,6 +474,10 @@ impl Engine {
             if wrapped_key_in(remote)?.as_ref() != Some(wrapped) {
                 remote.put(WRAPPED_KEY_FILE, &wrapped.to_bytes()?)?;
             }
+            // Again: a slow location may have taken a while too.
+            self.ensure_current_key()?;
+            self.cfg = Config::load_or_init(&self.paths)?;
+            self.ensure_new_name(&d.name)?;
         }
         self.forget_destination(&d.name)?;
         let (old_cfg, old_wrapped) = (self.cfg.clone(), std::fs::read(self.paths.wrapped_key_file()).ok());
