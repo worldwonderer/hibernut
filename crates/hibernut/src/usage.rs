@@ -13,7 +13,7 @@ use crate::agents::{codex, stat, AgentKind, FileStat, Root};
 use crate::index::Index;
 use crate::transcript::{parse_ts, Role, Turn};
 use anyhow::Result;
-use chrono::{Datelike, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -570,9 +570,10 @@ pub fn public_label(model: &str) -> String {
     if m.starts_with("arn:") {
         m = m.splitn(6, ':').last().unwrap_or(m);
     }
+    // An address may carry a key, with or without its "https://".
+    m = m.split(['?', '#']).next().unwrap_or(m);
     let mut hidden = false;
     if let Some((_, rest)) = m.split_once("://") {
-        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
         // The host says as much about its owner as the path does.
         m = rest.split_once('/').map_or("", |(_, path)| path);
         hidden = m.is_empty();
@@ -727,7 +728,7 @@ impl Range {
 }
 
 /// Whether a cost can be told. Every place that shows one goes by this.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CostState {
     /// No requests.
@@ -740,7 +741,8 @@ pub enum CostState {
     Priced,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+/// Read back by the tray app, from `month_usage` in the overview.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Sum {
     /// Prompt tokens that didn't come from the cache, cache writes included.
     pub input: u64,
@@ -870,10 +872,16 @@ pub struct Report {
 
 /// Local midnight (or the first moment after it, where clocks skip midnight).
 fn day_start(d: NaiveDate) -> i64 {
-    (0..4)
+    let start = (0..4)
         .find_map(|h| Local.from_local_datetime(&d.and_hms_opt(h, 0, 0)?).earliest())
         .map(|t| t.timestamp_millis())
-        .unwrap_or_else(|| d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp_millis())
+        .unwrap_or_else(|| d.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc().timestamp_millis());
+    // Where clocks go back from 1:00 to midnight there are two, and chrono only
+    // finds the second: the hour before it belongs to the same day.
+    match Local.timestamp_millis_opt(start - 1).earliest() {
+        Some(t) if t.date_naive() == d => start - 1 - t.num_seconds_from_midnight() as i64 * 1000 - t.timestamp_subsec_millis() as i64,
+        _ => start,
+    }
 }
 
 fn local_date(ms: i64) -> NaiveDate {
@@ -1407,6 +1415,10 @@ mod tests {
         // As the web page and `--json` read it.
         let v = serde_json::to_value(sum(&[Option::None])).unwrap();
         assert_eq!((&v["cost_state"], &v["unpriced_calls"]), (&json!("unpriced"), &json!(1)));
+        // As the tray app reads it: among the other fields of `month_usage`.
+        let month = crate::engine::MonthUsage { tokens: 1, sum: sum(&[Option::None]), ..Default::default() };
+        let back: Sum = serde_json::from_value(serde_json::to_value(month).unwrap()).unwrap();
+        assert_eq!(back.cost_text(), "— · 1 次未计价");
     }
 
     #[test]
@@ -1424,6 +1436,8 @@ mod tests {
             ("accounts/jane/models/llama-4", "llama-4"),
             ("file:///home/me/foo.gguf", "foo.gguf"),
             ("https://jane.example.com/v1/llama-4?key=abc", "llama-4"),
+            ("jane.example.com:8080/llama-4?key=abc", "llama-4"),
+            ("llama-4?user=jane#x", "llama-4"),
             ("arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.claude", "us.claude"),
             ("a@b.com/x", "x"),
             ("jane.doe@corp.example.com:llama-4", "llama-4"),

@@ -393,11 +393,12 @@ fn every_place_agrees_around_midnight_and_clock_changes() {
         let o = offset_for(at);
         agree(Some(&format!("HBN{}", west(o))), now, midnight(o), midnight(o) - 29 * DAY);
     }
-    // Clocks went forward or back `ago` days ago (at 2:00, or at midnight itself, which that day then
-    // doesn't have). Before that, midnight came an hour later or earlier.
+    // Clocks went forward or back `ago` days ago: at 2:00, forward at midnight itself (which that day then
+    // doesn't have), or back from 1:00 to midnight (which it then has twice, and starts at the first).
+    // Before that, midnight came an hour later or earlier.
     let o = offset_for(12 * HOUR);
     let date = |ago: i64| chrono::DateTime::from_timestamp_millis(now + o - ago * DAY).unwrap().date_naive();
-    for (ago, hour, forward) in [(10, 2, true), (10, 2, false), (29, 0, true)] {
+    for (ago, hour, forward) in [(10, 2, true), (10, 2, false), (29, 0, true), (29, 1, false)] {
         let (changed, other) = (date(ago).ordinal0(), (date(ago).ordinal0() + 180) % 365);
         let (standard, summer) = if forward { (o - HOUR, o) } else { (o, o + HOUR) };
         let (starts, ends) = if forward { (format!("{changed}/{hour}"), format!("{other}/2")) } else { (format!("{other}/2"), format!("{changed}/{hour}")) };
