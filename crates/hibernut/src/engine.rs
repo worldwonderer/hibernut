@@ -470,15 +470,14 @@ impl Engine {
     /// The scheduler's archiving, right after a scan. None: nothing is due.
     fn archive_old(&mut self, days: u32, progress: Progress) -> Result<Option<ArchiveReport>> {
         let sel = ArchiveSelect { idle_ms: Some(days.max(1) as i64 * 86_400_000), ..Default::default() };
-        let keys = self.select_archive(&sel)?.keys();
-        if keys.is_empty() {
+        if self.select_archive(&sel)?.candidates.is_empty() {
             return Ok(None);
         }
         let mut mode = self.effective_put_away_mode();
         if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
             mode = ArchiveMode::Keep;
         }
-        self.archive(&keys, mode, false, progress).map(Some)
+        self.archive_selected(&sel, mode, false, progress).map(Some)
     }
 
     pub fn roots(&self) -> Vec<Root> {
@@ -1268,7 +1267,8 @@ impl Engine {
                 crate::t!("移走前要先添加备份位置（移动硬盘、NAS 或网盘）", "Add a backup location first (drive, NAS, or cloud storage) before moving sessions out")
             );
         }
-        let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        let started = now_ms();
+        let in_use_cutoff = started - self.cfg.in_use_minutes as i64 * 60_000;
         let mut ok: Vec<(String, u64)> = vec![];
         // Already put away: only where the compressed copy lives changes.
         let mut shift: Vec<(String, u64)> = vec![];
@@ -1387,7 +1387,7 @@ impl Engine {
             for key in &batch {
                 let at = done;
                 done += 1;
-                match self.archive_one(key, mode, present.as_deref(), &|stage| progress(stage, at, total, key)) {
+                match self.archive_one(key, mode, present.as_deref(), started, &|stage| progress(stage, at, total, key)) {
                     Ok(n) => {
                         // Only saves reading it again later; never a reason to stop here.
                         if let (true, Ok(Some(r))) = (counted.contains(key), self.index.session(key)) {
@@ -1526,9 +1526,16 @@ impl Engine {
         Ok(self.index.list_sessions(&f)?.0.into_iter().map(|r| r.key).collect())
     }
 
+    /// `started`: when archiving was asked for.
     /// `stage`: tells that checking ("verify") and removing ("archive") start.
-    fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>, stage: &dyn Fn(&str)) -> Result<u64> {
+    fn archive_one(&mut self, key: &str, mode: ArchiveMode, present: Option<&[HashSet<String>]>, started: i64, stage: &dyn Fn(&str)) -> Result<u64> {
         stage("verify");
+        // Restored files keep their old time, so only this tells that the user
+        // wants it back since: a long run or an upload may take hours.
+        let woken = self.index.kv_get(&format!("woken:{key}"))?.and_then(|v| v.parse::<i64>().ok());
+        if woken.is_some_and(|t| t > started) {
+            return Err(why(archive::GRACE, archive::grace_text()));
+        }
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
         let found = self.find_on_disk(&root, &row.session_id).ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
@@ -2039,10 +2046,7 @@ impl Engine {
         let here = Some(&row).filter(|r| r.state == State::Local && r.device == self.cfg.device_id).and_then(|r| self.root(&r.root));
         let here = here.and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)));
         if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists())) {
-            if let Some(dir) = clean_dir {
-                project_folder(dir)?;
-            }
-            let project = clean_dir.map(str::to_string).unwrap_or_else(|| row.meta.project.clone());
+            let project = clean_dir.map(project_folder).transpose()?.unwrap_or_else(|| row.meta.project.clone());
             let resume_proj = if row.agent == AgentKind::Claude && !project.is_empty() && !Path::new(&project).exists() {
                 ""
             } else {
@@ -2051,7 +2055,7 @@ impl Engine {
             let resume = agents::resume_command(row.agent, &row.session_id, resume_proj);
             self.index.kv_set(&format!("woken:{}", row.key), &now_ms().to_string())?;
             let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
-            let main = root.path.join(main_file(row.agent, &row.session_id, &rels));
+            let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &rels)).components().collect();
             let hash = hash_file(&main).ok();
             // Nothing was written; it's as good as its backup if that has the same.
             let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.fingerprint == found.fingerprint());
@@ -2084,12 +2088,14 @@ impl Engine {
     fn new_place(&self, old: &str, opts: &RestoreOpts) -> Result<(String, Option<(String, String)>)> {
         let clean = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(dir) = opts.project_dir.as_deref().and_then(clean) {
-            project_folder(&dir)?;
+            let dir = project_folder(&dir)?;
             let map = Some((old.to_string(), dir.clone())).filter(|_| !old.is_empty() && old != dir);
             return Ok((dir, map));
         }
         let Some((from, to)) = &opts.map else { return Ok((old.to_string(), None)) };
-        let Some(project) = crate::repoint::map_path(old, from, to) else {
+        // If it isn't there, the project in it isn't either: that is said below.
+        let to = project_folder(to).unwrap_or_else(|_| to.clone());
+        let Some(project) = crate::repoint::map_path(old, from, &to) else {
             bail!(
                 "{}",
                 crate::t!(
@@ -2100,7 +2106,7 @@ impl Engine {
             );
         };
         project_folder(&project)?;
-        Ok((project, Some((from.clone(), to.clone()))))
+        Ok((project, Some((from.clone(), to))))
     }
 
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
@@ -2155,7 +2161,7 @@ impl Engine {
             hash: None,
             protected_until: None,
             already_local: false,
-            woken: !opts.dry_run,
+            woken: false,
             dry_run: opts.dry_run,
         };
         let mut new_ids = vec![(m.session_id.clone(), new_id.clone())];
@@ -2272,7 +2278,10 @@ impl Engine {
         }
         rep.files = writes.len() + logs.len();
         rep.resume = agents::resume_command(agent, &new_id, &project);
-        let main = root.path.join(main_file(agent, &new_id, &rels));
+        // Nothing to write: it is all here as it should be.
+        rep.already_local = rep.files == 0;
+        rep.woken = !rep.already_local && !opts.dry_run;
+        let main: PathBuf = root.path.join(main_file(agent, &new_id, &rels)).components().collect();
         rep.path = main.to_string_lossy().into();
         rep.dir = folder_of(&main);
         if opts.dry_run {
@@ -4128,11 +4137,16 @@ fn folder_of(p: &Path) -> String {
     p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// A folder a session is pointed to must be there.
-fn project_folder(dir: &str) -> Result<()> {
+/// A folder a session is pointed to: it must be there. Handed back the way a
+/// tool started in it sees it (no links, `..` or slash at the end), because
+/// Claude looks for its sessions in a folder named after exactly that.
+fn project_folder(dir: &str) -> Result<String> {
     let p = Path::new(dir);
     anyhow::ensure!(p.is_absolute() && p.is_dir(), "{}", crate::t!("指定的项目目录不存在：{dir}", "Project folder does not exist: {dir}"));
-    Ok(())
+    // On Windows a tool sees the folder as it was typed, and `canonicalize` would
+    // turn it into its long form, which tools don't use.
+    let real = if cfg!(windows) { std::path::absolute(p)? } else { p.canonicalize()? };
+    Ok(real.components().collect::<PathBuf>().to_string_lossy().into_owned())
 }
 
 /// Writes to a file and remembers what was sent there.

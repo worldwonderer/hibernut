@@ -109,6 +109,13 @@ fn put(p: &Path, text: &str, days: u64) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Makes a folder and names it the way a shell in it would.
+fn folder(base: &Path, rel: &str) -> PathBuf {
+    let p: PathBuf = base.join(rel).components().collect();
+    std::fs::create_dir_all(&p).unwrap();
+    if cfg!(windows) { p } else { p.canonicalize().unwrap() }
+}
+
 fn keys(items: &Value) -> Vec<String> {
     let mut out: Vec<String> = items.as_array().unwrap().iter().map(|i| i["key"].as_str().or(i.as_str()).unwrap().to_string()).collect();
     out.sort();
@@ -449,10 +456,9 @@ fn restore_checks_where_the_project_goes() {
     let tmp = tempfile::tempdir().unwrap();
     let pc = Pc::new(tmp.path(), "a");
     let proj = tmp.path().join("work/app");
-    let (new, near) = (tmp.path().join("moved/app"), tmp.path().join("work/ap"));
+    let new = folder(tmp.path(), "moved/app");
+    folder(tmp.path(), "work/ap");
     std::fs::create_dir_all(&proj).unwrap();
-    std::fs::create_dir_all(&new).unwrap();
-    std::fs::create_dir_all(&near).unwrap();
     pc.claude(A, &proj, "alpha question", 40);
     assert!(pc.json(&["archive", "--yes"]).0);
     std::fs::remove_dir(&proj).unwrap();
@@ -464,7 +470,7 @@ fn restore_checks_where_the_project_goes() {
     let blank = pc.engine().restore(&format!("claude:{A}"), &RestoreOpts { project_dir: Some(" ".into()), ..Default::default() });
     assert!(blank.unwrap_err().is::<hibernut::engine::PathGone>());
     // "work/ap" is the start of the text, but not a folder above it.
-    let (ok, v) = pc.json(&["restore", A, "--map", &map(&near, &new)]);
+    let (ok, v) = pc.json(&["restore", A, "--map", &map(&tmp.path().join("work/ap"), &new)]);
     assert!(!ok && text(&v["error"]).contains("isn't this session's project folder"), "{v}");
     let missing = tmp.path().join("missing");
     for args in [["--map".to_string(), map(&proj, &missing)], ["--project-dir".to_string(), missing.display().to_string()], ["--map".to_string(), "nonsense".to_string()]] {
@@ -608,4 +614,61 @@ fn the_scheduler_is_only_said_to_run_while_it_does() {
         assert!(st["running"] == true && st["reason"] == "paused" && st["next_check"].is_null(), "{st}");
     }
     assert!(off(&pc.json(&["status"]).1["scheduler"]), "killed, and not said to run for another minute");
+}
+
+/// Claude finds a session only in the folder named after the project the way
+/// the shell reports it, however it was typed.
+#[test]
+fn a_new_project_folder_may_be_typed_in_any_way() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let base = tmp.path();
+    let (proj, new) = (folder(base, "work/app"), folder(base, "moved/app"));
+    pc.claude(A, &proj, "alpha question", 40);
+    assert!(pc.json(&["archive", "--yes"]).0);
+    let there = pc.dir("claude").join(hibernut::agents::claude::project_dir_name(&new.to_string_lossy()));
+    #[allow(unused_mut)]
+    let mut typed = vec![format!("{}/", new.display()), base.join("moved/../moved/app").display().to_string()];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&new, base.join("link")).unwrap();
+        typed.push(base.join("link").display().to_string());
+    }
+    for dir in typed {
+        for args in [["--project-dir".to_string(), dir.clone()], ["--map".to_string(), format!("{}/={dir}", proj.display())]] {
+            let (ok, v) = pc.json(&["restore", A, "--as-new", &args[0], &args[1]]);
+            assert!(ok && v["project"] == *new.to_string_lossy() && there == Path::new(text(&v["dir"])), "{args:?} {v}");
+            assert!(std::fs::read_to_string(text(&v["path"])).unwrap().contains(&format!("\"cwd\":{}", json!(new))), "{args:?}");
+        }
+    }
+    // A second time there is nothing to do, and the receipt says that.
+    assert_eq!(pc.json(&["restore", A]).1["already_local"], false);
+    let (ok, v) = pc.json(&["restore", A]);
+    assert!(ok && v["already_local"] == true && v["woken"] == false && v["files"] == 0 && v["verified"] == true, "{v}");
+}
+
+/// Archiving can take hours. What the user restores in the meantime stays,
+/// though its files are as old as before.
+#[test]
+fn restored_while_archiving_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let (_, old) = four(&pc);
+    let mut e = pc.engine();
+    let once = std::sync::Once::new();
+    let restore = |stage: &str, _: usize, _: usize, key: &str| {
+        if stage == "archive" && key == old[0] {
+            once.call_once(|| {
+                std::thread::sleep(Duration::from_millis(5));
+                let v = pc.engine().index.kv_set(&format!("woken:{}", old[1]), &hibernut::util::now_ms().to_string());
+                v.unwrap();
+            });
+        }
+    };
+    let rep = e.archive(&old, ArchiveMode::Keep, false, &restore).unwrap();
+    assert_eq!(rep.archived, [old[0].clone(), old[2].clone()], "{rep:?}");
+    assert!(rep.skipped_grace.len() == 1 && rep.skipped_grace[0].key == old[1] && rep.skipped_grace[0].protected_until.is_some(), "{rep:?}");
+    // Asking for it by name after that is a new decision.
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(e.archive(&old[1..2], ArchiveMode::Keep, false, &no_progress).unwrap().archived, old[1..2]);
 }

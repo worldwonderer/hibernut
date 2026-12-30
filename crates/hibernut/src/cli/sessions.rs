@@ -346,11 +346,12 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     let older = a.older_than.as_deref().map(parse_duration_ms).transpose()?;
     e.scan(&progress)?;
     let mut held: Vec<ArchiveItem> = vec![];
+    // Naming a session is enough; its age only matters if that was given too.
+    let idle = older.or(a.ids.is_empty().then(|| e.default_idle_ms()));
+    let named = a.hibernated || !a.ids.is_empty();
     let keys = if a.hibernated {
         e.hibernated_keys()?
     } else {
-        // Naming a session is enough; its age only matters if that was given too.
-        let idle = older.or(a.ids.is_empty().then(|| e.default_idle_ms()));
         let mut sel = a.pick.select(&e, idle)?;
         sel.ids = Some(a.ids).filter(|i| !i.is_empty());
         let picked = e.select_archive(&sel)?;
@@ -390,7 +391,14 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     if !a.yes && !confirm(ask)? {
         return if a.json { Err(archive::why("cancelled", s("已取消", "Cancelled"))) } else { Ok(()) };
     }
-    let mut rep = e.archive(&plan.archived, mode, false, &progress)?;
+    let mut rep = if named {
+        e.archive(&plan.archived, mode, false, &progress)?
+    } else {
+        // The question may have been answered much later: one that was restored
+        // or used since stays.
+        let sel = ArchiveSelect { ids: Some(plan.archived.clone()), batch: true, idle_ms: idle, ..Default::default() };
+        e.archive_selected(&sel, mode, false, &progress)?
+    };
     let (sync, bad) = sync_all(&mut e);
     let mut problems: Vec<String> = rep.failed.iter().map(|f| t!("{} 没有归档：{}", "{} wasn't archived: {}", agents::short_id(&f.id), f.reason)).collect();
     problems.extend(bad.into_iter().filter(|b| !rep.failed.iter().any(|f| f.reason == *b)));

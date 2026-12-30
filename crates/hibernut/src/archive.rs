@@ -185,6 +185,10 @@ impl ArchiveSelection {
     }
 }
 
+pub(crate) fn grace_text() -> String {
+    crate::t!("刚刚恢复，暂不归档", "Just restored, so left alone for now")
+}
+
 fn day_text(ms: i64) -> String {
     let days = ms / 86_400_000;
     if days > 0 && ms % 86_400_000 == 0 {
@@ -261,7 +265,7 @@ impl Engine {
                 if r.mtime >= in_use {
                     out.skip(&r, IN_USE, crate::t!("正在使用", "In use"));
                 } else if r.protected_until.is_some() {
-                    out.skip(&r, GRACE, crate::t!("刚刚恢复，暂不归档", "Just restored, so left alone for now"));
+                    out.skip(&r, GRACE, grace_text());
                 } else {
                     out.candidates.push(r);
                 }
@@ -330,7 +334,7 @@ impl Engine {
             } else if local && r.mtime >= in_use {
                 out.skip(&r, IN_USE, crate::t!("正在使用", "In use"));
             } else if sel.batch && r.protected_until.is_some() {
-                out.skip(&r, GRACE, crate::t!("刚刚恢复，暂不归档", "Just restored, so left alone for now"));
+                out.skip(&r, GRACE, grace_text());
             } else {
                 out.candidates.push(r);
             }
@@ -357,7 +361,7 @@ impl Engine {
     pub fn archive_item(&self, key: &str, code: &'static str, reason: impl Into<String>) -> ArchiveItem {
         let row = self.index.session(key).ok().flatten();
         let (id, title) = row.map(|r| (r.session_id, r.meta.title)).unwrap_or_else(|| (key.to_string(), String::new()));
-        ArchiveItem { key: key.to_string(), id, title, reason: reason.into(), code, protected_until: None }
+        ArchiveItem { key: key.to_string(), id, title, reason: reason.into(), code, protected_until: self.protected_until(key).filter(|_| code == GRACE) }
     }
 
     /// The sessions of a plan, as the web preview and `--json` list them.

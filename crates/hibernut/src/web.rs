@@ -1302,11 +1302,19 @@ fn scheduler_loop(app: Shared) {
         let do_prune = now_ms() - last_prune > 86_400_000;
         let job_kind = if has_backup_work { "backup" } else { "archive" };
         let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
+        // Its own way to get the result: once it's done, `app.job` may soon
+        // hold what the user started next.
+        let (send, result) = std::sync::mpsc::channel();
         let started = !busy
             && start_job(&app, job_kind, move |e, p| {
                 // Scheduled work shouldn't make the machine feel slow.
                 crate::util::background_thread();
-                e.run_scheduled(do_prune, p)
+                let r = e.run_scheduled(do_prune, p);
+                let _ = send.send(match &r {
+                    Ok(v) => (v.clone(), String::new()),
+                    Err(e) => (Value::Null, format!("{e:#}")),
+                });
+                r
             })
             .is_ok();
         if !started {
@@ -1324,39 +1332,41 @@ fn scheduler_loop(app: Shared) {
         hb.next_check = last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000;
         hb.beat(&paths);
         // Wait for it so the log line has the result.
-        let j = loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let j = app.job.lock().unwrap().clone();
-            if !j.running {
-                break j;
-            }
-            if now_ms() - hb.at > 20_000 {
-                hb.beat(&paths);
+        let (result, error) = loop {
+            match result.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => hb.beat(&paths),
+                // It never came to `run_scheduled`; the job says why in a moment.
+                Err(_) => {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let why = Some(app.job.lock().unwrap().error.clone()).filter(|e| !e.is_empty());
+                    break (Value::Null, why.unwrap_or_else(|| s("没能完成", "Didn't finish").into()));
+                }
             }
         };
-        hb.finished(&j.result, &j.error);
+        hb.finished(&result, &error);
         hb.beat(&paths);
-        eprintln!("[{}] {}", chrono::Local::now().format("%F %T"), scheduled_summary(&j));
+        eprintln!("[{}] {}", chrono::Local::now().format("%F %T"), scheduled_summary(&result, &error));
     }
 }
 
 /// The daemon's log line about a finished round.
-fn scheduled_summary(j: &Job) -> String {
+fn scheduled_summary(result: &Value, error: &str) -> String {
     let mut parts = vec![];
-    if let Some(b) = j.result.get("backup") {
+    if let Some(b) = result.get("backup") {
         parts.push(format!("{} snapshots, {} new", b["snapshots"], crate::util::human_bytes(b["new_bytes"].as_u64().unwrap_or(0))));
     }
-    if let Some(a) = j.result.get("archive") {
+    if let Some(a) = result.get("archive") {
         let n = |k: &str| a[k].as_array().map(Vec::len).unwrap_or(0);
         parts.push(format!("archived {} sessions, {} freed", n("archived"), crate::util::human_bytes(a["freed"].as_u64().unwrap_or(0))));
         for f in a["failed"].as_array().into_iter().flatten() {
             parts.push(format!("not archived ({}): {}", f["code"].as_str().unwrap_or_default(), f["key"].as_str().unwrap_or_default()));
         }
     }
-    if let Some(why) = j.result["archive_skipped"].as_str() {
+    if let Some(why) = result["archive_skipped"].as_str() {
         parts.push(format!("archive skipped ({why})"));
     }
-    let bad = crate::scheduler::problems(&j.result, &j.error);
+    let bad = crate::scheduler::problems(result, error);
     let head = if bad.is_empty() { "scheduled ok" } else { "scheduled with problems" };
     parts.extend(bad.into_iter().map(|b| format!("error: {b}")));
     if parts.is_empty() {
@@ -1785,7 +1795,7 @@ mod tests {
         assert_eq!(st, 200);
         let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "auto_archive_days", "value": 30}))).await;
         assert_eq!(st, 200);
-        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "backup"}))).await;
+        let (st, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "put_away_mode", "value": "auto"}))).await;
         assert_eq!(st, 200);
         {
             let mut e = app.reader.lock().unwrap();
@@ -1846,6 +1856,9 @@ mod tests {
         // Rename project dir to verify PathGone propagates cleanly, then wake with new project_dir!
         let moved_proj = tmp.path().join("work/butler-demo-moved");
         std::fs::rename(&proj, &moved_proj).unwrap();
+        // The temporary folder is behind a link on macOS.
+        #[cfg(unix)]
+        let moved_proj = moved_proj.canonicalize().unwrap();
         let (st, _, _) = call_api(port, &app, "POST", "/api/wake", Some(json!({"key": format!("claude:{claude_id}")}))).await;
         assert_eq!(st, 200);
         let j_gone = wait_job(&app).await;

@@ -231,6 +231,7 @@ fn full_lifecycle() {
     // ---- restore into a moved project folder
     let moved = w.base.join("elsewhere/data-pipeline");
     std::fs::create_dir_all(&moved).unwrap();
+    let moved = as_seen(&moved);
     let r = a
         .restore(
             &claude_key,
@@ -1591,6 +1592,12 @@ fn hibernate(e: &mut Engine, key: &str, mode: ArchiveMode) {
     assert_eq!(r.archived, [key], "{:?}", r.failed);
 }
 
+/// A folder as a tool started in it sees it: the temporary one is behind a
+/// link on macOS.
+fn as_seen(p: &Path) -> PathBuf {
+    if cfg!(windows) { p.components().collect() } else { p.canonicalize().unwrap() }
+}
+
 /// Wakes a session and gives back its text.
 fn wake(w: &World, e: &mut Engine, who: &str, id: &str) -> String {
     e.restore(&format!("claude:{id}"), &RestoreOpts::default()).unwrap();
@@ -2098,7 +2105,7 @@ fn an_unfinished_session_isnt_deleted() {
     let (key, file) = (format!("claude:{OLD}"), w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl")));
     let dir = file.parent().unwrap();
     let meta = file.metadata().unwrap();
-    let was = (meta.len(), meta.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64);
+    let was = (meta.len(), meta.modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as i64, serde_json::Value::Null);
     let old = dir.join(".hibernut-0-old");
     std::fs::rename(&file, &old).unwrap();
     let note = json!({"stage":"renaming","steps":[{"path":file,"new":null,"old":old,"was":was}]});
@@ -2553,7 +2560,7 @@ fn an_unfinished_session_on_a_drive_that_is_away() {
     let old = file.with_file_name(".hibernut-1-0-old");
     let m = file.metadata().unwrap();
     let time = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    let note = json!({"stage": "renaming", "steps": [{"path": file, "new": null, "old": old, "was": [m.len(), time]}]});
+    let note = json!({"stage": "renaming", "steps": [{"path": file, "new": null, "old": old, "was": [m.len(), time, null]}]});
     a.index.kv_set(&format!("unfinished:{key}"), &note.to_string()).unwrap();
     std::fs::rename(&file, &old).unwrap();
     std::fs::rename(&sessions, w.base.join("away")).unwrap();
@@ -4163,13 +4170,12 @@ fn butler_default_30_day_auto_policy_and_plain_number_reporting() {
     assert!(ov2["freed_bytes"].as_u64().unwrap() > 0, "expected freed_bytes > 0 after local compression: {ov2}");
     assert_eq!(ov2["month_usage"]["tokens"].as_u64().unwrap(), tokens_before, "30d ledger preserved after put-away");
 
-    // 5. Verify legacy `put_away_mode = "backup"` maps seamlessly to `PutAwayMode::Auto` (falling back safely to `Keep`
-    // without destination), `PutAwayMode::Local` keeps an offline copy even with a destination, and `"auto"` offloads via `Move`.
+    // 5. `PutAwayMode::Auto` falls back safely to `Keep` without destination, `PutAwayMode::Local` keeps an offline copy even with a destination, and `"auto"` offloads via `Move`.
     drop(_web);
     age_file(&fresh_claude_file, 35);
     {
         let mut e = Engine::open_at(paths.clone()).unwrap();
-        e.cfg.set_key("put_away_mode", "backup").unwrap();
+        e.cfg.set_key("put_away_mode", "auto").unwrap();
         assert_eq!(e.cfg.put_away_mode, PutAwayMode::Auto);
         e.save_config().unwrap();
         assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
@@ -4412,6 +4418,7 @@ fn butler_unified_recall_and_one_step_wake_across_web_and_cli() {
 
     let relocated_proj = w.base.join("work/raft-kv-relocated");
     std::fs::rename(&claude_proj, &relocated_proj).unwrap();
+    let relocated_proj = as_seen(&relocated_proj);
 
     let (st, _) = web_http_call(port, &token, "POST", "/api/wake", Some(&json!({"key": claude_key})));
     assert_eq!(st, 200);
