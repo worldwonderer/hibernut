@@ -2701,9 +2701,10 @@ function messageText(first, last) {
 
 // ---- Marking what matched
 // `match.exact` are words of the query the text has as such, `match.partial`
-// those it only has in another form or as part of a longer word.
+// those it only has in another form or as part of a longer word, `match.forms`
+// how it writes them then (`shrank` for `shrink`).
 
-/** `image`, `images` and `imaging` come to the same (as in memory.rs). */
+/** `image`, `images` and `imaging` come to the same (memory.rs knows more of them: see `match.forms`). */
 function wordStem(w) {
   if (w.length < 4 || !/^[a-z]+$/.test(w)) return w;
   const cut = (end, min) => (w.endsWith(end) && w.length - end.length >= min ? w.slice(0, -end.length) : "");
@@ -2718,6 +2719,7 @@ const camelParts = (w) => w.match(/\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{N}+/gu) |
 function matcher(match) {
   const exact = (match && match.exact) || [];
   const partial = (match && match.partial) || [];
+  const forms = new Set((match && match.forms) || []);
   if (!exact.length && !partial.length) return () => [];
   const esc = (t) => t.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
   const spaced = (t) => /[\p{Lu}\p{Ll}\p{N}]/u.test(t);
@@ -2737,7 +2739,7 @@ function matcher(match) {
     for (const re of strongRes) for (const m of text.matchAll(re)) if (whole(text, m.index, m.index + m[0].length)) add(m.index, m.index + m[0].length, true);
     if (weakRe) for (const m of text.matchAll(weakRe)) add(m.index, m.index + m[0].length, false);
     for (const m of text.matchAll(/[\p{Lu}\p{Ll}\p{N}]+/gu)) {
-      if (stems.has(wordStem(m[0].toLowerCase()))) { add(m.index, m.index + m[0].length, false); continue; }
+      if (forms.has(m[0].toLowerCase()) || stems.has(wordStem(m[0].toLowerCase()))) { add(m.index, m.index + m[0].length, false); continue; }
       const parts = camelParts(m[0]);
       if (parts.length < 2) continue;
       let at = m.index;

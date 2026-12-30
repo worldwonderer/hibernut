@@ -32,6 +32,7 @@ use candle_nn::VarBuilder;
 use candle_transformers::models::{bert, xlm_roberta};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -160,6 +161,8 @@ pub struct RecallMatch {
     pub exact: Vec<String>,
     /// In another form, or only part of the word: `web` in `WebP`.
     pub partial: Vec<String>,
+    /// How this passage writes them where that differs: `shrank` for `shrink`.
+    pub forms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1217,18 +1220,68 @@ fn split_camel(s: &str) -> Vec<&str> {
     parts
 }
 
-/// `image`, `images` and `imaging` come to the same.
-fn stem(t: &str) -> &str {
-    if t.len() < 4 || !t.bytes().all(|b| b.is_ascii_lowercase()) {
-        return t;
+/// Forms the endings below don't lead back to their word. Only those that rarely
+/// mean something else: not `left`, `saw` or `felt`.
+const IRREGULAR: &[(&str, &[&str])] = &[
+    ("add", &["added", "adding"]), ("become", &["became"]), ("begin", &["began", "begun"]), ("bind", &["bound"]), ("break", &["broke", "broken"]), ("bring", &["brought"]), ("build", &["built"]),
+    ("buy", &["bought"]), ("catch", &["caught"]), ("choose", &["chose", "chosen"]), ("come", &["came"]), ("draw", &["drew", "drawn"]), ("eat", &["ate", "eaten"]), ("fall", &["fell", "fallen"]),
+    ("find", &["found"]), ("fix", &["fixed", "fixing"]), ("forget", &["forgot", "forgotten"]), ("freeze", &["froze", "frozen"]), ("give", &["gave", "given"]), ("go", &["went", "gone", "goes"]),
+    ("grow", &["grew", "grown"]), ("hang", &["hung"]), ("hide", &["hid", "hidden"]), ("hold", &["held"]), ("index", &["indices"]), ("keep", &["kept"]), ("know", &["knew", "known"]),
+    ("lose", &["lost"]), ("overwrite", &["overwrote", "overwritten"]), ("pay", &["paid"]), ("rebuild", &["rebuilt"]), ("rewrite", &["rewrote", "rewritten"]), ("rise", &["rose", "risen"]), ("run", &["ran"]),
+    ("sell", &["sold"]), ("send", &["sent"]), ("shake", &["shook", "shaken"]), ("shrink", &["shrank", "shrunk"]), ("sleep", &["slept"]), ("speak", &["spoke", "spoken"]), ("speed", &["sped"]),
+    ("spend", &["spent"]), ("steal", &["stole", "stolen"]), ("stick", &["stuck"]), ("take", &["took", "taken"]), ("teach", &["taught"]), ("tell", &["told"]), ("think", &["thought"]),
+    ("throw", &["threw", "thrown"]), ("try", &["tried", "tries"]), ("use", &["used", "uses", "using"]), ("wake", &["woke", "woken"]), ("win", &["won"]), ("write", &["wrote", "written"]),
+];
+
+/// `image`, `images` and `imaging` come to the same, as do `shrink` and `shrank`.
+fn stem(t: &str) -> Cow<'_, str> {
+    static BASE: OnceLock<HashMap<&str, &str>> = OnceLock::new();
+    let base = BASE.get_or_init(|| IRREGULAR.iter().flat_map(|(b, forms)| forms.iter().map(|f| (*f, *b))).collect());
+    let t = base.get(t).copied().unwrap_or(t);
+    // The settings of an app aren't what is set.
+    if t.len() < 4 || t.starts_with("setting") || !t.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Cow::Borrowed(if t == "settings" { "setting" } else { t });
     }
-    let cut = |t: &'_ str, end: &str, min: usize| t.strip_suffix(end).filter(|r| r.len() >= min).map(str::len);
-    let mut n = t.len();
+    let cut = |end: &str, min: usize| t.strip_suffix(end).filter(|r| r.len() >= min);
+    let mut s = t;
     if !t.ends_with("ss") {
-        n = cut(t, "ing", 4).or_else(|| cut(t, "ed", 4)).or_else(|| cut(t, "s", 3)).unwrap_or(n);
+        if let Some(r) = cut("ing", 4).or_else(|| cut("ed", 4)) {
+            // `dropped`, `running`; but `called`, `passed`.
+            let b = r.as_bytes();
+            let twice = b[b.len() - 1] == b[b.len() - 2] && !b"aeiouls".contains(&b[b.len() - 1]);
+            s = &r[..r.len() - usize::from(twice)];
+        } else if let Some(r) = cut("s", 3) {
+            s = r;
+        }
     }
-    let t = &t[..n];
-    t.strip_suffix('e').filter(|r| r.len() >= 3).unwrap_or(t)
+    match s.strip_suffix('y') {
+        // `query` and `queries`, `retry` and `retried`.
+        Some(r) if r.len() >= 2 && !r.ends_with(['a', 'e', 'i', 'o', 'u']) => Cow::Owned(format!("{r}i")),
+        _ => Cow::Borrowed(s.strip_suffix('e').filter(|r| r.len() >= 3).unwrap_or(s)),
+    }
+}
+
+/// How the forms of a word may be written, for looking them up in the index.
+fn forms(t: &str) -> Vec<String> {
+    let s = stem(t);
+    let mut out = vec![t.to_string()];
+    if !s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return out;
+    }
+    out.extend(["", "s", "e", "es", "ed", "ing"].map(|end| format!("{s}{end}")));
+    if let Some(r) = s.strip_suffix('i') {
+        out.extend(["y", "ying"].map(|end| format!("{r}{end}")));
+    }
+    if let Some(last) = s.chars().last() {
+        out.extend(["ed", "ing"].map(|end| format!("{s}{last}{end}")));
+    }
+    if let Some((base, more)) = IRREGULAR.iter().find(|(b, _)| stem(b) == s) {
+        out.push(base.to_string());
+        out.extend(more.iter().map(|f| f.to_string()));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Words that say nothing about what is searched for, however rare they are here.
@@ -1239,6 +1292,8 @@ fn is_stopword(t: &str) -> bool {
             | "how" | "why" | "what" | "when" | "where" | "which" | "who" | "whose" | "did" | "do" | "does" | "done" | "doing" | "have" | "has" | "had" | "can" | "could" | "should" | "would" | "will" | "shall" | "may"
             | "might" | "must" | "i" | "me" | "my" | "we" | "us" | "our" | "you" | "your" | "they" | "them" | "their" | "he" | "she" | "it" | "its" | "this" | "that" | "these" | "those" | "there" | "here" | "from" | "by"
             | "about" | "into" | "again" | "also" | "just" | "some" | "any" | "all" | "please" | "let" | "get" | "got" | "make" | "made" | "last" | "time"
+            // What is left of `couldn't` and the like.
+            | "aren" | "cannot" | "couldn" | "didn" | "doesn" | "don" | "hadn" | "hasn" | "haven" | "isn" | "ll" | "re" | "shouldn" | "ve" | "wasn" | "weren" | "won" | "wouldn"
     )
 }
 
@@ -1292,6 +1347,8 @@ fn parse_query(raw: &str) -> Vec<Term> {
         // `docker-compose` is two words, `v0.1.6` is one.
         let pieces: Vec<&str> = run.split(['.', ':', '-']).filter(|p| !p.is_empty()).collect();
         let words = if pieces.iter().all(|p| p.chars().count() >= 2 && p.chars().any(char::is_alphabetic)) { pieces } else { vec![run] };
+        // A file name or a path: as precise in a log as anywhere, unlike its words.
+        let file = words.len() > 1 && run.contains(['.', ':']);
         for w in words {
             let text = w.to_lowercase();
             if text.is_empty() || (text.len() < 2 && !text.bytes().all(|b| b.is_ascii_digit())) {
@@ -1306,7 +1363,13 @@ fn parse_query(raw: &str) -> Vec<Term> {
             let upper = w.chars().filter(char::is_ascii_uppercase).count();
             let ident = w.contains(['_', '.', ':', '-']) || (w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic)) || (w.len() >= 3 && w.chars().skip(1).any(|c| c.is_ascii_uppercase()) && upper < 12);
             let weight = if is_stopword(&text) { 0.0 } else if ident { 1.5 } else { 1.0 };
-            out.push(Term { show: w.into(), text, parts, cjk: false, follows: false, ident, weight, after: None });
+            // `log in` is mostly written `login` where it is a thing, `backed up` `backup`.
+            let joined = matches!(text.as_str(), "in" | "out" | "up" | "down" | "back" | "off" | "over").then(|| out.last()).flatten().filter(|p| !p.cjk && !p.ident && p.weight > 0.0 && !is_stopword(&p.text));
+            let joined = joined.map(|p| format!("{}{text}", stem(&p.text)));
+            out.push(Term { show: w.into(), text, parts, cjk: false, follows: false, ident: ident || file, weight, after: None });
+            if let Some(text) = joined {
+                out.push(Term { show: text.clone(), text, parts: vec![], cjk: false, follows: false, ident: false, weight: 1.0, after: None });
+            }
         }
     }
     let mut seen = HashSet::new();
@@ -1329,10 +1392,13 @@ fn fts_expr(terms: &[Term]) -> String {
     let mut any: Vec<String> = vec![];
     let mut add = |t: &str| {
         let s = stem(t);
-        // The other forms of a word start the same.
-        let q = if s.len() >= 4 && s.bytes().all(|b| b.is_ascii_lowercase()) { format!("\"{s}\"*") } else { format!("\"{}\"", t.replace('"', "\"\"")) };
-        if !any.contains(&q) {
-            any.push(q);
+        // The other forms of a word mostly start the same.
+        let start = (s.len() >= 4 && s.bytes().all(|b| b.is_ascii_lowercase())).then(|| format!("\"{s}\"*"));
+        let rest = forms(t).into_iter().filter(|f| start.is_none() || !f.starts_with(s.as_ref())).map(|f| format!("\"{}\"", f.replace('"', "\"\"")));
+        for q in start.iter().cloned().chain(rest) {
+            if !any.contains(&q) {
+                any.push(q);
+            }
         }
     };
     for t in terms.iter().filter(|t| t.weight > 0.1) {
@@ -1996,7 +2062,7 @@ struct Found {
 }
 
 impl Found {
-    fn look(terms: &[Term], needles: &HashMap<&str, Vec<(usize, Option<usize>)>>, text: &str) -> Found {
+    fn look(terms: &[Term], needles: &Needles, text: &str) -> Found {
         let mut exact = vec![0u32; terms.len()];
         let mut inflected = vec![false; terms.len()];
         let mut sub = vec![false; terms.len()];
@@ -2004,7 +2070,7 @@ impl Found {
         let mut pairs = vec![false; terms.len()];
         let mut before = None;
         each_token(text, |tok, whole| {
-            let Some(hits) = needles.get(stem(tok)) else {
+            let Some(hits) = needles.get(stem(tok).as_ref()) else {
                 if whole && !is_stopword(tok) {
                     before = None;
                 }
@@ -2044,8 +2110,11 @@ impl Found {
     }
 }
 
-fn needles(terms: &[Term]) -> HashMap<&str, Vec<(usize, Option<usize>)>> {
-    let mut m: HashMap<&str, Vec<(usize, Option<usize>)>> = HashMap::new();
+/// By stem: the term, and which of its parts if only that.
+type Needles<'a> = HashMap<Cow<'a, str>, Vec<(usize, Option<usize>)>>;
+
+fn needles(terms: &[Term]) -> Needles<'_> {
+    let mut m = Needles::new();
     for (i, t) in terms.iter().enumerate() {
         m.entry(stem(&t.text)).or_default().push((i, None));
         for (p, part) in t.parts.iter().enumerate() {
@@ -2066,8 +2135,7 @@ fn term_weights(index: &Index, terms: &[Term], n: i64) -> Result<Vec<f32>> {
         .map(|t| {
             let mut d = df(&t.text)?;
             if !t.cjk && t.parts.is_empty() {
-                let s = stem(&t.text);
-                for form in [s.to_string(), format!("{s}s"), format!("{s}e"), format!("{s}es"), format!("{s}ed"), format!("{s}ing")] {
+                for form in forms(&t.text) {
                     d = d.max(df(&form)?);
                 }
             }
@@ -2389,6 +2457,15 @@ fn matched_terms(query: &str, terms: &[Term], c: &Candidate, title: Option<&Foun
         m.exact.push(t.show.clone());
         joined = t.cjk;
     }
+    let stems: HashMap<Cow<str>, &str> = terms.iter().filter(|t| !t.cjk && t.weight >= 0.1).map(|t| (stem(&t.text), t.text.as_str())).collect();
+    let mut other = |tok: &str, whole: bool| {
+        if whole && stems.get(stem(tok).as_ref()).is_some_and(|t| *t != tok) && !m.forms.iter().any(|f| f == tok) {
+            m.forms.push(tok.to_string());
+        }
+    };
+    for (_, text) in segments(&c.chunk.body, &c.chunk.segs) {
+        each_token(text, &mut other);
+    }
     m
 }
 
@@ -2509,6 +2586,32 @@ pub(crate) mod tests {
         assert!(toks.contains(&"sqlite".to_string()));
         assert!(toks.contains(&"readpackindex".to_string()));
         assert!(toks.contains(&"pack".to_string()));
+    }
+
+    #[test]
+    fn forms_of_a_word_come_to_the_same() {
+        for same in [
+            &["shrink", "shrinks", "shrinking", "shrank", "shrunk"][..],
+            &["fix", "fixes", "fixed", "fixing"],
+            &["query", "queries"],
+            &["retry", "retries", "retried", "retrying"],
+            &["cookie", "cookies"],
+            &["drop", "drops", "dropped", "dropping"],
+            &["log", "logs", "logged", "logging"],
+            &["image", "images", "imaging"],
+            &["call", "calls", "called", "calling"],
+            &["pass", "passes", "passed", "passing"],
+            &["setting", "settings"],
+        ] {
+            let all = forms(same[0]);
+            for w in same {
+                assert_eq!(stem(w), stem(same[0]), "{w}");
+                assert!(all.iter().any(|f| f == w), "{w} isn't looked up for {}: {all:?}", same[0]);
+            }
+        }
+        for (a, b) in [("set", "settings"), ("part", "party"), ("factor", "factory"), ("string", "strong"), ("web", "webp"), ("contain", "container")] {
+            assert_ne!(stem(a), stem(b));
+        }
     }
 
     #[test]
