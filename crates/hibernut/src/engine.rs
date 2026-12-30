@@ -4,10 +4,10 @@
 use crate::agents::{self, AgentKind, FileStat, Found, Meta, Root};
 use crate::backend::{self, Backend, LocalBackend};
 use crate::config::{Config, Paths, PutAwayMode};
-use crate::crypto::Keys;
+use crate::crypto::{KeyError, Keys, WrappedKey};
 use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
 pub use crate::lock::FileLock;
-use crate::store::{chunk_reader, pack_key, place_of, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, KEY_FILE};
+use crate::store::{chunk_reader, pack_key, place_of, wrapped_key_in, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, WRAPPED_KEY_FILE};
 use crate::swap::{size_and_time, stamp_matches_stat, Stage, Stamp, Swap};
 use crate::usage::{self, Source};
 use crate::util::now_ms;
@@ -195,6 +195,13 @@ pub struct SyncReport {
     pub error: Option<String>,
 }
 
+/// Whether a destination has the backup passphrase that was just set.
+#[derive(Debug, Serialize)]
+pub struct PassphraseReport {
+    pub destination: String,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct PruneReport {
     pub snapshots_removed: usize,
@@ -292,7 +299,7 @@ impl Engine {
     }
 
     pub fn open_at(paths: Paths) -> Result<Engine> {
-        std::fs::create_dir_all(&paths.data_dir)?;
+        crate::util::private_dir(&paths.data_dir)?;
         let cfg = Config::load_or_init(&paths)?;
         crate::i18n::set(&cfg.language);
         let keys = match Keys::load(&paths.identity_file())? {
@@ -319,67 +326,175 @@ impl Engine {
     }
 
     /// Pick up config changes made elsewhere. Destinations may have been
-    /// added or removed, maybe by this engine itself.
+    /// added or removed, maybe by this engine itself, or the key replaced
+    /// (`hibernut key recover`).
     pub fn reload(&mut self) -> Result<()> {
         self.cfg = Config::load_or_init(&self.paths)?;
-        if self.cfg.destinations != self.connected {
+        if self.cfg.destinations != self.connected || !self.has_current_key() {
             *self = Engine::open_at(self.paths.clone())?;
         }
         Ok(())
     }
 
-    /// Set up this computer with an existing recovery key (new computer / reinstall).
+    /// Set up this computer with an existing recovery key (new computer /
+    /// reinstall). Whoever types it in has it saved.
     pub fn recover(paths: &Paths, recovery_key: &str) -> Result<()> {
         let keys = Keys::from_recovery_key(recovery_key)?;
-        if let Some(existing) = Keys::load(&paths.identity_file())? {
-            if existing.public_key() == keys.public_key() {
-                return Ok(());
+        crate::util::private_dir(&paths.data_dir)?;
+        let _lock = alone(paths)?;
+        let existing = Keys::load(&paths.identity_file())?;
+        if existing.is_none_or(|k| k.public_key() != keys.public_key()) {
+            let store = paths.store_dir();
+            let info: Option<RepoInfo> = std::fs::read(store.join("hibernut.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            // Only the key file was lost: then this is the store's own key.
+            if info.as_ref().is_none_or(|i| i.public_key != keys.public_key()) {
+                anyhow::ensure!(
+                    !store.join("hibernut.json").exists() || !store.join("packs").exists(),
+                    "{}",
+                    crate::t!(
+                        "这台电脑已有另一把恢复密钥的备份（{}）。请先把该目录挪走或改名，再恢复。",
+                        "This computer already has a backup made with a different recovery key ({}). Rename or remove that folder before recovering.",
+                        store.display()
+                    )
+                );
+                leave_old_key(&store);
             }
-            let store_has_data = paths.store_dir().join("hibernut.json").exists();
-            anyhow::ensure!(
-                !store_has_data || !paths.store_dir().join("packs").exists(),
-                "{}",
-                crate::t!(
-                    "这台电脑已有另一把恢复密钥的备份（{}）。请先把该目录挪走或改名，再恢复。",
-                    "This computer already has a backup made with a different recovery key ({}). Rename or remove that folder before recovering.",
-                    paths.store_dir().display()
-                )
-            );
-            leave_old_key(&paths.store_dir());
+            keys.save(&paths.identity_file())?;
         }
-        std::fs::create_dir_all(&paths.data_dir)?;
-        keys.save(&paths.identity_file())?;
-        Ok(())
+        let mut cfg = Config::load_or_init(paths)?;
+        cfg.recovery_key_saved = true;
+        cfg.save(paths)
     }
 
-    /// Before adding a backup location: if it already holds backups made with
-    /// another key (this is a new or reinstalled computer), switch to the key
-    /// stored there so those backups open here. Returns true if it switched.
-    pub fn adopt_key_from(&mut self, remote: &dyn Backend) -> Result<bool> {
-        if !remote.exists("hibernut.json")? {
-            return Ok(false);
-        }
-        let info: RepoInfo = serde_json::from_slice(&remote.get("hibernut.json")?)?;
-        if info.public_key == self.store.keys().public_key() {
-            return Ok(false);
-        }
-        let keys = match remote.get(KEY_FILE) {
-            Ok(b) => Keys::parse(&String::from_utf8_lossy(&b))?,
-            Err(_) => bail!(
-                "{}",
-                crate::t!(
-                    "{} 里的备份用了另一把恢复密钥，但那里没有密钥文件。请先运行 hibernut init --recover 输入原密钥，再重新添加。",
-                    "Backups in {} use a different recovery key and have no key file. Run hibernut init --recover with the original recovery key, then add this backup location again.",
-                    remote.label()
-                )
-            ),
+    /// Start using a backup location. New backups need a backup passphrase,
+    /// unless one is set already. If there are backups made with another key
+    /// (this is a new or reinstalled computer), theirs is needed, and this
+    /// computer switches to their key so that they open here: true then.
+    /// If it fails, nothing has changed, here or there. See `KeyError`.
+    pub fn add_destination(&mut self, d: crate::config::Destination, passphrase: Option<&str>) -> Result<bool> {
+        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == d.name), "{}", crate::t!("已有叫 {} 的备份位置，请换个名字", "Backup location {} already exists. Pick another name.", d.name));
+        let remote = backend::open_destination(&d)?;
+        let remote = remote.as_ref();
+        // Only looks. A wrong passphrase is found out before anything is written.
+        let (keys, wrapped) = self.key_for(remote, passphrase)?;
+        let folder = match &d.kind {
+            crate::config::DestinationKind::Folder { path } => Some(path.clone()),
+            _ => None,
         };
-        anyhow::ensure!(keys.public_key() == info.public_key, "{}", crate::i18n::s("备份位置里的密钥文件和备份不匹配，请确认没有混放不同备份", "Key file doesn't match the backups here. Make sure two backups weren't mixed."));
+        let store = folder.as_ref().map(|p| p.join("hibernut-store")).unwrap_or_default();
+        let new_dirs: Vec<&Path> = store.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
+        // What it held before of the files that `start_using` writes there.
+        let mut before: Vec<(&str, Option<Vec<u8>>)> = vec![("hibernut-check", None)];
+        let done = (|| -> Result<bool> {
+            if let Some(p) = &folder {
+                // The user's own folder, so with the usual permissions.
+                std::fs::create_dir_all(p).with_context(|| crate::t!("无法使用 {}", "Can't use {}", p.display()))?;
+            }
+            // Joining only reads.
+            for k in ["hibernut.json", "hibernut-place", WRAPPED_KEY_FILE].into_iter().filter(|_| keys.is_none()) {
+                before.push((k, if remote.exists(k)? { Some(remote.get(k)?) } else { None }));
+            }
+            remote.put("hibernut-check", b"ok").context(crate::i18n::s("写入测试失败，请检查地址、账号和权限", "Write test failed. Check address, credentials, and permissions."))?;
+            anyhow::ensure!(remote.get("hibernut-check")? == b"ok", "{}", crate::i18n::s("读回测试失败", "Read-back test failed"));
+            remote.delete("hibernut-check")?;
+            self.start_using(d, remote, keys, &wrapped)
+        })();
+        if done.is_err() {
+            for (k, was) in before {
+                let _ = match was {
+                    Some(b) => remote.put(k, &b),
+                    None => remote.delete(k),
+                };
+            }
+            // Deepest first; one that isn't empty stays.
+            for p in new_dirs {
+                let _ = std::fs::remove_dir(p);
+            }
+        }
+        done
+    }
+
+    /// The wrapped key a new backup location is used with, and the key itself
+    /// if it isn't this computer's. Changes nothing.
+    fn key_for(&self, remote: &dyn Backend, passphrase: Option<&str>) -> Result<(Option<Keys>, WrappedKey)> {
+        let passphrase = passphrase.filter(|p| !p.trim_end_matches(['\r', '\n']).is_empty());
+        let unreachable = || crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", remote.label());
+        let there = wrapped_key_in(remote).with_context(unreachable)?;
+        // Without `hibernut.json`, a wrapped key still tells whose backups they are.
+        let owner = match remote.exists("hibernut.json").with_context(unreachable)? {
+            true => Some(serde_json::from_slice::<RepoInfo>(&remote.get("hibernut.json")?)?.public_key),
+            false => there.as_ref().map(|w| w.public_key.clone()),
+        };
+        if let Some(owner) = owner.filter(|o| *o != self.store.keys().public_key()) {
+            self.check_no_backups(remote)?;
+            let wrapped = there.filter(|w| w.public_key == owner).context(KeyError::NoWrappedKey)?;
+            let keys = wrapped.open(passphrase.context(KeyError::PassphraseExisting)?)?;
+            return Ok((Some(keys), wrapped));
+        }
+        let mine = self.wrapped_key();
+        let there = there.filter(|t| t.is_of(self.store.keys()) && mine.as_ref().is_none_or(|m| t.newer_than(m)));
+        let wrapped = match (there.or(mine), passphrase) {
+            (Some(w), None) => w,
+            // Not needed, but a different one mustn't go unnoticed.
+            (Some(w), Some(p)) => w.open(p).map(|_| w)?,
+            (None, Some(p)) => WrappedKey::new(self.store.keys(), p, now_ms())?,
+            (None, None) => bail!(KeyError::PassphraseNew),
+        };
+        Ok((None, wrapped))
+    }
+
+    /// The part of `add_destination` that changes things here.
+    fn start_using(&mut self, d: crate::config::Destination, remote: &dyn Backend, keys: Option<Keys>, wrapped: &WrappedKey) -> Result<bool> {
+        let joined = keys.is_some();
+        let _lock = if joined { Some(alone(&self.paths)?) } else { None };
+        if joined {
+            // Another process may have backed up since `key_for`.
+            self.check_no_backups(remote)?;
+        } else {
+            self.store.check_remote(remote)?;
+            if wrapped_key_in(remote)?.as_ref() != Some(wrapped) {
+                remote.put(WRAPPED_KEY_FILE, &wrapped.to_bytes()?)?;
+            }
+        }
+        let name = d.name.clone();
+        self.forget_destination(&name)?;
+        let (old_cfg, old_wrapped) = (self.cfg.clone(), std::fs::read(self.paths.wrapped_key_file()).ok());
+        let saved = (|| -> Result<()> {
+            crate::util::write_atomic(&self.paths.wrapped_key_file(), &wrapped.to_bytes()?)?;
+            if let Some(k) = &keys {
+                // In this order: without `hibernut.json`, the store goes with
+                // whichever key is there.
+                leave_old_key(&self.paths.store_dir());
+                k.save(&self.paths.identity_file())?;
+                // It was the old key that was saved.
+                self.cfg.recovery_key_saved = false;
+            }
+            self.cfg.destinations.push(d);
+            self.save_config()
+        })();
+        if let Err(e) = saved {
+            self.cfg = old_cfg;
+            if joined {
+                let _ = self.store.keys().save(&self.paths.identity_file());
+            }
+            let _ = match old_wrapped {
+                Some(b) => crate::util::write_atomic(&self.paths.wrapped_key_file(), &b),
+                None => std::fs::remove_file(self.paths.wrapped_key_file()),
+            };
+            return Err(e);
+        }
+        *self = Engine::open_at(self.paths.clone())?;
+        Ok(joined)
+    }
+
+    /// This computer has no backups of its own yet, here or elsewhere, so it can
+    /// switch to the key of others.
+    fn check_no_backups(&self, remote: &dyn Backend) -> Result<()> {
         let has_packs = std::fs::read_dir(self.paths.store_dir().join("packs"))
             .map(|d| d.flatten().any(|e| std::fs::read_dir(e.path()).map(|mut f| f.next().is_some()).unwrap_or(true)))
             .unwrap_or(false);
         anyhow::ensure!(
-            !has_packs && self.index.all_snapshots()?.is_empty(),
+            !has_packs && self.cfg.destinations.is_empty() && self.index.all_snapshots()?.is_empty(),
             "{}",
             crate::t!(
                 "{} 里已有另一套备份，不能和本机现有的备份或已收起会话合并。请换一个空文件夹。",
@@ -387,10 +502,75 @@ impl Engine {
                 remote.label()
             )
         );
-        keys.save(&self.paths.identity_file())?;
-        leave_old_key(&self.paths.store_dir());
-        *self = Engine::open_at(self.paths.clone())?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// This computer's copy of the wrapped key. None: no backup passphrase is set.
+    fn wrapped_key(&self) -> Option<WrappedKey> {
+        std::fs::read(self.paths.wrapped_key_file()).ok().and_then(|b| WrappedKey::parse(&b)).filter(|w| w.is_of(self.store.keys()))
+    }
+
+    /// Keep a wrapped key here, unless there is a newer one by now.
+    fn keep_wrapped_key(&self, w: &WrappedKey) -> Result<()> {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.wrapped_key().is_none_or(|m| w.newer_than(&m)) {
+            crate::util::write_atomic(&self.paths.wrapped_key_file(), &w.to_bytes()?)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a backup passphrase is set.
+    pub fn passphrase_set(&self) -> bool {
+        self.wrapped_key().is_some()
+    }
+
+    /// Set or change the backup passphrase. Every destination gets it; one that
+    /// can't be reached now (it has an error) does at the next sync.
+    pub fn set_passphrase(&mut self, passphrase: &str) -> Result<Vec<PassphraseReport>> {
+        crate::crypto::check_length(passphrase)?;
+        // Newer than any there is, whatever the clocks of the computers say.
+        let there = self.store.remotes.iter().filter_map(|r| wrapped_key_in(r.as_ref()).ok().flatten());
+        let last = there.filter(|w| w.is_of(self.store.keys())).chain(self.wrapped_key()).map(|w| w.updated).max();
+        let wrapped = WrappedKey::new(self.store.keys(), passphrase, now_ms().max(last.unwrap_or(0).saturating_add(1)))?;
+        self.keep_wrapped_key(&wrapped)?;
+        let mut out = vec![];
+        for d in &self.cfg.destinations {
+            let done = match self.store.remotes.iter().find(|r| r.label() == d.name) {
+                Some(r) => self.check_place(r.as_ref()).and_then(|()| self.share_key(r.as_ref())),
+                None => Err(anyhow::anyhow!("{}", crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", d.name))),
+            };
+            out.push(PassphraseReport { destination: d.name.clone(), error: done.err().map(|e| format!("{e:#}")) });
+        }
+        Ok(out)
+    }
+
+    /// The newest wrapped key goes everywhere: a passphrase changed on another
+    /// computer, or while this destination was away, gets to both sides.
+    fn share_key(&self, remote: &dyn Backend) -> Result<()> {
+        let mine = self.wrapped_key();
+        match (mine, wrapped_key_in(remote)?.filter(|t| t.is_of(self.store.keys()))) {
+            (mine, Some(there)) if mine.as_ref().is_none_or(|m| there.newer_than(m)) => self.keep_wrapped_key(&there),
+            (Some(mine), there) if there.as_ref() != Some(&mine) => remote.put(WRAPPED_KEY_FILE, &mine.to_bytes()?),
+            _ => Ok(()),
+        }
+    }
+
+    /// Before originals go: if this computer is lost, only the recovery key or
+    /// the backup passphrase opens what is left. `KeyError::RecoveryKeyUnconfirmed`
+    /// if archiving these would remove any, and nobody has confirmed yet that
+    /// the key is saved. Goes by the last scan.
+    pub fn check_recovery_key(&self, keys: &[String]) -> Result<()> {
+        if self.cfg.recovery_key_saved {
+            return Ok(());
+        }
+        let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
+        for k in keys {
+            if self.index.session(k)?.is_some_and(|r| r.device == self.cfg.device_id && r.state == State::Local && r.mtime < in_use_cutoff) {
+                bail!(KeyError::RecoveryKeyUnconfirmed);
+            }
+        }
+        Ok(())
     }
 
     pub fn save_config(&self) -> Result<()> {
@@ -448,7 +628,11 @@ impl Engine {
                 if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
                     mode = ArchiveMode::Keep;
                 }
-                out["archive"] = serde_json::to_value(self.archive(&keys, mode, false, progress)?)?;
+                match self.archive(&keys, mode, false, progress) {
+                    // Backing up goes on without it.
+                    Err(e) if KeyError::of(&e) == Some(KeyError::RecoveryKeyUnconfirmed) => out["archive_skipped"] = KeyError::RecoveryKeyUnconfirmed.code().into(),
+                    r => out["archive"] = serde_json::to_value(r?)?,
+                }
             }
         }
         if do_prune {
@@ -1270,6 +1454,7 @@ impl Engine {
             rep.archived = ok.into_iter().chain(shift).map(|k| k.0).collect();
             return Ok(rep);
         }
+        self.check_recovery_key(keys)?;
         // Count their tokens while the files (or the copies here) still exist.
         let chosen: Vec<String> = ok.iter().chain(&shift).map(|k| k.0.clone()).collect();
         let counted = self.count_sessions(&chosen).unwrap_or_default();
@@ -2325,6 +2510,7 @@ impl Engine {
         progress("sync", 0, 1, &rep.destination);
         // Same key on both sides?
         self.check_place(remote.as_ref())?;
+        self.share_key(remote.as_ref())?;
         // Not just its name: an unplugged drive's empty folder, or another
         // folder added under the same name, is a different place.
         let place = place_of(remote.as_ref())?;
@@ -3803,8 +3989,29 @@ impl Engine {
 
     /// Serialize mutating work across processes (CLI, daemon, desktop app).
     pub fn lock(&self) -> Result<FileLock> {
-        FileLock::acquire_then(&self.paths.lock_file(), || self.recover_unfinished())
+        let lock = FileLock::acquire_then(&self.paths.lock_file(), || self.recover_unfinished())?;
+        // Nothing may be written with a key that isn't this computer's any more.
+        anyhow::ensure!(self.has_current_key(), "{}", crate::i18n::s("这台电脑刚刚换了密钥，请重试", "This computer has just switched to another key. Try again."));
+        Ok(lock)
     }
+
+    /// Another process or window hasn't replaced the key since this one started.
+    fn has_current_key(&self) -> bool {
+        !matches!(Keys::load(&self.paths.identity_file()), Ok(Some(k)) if k.public_key() != self.store.keys().public_key())
+    }
+}
+
+/// Wait until nobody is changing anything, this process included, to replace the key.
+fn alone(paths: &Paths) -> Result<FileLock> {
+    for n in 0..20 {
+        if n > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if let Some(l) = FileLock::alone(&paths.lock_file())? {
+            return Ok(l);
+        }
+    }
+    bail!("{}", crate::i18n::s("hibernut 正在处理其他任务，请稍后再试", "hibernut is busy with something else. Try again in a moment."))
 }
 
 /// Drop what an empty store has that only the key it was made with opens.

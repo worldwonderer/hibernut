@@ -5,9 +5,11 @@ use anyhow::{bail, Context, Result};
 use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::agents::{self, AgentKind};
 use crate::config::{Destination, DestinationKind, Paths};
+use crate::crypto::KeyError;
 use crate::engine::{Engine, PathGone, RestoreOpts};
 use crate::i18n::s;
 use crate::index::{Filter, State};
+use crate::prompt;
 use crate::t;
 use crate::util::{ago, human_bytes, parse_duration_ms};
 use std::io::Write;
@@ -23,11 +25,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// First run: find your sessions and show what to do next
-    Init {
-        /// Only if a backup location has no key file: enter the old recovery key by hand
-        #[arg(long)]
-        recover: bool,
-    },
+    Init,
     /// At a glance: how many sessions, how much space, how much you can free
     Status {
         /// Print JSON
@@ -336,6 +334,9 @@ enum DestCmd {
         /// Folder to use inside the backup location
         #[arg(long, default_value = "")]
         root: String,
+        /// Read the backup passphrase from stdin (or set HIBERNUT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_stdin: bool,
         /// Google OAuth client id
         #[arg(long, env = "HIBERNUT_GDRIVE_CLIENT_ID")]
         client_id: Option<String>,
@@ -354,12 +355,23 @@ enum DestCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Show the recovery key (it is also stored with your backups)
+    /// Show the recovery key: it opens your backups without the passphrase
     Show,
-    /// Write the recovery key to a file
+    /// Write the recovery key to a file only you can read
     Export {
         /// File to write
         file: PathBuf,
+        /// Replace the file if it exists
+        #[arg(long)]
+        force: bool,
+    },
+    /// Use an existing recovery key on this computer (typed in, or piped on stdin)
+    Recover,
+    /// Set or change the backup passphrase. A computer that already opened your backups keeps its access
+    Passphrase {
+        /// Read the backup passphrase from stdin (or set HIBERNUT_PASSPHRASE)
+        #[arg(long)]
+        passphrase_stdin: bool,
     },
     /// Mark the recovery key as saved
     #[command(hide = true)]
@@ -437,7 +449,7 @@ const YES_ZH: (&str, &str) = ("yes", "不再询问，直接执行");
 const AGENT_ZH: (&str, &str) = ("agent", "只看这个工具：claude、codex 或 agy");
 
 const CMD_ZH: HelpZh = &[
-    ("init", "第一次使用：找到会话，告诉你下一步", &[("recover", "只在备份位置里没有密钥文件时用：手动输入原来的恢复密钥")]),
+    ("init", "第一次使用：找到会话，告诉你下一步", &[]),
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
     (
         "usage",
@@ -559,6 +571,7 @@ const DEST_ZH: HelpZh = &[
             ("access_key_id", "S3 Access Key ID"),
             ("secret_access_key", "S3 Secret Access Key"),
             ("root", "在备份位置里使用的文件夹"),
+            ("passphrase_stdin", "从标准输入读取备份密码（也可以用环境变量 HIBERNUT_PASSPHRASE）"),
             ("client_id", "Google OAuth 客户端 ID"),
             ("client_secret", "Google OAuth 客户端密钥"),
         ],
@@ -568,8 +581,14 @@ const DEST_ZH: HelpZh = &[
 ];
 
 const KEY_ZH: HelpZh = &[
-    ("show", "显示恢复密钥（它也和备份存在一起）", &[]),
-    ("export", "把恢复密钥写到文件", &[("file", "要写入的文件")]),
+    ("show", "显示恢复密钥：不用备份密码也能打开你的备份", &[]),
+    ("export", "把恢复密钥写到文件（只有你能读取）", &[("file", "要写入的文件"), ("force", "文件已存在时覆盖")]),
+    ("recover", "在这台电脑上使用已有的恢复密钥（手动输入，或从标准输入传入）", &[]),
+    (
+        "passphrase",
+        "设置或修改备份密码。已经打开过你备份的电脑仍然可以访问",
+        &[("passphrase_stdin", "从标准输入读取备份密码（也可以用环境变量 HIBERNUT_PASSPHRASE）")],
+    ),
     ("saved", "标记为已保存", &[]),
 ];
 
@@ -778,7 +797,7 @@ fn run(cli: Cli) -> Result<()> {
         return status(false);
     };
     match cmd {
-        Cmd::Init { recover } => init(recover),
+        Cmd::Init => init(),
         Cmd::Status { json } => status(json),
         Cmd::Usage { range, agent, by, session, limit, json } => usage(&range, agent.as_deref(), &by, session.as_deref(), limit, json),
         Cmd::Backup { json } => {
@@ -921,6 +940,9 @@ fn run(cli: Cli) -> Result<()> {
                     "Sessions will be verified before originals are removed. Continue?",
                 ))?
             {
+                return Ok(());
+            }
+            if e.check_recovery_key(&plan.archived).is_err() && !confirm_recovery_key(&mut e, yes)? {
                 return Ok(());
             }
             let rep = e.archive(&plan.archived, mode, false, &progress)?;
@@ -1149,7 +1171,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             match out {
                 Some(p) => {
-                    std::fs::write(&p, md)?;
+                    crate::util::private_file().write(true).create(true).truncate(true).open(&p)?.write_all(md.as_bytes())?;
                     println!("{}", t!("✓ 已导出到 {}", "✓ Exported to {}", p.display()));
                 }
                 None => print!("{md}"),
@@ -1222,19 +1244,31 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Key { cmd } => {
+            if matches!(cmd, KeyCmd::Recover) {
+                // Before anything is opened with the key it replaces.
+                return key_recover();
+            }
             let mut e = Engine::open()?;
             match cmd {
+                KeyCmd::Recover => {}
                 KeyCmd::Show => {
                     println!("{}\n", recovery_key_intro());
                     println!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
                 }
-                KeyCmd::Export { file } => {
-                    crate::util::write_atomic(&file, format!("{}\n", e.store.keys().recovery_key()).as_bytes())?;
-                    crate::config::restrict_permissions(&file);
+                KeyCmd::Export { file, force } => {
+                    let text = format!("{}\n", e.store.keys().recovery_key());
+                    let write = if force { crate::util::write_atomic } else { crate::util::write_new };
+                    match write(&file, text.as_bytes()) {
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            bail!("{}", t!("{} 已存在。换个文件名，或加上 --force 覆盖", "{} already exists. Pick another name, or add --force to replace it", file.display()))
+                        }
+                        r => r.with_context(|| t!("写入失败：{}", "Couldn't write {}", file.display()))?,
+                    }
                     e.cfg.recovery_key_saved = true;
                     e.save_config()?;
                     println!("{}", t!("✓ 已保存到 {}（请存到安全的地方）", "✓ Saved to {} (store it somewhere safe)", file.display()));
                 }
+                KeyCmd::Passphrase { passphrase_stdin } => set_passphrase(&mut e, passphrase_stdin)?,
                 KeyCmd::Saved => {
                     e.cfg.recovery_key_saved = true;
                     e.save_config()?;
@@ -1348,65 +1382,154 @@ fn resolve_version(e: &Engine, row: &crate::index::SessionRow, v: &str) -> Resul
         .context(s("找不到这个版本，运行 `hibernut versions` 查看可用版本", "Version not found. Run `hibernut versions` to list them."))
 }
 
+/// Before the first originals go: show the recovery key, and have the user
+/// confirm that it's saved. `yes`: they did, by asking for no questions.
+fn confirm_recovery_key(e: &mut Engine, yes: bool) -> Result<bool> {
+    eprintln!("\n{}\n", recovery_key_intro());
+    eprintln!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
+    eprintln!(
+        "{}",
+        s(
+            "归档会移除原文件。如果这台电脑坏了或丢了，要靠它或备份密码才能打开归档的会话。",
+            "Archiving removes the original files. If this computer breaks or gets lost, only this key or the backup passphrase opens the archived sessions."
+        )
+    );
+    if !yes && !confirm(s("已经把恢复密钥保存好了？", "Have you saved the recovery key?"))? {
+        return Ok(false);
+    }
+    e.cfg.recovery_key_saved = true;
+    e.save_config()?;
+    Ok(true)
+}
+
+/// `hibernut key passphrase`
+fn set_passphrase(e: &mut Engine, from_stdin: bool) -> Result<()> {
+    let pass = match prompt::given_passphrase(from_stdin)? {
+        Some(p) => p,
+        None if prompt::interactive() => prompt::new_passphrase()?,
+        None => bail!("{}\n{}", KeyError::PassphraseNew, prompt::how_to_give()),
+    };
+    let changed = e.passphrase_set();
+    let rep = e.set_passphrase(&pass)?;
+    println!("{}", if changed { s("✓ 已修改备份密码", "✓ Backup passphrase changed") } else { s("✓ 已设置备份密码", "✓ Backup passphrase set") });
+    for r in &rep {
+        match &r.error {
+            None => println!("  ✓ {}", r.destination),
+            Some(why) => println!("{}", t!("  ✗ {}：{why}", "  ✗ {}: {why}", r.destination)),
+        }
+    }
+    let failed = rep.iter().filter(|r| r.error.is_some()).count();
+    anyhow::ensure!(
+        failed == 0,
+        "{}",
+        t!(
+            "有 {failed} 个备份位置还没有更新，那里仍然要用旧的备份密码。连接后，下次同步会自动更新",
+            "{failed} backup location(s) still have the old passphrase. They get the new one at the next sync once they're connected"
+        )
+    );
+    Ok(())
+}
+
+/// Add a backup location, asking for the passphrase if it needs one and none
+/// came with the command.
+fn add_destination(e: &mut Engine, d: Destination, given: Option<String>) -> Result<bool> {
+    if given.is_some() || !prompt::interactive() {
+        return e.add_destination(d, given.as_deref()).map_err(|err| match KeyError::of(&err) {
+            Some(k @ (KeyError::PassphraseNew | KeyError::PassphraseExisting)) => anyhow::anyhow!("{k}\n{}", prompt::how_to_give()),
+            _ => err,
+        });
+    }
+    let mut pass: Option<String> = None;
+    let mut tries = 0;
+    loop {
+        let err = match e.add_destination(d.clone(), pass.as_deref()) {
+            Ok(joined) => return Ok(joined),
+            Err(err) => err,
+        };
+        match KeyError::of(&err) {
+            Some(KeyError::PassphraseNew) if tries == 0 => {
+                println!(
+                    "{}",
+                    s(
+                        "备份会加密保存。请设置一个备份密码：以后在其他电脑上打开这些备份时，要用它或恢复密钥。密码不会保存在任何地方，忘了无法找回。",
+                        "Backups are encrypted. Set a backup passphrase: opening them on another computer takes it or your recovery key. It isn't stored anywhere, so hibernut can't tell you if you forget it."
+                    )
+                );
+                pass = Some(prompt::new_passphrase()?);
+            }
+            Some(k @ (KeyError::PassphraseExisting | KeyError::PassphraseWrong)) if tries < 3 => {
+                println!("{k}");
+                let p = prompt::hidden(s("备份密码：", "Backup passphrase: "))?;
+                anyhow::ensure!(!p.is_empty(), "{}", s("已取消", "Cancelled"));
+                pass = Some(p);
+            }
+            _ => return Err(err),
+        }
+        tries += 1;
+    }
+}
+
 fn recovery_key_intro() -> &'static str {
     s(
-        "恢复密钥（已和备份存在一起，换电脑时添加同一个备份位置就会自动用上，不用手动输入）：",
-        "Recovery key (stored with your backups — on a new computer, add the same backup location to pick it up automatically):",
+        "恢复密钥（有了它，不用备份密码也能打开你的备份。请存到这台电脑以外的安全地方，不要给别人）：",
+        "Recovery key (it opens your backups without the passphrase. Keep it somewhere safe outside this computer, and don't share it):",
     )
 }
 
-fn init(recover: bool) -> Result<()> {
+/// Take the recovery key from the terminal or stdin and switch to it.
+fn key_recover() -> Result<()> {
     let paths = Paths::resolve()?;
-    if recover {
-        use std::io::IsTerminal;
-        if std::io::stdin().is_terminal() {
-            eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
-            let _ = std::io::stderr().flush();
-        } else {
-            #[cfg(unix)]
-            {
-                let mut pfd = libc::pollfd {
-                    fd: libc::STDIN_FILENO,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: polling STDIN_FILENO with a stack pollfd for up to 200ms so open non-TTY pipes fail fast.
-                let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
-                if ready <= 0 {
-                    bail!(
-                        "{}",
-                        s(
-                            "检测到非交互终端且未通过标准输入传入恢复密钥，请在终端交互运行或通过管道传入密钥。",
-                            "Non-interactive stdin detected with no recovery key provided; pipe the recovery key on stdin or run interactively in a terminal."
-                        )
-                    );
-                }
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        eprint!("{}", s("输入恢复密钥：", "Enter your recovery key: "));
+        let _ = std::io::stderr().flush();
+    } else {
+        #[cfg(unix)]
+        {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // An open pipe that nobody writes to mustn't hang; a password
+            // manager takes a while to be unlocked.
+            // SAFETY: polling STDIN_FILENO with a stack pollfd.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 15_000) };
+            if ready <= 0 {
+                bail!(
+                    "{}",
+                    s(
+                        "检测到非交互终端且未通过标准输入传入恢复密钥，请在终端交互运行或通过管道传入密钥。",
+                        "Non-interactive stdin detected with no recovery key provided; pipe the recovery key on stdin or run interactively in a terminal."
+                    )
+                );
             }
         }
-        let mut buf = String::new();
-        std::io::stdin().read_line(&mut buf)?;
-        if buf.trim().is_empty() {
-            bail!(
-                "{}",
-                s(
-                    "检测到非交互或空输入，未提供恢复密钥；请在终端交互运行或通过管道传入恢复密钥。",
-                    "No recovery key provided on stdin; run interactively in a terminal or pipe your recovery key on stdin."
-                )
-            );
-        }
-        Engine::recover(&paths, &buf)?;
-        let mut e = Engine::open_at(paths)?;
-        e.cfg.recovery_key_saved = true;
-        e.save_config()?;
-        println!(
+    }
+    let mut buf = String::new();
+    std::io::stdin().read_line(&mut buf)?;
+    if buf.trim().is_empty() {
+        bail!(
             "{}",
-            crate::i18n::s(
-                "✓ 恢复密钥已就绪。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
-                "✓ Recovery key restored. Add your backup location (hibernut dest add …) to see your sessions."
+            s(
+                "检测到非交互或空输入，未提供恢复密钥；请在终端交互运行或通过管道传入恢复密钥。",
+                "No recovery key provided on stdin; run interactively in a terminal or pipe your recovery key on stdin."
             )
         );
-        return Ok(());
     }
+    Engine::recover(&paths, &buf)?;
+    println!(
+        "{}",
+        crate::i18n::s(
+            "✓ 恢复密钥已就绪。接着添加原来的备份位置（hibernut dest add …），就能看到所有会话。",
+            "✓ Recovery key restored. Add your backup location (hibernut dest add …) to see your sessions."
+        )
+    );
+    Ok(())
+}
+
+fn init() -> Result<()> {
+    let paths = Paths::resolve()?;
     let mut e = Engine::open_at(paths)?;
     println!("{}", t!("hibernut 已就绪（{}）。", "hibernut is ready ({}).", e.cfg.device_name));
     let rep = e.scan(&progress)?;
@@ -1749,13 +1872,13 @@ fn dest(cmd: DestCmd) -> Result<()> {
             e.remove_destination(&name)?;
             println!("{}", t!("✓ 已移除 {name}（已有的备份文件会保留）", "✓ Removed {name} (existing backups are kept intact)"));
         }
-        DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret } => {
+        DestCmd::Add { kind, args, name, username, password, region, access_key_id, secret_access_key, root, client_id, client_secret, passphrase_stdin } => {
+            let given = prompt::given_passphrase(passphrase_stdin)?;
             let arg = |i: usize, missing: &'static str| args.get(i).cloned().context(missing);
             let (default_name, k) = match kind.as_str() {
                 "folder" | "dir" | "nas" => {
                     let p = PathBuf::from(arg(0, s("缺少文件夹路径", "Missing the folder path"))?);
                     let p = if p.is_absolute() { p } else { std::env::current_dir()?.join(p) };
-                    std::fs::create_dir_all(&p).with_context(|| t!("无法使用 {}", "Can't use {}", p.display()))?;
                     let n = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(s("文件夹", "folder").into());
                     (n, DestinationKind::Folder { path: p })
                 }
@@ -1799,15 +1922,7 @@ fn dest(cmd: DestCmd) -> Result<()> {
                 t!("已有叫 {name} 的备份位置，请用 --name 换个名字", "Backup location {name} already exists. Use --name to pick another.")
             );
             let d = Destination { name: name.clone(), kind: k };
-            // Check it works before saving.
-            let b = crate::backend::open_destination(&d)?;
-            b.put("hibernut-check", b"ok").context(s("写入测试失败", "Write test failed"))?;
-            anyhow::ensure!(b.get("hibernut-check")? == b"ok", s("读回测试失败", "Read-back test failed"));
-            b.delete("hibernut-check")?;
-            let joined = e.adopt_key_from(b.as_ref())?;
-            e.forget_destination(&d.name)?;
-            e.cfg.destinations.push(d);
-            e.save_config()?;
+            let joined = add_destination(&mut e, d, given)?;
             if joined {
                 println!("{}", t!("✓ 已添加 {name}，发现之前的备份，正在读取…", "✓ Added {name}. Found existing backups — loading them…"));
             } else {
@@ -1854,6 +1969,8 @@ fn service(cmd: ServiceCmd) -> Result<()> {
                     log.display()
                 );
                 crate::util::write_atomic(&plist, body.as_bytes())?;
+                // launchd would make a log that everyone can read.
+                let _ = crate::util::private_file().append(true).create(true).open(&log);
                 let _ = std::process::Command::new("launchctl").args(["unload", &plist.to_string_lossy()]).output();
                 let st = std::process::Command::new("launchctl").args(["load", "-w", &plist.to_string_lossy()]).status()?;
                 anyhow::ensure!(st.success(), s("launchctl load 失败，请检查系统日志或重试", "launchctl load failed — check system logs and retry"));
@@ -2389,5 +2506,14 @@ mod tests {
         assert!(Cli::try_parse_from(["hibernut", "restore", "2c81d0e4", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "archive", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "put-away", "--dry-run"]).is_ok());
+
+        assert!(Cli::try_parse_from(["hibernut", "dest", "add", "folder", "/tmp/x", "--passphrase-stdin"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "key", "export", "/tmp/x", "--force"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "key", "recover"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "key", "passphrase", "--passphrase-stdin"]).is_ok());
+        // A passphrase on the command line would end up in the shell's history.
+        for args in [vec!["dest", "add", "folder", "/tmp/x", "--passphrase", "p"], vec!["key", "passphrase", "p"], vec!["key", "passphrase", "--passphrase", "p"]] {
+            assert!(Cli::try_parse_from(["hibernut"].into_iter().chain(args)).is_err());
+        }
     }
 }

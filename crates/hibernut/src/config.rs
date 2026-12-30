@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -37,6 +37,10 @@ impl Paths {
     }
     pub fn identity_file(&self) -> PathBuf {
         self.data_dir.join("identity.txt")
+    }
+    /// This computer's copy of the key wrapped with the backup passphrase.
+    pub fn wrapped_key_file(&self) -> PathBuf {
+        self.data_dir.join(crate::store::WRAPPED_KEY_FILE)
     }
     pub fn store_dir(&self) -> PathBuf {
         self.data_dir.join("store")
@@ -131,7 +135,8 @@ pub struct Config {
     pub account_labels: BTreeMap<String, String>,
     /// Pause automatic work (set from the tray / settings).
     pub paused: bool,
-    /// The recovery key was exported (copied, downloaded or saved) at least once.
+    /// The user has confirmed that the recovery key is saved. Nothing is
+    /// archived before that. For the current key: another one resets it.
     pub recovery_key_saved: bool,
     pub language: String,
     /// Look for a new version once a day (asks GitHub for the latest release).
@@ -274,8 +279,8 @@ impl Config {
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let text = toml::to_string_pretty(self)?;
+        // Settings may hold cloud credentials: `write_atomic` makes it private.
         crate::util::write_atomic(&paths.config_file, text.as_bytes())?;
-        restrict_permissions(&paths.config_file);
         Ok(())
     }
 
@@ -412,17 +417,6 @@ impl Config {
 fn default_device_name() -> String {
     let host = hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| crate::t!("这台电脑", "This computer"));
     host.trim_end_matches(".local").replace('-', " ")
-}
-
-/// chmod 600 on Unix; settings may hold cloud credentials.
-pub fn restrict_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 #[cfg(test)]

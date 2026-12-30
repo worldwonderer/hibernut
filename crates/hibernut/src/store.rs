@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! hibernut.json                  format + public key (not secret)
-//! hibernut-key                   the key, so a new computer can open these backups
+//! hibernut-key.age               the key, encrypted with the backup passphrase (only in destinations)
 //! hibernut-place                 random, tells one destination from another
 //! packs/<xx>/<pack-id>           age(zstd(chunk ‖ chunk ‖ …))
 //! index/<pack-id>                age(json: chunk → offset, length)
@@ -23,7 +23,7 @@
 
 use crate::agents::{FileStat, Meta};
 use crate::backend::Backend;
-use crate::crypto::Keys;
+use crate::crypto::{Keys, WrappedKey};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const KEY_FILE: &str = "hibernut-key";
+pub const WRAPPED_KEY_FILE: &str = "hibernut-key.age";
 const PLACE_FILE: &str = "hibernut-place";
 pub const PACK_TARGET: usize = 32 * 1024 * 1024;
 pub const CHUNK_MIN: u32 = 16 * 1024;
@@ -112,6 +112,14 @@ pub struct Store {
     pub offload: AtomicBool,
 }
 
+/// The wrapped key in a destination; None if there is none, or it's damaged.
+pub fn wrapped_key_in(remote: &dyn Backend) -> Result<Option<WrappedKey>> {
+    if !remote.exists(WRAPPED_KEY_FILE)? {
+        return Ok(None);
+    }
+    Ok(WrappedKey::parse(&remote.get(WRAPPED_KEY_FILE)?))
+}
+
 /// Tells one destination from another.
 pub fn place_of(remote: &dyn Backend) -> Result<String> {
     Ok(String::from_utf8_lossy(&remote.get(PLACE_FILE)?).into_owned())
@@ -136,8 +144,8 @@ impl Store {
                 info.public_key == self.keys.public_key(),
                 "{}",
                 crate::t!(
-                    "本机备份库使用了另一把恢复密钥。如果是换了电脑，请运行 `hibernut init --recover` 输入原恢复密钥。",
-                    "This local backup store uses a different recovery key. On a new computer, run `hibernut init --recover` and enter your recovery key."
+                    "本机备份库使用了另一把恢复密钥。请运行 `hibernut key recover` 输入原恢复密钥。",
+                    "This local backup store uses a different recovery key. Run `hibernut key recover` and enter that recovery key."
                 )
             );
             return Ok(());
@@ -181,16 +189,13 @@ impl Store {
                 info.public_key == self.keys.public_key(),
                 "{}",
                 crate::t!(
-                    "{} 里已有另一把恢复密钥的备份。请换一个文件夹，或运行 hibernut init --recover 用原密钥恢复。",
-                    "{} already has backups from a different recovery key. Pick another folder, or run hibernut init --recover with that key.",
+                    "{} 里已有另一把恢复密钥的备份。请换一个文件夹，或移除这个备份位置再重新添加，并输入它的备份密码。",
+                    "{} already has backups from a different recovery key. Pick another folder, or remove this backup location and add it again with its backup passphrase.",
                     remote.label()
                 )
             );
         } else {
             remote.put("hibernut.json", &self.local.get("hibernut.json")?)?;
-        }
-        if !remote.exists(KEY_FILE)? {
-            remote.put(KEY_FILE, self.keys.file_text().as_bytes())?;
         }
         if !remote.exists(PLACE_FILE)? {
             remote.put(PLACE_FILE, uuid::Uuid::new_v4().to_string().as_bytes())?;

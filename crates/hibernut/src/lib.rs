@@ -17,6 +17,7 @@ pub mod index;
 pub mod lock;
 pub mod mcp;
 pub mod memory;
+mod prompt;
 pub mod redact;
 pub mod store;
 mod swap;
