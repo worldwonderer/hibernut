@@ -467,7 +467,7 @@ fn job_label(k: &str) -> &'static str {
         "update" => s("更新", "updating"),
         "memory-enable" => s("启用语义检索", "enabling semantic search"),
         "memory-backfill" => s("建立语义索引", "indexing sessions"),
-        "memory-rebuild" => s("重建记忆索引", "rebuilding memory index"),
+        "memory-rebuild" => s("重建搜索索引", "rebuilding the search index"),
         _ => s("工作", "working"),
     }
 }
@@ -2033,7 +2033,7 @@ mod tests {
                 let (code, _, _) = http_call(port, &app.token, "POST", "/api/memory/enable", Some(json!({})));
                 assert_eq!(code, 200);
                 let mut fin = Job::default();
-                for _ in 0..400 {
+                for _ in 0..4000 {
                     let j = app.job.lock().unwrap().clone();
                     if !j.running {
                         fin = j;

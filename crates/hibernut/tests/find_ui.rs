@@ -205,3 +205,11 @@ fn settings_say_how_to_connect_an_ai_tool() {
     assert_eq!(asks, ["restore_session", "archive_sessions"]);
     assert_eq!(i["tools"].as_array().unwrap().len(), 7);
 }
+
+/// The desktop app runs on macOS 11, whose WebKit fails on look-behind: one
+/// such pattern and no search shows a result there.
+#[test]
+fn the_page_has_no_patterns_old_webkit_cannot_read() {
+    let js = include_str!("../ui/app.js");
+    assert!(!js.contains("(?<!") && !js.contains("(?<="));
+}

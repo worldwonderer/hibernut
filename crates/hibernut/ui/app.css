@@ -800,7 +800,6 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
   font-size: 12px;
   color: var(--fg-2);
 }
-.hero-strip-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .hero-search { display: flex; gap: 8px; align-items: center; margin-top: auto; min-height: 32px; }
 .hero-search input[type=search] { height: 32px; }
 .hero-foot { margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 32px; }
@@ -1125,7 +1124,7 @@ html:not(.mac) .drawer-body { overflow-y: scroll; }
 .turn.user .body code { background: var(--bg-group); }
 /* The message one came for: stays marked while reading around it. */
 .turn.at {
-  margin: -10px -12px;
+  margin: 0 -12px;
   padding: 10px 12px;
   border-radius: var(--r-panel);
   box-shadow: 0 0 0 1.5px var(--accent);
@@ -1417,7 +1416,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .hero-strip .mem-status-stats { min-width: 160px; }
 .hero-strip .bar { margin-top: 0; }
 .mem-missing { flex-basis: 100%; color: var(--fg-2); }
-.mem-results[aria-busy=true] > .mem-hit { opacity: 0.6; }
+.mem-results[aria-busy=true] > .mem-hit, #rows[aria-busy=true] > .row { opacity: 0.6; }
 .mem-more { display: flex; justify-content: center; padding: 4px 0 8px; }
 .rows-count { padding: 10px 16px; font-size: 12px; line-height: 18px; color: var(--fg-3); border-bottom: 0.5px solid var(--line); }
 .search-field:not(.has-val) + .find-clear { display: none; }
