@@ -151,7 +151,6 @@ enum Cmd {
         cmd: Option<MemoryCmd>,
     },
     /// Archive inactive sessions: compress/back up and verify, then remove originals; restore anytime
-    #[command(alias = "put-away")]
     Archive {
         /// Sessions to archive (leave out for all that are old enough)
         ids: Vec<String>,
@@ -2320,7 +2319,6 @@ mod tests {
         assert!(Cli::try_parse_from(["hibernut", "wake", "2c81d0e4", "--project-dir", "/tmp/proj", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "restore", "2c81d0e4", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "archive", "--dry-run"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "put-away", "--dry-run"]).is_ok());
 
         assert!(Cli::try_parse_from(["hibernut", "dest", "add", "folder", "/tmp/x", "--passphrase-stdin"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "key", "export", "/tmp/x", "--force"]).is_ok());

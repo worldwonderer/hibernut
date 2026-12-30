@@ -293,7 +293,7 @@ impl Config {
     /// Set a setting from a JSON value (supports bool, number, null, and string).
     pub fn set_value(&mut self, key: &str, value: &serde_json::Value) -> Result<()> {
         match key {
-            "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => match value {
+            "auto-archive" | "auto_archive" | "auto_archive_days" => match value {
                 serde_json::Value::Null | serde_json::Value::Bool(false) => {
                     self.auto_archive_days = None;
                     self.onboarding_done = true;
@@ -360,7 +360,7 @@ impl Config {
                     self.auto_archive_days = Some(d);
                 }
             }
-            "auto-archive" | "auto_archive" | "auto_archive_days" | "auto-put-away" | "auto_put_away" => {
+            "auto-archive" | "auto_archive" | "auto_archive_days" => {
                 let trimmed = value.trim();
                 self.auto_archive_days = match trimmed.to_ascii_lowercase().as_str() {
                     "" | "0" | "0d" | "null" | "none" | "off" | "manual" | "false" => None,
