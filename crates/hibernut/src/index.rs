@@ -81,7 +81,7 @@ impl State {
     pub fn label(&self) -> &'static str {
         match self {
             State::Local => crate::i18n::s("在本机", "Here"),
-            State::Archived => crate::i18n::s("已收起", "Hibernating"),
+            State::Archived => crate::i18n::s("已归档", "Archived"),
             State::Moved => crate::i18n::s("已移走", "Moved out"),
             State::Gone => crate::i18n::s("只在备份里", "In backup"),
             State::Remote => crate::i18n::s("在另一台", "Elsewhere"),
@@ -559,7 +559,11 @@ impl Index {
 
     /// Find sessions whose id starts with `prefix` (or whose key equals it).
     pub fn find_sessions(&self, prefix: &str) -> Result<Vec<SessionRow>> {
-        let like = format!("{}%", prefix.replace('%', "").replace('_', "\\_"));
+        let start = prefix.replace('%', "");
+        if start.is_empty() {
+            return Ok(vec![]); // an unset variable in a script must not mean "whichever there is"
+        }
+        let like = format!("{}%", start.replace('_', "\\_"));
         let mut st = self.conn.prepare(&format!(
             "SELECT {SESSION_COLS} FROM sessions WHERE key=?1 OR session_id LIKE ?2 ESCAPE '\\' ORDER BY mtime DESC LIMIT 20"
         ))?;
@@ -768,8 +772,8 @@ impl Index {
                 row_to_session(r)
             })?
             .collect::<Result<_, _>>()?;
-        // A page past the end has no row to carry the total.
-        if rows.is_empty() && f.offset > 0 {
+        // A page past the end, or of no rows, has none to carry the total.
+        if rows.is_empty() && (f.offset > 0 || f.limit == Some(0)) {
             total = self.conn.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {where_sql}"), params.as_slice(), |r| r.get(0))?;
         }
         Ok((rows, total as usize))
@@ -1100,7 +1104,12 @@ impl Index {
         Ok(rows.collect::<Result<_, _>>()?)
     }
     pub fn request(&self, id: &str) -> Result<Option<Request>> {
-        Ok(self.requests(false)?.into_iter().find(|r| r.id == id || r.id.starts_with(id)))
+        let mut all = self.requests(true)?;
+        all.extend(self.requests(false)?);
+        let exact = all.iter().position(|r| r.id == id);
+        // The start of an id is enough, but not nothing at all.
+        let at = exact.or_else(|| all.iter().position(|r| id.len() >= 4 && r.id.starts_with(id)));
+        Ok(at.map(|i| all.swap_remove(i)))
     }
     pub fn set_request(&self, id: &str, status: &str, result: &str) -> Result<()> {
         self.conn.execute("UPDATE requests SET status=?2, result=?3 WHERE id=?1", params![id, status, result])?;

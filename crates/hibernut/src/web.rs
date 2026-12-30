@@ -1133,7 +1133,7 @@ async fn list_requests(AxState(app): AxState<Shared>) -> ApiResult {
 async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxPath<(String, String)>) -> ApiResult {
     if action == "deny" {
         return read(&app, move |e| {
-            e.index.set_request(&id, "denied", "")?;
+            crate::mcp::deny_request(e, &id)?;
             Ok(json!({"ok": true}))
         })
         .await;
