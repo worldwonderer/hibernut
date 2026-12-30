@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -59,7 +60,12 @@ pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
         "w" => 7 * 86_400_000,
         _ => anyhow::bail!("{}", crate::t!("不支持时长单位 {unit}，可用 m、h、d、w", "Invalid duration unit: {unit}. Use m, h, d, or w.")),
     };
-    Ok(n * mult)
+    n.checked_mul(mult).with_context(|| crate::t!("时长太长：{s}", "Duration too long: {s}"))
+}
+
+/// Days in milliseconds. A number from outside may be negative or absurd.
+pub fn days_ms(days: i64) -> i64 {
+    days.max(0).saturating_mul(86_400_000)
 }
 
 /// For every file hibernut makes for itself: only this user can read it, from
@@ -368,6 +374,8 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
+        assert!(parse_duration_ms("99999999999999d").is_err());
+        assert_eq!((days_ms(2), days_ms(-1), days_ms(i64::MAX)), (2 * 86_400_000, 0, i64::MAX));
         assert_eq!(parse_duration_ms("12h").unwrap(), 12 * 3_600_000);
         assert!(parse_duration_ms("x").is_err());
     }

@@ -152,6 +152,13 @@ pub struct RestoreReport {
     pub dry_run: bool,
 }
 
+impl RestoreReport {
+    /// The same, but only what would happen: nothing was written or checked.
+    pub fn planned(self) -> Self {
+        Self { verified: false, hash: None, protected_until: None, dry_run: true, ..self }
+    }
+}
+
 /// The total of the usage page's "30d": the last 30 local days, today included.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct MonthUsage {
@@ -1406,6 +1413,7 @@ impl Engine {
     pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
         let found = self.index.find_sessions(needle.trim())?;
         match found.len() {
+            0 if needle.trim().is_empty() => bail!("{}", crate::t!("缺少会话 ID", "Missing session ID")),
             0 => bail!("{}", crate::t!("找不到匹配的会话：{needle}，请检查 ID 或关键词", "No session matches {needle}. Check the ID or search term.")),
             1 => Ok(found.into_iter().next().unwrap()),
             _ => {
@@ -1481,7 +1489,7 @@ impl Engine {
             if mine && ((row.state == State::Archived && mode == ArchiveMode::Move) || (row.state == State::Moved && mode == ArchiveMode::Keep)) {
                 shift.push((key.clone(), row.size));
             } else if mine && row.state == if mode == ArchiveMode::Keep { State::Archived } else { State::Moved } {
-                rep.add(self.archive_item(key, archive::ALREADY, if mode == ArchiveMode::Keep { crate::t!("已经收起了", "Already hibernating") } else { crate::t!("已经移走了", "Already moved out") }));
+                rep.add(self.archive_item(key, archive::ALREADY, if mode == ArchiveMode::Keep { crate::t!("已经归档了", "Already archived") } else { crate::t!("已经移走了", "Already moved out") }));
             } else if row.state != State::Local || !mine {
                 rep.add(self.archive_item(key, archive::NOT_HERE, crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
@@ -2244,30 +2252,40 @@ impl Engine {
             None => self.resolve(key_or_id)?,
         };
         let clean_dir = project_dir.map(str::trim).filter(|d| !d.is_empty());
-        let here = Some(&row).filter(|r| r.state == State::Local && r.device == self.cfg.device_id).and_then(|r| self.root(&r.root));
+        if let Some(mut rep) = self.already_here(&row, clean_dir)? {
+            self.index.kv_set(&format!("woken:{}", row.key), &now_ms().to_string())?;
+            rep.protected_until = self.protected_until(&row.key);
+            return Ok(rep);
+        }
+        self.restore(&row.key, &RestoreOpts { project_dir: clean_dir.map(str::to_string), force, ..Default::default() })
+    }
+
+    /// The receipt for a session that is on this computer, wherever its tool
+    /// keeps it: there is nothing to write. None if it isn't here.
+    pub fn already_here(&self, row: &SessionRow, project_dir: Option<&str>) -> Result<Option<RestoreReport>> {
+        let here = Some(row).filter(|r| r.state == State::Local && r.device == self.cfg.device_id).and_then(|r| self.root(&r.root));
         let here = here.and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)));
         if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists())) {
-            let project = clean_dir.map(project_folder).transpose()?.unwrap_or_else(|| row.meta.project.clone());
+            let project = project_dir.map(project_folder).transpose()?.unwrap_or_else(|| row.meta.project.clone());
             let resume_proj = if row.agent == AgentKind::Claude && !project.is_empty() && !Path::new(&project).exists() {
                 ""
             } else {
                 project.as_str()
             };
             let resume = agents::resume_command(row.agent, &row.session_id, resume_proj);
-            self.index.kv_set(&format!("woken:{}", row.key), &now_ms().to_string())?;
             let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
             let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &rels)).components().collect();
             let hash = hash_file(&main).ok();
             // Nothing was written; it's as good as its backup if that has the same.
             let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.fingerprint == found.fingerprint());
             let same = |m: Manifest| m.files.iter().any(|e| root.path.join(&e.stat.rel) == main && Some(&e.hash) == hash.as_ref());
-            return Ok(RestoreReport {
+            return Ok(Some(RestoreReport {
                 protected_until: self.protected_until(&row.key),
                 verified: snap.and_then(|s| self.manifest(&s.id).ok()).is_some_and(same),
-                key: row.key,
-                session_id: row.session_id,
+                key: row.key.clone(),
+                session_id: row.session_id.clone(),
                 agent: row.agent,
-                title: row.meta.title,
+                title: row.meta.title.clone(),
                 project,
                 resume,
                 dir: folder_of(&main),
@@ -2279,9 +2297,9 @@ impl Engine {
                 already_local: true,
                 woken: false,
                 dry_run: false,
-            });
+            }));
         }
-        self.restore(&row.key, &RestoreOpts { project_dir: clean_dir.map(str::to_string), force, ..Default::default() })
+        Ok(None)
     }
 
     /// Where the project of a session lives from now on, and what to replace
@@ -2325,8 +2343,8 @@ impl Engine {
             bail!(
                 "{}",
                 crate::t!(
-                    "Antigravity 的会话暂不支持另存为新会话。可以先导出 Markdown，或直接放回原会话。",
-                    "Antigravity sessions can't be saved as a new session yet. Export as Markdown or wake the original session instead."
+                    "Antigravity 的会话暂不支持另存为新会话。可以先导出 Markdown，或直接恢复原会话。",
+                    "Antigravity sessions can't be saved as a new session yet. Export it as Markdown, or restore the original session instead."
                 )
             );
         }
@@ -2444,15 +2462,21 @@ impl Engine {
             }
         }
         // In two project folders at once, it would be one session with two contents.
-        if agent == AgentKind::Claude && moved && !opts.as_new {
-            let there = format!("{}/", agents::claude::project_dir_name(&project));
-            let elsewhere = agents::discover(&root)?.into_iter().filter(|f| f.id == new_id).flat_map(|f| f.files).find(|f| !f.rel.starts_with(&there));
+        if agent == AgentKind::Claude && (moved || !writes.is_empty()) && !opts.as_new {
+            let folder = |rel: &str| rel.split('/').next().unwrap_or_default().to_string();
+            let there: HashSet<String> = rels.iter().map(|r| folder(r)).collect();
+            let elsewhere = agents::discover(&root)?.into_iter().filter(|f| f.id == new_id).flat_map(|f| f.files).find(|f| !there.contains(&folder(&f.rel)));
             if let Some(f) = elsewhere {
+                // It was restored into another folder and nothing else was asked for now: it's here.
+                let plain = !given && opts.snapshot.is_none() && !opts.force;
+                if let Some(here) = plain.then(|| self.already_here(&row, None)).transpose()?.flatten() {
+                    return Ok(if opts.dry_run { here.planned() } else { here });
+                }
                 bail!(
                     "{}",
                     crate::t!(
-                        "这个会话还在本机的原位置（{}）。请先归档它再恢复，或加 --as-new 另存为新会话。",
-                        "This session is still here in its old place ({}). Archive it first, or add --as-new to save it as a new session.",
+                        "这个会话还在本机的另一个位置（{}）。请先归档它再恢复，或加 --as-new 另存为新会话。",
+                        "This session is still here in another place ({}). Archive it first, or add --as-new to save it as a new session.",
                         f.rel
                     )
                 );

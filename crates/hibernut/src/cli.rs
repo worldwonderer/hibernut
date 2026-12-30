@@ -153,9 +153,9 @@ enum Cmd {
     /// Archive inactive sessions: compress/back up and verify, then remove originals; restore anytime
     #[command(alias = "put-away")]
     Archive {
-        /// Sessions to archive (leave out to pick by --older-than or configured old_after_days)
+        /// Sessions to archive (leave out for all that are old enough)
         ids: Vec<String>,
-        /// Sessions not opened for this long, e.g. 30d or 14d (defaults to configured old-after days)
+        /// Sessions not opened for this long, e.g. 30d or 14d (default: the old-after setting)
         #[arg(long)]
         older_than: Option<String>,
         /// Only this tool: claude, codex or agy
@@ -546,8 +546,8 @@ const CMD_ZH: HelpZh = &[
         "archive",
         "归档旧会话：先压缩校验（或存入备份位置），再移除原文件；随时可恢复",
         &[
-            ("ids", "要归档的会话 id（不填则按 --older-than）"),
-            ("older_than", "多久未打开，例如 30d、14d"),
+            ("ids", "要归档的会话 id（不填则归档所有够旧的）"),
+            ("older_than", "多久未打开，例如 30d、14d（默认按 old-after 设置）"),
             AGENT_ZH,
             ("device", "只看这台电脑的（id 或名字）；其他电脑上的会话不能在这里归档"),
             ("account", "只看这个账号的"),
@@ -607,6 +607,7 @@ const CMD_ZH: HelpZh = &[
     ("tui", "终端界面", &[]),
     ("approve", "同意 AI 发来的请求（不填 id 则列出待确认的）", &[("id", "请求 id")]),
     ("deny", "拒绝 AI 发来的请求", &[("id", "请求 id")]),
+    ("update", "把 hibernut 更新到最新版本", &[("check", "只检查，不安装"), ("yes", "安装前不再询问")]),
 ];
 
 const DEST_ZH: HelpZh = &[
@@ -767,7 +768,20 @@ fn wants_json(cmd: &Cmd) -> bool {
         | Cmd::Restore { json, .. }
         | Cmd::Wake { json, .. }
         | Cmd::Sync { json }
-        | Cmd::Devices { json } => *json,
+        | Cmd::Devices { json }
+        | Cmd::Usage { json, .. }
+        | Cmd::Recall { json, .. }
+        | Cmd::Memory { json, cmd: None } => *json,
+        Cmd::Memory { json, cmd: Some(cmd) } => {
+            *json
+                || match cmd {
+                    MemoryCmd::Status { json }
+                    | MemoryCmd::Enable { json, .. }
+                    | MemoryCmd::Download { json }
+                    | MemoryCmd::Backfill { json, .. }
+                    | MemoryCmd::Rebuild { json } => *json,
+                }
+        }
         _ => false,
     }
 }
@@ -1140,9 +1154,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Deny { id } => {
             let e = Engine::open()?;
-            let r = e.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
-            e.index.set_request(&r.id, "denied", "")?;
-            println!("{}", t!("已拒绝：{}", "Turned down: {}", r.summary));
+            let summary = crate::mcp::deny_request(&e, &id)?;
+            println!("{}", t!("已拒绝：{summary}", "Turned down: {summary}"));
             Ok(())
         }
     }
@@ -1530,7 +1543,9 @@ fn status(json: bool) -> Result<()> {
         s("本地存储（未设外部备份盘）", "local store (no backup drive)").to_string()
     } else {
         let names = o.destinations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(s("、", ", "));
-        let when = if o.last_backup > 0 { ago(o.last_backup) } else { s("还没同步", "not synced yet").into() };
+        // A computer that only reads the backups syncs without backing up.
+        let last = o.destinations.iter().map(|d| d.last_sync).fold(o.last_backup, i64::max);
+        let when = if last > 0 { ago(last) } else { s("还没同步", "not synced yet").into() };
         t!("备份盘：{names}（{when}）", "backup: {names} ({when})")
     };
     println!("  {policy} · {backup}");

@@ -491,7 +491,10 @@ pub fn restore(a: RestoreArgs) -> Result<()> {
     };
     // Never backed up: there is nothing to restore from, and no need to.
     let only_here = row.state == State::Local && row.snapshot.is_empty();
-    let rep = if only_here && a.version.is_none() && !a.as_new && map.is_none() && !a.dry_run {
+    let plan = if only_here && a.dry_run && !a.as_new && map.is_none() { e.already_here(&row, project_dir.as_deref())? } else { None };
+    let rep = if let Some(here) = plan.filter(|_| a.version.is_none()) {
+        here.planned()
+    } else if only_here && a.version.is_none() && !a.as_new && map.is_none() && !a.dry_run {
         e.wake(&row.key, project_dir.as_deref(), a.force)?
     } else {
         let snapshot = a.version.map(|v| resolve_version(&e, &row, &v)).transpose()?;
