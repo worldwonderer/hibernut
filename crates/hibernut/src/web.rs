@@ -282,6 +282,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/requests/:id/:action", post(decide_request))
         .route("/api/devices", get(devices))
         .route("/api/mcp/install", post(mcp_install))
+        .route("/api/mcp/info", get(mcp_info))
         .route("/api/memory/status", get(memory_status))
         .route("/api/memory/suggestions", get(memory_suggestions))
         .route("/api/projects", get(projects))
@@ -704,7 +705,14 @@ async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<Strin
 struct TrQ {
     version: Option<String>,
     tools: Option<bool>,
+    /// Just this message, and all of it.
+    message: Option<usize>,
 }
+
+/// How much of a message comes with the whole conversation, and how much when
+/// it is asked for by itself.
+const MESSAGE_CLIP: usize = 20_000;
+const ONE_MESSAGE_CLIP: usize = 2_000_000;
 
 async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<TrQ>) -> ApiResult {
     read(&app, move |e| {
@@ -712,14 +720,17 @@ async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, 
         let tools = q.tools.unwrap_or(false);
         let hide = e.cfg.ai.mask_secrets;
         let numbers = crate::transcript::turn_numbers(&messages);
+        let max = if q.message.is_some() { ONE_MESSAGE_CLIP } else { MESSAGE_CLIP };
         let turns: Vec<Value> = messages
             .iter()
             .enumerate()
-            .filter(|(_, t)| tools || t.role != crate::transcript::Role::Tool)
+            .filter(|(i, t)| q.message.map_or(tools || t.role != crate::transcript::Role::Tool, |m| m == *i))
             .map(|(i, t)| {
                 // Masked before it's cut, or part of a secret could be left.
-                let text = crate::redact::clip(&crate::redact::for_output(&t.text, hide), 20_000);
-                json!({"index": i, "turn": numbers[i], "role": t.role, "text": text, "ts": t.ts})
+                let all = crate::redact::for_output(&t.text, hide);
+                let clipped = all.trim().chars().nth(max).is_some();
+                let text = crate::redact::clip(&all, max);
+                json!({"index": i, "turn": numbers[i], "role": t.role, "text": text, "clipped": clipped, "ts": t.ts})
             })
             .collect();
         Ok(json!({"turns": turns, "messages_total": messages.len(), "turns_total": numbers.last().copied().unwrap_or(0), "masked": hide}))
@@ -1123,7 +1134,12 @@ struct McpReq {
 }
 
 async fn mcp_install(AxState(app): AxState<Shared>, Json(r): Json<McpReq>) -> ApiResult {
-    read(&app, move |_| Ok(json!({"lines": crate::mcp::install(&r.targets, false)?}))).await
+    read(&app, move |_| Ok(json!({"results": crate::mcp::install(&r.targets, false)?}))).await
+}
+
+/// What the page needs to explain the connection, and to add it by hand.
+async fn mcp_info(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, |_| crate::mcp::info()).await
 }
 
 // ------------------------------------------------------------------ memory
@@ -1164,6 +1180,8 @@ struct MemoryRecallReq {
     query: String,
     agent: Option<String>,
     project: Option<String>,
+    /// A computer's id, as in `/api/devices`.
+    device: Option<String>,
     state: Option<String>,
     since: Option<String>,
     since_days: Option<i64>,
@@ -1190,6 +1208,9 @@ async fn memory_recall_post(
             }
             if b.project.is_none() {
                 b.project = qreq.project;
+            }
+            if b.device.is_none() {
+                b.device = qreq.device;
             }
             if b.state.is_none() {
                 b.state = qreq.state;
@@ -1242,6 +1263,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
             agent,
             project: None,
             project_exact: req.project.filter(|s| !s.is_empty()),
+            device: req.device.filter(|s| !s.is_empty()),
             states: states(req.state.as_deref()),
             since_ms,
             limit: req.limit.unwrap_or(8).clamp(1, 50),
@@ -1326,11 +1348,14 @@ struct MemoryPauseReq {
 }
 
 async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPauseReq>) -> ApiResult {
+    let app2 = app.clone();
     read(&app, move |e| {
         if r.paused {
             e.index.kv_set("memory_paused", "1")?;
         } else {
             e.index.kv_remove("memory_paused")?;
+            // Go on now, not at the next scan.
+            kick_memory(&app2, 8);
         }
         Ok(json!({"ok": true, "paused": r.paused}))
     })
