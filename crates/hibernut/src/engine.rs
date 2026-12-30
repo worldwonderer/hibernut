@@ -1809,7 +1809,7 @@ impl Engine {
             self.index.set_backed_up(key, &snap.id, row.backed_up.max(snap.created))?;
             self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })
         });
-        self.index.durable(false)?;
+        let _ = self.index.durable(false);
         removed
     }
 
