@@ -317,7 +317,8 @@ fn main() -> anyhow::Result<()> {
     let mut wb = WindowBuilder::new()
         .with_title("hibernut") // still used by Mission Control / the window switcher
         .with_inner_size(LogicalSize::new(1120.0, 760.0))
-        .with_min_inner_size(LogicalSize::new(860.0, 560.0))
+        // Up to 720 wide the page has its sidebar on top (app.css), down to a phone's width.
+        .with_min_inner_size(LogicalSize::new(390.0, 560.0))
         .with_visible(false)
         .with_window_icon(tao::window::Icon::from_rgba(rgba, w, h).ok());
     // macOS: the page draws its own 52px title bar; the traffic lights sit inside it.

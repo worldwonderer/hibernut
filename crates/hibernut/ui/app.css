@@ -1577,11 +1577,6 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
   .tiles.four .tile:nth-child(3)::before { display: none; }
 }
 
-@media (max-width: 720px) {
-  .onboard-acts, .onboard-inline { padding-left: 0; }
-  .mem-hit-head { flex-wrap: wrap; }
-}
-
 .pickrow { display: flex; gap: 8px; align-items: center; }
 .pickrow input { flex: 1; min-width: 0; }
 .drives { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 4px; }
@@ -1623,4 +1618,159 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
 .mem-status-stats, .mem-meta-bar, .mem-prov, .mem-pill, .utable, .utable td, .yaxis, .xaxis,
 .chart-tip, .vers button, .policy-pill, .butler-headline, .butler-sub, .butler-ready-info {
   font-variant-numeric: tabular-nums;
+}
+
+/* A usage table that is wider than its card scrolls inside it; the first column stays. */
+@media (max-width: 980px) {
+  .table-wrap { container-type: inline-size; overscroll-behavior-x: contain; scroll-padding-left: 150px; }
+  .utable tr:not(.rq-detail) > :first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    width: 150px;
+    min-width: 150px;
+    max-width: 150px;
+    background: var(--bg-group);
+    border-right: 0.5px solid var(--line-strong);
+  }
+  .utable tbody tr:hover:not(.rq-detail) > :first-child { background: color-mix(in srgb, var(--fg-1) 2.5%, var(--bg-group)); }
+  .utable tbody .rq:hover > :first-child, .utable tbody .rq.open > :first-child { background: var(--bg-sunken); }
+  .utable.reqs { min-width: 760px; }
+  .utable.reqs thead th:first-child, .utable.reqs tr:not(.rq-detail) > :first-child { width: 190px; min-width: 190px; max-width: 190px; }
+  .filters > .fsel { margin-left: 0; }
+}
+
+/* ------------------------------------------------------------- narrow windows and phones (up to 720px)
+   Last in the file: it has the final word on size and wrapping, also for controls added later. */
+@media (max-width: 720px) {
+  :root {
+    --bar-h: 48px;
+    --h-ctl: 40px;
+    --h-ctl-lg: 40px;
+    --h-nav: 40px;
+  }
+  /* The native title bar band stays as high as the shell expects. */
+  html.mac { --bar-h: 52px; }
+
+  /* Sidebar -> a bar on top: pages in one row, what the app is doing below them. */
+  .app { position: relative; flex-direction: column; height: 100dvh; }
+  .side {
+    width: auto;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    border-right: 0;
+    border-bottom: 0.5px solid var(--line-strong);
+  }
+  .side-top { padding: 0 4px 0 16px; }
+  .brand > span { display: none; }
+  html.mac .side-top { height: var(--bar-h); align-items: center; padding: 0 0 0 78px; }
+  html.mac .brand { display: none; }
+  .nav { flex-direction: row; align-items: center; gap: 2px; padding: 0 8px 0 4px; }
+  .nav-ind { display: none; }
+  .nav button { flex: 1 1 auto; min-width: 0; justify-content: center; gap: 6px; padding: 0 8px; }
+  .nav button.on { background: var(--sel-bg); box-shadow: var(--sel-edge); }
+  .side-foot { grid-column: 1 / -1; margin: 0; min-height: 40px; padding: 0 56px 0 16px; }
+  /* Below the status line: the backup button sits at that line's end. */
+  .update-pill { order: 1; grid-column: 1 / -1; margin: 0 12px 8px; min-height: 40px; flex-flow: row wrap; align-items: center; gap: 2px 8px; }
+  .content { min-height: 0; }
+  .toolbar {
+    position: absolute;
+    z-index: 2;
+    top: var(--bar-h);
+    right: 8px;
+    height: 40px;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+  .toolbar h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .toolbar .sp { display: none; }
+
+  main, html:not(.mac) main { padding: 16px 16px 32px; }
+  .filters, html:not(.mac) .filters { position: static; margin: 0; padding: 0; }
+  .filters::before { display: none; }
+
+  /* Controls: as tall as a finger needs, and wrapping instead of running out of the window. */
+  .btn, .btn.sm { height: auto; min-height: 40px; max-width: 100%; padding: 8px 14px; line-height: 1.3; white-space: normal; }
+  .btn.quiet, .btn.quiet.sm { padding: 8px; }
+  .mem-search-row input[type=search], .hero-search input[type=search] { height: 40px; }
+  .row.click:not([data-key]) .sub { white-space: normal; }
+  .icon-btn, .icon, .rq-more { width: 40px; height: 40px; }
+  .seg { height: 44px; max-width: 100%; }
+  .seg button { height: 40px; min-width: 42px; }
+  .segs { align-self: stretch; }
+  .vers button, .mem-chip, .policy-pill, .more-item { height: auto; min-height: 40px; }
+  .mem-chip { text-align: left; }
+  .switch::after { inset: -11px -4px; }
+  .check { min-height: 40px; }
+  .check.wrap { padding: 10px 0; }
+  .link { min-height: 40px; }
+  select { max-width: 100%; }
+  .fsel, .actions, .hero-foot, .hero-strip-row, .pickrow, .onboard-inline, .butler-ready, .hero-head { flex-wrap: wrap; }
+  .fsel { flex: 1 1 100%; margin-left: 0; }
+  .fsel select { flex: 1 1 130px; max-width: 100%; }
+  .onboard-acts, .onboard-inline { padding-left: 0; }
+  .onboard-inline input, .pickrow input { flex: 1 1 100%; }
+  .form { grid-template-columns: minmax(0, 1fr); }
+  .form .field input, .form .field select { width: 100%; }
+
+  /* Lists: the text takes the first line; what doesn't fit beside it (a switch does) goes below. */
+  .row:not(.click):not(.stack), .row[data-key], .req, .wake-banner, .free, .mem-hit-head { flex-wrap: wrap; }
+  .row:not(.click):not(.stack) > .grow, .row[data-key] > .grow, .mem-hit-head > .grow, .req > span, .free > .grow { flex: 1 1 calc(100% - 84px); }
+  .row { row-gap: 4px; }
+  .row:not(.click):not(.stack) { row-gap: 10px; }
+  .row .actions { flex-wrap: wrap; }
+  .row[data-key] > .grow + * { margin-left: 36px; }
+  .row[data-key] > .right.size { text-align: left; }
+  .row[data-key] > .btn:last-child, .row[data-key] > .actions:last-child { margin-left: auto; }
+  .detail { padding: 8px 16px 16px; }
+  .paths { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .paths .k:not(:first-child) { margin-top: 6px; }
+  .paths .p, .row .sub.mono { white-space: normal; overflow-wrap: anywhere; }
+
+  /* Usage: one figure a line, never cut. */
+  .tiles, .tiles.four { grid-template-columns: minmax(0, 1fr); }
+  .tile { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; padding: 12px 16px; }
+  .tile .v { grid-column: 2; grid-row: 1 / 3; text-align: right; }
+  .tile .l { order: 0; grid-column: 1; grid-row: 1; }
+  .tile .s { grid-column: 1; grid-row: 2; }
+  .tile + .tile::before, .tiles.four .tile:nth-child(3)::before { display: block; left: 16px; right: 0; top: 0; bottom: auto; width: auto; height: 0.5px; background: var(--line); }
+  #open-share-card { flex: 1 1 100%; }
+  .table-head { gap: 12px 8px; }
+
+  .utable th, .utable td { padding-left: 10px; padding-right: 10px; }
+  .utable .sort { min-height: 40px; margin-top: -8px; margin-bottom: -8px; }
+  .utable.reqs tr:not(.rq-detail) > :first-child { padding-left: 6px; }
+  .utable.reqs thead th:first-child { padding-left: 16px; }
+  .rq-name { gap: 0; }
+  .rq-more { margin: -8px 0 0; }
+  .utable tbody .rq-detail td { padding: 0; }
+  .rq-box { position: sticky; left: 0; width: 100cqw; padding: 4px 16px 14px; }
+
+  /* Dialogs and the conversation */
+  .dialog, .dialog.share-dlg { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow-y: auto; padding: 16px; }
+  .dialog.share-dlg { gap: 12px; }
+  .dialog > * { flex-shrink: 0; }
+  .dialog .actions { flex-wrap: wrap; }
+  .share-model-list { gap: 0 18px; max-height: 128px; }
+  .share-foot .actions { flex: 1 1 100%; }
+  .share-foot .actions > * { flex: 1; }
+  .drawer-panel { width: 100%; border-left: 0; }
+  .drawer-head { height: auto; min-height: 52px; padding: 4px 8px 4px 16px; }
+  html.native.mac .drawer-head { padding-left: 78px; }
+  .drawer-body { padding: 16px 16px 32px; }
+  .toasts { left: 12px; right: 12px; bottom: 12px; align-items: stretch; }
+  .toast { max-width: none; }
+}
+/* A mouse-driven window has a 10px scrollbar inside the pane. */
+@media (max-width: 720px) and (pointer: fine) {
+  html:not(.mac) main { padding-right: 6px; }
+}
+/* iOS zooms into smaller fields. */
+@media (max-width: 720px) and (pointer: coarse) {
+  input:not([type=checkbox]), select, textarea, .mem-search-row input[type=search] { font-size: 16px; }
+}
+@media (max-width: 480px) {
+  .nav button svg, .seg button > svg { display: none; }
+  .seg button { padding: 0 10px; }
 }
