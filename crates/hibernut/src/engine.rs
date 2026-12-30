@@ -1551,7 +1551,7 @@ impl Engine {
             let p = root.path.join(&s.rel);
             let was = match size_and_time(&p) {
                 Some(st) if stamp_matches_stat(st, s.size, s.mtime) => Some(st),
-                _ => Some((s.size, i128::MIN, 0)),
+                _ => Some(Stamp::stale(s.size)),
             };
             (p, false, was)
         });

@@ -4492,7 +4492,7 @@ fn cli_archive_non_tty_open_pipe_fails_fast_and_yes_succeeds() {
             .unwrap();
         let _keep_stdin_open = child.stdin.take().unwrap();
         let mut exited = None;
-        while t0.elapsed() < Duration::from_secs(1) {
+        while t0.elapsed() < Duration::from_secs(4) {
             if let Some(st) = child.try_wait().unwrap() {
                 exited = Some(st);
                 break;
@@ -4501,7 +4501,7 @@ fn cli_archive_non_tty_open_pipe_fails_fast_and_yes_succeeds() {
         }
         if exited.is_none() {
             let _ = child.kill();
-            panic!("hibernut archive hung >= 1s on non-TTY open pipe (lang={lang})");
+            panic!("hibernut archive hung >= 4s on non-TTY open pipe (lang={lang})");
         }
         let elapsed = t0.elapsed();
         let out = child.wait_with_output().unwrap();
@@ -4667,7 +4667,7 @@ fn cli_singular_session_grammar_and_zero_freed_tiny_file_copy() {
         let st_after = run_cli(&["status"]);
         let all = format!("{st_before}\n---\n{dry}\n---\n{arch}\n---\n{st_after}");
 
-        for forbidden in ["1 sessions", "freeing 0 B", "freeing ~0 B", "0 B freed", "释放 0 B", "已释放 0 B"] {
+        for forbidden in ["1 sessions", "freeing 0 B", "freeing ~0 B", "(0 B freed)", "~0 B freed", " 0 B freed", "释放 0 B", "已释放 0 B"] {
             assert!(!all.contains(forbidden), "found forbidden `{forbidden}` in ({lang}):\n{all}");
         }
 

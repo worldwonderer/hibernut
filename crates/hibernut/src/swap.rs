@@ -17,21 +17,90 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// File size, nanosecond modification time since `UNIX_EPOCH`, and 64-bit `blake3` content digest.
-pub type Stamp = (u64, i128, u64);
+/// File size, modification time (`mtime_ns` when `2` is `Some(digest)`, or legacy `mtime_ms`
+/// when `2` is `None` from a v0.1.x `[size, mtime_ms]` unfinished note), and `blake3` digest.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp(pub u64, pub i64, pub Option<u64>);
 
-fn mtime_ns(m: &std::fs::Metadata) -> i128 {
+impl Stamp {
+    pub fn stale(size: u64) -> Stamp {
+        Stamp(size, i64::MIN, Some(0))
+    }
+
+    pub fn mtime_ms(self) -> i64 {
+        match self.2 {
+            Some(_) => self.1.div_euclid(1_000_000),
+            None => self.1,
+        }
+    }
+}
+
+impl PartialEq for Stamp {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 != other.0 {
+            return false;
+        }
+        match (self.2, other.2) {
+            (Some(d1), Some(d2)) => self.1 == other.1 && d1 == d2,
+            _ => self.mtime_ms() == other.mtime_ms(),
+        }
+    }
+}
+
+impl Eq for Stamp {}
+
+impl Serialize for Stamp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        match self.2 {
+            Some(digest) => {
+                let mut tup = serializer.serialize_tuple(3)?;
+                tup.serialize_element(&self.0)?;
+                tup.serialize_element(&self.1)?;
+                tup.serialize_element(&digest)?;
+                tup.end()
+            }
+            None => {
+                let mut tup = serializer.serialize_tuple(2)?;
+                tup.serialize_element(&self.0)?;
+                tup.serialize_element(&self.1)?;
+                tup.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Stamp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct StampVisitor;
+        impl<'de> serde::de::Visitor<'de> for StampVisitor {
+            type Value = Stamp;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a 2-element [size, mtime_ms] or 3-element [size, mtime_ns, digest] stamp")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Stamp, A::Error> {
+                let size: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let time: i64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                let digest: Option<u64> = seq.next_element()?;
+                Ok(Stamp(size, time, digest))
+            }
+        }
+        deserializer.deserialize_seq(StampVisitor)
+    }
+}
+
+fn mtime_ns(m: &std::fs::Metadata) -> i64 {
     m.modified()
         .ok()
         .and_then(|t| {
             t.duration_since(std::time::UNIX_EPOCH)
                 .ok()
-                .map(|d| d.as_nanos() as i128)
+                .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
                 .or_else(|| {
                     std::time::UNIX_EPOCH
                         .duration_since(t)
                         .ok()
-                        .map(|d| -(d.as_nanos() as i128))
+                        .map(|d| -(d.as_nanos().min(i64::MAX as u128) as i64))
                 })
         })
         .unwrap_or(0)
@@ -84,19 +153,18 @@ pub fn size_and_time(p: &Path) -> Option<Stamp> {
             let len = m.len();
             let ns = mtime_ns(&m);
             let digest = file_digest(&mut f, len).ok()?;
-            Some((len, ns, digest))
+            Some(Stamp(len, ns, Some(digest)))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => {
             let m = std::fs::metadata(p).ok()?;
-            m.is_file().then(|| (m.len(), mtime_ns(&m), 0))
+            m.is_file().then(|| Stamp(m.len(), crate::util::mtime_ms(&m), None))
         }
     }
 }
 
 pub fn stamp_matches_stat(st: Stamp, size: u64, mtime_ms: i64) -> bool {
-    let ms = if st.1 >= 0 { (st.1 / 1_000_000) as i64 } else { 0 };
-    st.0 == size && ms == mtime_ms
+    st.0 == size && st.mtime_ms() == mtime_ms
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +231,7 @@ impl Step {
 
     /// SQLite takes an empty log for none, and uses it for a new database.
     fn is_empty_log(&self) -> bool {
-        self.path.to_str().is_some_and(|p| p.ends_with(".db-wal")) && self.was.is_some_and(|(size, ..)| size == 0)
+        self.path.to_str().is_some_and(|p| p.ends_with(".db-wal")) && self.was.is_some_and(|st| st.0 == 0)
     }
 
     /// The index of a log, which SQLite makes again.
@@ -254,7 +322,7 @@ fn database(path: &Path) -> Option<PathBuf> {
 }
 
 fn written(p: &Path) -> bool {
-    size_and_time(p).is_some_and(|(size, ..)| size > 0)
+    size_and_time(p).is_some_and(|st| st.0 > 0)
 }
 
 /// Another name for a file in the same folder, which its tool finds too: with
