@@ -138,8 +138,10 @@ pub fn headline(text: &str, max: usize) -> String {
 
 fn strip_blobs_with(text: &str, placeholder: &str) -> String {
     const MIN: usize = 800;
+    // One that says it is data: tool output is clipped to less than MIN.
+    const MIN_DATA_URI: usize = 64;
     let b = text.as_bytes();
-    if b.len() < MIN {
+    if b.len() < MIN_DATA_URI {
         return text.to_string();
     }
     let mut out = String::new();
@@ -157,8 +159,12 @@ fn strip_blobs_with(text: &str, placeholder: &str) -> String {
         while i < b.len() && b[i] == b'=' {
             i += 1;
         }
-        if i - start >= MIN {
-            out.push_str(&text[at..data_uri_start(text, start).max(at)]);
+        if i - start < MIN_DATA_URI {
+            continue;
+        }
+        let from = data_uri_start(text, start);
+        if i - start >= MIN || from < start {
+            out.push_str(&text[at..from.max(at)]);
             out.push_str(placeholder);
             at = i;
         }
@@ -1493,6 +1499,7 @@ mod tests {
         crate::i18n::set("zh");
         let s = format!("看图 data:image/png;base64,{} 完", "A".repeat(2000));
         assert_eq!(strip_blobs(&s), "看图 [已省略二进制内容] 完");
+        assert_eq!(strip_blobs(&format!("→ data:image/png;base64,{}…", "Ab1+".repeat(140))), "→ [已省略二进制内容]…");
         let s = format!("x {} y {} z", "Ab1+".repeat(200), "Ab1+".repeat(100));
         assert_eq!(sanitize_memory(&s), format!("x [binary content omitted] y {} z", "Ab1+".repeat(100)));
         assert_eq!(sanitize_memory(&sanitize_memory(&format!("TOKEN={}", "a".repeat(900)))), "TOKEN=[binary content omitted]");
