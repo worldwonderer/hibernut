@@ -66,3 +66,30 @@ fn a_new_drive_that_is_gone_is_not_started_over() {
     let r = e.archive(&[format!("claude:{ID}")], ArchiveMode::Move, false, &no_progress).unwrap();
     assert!(r.archived.len() == 1 && !file.exists(), "{:?}", r.failed);
 }
+
+/// A limit too large to count with is refused, not turned into "everything".
+#[test]
+fn an_absurd_age_is_no_age() {
+    use hibernut::util::{days_ms, parse_duration_ms};
+    for s in ["106751991168d", "9223372036854775807", "9223372036854775807w"] {
+        assert!(parse_duration_ms(s).is_err(), "{s}");
+    }
+    assert_eq!((parse_duration_ms("7d").unwrap(), days_ms(7), days_ms(-3)), (604_800_000, 604_800_000, 0));
+    assert!(days_ms(106_751_991_168) > days_ms(100_000) && days_ms(i64::MAX) > 0);
+
+    let tmp = tempfile::tempdir().unwrap();
+    session(tmp.path());
+    let mut e = engine(tmp.path());
+    e.scan(&no_progress).unwrap();
+    for (days, found) in [(json!(30), true), (json!(106_751_991_168i64), false), (json!(i64::MAX), false)] {
+        let r = hibernut::mcp::call(&mut e, "archive_sessions", &json!({ "older_than_days": days })).unwrap();
+        assert_eq!(!r.contains("No sessions"), found, "{days}: {r}");
+    }
+    for days in [json!(30), json!(i64::MAX)] {
+        let r = hibernut::mcp::call(&mut e, "search_sessions", &json!({ "since_days": days })).unwrap();
+        assert_eq!(r.contains(ID), days != json!(30), "{days}: {r}");
+    }
+    let mut cfg = Config::load_or_init(&e.paths).unwrap();
+    cfg.set_key("auto-archive", "4294967300d").unwrap();
+    assert!(cfg.old_after_days > 100_000, "{}", cfg.old_after_days);
+}

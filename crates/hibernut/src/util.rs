@@ -59,7 +59,13 @@ pub fn parse_duration_ms(s: &str) -> anyhow::Result<i64> {
         "w" => 7 * 86_400_000,
         _ => anyhow::bail!("{}", crate::t!("不支持时长单位 {unit}，可用 m、h、d、w", "Invalid duration unit: {unit}. Use m, h, d, or w.")),
     };
-    Ok(n * mult)
+    // Wrapped around, "older than" would mean everything.
+    n.checked_mul(mult).ok_or_else(|| anyhow::anyhow!("{}", crate::t!("时长 {s} 太长了", "Duration {s} is too long")))
+}
+
+/// Days as asked for from outside, in ms. The largest that can be counted with if there are too many.
+pub fn days_ms(days: i64) -> i64 {
+    days.max(0).saturating_mul(86_400_000)
 }
 
 /// For every file hibernut makes for itself: only this user can read it, from

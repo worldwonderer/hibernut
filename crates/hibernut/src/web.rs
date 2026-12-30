@@ -646,7 +646,7 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
             account: p.account.filter(|s| !s.is_empty()),
             project: p.project.filter(|s| !s.is_empty()),
             query: p.q.clone().filter(|s| !s.trim().is_empty()),
-            idle_ms: p.idle_days.map(|d| d * 86_400_000),
+            idle_ms: p.idle_days.map(crate::util::days_ms),
             limit: Some(p.limit.unwrap_or(100).min(500)),
             offset: p.offset.unwrap_or(0),
             sort_size: p.sort.as_deref() == Some("size"),
@@ -815,7 +815,7 @@ impl ArchiveReq {
             account: some(&self.account),
             query: some(&self.query),
             project: some(&self.project),
-            idle_ms: self.older_than_days.or((!named).then(|| self.days(e))).map(|d| d.max(0) * 86_400_000),
+            idle_ms: self.older_than_days.or((!named).then(|| self.days(e))).map(crate::util::days_ms),
             ids: self.keys.clone(),
             batch: self.batch,
             limit: self.limit,
@@ -1257,7 +1257,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
             None => None,
         };
         let since_ms = if let Some(days) = req.since_days.filter(|&d| d > 0) {
-            Some(now_ms() - days * 86_400_000)
+            Some(now_ms() - crate::util::days_ms(days))
         } else if let Some(raw) = req.since.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match raw.to_ascii_lowercase().as_str() {
                 "all" => None,
