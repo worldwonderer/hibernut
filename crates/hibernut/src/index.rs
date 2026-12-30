@@ -88,6 +88,17 @@ pub struct SessionRow {
     pub archived_at: i64,
 }
 
+impl SessionRow {
+    /// For showing: masked once more, whatever got into the index.
+    pub fn masked(mut self) -> SessionRow {
+        let m = &mut self.meta;
+        for t in [&mut m.title, &mut m.project, &mut m.first_user, &mut m.last_reply] {
+            *t = crate::redact::for_output(t, true);
+        }
+        self
+    }
+}
+
 /// The few columns of a session the overview needs.
 pub struct SessionStat {
     pub agent: AgentKind,
@@ -119,6 +130,8 @@ pub struct Filter {
     pub device: Option<String>,
     pub account: Option<String>,
     pub query: Option<String>,
+    /// Exactly this folder (`ProjectRow::project`).
+    pub project: Option<String>,
     /// Only sessions not opened for at least this long (ms).
     pub idle_ms: Option<i64>,
     pub limit: Option<usize>,
@@ -126,9 +139,31 @@ pub struct Filter {
     pub sort_size: bool,
 }
 
+/// A project sessions ran in.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectRow {
+    /// Its folder, as sessions have it: what `Filter::project` takes.
+    pub project: String,
+    /// The folder's own name, for display.
+    pub name: String,
+    pub sessions: u64,
+    pub last_active: i64,
+}
+
+/// Bump when what is searched is made or kept differently. An index of another
+/// version loses it, and the next scan makes it again from the sessions.
+const SCHEMA_VERSION: i64 = 2;
+const DROP_SEARCH: &str = "
+DROP TABLE IF EXISTS fts;
+DROP TABLE IF EXISTS fts_keys;
+DROP TABLE IF EXISTS memory_fts_terms;
+DROP TABLE IF EXISTS memory_fts;
+DROP TABLE IF EXISTS memory_sources;
+DROP TABLE IF EXISTS memory_chunks;
+DROP TABLE IF EXISTS memory_vectors;
+";
+
 const SCHEMA: &str = r#"
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_pack ON chunks(pack);
 CREATE TABLE IF NOT EXISTS packs(id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, raw INTEGER NOT NULL, device TEXT NOT NULL, created INTEGER NOT NULL);
@@ -165,16 +200,17 @@ CREATE TABLE IF NOT EXISTS deleted(id TEXT PRIMARY KEY, record TEXT NOT NULL) WI
 CREATE TABLE IF NOT EXISTS memory_sources(
   key TEXT PRIMARY KEY, agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
   fingerprint TEXT NOT NULL, snapshot TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '',
-  chunk_count INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
+  chunk_count INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL, unreadable INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS memory_chunks(
   id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
   agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
   title TEXT NOT NULL, project TEXT NOT NULL, ts INTEGER NOT NULL,
-  turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL,
-  body TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
+  turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL, msg_start INTEGER NOT NULL, msg_end INTEGER NOT NULL,
+  body TEXT NOT NULL, segs TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
 CREATE INDEX IF NOT EXISTS memory_chunks_key ON memory_chunks(key, chunk_idx);
 CREATE INDEX IF NOT EXISTS memory_chunks_filter ON memory_chunks(agent, ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.''');
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_terms USING fts5vocab(memory_fts, row);
 CREATE TABLE IF NOT EXISTS memory_vectors(
   chunk_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
   scale REAL NOT NULL, vec BLOB NOT NULL);
@@ -225,35 +261,28 @@ impl Index {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.execute_batch(SCHEMA)?;
-        let index = Index { conn };
-        index.migrate_fts_keys()?;
-        Ok(index)
-    }
-
-    /// `fts.key` is UNINDEXED, so `WHERE key=?` on it reads every row of the
-    /// table. `fts_keys` maps a session key to its fts rowid instead; fill it
-    /// once for indexes made before it existed (dropping duplicate rows).
-    fn migrate_fts_keys(&self) -> Result<()> {
-        if self.kv_get("fts_keys")?.as_deref() == Some("1") {
-            return Ok(());
-        }
-        self.conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             DELETE FROM fts_keys;
-             INSERT OR REPLACE INTO fts_keys(key, rid) SELECT key, rowid FROM fts ORDER BY rowid;
-             DELETE FROM fts WHERE rowid NOT IN (SELECT rid FROM fts_keys);
-             INSERT INTO kv(k,v) VALUES('fts_keys','1') ON CONFLICT(k) DO UPDATE SET v='1';
-             COMMIT;",
-        )?;
-        Ok(())
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        Index::set_up(conn)
     }
 
     pub fn open_memory() -> Result<Index> {
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA)?;
+        Index::set_up(Connection::open_in_memory()?)
+    }
+
+    fn set_up(conn: Connection) -> Result<Index> {
         let index = Index { conn };
-        index.migrate_fts_keys()?;
+        let version = || index.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        if version()? == SCHEMA_VERSION {
+            return Ok(index);
+        }
+        let tx = index.begin()?;
+        // Another process may have just done it.
+        if version()? != SCHEMA_VERSION {
+            tx.execute_batch(DROP_SEARCH)?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(&format!("UPDATE sessions SET meta_fp=''; DELETE FROM kv WHERE k LIKE 'mem-imported:%'; PRAGMA user_version={SCHEMA_VERSION};"))?;
+        }
+        tx.commit()?;
         Ok(index)
     }
 
@@ -520,12 +549,14 @@ impl Index {
         Ok(())
     }
 
+    /// Secrets are masked on the way in, here and in `set_text`, whoever calls.
     pub fn set_meta(&self, key: &str, m: &Meta, meta_fp: Option<&str>) -> Result<()> {
+        let clean = crate::redact::sanitize_memory;
         self.conn.execute(
             "UPDATE sessions SET title=?2, project=?3, model=?4, account=?5, provider=?6, origin=?7, turns=?8,
              first_user=?9, last_reply=?10, started=?11, meta_fp=COALESCE(?12, meta_fp) WHERE key=?1",
             params![
-                key, m.title, m.project, m.model, m.account, m.provider, m.origin, m.turns as i64, m.first_user, m.last_reply,
+                key, clean(&m.title), clean(&m.project), m.model, m.account, m.provider, m.origin, m.turns as i64, clean(&m.first_user), clean(&m.last_reply),
                 m.started, meta_fp
             ],
         )?;
@@ -647,6 +678,10 @@ impl Index {
             args.push(Box::new(a.clone()));
             args.push(Box::new(a.clone()));
         }
+        if let Some(p) = &f.project {
+            wh.push("project=?".into());
+            args.push(Box::new(p.clone()));
+        }
         if let Some(ms) = f.idle_ms {
             wh.push("mtime < ?".into());
             args.push(Box::new(crate::util::now_ms() - ms));
@@ -691,6 +726,17 @@ impl Index {
         Ok((rows, total as usize))
     }
 
+    /// Every project there are sessions of, the latest used first.
+    pub fn projects(&self) -> Result<Vec<ProjectRow>> {
+        let mut st = self.conn.prepare("SELECT project, COUNT(*), MAX(mtime) FROM sessions WHERE project<>'' GROUP BY project ORDER BY MAX(mtime) DESC, project")?;
+        let rows = st.query_map([], |r| {
+            let project: String = r.get(0)?;
+            let name = Meta { project: project.clone(), ..Default::default() }.project_name();
+            Ok(ProjectRow { name, project, sessions: r.get::<_, i64>(1)? as u64, last_active: r.get(2)? })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn text_rowid(&self, key: &str) -> Result<Option<i64>> {
         Ok(self.conn.prepare_cached("SELECT rid FROM fts_keys WHERE key=?")?.query_row([key], |r| r.get(0)).optional()?)
     }
@@ -723,9 +769,10 @@ impl Index {
     }
 
     pub fn set_text(&self, key: &str, title: &str, body: &str) -> Result<()> {
+        let (title, body) = (crate::redact::sanitize_memory(title), crate::redact::sanitize_memory(body));
         self.atomically(|| {
             self.delete_text_inner(key)?;
-            self.conn.prepare_cached("INSERT INTO fts(key, title, body) VALUES(?,?,?)")?.execute([key, title, body])?;
+            self.conn.prepare_cached("INSERT INTO fts(key, title, body) VALUES(?,?,?)")?.execute([key, &title, &body])?;
             let rid = self.conn.last_insert_rowid();
             self.conn.prepare_cached("INSERT INTO fts_keys(key, rid) VALUES(?,?)")?.execute(params![key, rid])?;
             Ok(())
@@ -1059,22 +1106,22 @@ mod tests {
         assert!(ix.has_text("b").unwrap());
     }
 
+    /// Another version's search tables go; sessions and backups stay.
     #[test]
-    fn fts_keys_migration() {
+    fn another_schema_version_is_made_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         {
-            // An index from before fts_keys, with a duplicate row for "a".
             let ix = Index::open(&path).unwrap();
-            ix.conn.execute_batch("DELETE FROM kv WHERE k='fts_keys'; DROP TABLE fts_keys;").unwrap();
-            for (k, b) in [("a", "old"), ("b", "bee"), ("a", "new")] {
-                ix.conn.execute("INSERT INTO fts(key, title, body) VALUES(?,?,?)", [k, "t", b]).unwrap();
-            }
+            ix.upsert_local("claude", AgentKind::Claude, "a", "me", Some(&Meta { title: "t".into(), ..Default::default() }), 1, 1, 1, "fp").unwrap();
+            ix.set_text("claude:a", "t", "old").unwrap();
+            ix.conn.execute_batch("PRAGMA user_version=1; DROP TABLE memory_chunks; CREATE TABLE memory_chunks(id INTEGER)").unwrap();
         }
-        let ix = Index::open(&path).unwrap();
-        let n: i64 = ix.conn.query_row("SELECT COUNT(*) FROM fts", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 2);
-        assert!(ix.snippet("a", "new").unwrap().contains("new"));
-        assert!(ix.has_text("b").unwrap());
+        for _ in 0..2 {
+            let ix = Index::open(&path).unwrap();
+            assert!(!ix.has_text("claude:a").unwrap());
+            assert_eq!(ix.session_meta_fp("claude:a").unwrap().as_deref(), Some(""));
+            assert_eq!(ix.conn.query_row("SELECT COUNT(msg_start) FROM memory_chunks", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        }
     }
 }

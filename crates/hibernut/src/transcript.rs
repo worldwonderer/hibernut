@@ -4,10 +4,11 @@
 //! over MCP. Works on bytes, so it reads the same from disk or from a backup.
 
 use crate::agents::{AgentKind, Meta};
-use serde::Serialize;
+use crate::redact;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
@@ -46,10 +47,10 @@ impl Parsed {
             return;
         }
         if t.role != Role::Tool && t.text.len() > TURN_CLIP {
-            t.text = crate::util::clip(&t.text, TURN_CLIP);
+            t.text = redact::clip(&t.text, TURN_CLIP);
         }
         if t.role == Role::Assistant {
-            self.last_reply = crate::util::one_line(&t.text, 200);
+            self.last_reply.clone_from(&t.text);
         }
         let merges = self.turns.last().map(|l| l.role == t.role && t.role != Role::Tool).unwrap_or(false);
         if t.role == Role::User && (!merges || self.truncated) {
@@ -137,9 +138,9 @@ fn finish(p: &mut Parsed) {
     p.meta.turns = p.user_turns;
     let users = || p.turns.iter().filter(|t| t.role == Role::User);
     if let Some(u) = users().find(|t| !is_weak_title(t.text.trim())).or_else(|| users().next()) {
-        p.meta.first_user = crate::util::one_line(&u.text, 200);
+        p.meta.first_user = redact::headline(&u.text, 200);
     }
-    p.meta.last_reply = p.last_reply.clone();
+    p.meta.last_reply = redact::headline(&p.last_reply, 200);
     if p.meta.title.is_empty() {
         p.meta.title = title_from_turns(&p.turns);
     }
@@ -162,7 +163,7 @@ fn s(v: &Value, k: &str) -> String {
 const TOOL_CLIP: usize = 600;
 
 fn tool(text: String, ts: &str) -> Turn {
-    Turn { role: Role::Tool, text: crate::util::clip(&text, TOOL_CLIP), ts: ts.to_string() }
+    Turn { role: Role::Tool, text: redact::clip(&text, TOOL_CLIP), ts: ts.to_string() }
 }
 
 /// A title from the first thing the person actually asked.
@@ -180,7 +181,7 @@ fn title_from_turns(turns: &[Turn]) -> String {
         if is_weak_title(text) {
             continue;
         }
-        return crate::util::one_line(text, 40);
+        return redact::headline(text, 40);
     }
     String::new()
 }
@@ -430,7 +431,10 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
 /// full value for as far as `clip_arrow_json` reads.
 struct ShortStrings;
 
-const SHORT_STRING_CHARS: usize = (TOOL_CLIP + 1) * 4 + 16;
+/// How much of a tool output decides what is kept: the clip looks a bit
+/// further, so as not to cut a secret in two. A char is at most 4 bytes.
+const TOOL_HEAD: usize = (TOOL_CLIP + redact::LOOKAHEAD + 1) * 4;
+const SHORT_STRING_CHARS: usize = TOOL_HEAD + 16;
 
 impl<'de> serde::de::DeserializeSeed<'de> for ShortStrings {
     type Value = Value;
@@ -506,24 +510,20 @@ fn clip_arrow_json(v: &Value) -> String {
             Ok(())
         }
     }
-    // A char is at most 4 bytes; one more char tells whether it goes on.
-    let mut h = Head { buf: vec![], cap: (TOOL_CLIP + 1) * 4, more: false };
+    let mut h = Head { buf: vec![], cap: TOOL_HEAD, more: false };
     let _ = serde_json::to_writer(&mut h, v);
     if !h.more {
         return clip_arrow(&String::from_utf8_lossy(&h.buf));
     }
-    // Cut short: at least TOOL_CLIP + 1 chars arrived, and the whole value
+    // Cut short: more chars arrived than the clip reads, and the whole value
     // (compact JSON) ends in `]` or `}`, so the plain way's trim changes
-    // nothing and its clip keeps the first chars plus "…". Don't trim this
-    // prefix: it may end inside a run of spaces the whole value goes on past.
+    // nothing. Don't trim this prefix: it may end inside a run of spaces the
+    // whole value goes on past.
     let text = match std::str::from_utf8(&h.buf) {
         Ok(t) => t,
         Err(e) => std::str::from_utf8(&h.buf[..e.valid_up_to()]).unwrap_or(""),
     };
-    let mut s = String::from("→ ");
-    s.extend(text.chars().take(TOOL_CLIP - 2));
-    s.push('…');
-    s
+    redact::clip_long(&format!("→ {text}"), TOOL_CLIP)
 }
 
 /// `tool(format!("→ {out}"), …).text` without building the whole string.
@@ -532,12 +532,10 @@ fn clip_arrow(out: &str) -> String {
     if body.is_empty() {
         return "→".into();
     }
-    let keep = TOOL_CLIP - 2;
     let mut s = String::from("→ ");
-    let mut chars = body.chars();
-    s.extend(chars.by_ref().take(keep));
-    if chars.next().is_some() {
-        s.push('…');
+    s.extend(body.chars().take(TOOL_CLIP + redact::LOOKAHEAD));
+    if s.chars().nth(TOOL_CLIP).is_some() {
+        return redact::clip_long(&s, TOOL_CLIP);
     }
     s
 }
@@ -641,15 +639,15 @@ fn summarize_input(v: &Value) -> String {
                     Value::Array(a) => a.iter().filter_map(|y| y.as_str()).collect::<Vec<_>>().join(" "),
                     o => o.to_string(),
                 };
-                return crate::util::one_line(&s, 160);
+                return redact::one_line(&s, 160);
             }
         }
-        return crate::util::one_line(&v.to_string(), 160);
+        return redact::one_line(&v.to_string(), 160);
     }
     match v {
-        Value::String(s) => crate::util::one_line(s, 160),
+        Value::String(s) => redact::one_line(s, 160),
         Value::Null => String::new(),
-        o => crate::util::one_line(&o.to_string(), 160),
+        o => redact::one_line(&o.to_string(), 160),
     }
 }
 
@@ -668,14 +666,23 @@ pub fn search_text(turns: &[Turn], cap: usize) -> String {
         out.push_str(&t.text);
         out.push('\n');
     }
-    if out.len() > cap {
-        let mut end = cap;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-    }
+    let end = redact::cut_at(&out, cap).len();
+    out.truncate(end);
     out
+}
+
+/// Which turn each message belongs to, counted from 1. A turn is one message
+/// from the person and everything up to their next one; what comes before the
+/// first one counts as turn 1.
+pub fn turn_numbers(messages: &[Turn]) -> Vec<usize> {
+    let mut n = 0;
+    messages
+        .iter()
+        .map(|m| {
+            n += (m.role == Role::User) as usize;
+            n.max(1)
+        })
+        .collect()
 }
 
 /// Options for rendering a conversation for people or for an AI.
@@ -685,11 +692,16 @@ pub struct RenderOpts {
     pub tools: bool,
     /// Max characters per message (0 = unlimited).
     pub clip: usize,
+    /// Mask secrets.
+    pub hide: bool,
+    /// Where these messages start in the whole conversation.
+    pub first: usize,
 }
 
-/// Render turns as Markdown.
+/// Render messages as Markdown. They keep their number in the whole
+/// conversation, also when tool calls are left out.
 pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
-    let mut out = format!("# {}\n\n", title);
+    let mut out = format!("# {}\n\n", redact::for_output(title, opts.hide));
     for (i, t) in turns.iter().enumerate() {
         if t.role == Role::Tool && !opts.tools {
             continue;
@@ -699,8 +711,11 @@ pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
             Role::Assistant => "**AI**",
             Role::Tool => crate::i18n::s("`工具`", "`Tool`"),
         };
-        let body = if opts.clip > 0 { crate::util::clip(&t.text, opts.clip) } else { t.text.clone() };
-        out.push_str(&format!("{who} · #{}\n\n{}\n\n", i + 1, body.trim()));
+        let mut body = redact::for_output(&t.text, opts.hide);
+        if opts.clip > 0 {
+            body = redact::clip(&body, opts.clip);
+        }
+        out.push_str(&format!("{who} · #{}\n\n{}\n\n", opts.first + i + 1, body.trim()));
     }
     out
 }

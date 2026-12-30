@@ -103,6 +103,8 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
                 crate::util::background_thread();
             }
             e.scan(&progress)?;
+            // Search can start on the sessions while their usage is counted.
+            kick_memory(&app, 8);
             e.index.kv_set("last_scan", &now_ms().to_string())?;
             e.scan_usage(&progress)?;
             Ok(())
@@ -115,32 +117,28 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
         s.last = now_ms();
         drop(s);
         crate::util::release_memory();
-        kick_memory_backfill(&app, 8);
+        kick_memory(&app, 8);
     });
 }
 
-/// Gently index a small bounded batch of sessions on background thread priority
-/// when not paused, without blocking UI requests or blasting fans.
-fn kick_memory_backfill(app: &Shared, batch: usize) {
+/// Make what is new searchable, unless paused: the text of every session right
+/// away, on one thread and in small writes so requests aren't held up; then
+/// the vectors of up to `batch` sessions, when nothing else is going on.
+fn kick_memory(app: &Shared, batch: usize) {
     if app.backfill_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return;
-    }
-    if app.job.lock().unwrap().running || app.scan.lock().unwrap().running {
-        app.backfill_running.store(false, Ordering::SeqCst);
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        crate::util::background_thread();
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let res = Engine::open_at(paths).and_then(|mut e| {
-            let mem_paused = e.index.kv_get("memory_paused")?.as_deref() == Some("1");
-            if e.cfg.paused || mem_paused {
+            if memory_paused(&e)? {
                 return Ok(());
             }
-            let st = e.memory_status()?;
-            if !st.paused && st.pending_sessions > 0 {
-                let _ = e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
+            crate::memory::catch_up(&e, std::time::Duration::MAX, || !memory_paused(&e).unwrap_or(true))?;
+            let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
+            if !busy && !memory_paused(&e)? && e.memory_status()?.unembedded_sessions > 0 {
+                e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
             }
             Ok(())
         });
@@ -150,6 +148,10 @@ fn kick_memory_backfill(app: &Shared, batch: usize) {
         app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
     });
+}
+
+fn memory_paused(e: &Engine) -> Result<bool> {
+    Ok(e.cfg.paused || e.index.kv_get("memory_paused")?.as_deref() == Some("1"))
 }
 
 fn token_file(paths: &Paths) -> std::path::PathBuf {
@@ -277,6 +279,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices", get(devices))
         .route("/api/mcp/install", post(mcp_install))
         .route("/api/memory/status", get(memory_status))
+        .route("/api/memory/suggestions", get(memory_suggestions))
+        .route("/api/projects", get(projects))
         .route("/api/memory/recall", get(memory_recall_get).post(memory_recall_post))
         .route("/api/memory/enable", post(start_memory_enable))
         .route("/api/memory/backfill", post(start_memory_backfill))
@@ -474,6 +478,7 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
         if let Ok(ms) = build_memory_status(e, &app_for_mem) {
+            v["coverage"] = ms["coverage"].clone();
             v["memory"] = ms;
         }
         Ok(v)
@@ -542,27 +547,39 @@ struct SessQ {
     q: Option<String>,
     device: Option<String>,
     account: Option<String>,
+    /// Exactly this folder, as `/api/projects` has it.
+    project: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     sort: Option<String>,
     idle_days: Option<i64>,
 }
 
+/// The states a filter in the UI stands for (empty: any).
+fn states(filter: Option<&str>) -> Vec<State> {
+    match filter.map(str::trim) {
+        Some("local" | "on_hand" | "active") => vec![State::Local],
+        Some("put_away") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
+        Some("archived") => vec![State::Archived],
+        Some("moved") => vec![State::Moved],
+        Some("gone") => vec![State::Gone],
+        Some("remote") => vec![State::Remote],
+        _ => vec![],
+    }
+}
+
+async fn projects(AxState(app): AxState<Shared>) -> ApiResult {
+    read(&app, move |e| Ok(json!({"projects": e.index.projects()?}))).await
+}
+
 async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiResult {
     read(&app, move |e| {
-        let states = match p.state.as_deref() {
-            Some("local" | "on_hand" | "active") => vec![State::Local],
-            Some("put_away") => vec![State::Archived, State::Moved, State::Gone, State::Remote],
-            Some("archived") => vec![State::Archived],
-            Some("moved") => vec![State::Moved],
-            Some("remote") => vec![State::Remote],
-            _ => vec![],
-        };
         let f = Filter {
             agent: p.agent.as_deref().and_then(AgentKind::parse),
-            states,
+            states: states(p.state.as_deref()),
             device: p.device.filter(|s| !s.is_empty()),
             account: p.account.filter(|s| !s.is_empty()),
+            project: p.project.filter(|s| !s.is_empty()),
             query: p.q.clone().filter(|s| !s.trim().is_empty()),
             idle_ms: p.idle_days.map(|d| d * 86_400_000),
             limit: Some(p.limit.unwrap_or(100).min(500)),
@@ -571,9 +588,10 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
         };
         let (rows, total) = e.index.list_sessions(&f)?;
         let items: Vec<Value> = rows
-            .iter()
+            .into_iter()
+            .map(|r| r.masked())
             .map(|r| {
-                let mut v = serde_json::to_value(r).unwrap_or_default();
+                let mut v = serde_json::to_value(&r).unwrap_or_default();
                 v["account_label"] = json!(e.account_label(r.agent, &r.meta));
                 v["device_label"] = json!(e.device_label(&r.device));
                 v["here"] = json!(r.device == e.cfg.device_id);
@@ -594,7 +612,7 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
 
 async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
     read(&app, move |e| {
-        let r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?;
+        let r = e.index.session(&key)?.context(s("找不到会话", "Session not found"))?.masked();
         let versions = e.index.versions_of(&r.root, &r.session_id, &e.cfg.device_id)?;
         let mut v = serde_json::to_value(&r)?;
         v["account_label"] = json!(e.account_label(r.agent, &r.meta));
@@ -618,14 +636,21 @@ struct TrQ {
 
 async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<TrQ>) -> ApiResult {
     read(&app, move |e| {
-        let (_, turns) = e.transcript(&key, q.version.as_deref())?;
+        let (_, messages) = e.transcript(&key, q.version.as_deref())?;
         let tools = q.tools.unwrap_or(false);
-        let turns: Vec<Value> = turns
-            .into_iter()
-            .filter(|t| tools || t.role != crate::transcript::Role::Tool)
-            .map(|t| json!({"role": t.role, "text": crate::redact::strip_blobs(&crate::util::clip(&t.text, 20_000)), "ts": t.ts}))
+        let hide = e.cfg.ai.mask_secrets;
+        let numbers = crate::transcript::turn_numbers(&messages);
+        let turns: Vec<Value> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| tools || t.role != crate::transcript::Role::Tool)
+            .map(|(i, t)| {
+                // Masked before it's cut, or part of a secret could be left.
+                let text = crate::redact::clip(&crate::redact::for_output(&t.text, hide), 20_000);
+                json!({"index": i, "turn": numbers[i], "role": t.role, "text": text, "ts": t.ts})
+            })
             .collect();
-        Ok(json!({"turns": turns}))
+        Ok(json!({"turns": turns, "messages_total": messages.len(), "turns_total": numbers.last().copied().unwrap_or(0), "masked": hide}))
     })
     .await
 }
@@ -635,8 +660,8 @@ async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -
     let r = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
         let e = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (row, turns) = e.transcript(&key, None)?;
-        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0 });
-        Ok((agents::short_id(&row.session_id).to_string(), crate::redact::mask(&crate::redact::strip_blobs(&md))))
+        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        Ok((agents::short_id(&row.session_id).to_string(), md))
     })
     .await;
     match r {
@@ -959,7 +984,6 @@ async fn mcp_install(AxState(app): AxState<Shared>, Json(r): Json<McpReq>) -> Ap
 
 fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     let st = e.memory_status()?;
-    let mem_paused = e.index.kv_get("memory_paused")?.as_deref() == Some("1");
     let job_running = {
         let j = app.job.lock().unwrap();
         j.running && j.kind.starts_with("memory-")
@@ -968,13 +992,25 @@ fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     let mut v = serde_json::to_value(&st)?;
     v["indexed_chunks"] = json!(st.total_chunks);
     v["backfill_running"] = json!(backfill_running);
-    v["paused"] = json!(st.paused || e.cfg.paused || mem_paused);
+    v["paused"] = json!(memory_paused(e)?);
     Ok(v)
 }
 
 async fn memory_status(AxState(app): AxState<Shared>) -> ApiResult {
     let app2 = app.clone();
     read(&app, move |e| build_memory_status(e, &app2)).await
+}
+
+async fn memory_suggestions(AxState(app): AxState<Shared>) -> ApiResult {
+    let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+    // Trying them takes a few searches: with its own engine, so that nothing
+    // else waits for it.
+    let r = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let e = Engine::open_at(paths)?;
+        Ok(json!({"suggestions": crate::memory::suggestions(&e)?, "coverage": crate::memory::engine_coverage(&e)?}))
+    })
+    .await;
+    Ok(Json(r.map_err(anyhow::Error::from)??))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1034,7 +1070,7 @@ async fn memory_recall_post(
 
 async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
     kick_scan(&app);
-    let scanning = app.scan.lock().unwrap().running;
+    let app2 = app.clone();
     read(&app, move |e| {
         let q = req.query.trim();
         anyhow::ensure!(!q.is_empty(), "{}", s("请输入要回忆的问题或关键词", "Enter a question or keywords to recall"));
@@ -1056,65 +1092,25 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         } else {
             None
         };
-        if !scanning {
-            if let Ok(st) = e.memory_status() {
-                let mem_paused = e.index.kv_get("memory_paused").ok().flatten().as_deref() == Some("1");
-                if st.total_chunks == 0 && !st.paused && !mem_paused && st.total_sessions > 0 {
-                    let _ = e.memory_backfill(Some(16), &crate::engine::no_progress);
-                }
-            }
-        }
-        let requested_limit = req.limit.unwrap_or(8).clamp(1, 50);
-        let state_filter = req
-            .state
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
-        let fetch_limit = if state_filter.is_some() { (requested_limit * 3).clamp(1, 50) } else { requested_limit };
         let rq = crate::memory::RecallQuery {
             query: q.to_string(),
             agent,
-            project: req.project.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            project: None,
+            project_exact: req.project.filter(|s| !s.is_empty()),
+            states: states(req.state.as_deref()),
             since_ms,
-            limit: fetch_limit,
+            limit: req.limit.unwrap_or(8).clamp(1, 50),
             neighbors: req.neighbors.unwrap_or(1).min(3),
         };
-        let mut res = e.recall(&rq)?;
-        if let Some(sf) = state_filter {
-            res.hits.retain(|h| match sf {
-                "local" | "on_hand" | "active" => h.state == State::Local,
-                "put_away" => h.state.is_put_away(),
-                "archived" => h.state == State::Archived,
-                "moved" => h.state == State::Moved,
-                "gone" => h.state == State::Gone,
-                "remote" => h.state == State::Remote,
-                _ => true,
-            });
-            res.hits.truncate(requested_limit);
-        }
-        let clean = |text: &str| crate::redact::mask(&crate::redact::strip_blobs(text));
-        for h in &mut res.hits {
-            h.title = clean(&h.title);
-            h.project = clean(&h.project);
-            h.text = clean(&h.text);
-            h.is_put_away = h.state.is_put_away();
-            h.resume = agents::resume_command(h.agent, &h.session_id, &h.project);
-            for nb in &mut h.before {
-                nb.text = clean(&nb.text);
-            }
-            for nb in &mut h.after {
-                nb.text = clean(&nb.text);
-            }
+        let res = e.recall(&rq)?;
+        if !res.coverage.complete {
+            kick_memory(&app2, 8);
         }
         let mut v = serde_json::to_value(&res)?;
         v["took_ms"] = json!(res.elapsed_ms);
         v["total"] = json!(res.hits.len());
         if let Some(arr) = v.get_mut("hits").and_then(Value::as_array_mut) {
             for (item, hit) in arr.iter_mut().zip(res.hits.iter()) {
-                item["key"] = json!(hit.key);
-                item["state"] = json!(hit.state);
-                item["is_put_away"] = json!(hit.is_put_away);
-                item["resume"] = json!(hit.resume);
                 item["short_id"] = json!(agents::short_id(&hit.session_id));
                 item["agent_name"] = json!(hit.agent.name());
             }
@@ -1130,7 +1126,7 @@ async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
         let dl = e.memory_download_model(p)?;
         let _ = e.scan(p);
         let mut bf = e.memory_backfill(None, p)?;
-        if !bf.paused && bf.failed.is_empty() && e.memory_status().map(|s| s.pending_sessions > 0).unwrap_or(false) {
+        if !bf.paused && bf.failed.is_empty() && e.memory_status().map(|s| s.pending_sessions + s.unembedded_sessions > 0).unwrap_or(false) {
             let extra = e.memory_backfill(None, p)?;
             bf.indexed_sessions += extra.indexed_sessions;
             bf.chunks_written += extra.chunks_written;
@@ -1209,7 +1205,7 @@ fn scheduler_loop(app: Shared) {
             crate::update::check(&paths);
         }
         if !cfg.paused {
-            kick_memory_backfill(&app, 12);
+            kick_memory(&app, 12);
         }
         let has_backup_work = cfg.auto_backup && !cfg.destinations.is_empty();
         let has_archive_work = cfg.auto_archive_days.is_some();

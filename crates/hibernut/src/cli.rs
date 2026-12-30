@@ -827,6 +827,7 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 e.index.list_sessions(&f)?.0
             };
+            let rows: Vec<_> = rows.into_iter().map(|r| r.masked()).collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
                 return Ok(());
@@ -852,9 +853,10 @@ fn run(cli: Cli) -> Result<()> {
             let row = e.resolve(&id)?;
             let version = version.map(|v| resolve_version(&e, &row, &v)).transpose()?;
             let (row, turns) = e.transcript(&row.key, version.as_deref())?;
-            println!("{} · {} · {}", row.meta.title, row.agent.name(), row.meta.project);
+            let hide = |t: &str| crate::redact::for_output(t, e.cfg.ai.mask_secrets);
+            println!("{} · {} · {}", hide(&row.meta.title), row.agent.name(), hide(&row.meta.project));
             println!("{}", "─".repeat(60));
-            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000 });
+            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000, hide: e.cfg.ai.mask_secrets, first: 0 });
             println!("{md}");
             Ok(())
         }
@@ -866,7 +868,7 @@ fn run(cli: Cli) -> Result<()> {
             let (rows, total) = e.index.list_sessions(&f)?;
             let total_noun = en_sessions(total);
             println!("{}", t!("找到 {total} 个会话", "Found {total} {total_noun}"));
-            for r in rows {
+            for r in rows.into_iter().map(|r| r.masked()) {
                 println!("{} {}  {}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
                 let snip = e.index.snippet(&r.key, &q)?;
                 if !snip.is_empty() {
@@ -1142,11 +1144,7 @@ fn run(cli: Cli) -> Result<()> {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
             let (row, turns) = e.transcript(&row.key, None)?;
-            let mut md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0 });
-            md = crate::redact::strip_blobs(&md);
-            if !no_mask {
-                md = crate::redact::mask(&md);
-            }
+            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0, hide: !no_mask, first: 0 });
             match out {
                 Some(p) => {
                     std::fs::write(&p, md)?;
@@ -1920,24 +1918,9 @@ fn parse_since_ms(since: Option<&str>) -> Result<Option<i64>> {
     }
 }
 
-fn sanitize_hit(h: &mut crate::memory::RecallHit) {
-    h.title = crate::redact::mask(&crate::redact::strip_blobs(&h.title));
-    h.text = crate::redact::mask(&crate::redact::strip_blobs(&h.text));
-    for nb in &mut h.before {
-        nb.text = crate::redact::mask(&crate::redact::strip_blobs(&nb.text));
-    }
-    for nb in &mut h.after {
-        nb.text = crate::redact::mask(&crate::redact::strip_blobs(&nb.text));
-    }
-}
-
-fn fmt_turn_range(start: u32, end: u32) -> String {
-    match (start, end) {
-        (0, 0) => String::new(),
-        (a, b) if a == b || b == 0 => t!("第 {a} 轮", "turn {a}"),
-        (0, b) => t!("第 {b} 轮", "turn {b}"),
-        (a, b) => t!("第 {a}-{b} 轮", "turns {a}-{b}"),
-    }
+/// Which messages, numbered as `hibernut show` does.
+fn fmt_messages(first: u32, last: u32) -> String {
+    if first == last { format!("#{}", first + 1) } else { format!("#{}-{}", first + 1, last + 1) }
 }
 
 fn print_indented(prefix: &str, text: &str) {
@@ -1963,13 +1946,11 @@ fn recall_cmd(
     let agent = agent.map(parse_agent).transpose()?;
     let since_ms = parse_since_ms(since)?;
     let mut e = Engine::open()?;
-    if let Ok(st) = e.memory_status() {
-        if st.total_chunks == 0 && !st.paused {
-            if st.total_sessions == 0 {
-                let _ = e.scan(&crate::engine::no_progress);
-            }
-            let _ = e.memory_backfill(Some(32), &crate::engine::no_progress);
+    if !e.cfg.paused {
+        if crate::memory::engine_coverage(&e)?.discovered_sessions == 0 {
+            e.scan(&crate::engine::no_progress)?;
         }
+        crate::memory::catch_up(&e, crate::memory::CATCH_UP, || true)?;
     }
     let rq = crate::memory::RecallQuery {
         query: q.to_string(),
@@ -1978,36 +1959,39 @@ fn recall_cmd(
         since_ms,
         limit: limit.clamp(1, 50),
         neighbors: neighbors.min(3),
+        ..Default::default()
     };
-    let mut res = e.recall(&rq)?;
-    for h in &mut res.hits {
-        sanitize_hit(h);
-    }
+    let res = e.recall(&rq)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
     let mode_desc = match res.mode {
         crate::memory::RecallMode::Hybrid => s("语义 + 全文", "Semantic + Full-text"),
+        crate::memory::RecallMode::Bm25 if res.model_ready => s("全文检索（语义索引还没建好）", "Full-text (semantic index not built yet)"),
         crate::memory::RecallMode::Bm25 => s(
             "全文检索（运行 `hibernut memory enable` 启用本地双语语义理解）",
             "Full-text (run `hibernut memory enable` for local bilingual semantic search)",
         ),
     };
-    if res.hits.is_empty() {
-        println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
-        if res.indexed_sessions < res.total_sessions {
-            let idx_noun = en_sessions_u64(res.total_sessions);
+    let covered = || {
+        let c = &res.coverage;
+        if !c.complete {
+            let noun = en_sessions_u64(c.discovered_sessions);
             println!(
                 "{}",
                 t!(
-                    "  提示：已索引 {}/{} 个会话，可运行 `hibernut memory backfill` 建立更多记忆索引。",
-                    "  Tip: {}/{} {idx_noun} indexed — run `hibernut memory backfill` to index more.",
-                    res.indexed_sessions,
-                    res.total_sessions
+                    "  提示：目前只索引了 {}/{} 个会话，结果可能不全。运行 `hibernut memory backfill` 可索引其余会话。",
+                    "  Tip: only {}/{} {noun} indexed so far, so this may be incomplete — run `hibernut memory backfill` to index the rest.",
+                    c.fts_indexed_sessions,
+                    c.discovered_sessions
                 )
             );
         }
+    };
+    if res.hits.is_empty() {
+        println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
+        covered();
         return Ok(());
     }
     let hit_noun = if res.hits.len() == 1 { "passage" } else { "passages" };
@@ -2021,6 +2005,7 @@ fn recall_cmd(
             res.elapsed_ms
         )
     );
+    covered();
     for (i, h) in res.hits.iter().enumerate() {
         let when = chrono::DateTime::from_timestamp_millis(h.ts)
             .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
@@ -2030,22 +2015,20 @@ fn recall_cmd(
         } else {
             crate::util::tilde(std::path::Path::new(&h.project))
         };
-        let turns = fmt_turn_range(h.turn_start, h.turn_end);
         let state_note = match h.state {
             State::Local => String::new(),
             State::Remote => format!(" · {}", t!("已归档（{}）", "Archived ({})", e.device_label(&h.device))),
             _ => format!(" · {}", s("已归档", "Archived")),
         };
-        let turns_part = if turns.is_empty() { String::new() } else { format!(" · {turns}") };
         println!(
-            "\n[{}] {} {} · {} · {} · {}{} · {:.2}{}",
+            "\n[{}] {} {} · {} · {} · {} · {} · {:.2}{}",
             i + 1,
             agent_mark(h.agent),
             h.agent.name(),
             proj,
             when,
             agents::short_id(&h.session_id),
-            turns_part,
+            fmt_messages(h.message_start, h.message_end),
             h.score,
             state_note
         );
@@ -2053,16 +2036,12 @@ fn recall_cmd(
             println!("    {}", h.title);
         }
         for nb in &h.before {
-            let nt = fmt_turn_range(nb.turn_start, nb.turn_end);
-            let head = if nt.is_empty() { s("上文", "before").to_string() } else { format!("{} · {nt}", s("上文", "before")) };
-            println!("    ┌ [{head}]");
+            println!("    ┌ [{} · {}]", s("上文", "before"), fmt_messages(nb.message_start, nb.message_end));
             print_indented("    │ ", &nb.text);
         }
         print_indented("    ┃ ", &h.text);
         for nb in &h.after {
-            let nt = fmt_turn_range(nb.turn_start, nb.turn_end);
-            let head = if nt.is_empty() { s("下文", "after").to_string() } else { format!("{} · {nt}", s("下文", "after")) };
-            println!("    └ [{head}]");
+            println!("    └ [{} · {}]", s("下文", "after"), fmt_messages(nb.message_start, nb.message_end));
             print_indented("    │ ", &nb.text);
         }
     }
@@ -2185,10 +2164,11 @@ fn memory_status_cmd(json: bool) -> Result<()> {
                 "  Semantic index:  {} / {} {total_noun} ({} pending)",
                 st.embedded_sessions,
                 st.total_sessions,
-                st.pending_sessions
+                st.unembedded_sessions
             )
         );
-    } else if st.pending_sessions > 0 {
+    }
+    if st.pending_sessions > 0 {
         let pend_noun = en_sessions_u64(st.pending_sessions);
         println!(
             "{}",
@@ -2223,7 +2203,7 @@ fn memory_status_cmd(json: bool) -> Result<()> {
                 "  Tip: Keyword & code recall works now. Run `hibernut memory enable` for local bilingual semantic recall (runs 100% locally)."
             )
         );
-    } else if st.pending_sessions > 0 {
+    } else if st.pending_sessions + st.unembedded_sessions > 0 {
         println!(
             "\n{}",
             s(

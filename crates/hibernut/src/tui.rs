@@ -167,7 +167,7 @@ impl Ui {
                                         _ => ("AI", Color::Rgb(59, 111, 224)),
                                     };
                                     lines.push(Line::from(Span::styled(who, Style::default().fg(color).add_modifier(Modifier::BOLD))));
-                                    for l in crate::util::clip(&t.text, 6000).lines() {
+                                    for l in crate::redact::clip(&crate::redact::for_output(&t.text, self.engine.cfg.ai.mask_secrets), 6000).lines() {
                                         lines.push(Line::from(l.to_string()));
                                     }
                                     lines.push(Line::from(""));
