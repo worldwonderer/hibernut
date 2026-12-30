@@ -67,11 +67,15 @@ const S = {
     range: "30d",
     agent: "",
     session: null,
+    project: "",
+    projects: [],
     by: "model",
     data: null,
     stale: false,
+    order: { model: { key: "tokens", dir: "desc" }, tool: { key: "tokens", dir: "desc" }, time: { key: "name", dir: "desc" } },
     model: "",
-    sort: "newest",
+    unpriced: false,
+    sort: "newest:desc",
     limit: 50,
     reqs: null,
     open: "",
@@ -80,9 +84,12 @@ const S = {
   },
   share: {
     theme: typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark",
-    range: "30d",
-    cache: {},
+    scope: { range: "30d", agent: "", session: null, project: "" },
+    named: true, // write the project's or session's name on the card
+    hidden: new Set(), // models that count as "other"
+    report: null,
     loading: false,
+    error: "",
   },
   segPos: {},
   lastPage: null,
@@ -231,20 +238,45 @@ function fmtTok(v) {
   return (num / d).toFixed(1) + u;
 }
 
-function fmtUsd(s) {
-  if (typeof s === "number") {
-    if (s > 0 && s < 0.01) return "<$0.01";
-    return "$" + s.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  }
-  if (!s) return "$0.00";
-  const calls = Number(s.calls || 0);
-  const unpriced = Number(s.unpriced_calls || 0);
-  const cost = Number(s.cost || 0);
-  if (calls > 0 && unpriced === calls && cost === 0) return "—";
-  if (cost > 0 && cost < 0.01) return unpriced ? ">$0.00" : "<$0.01";
-  return (unpriced ? "≥$" : "$") + cost.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+/** A cost on its own, worded like Rust's Sum::cost_amount: an unknown price never reads as $0.00. */
+function costAmount(s, decimals = 2) {
+  const cost = Number((s && s.cost) || 0);
+  const usd = (v) => {
+    // toFixed rounds like Rust does; toLocaleString would round some amounts the other way.
+    const [whole, part] = v.toFixed(decimals).split(".");
+    return `$${whole.replace(/\B(?=(\d{3})+$)/g, ",")}.${part}`;
+  };
+  const least = 10 ** -decimals;
+  const tiny = cost > 0 && cost < least;
+  if (s && s.cost_state === "partial") return tiny ? `>${usd(0)}` : `≥${usd(cost)}`;
+  if (s && s.cost_state === "priced") return tiny ? `<${usd(least)}` : cost === 0 ? usd(0) : `≈ ${usd(cost)}`;
+  return "—";
 }
-const approxUsd = (u) => (!u || u === "—" ? "—" : /^[≥<>]/.test(u) ? u : `≈ ${u}`);
+const unpricedNote = (s) => (s && s.unpriced_calls > 0 ? L(`${n(s.unpriced_calls)} 次未计价`, `${n(s.unpriced_calls)} unpriced`) : "");
+/** With what it leaves out: "≥$1.67 · 3 unpriced". */
+const costText = (s) => [costAmount(s), unpricedNote(s)].filter(Boolean).join(" · ");
+const noPriceTip = () => L("暂无公开牌价", "No public API pricing");
+const roundingTip = () => L("每行单独四舍五入，相加可能与总计相差几分钱。", "Rows are rounded one by one, so they may not add up to the total to the cent.");
+const costTip = (s) => (s && s.unpriced_calls > 0
+  ? L(`${noPriceTip()}：${n(s.unpriced_calls)} 次请求未计入金额。`, `${noPriceTip()} for ${enPl(s.unpriced_calls, "request")}, not included in the amount.`)
+  : null);
+
+const localDay = (s) => {
+  const [y, m, d] = String(s || "").split("-").map(Number);
+  return y ? new Date(y, m - 1, d) : null;
+};
+/** A report's first and last day: "Dec 1 – Dec 30". The year is there when asked for or when it isn't this one. */
+function periodText(p, withYear) {
+  const a = localDay(p && p.start_date);
+  const b = localDay(p && p.end_date);
+  if (!a || !b) return "";
+  const twoYears = a.getFullYear() !== b.getFullYear();
+  const year = withYear || twoYears || b.getFullYear() !== new Date().getFullYear();
+  const day = (d, y) => d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { ...(y ? { year: "numeric" } : {}), month: "short", day: "numeric" });
+  if (p.start_date === p.end_date) return day(b, year);
+  // The year stands first in Chinese, last in English.
+  return S.lang === "zh" ? `${day(a, year)} – ${day(b, twoYears)}` : `${day(a, twoYears)} – ${day(b, year)}`;
+}
 
 function ago(ms) {
   if (!ms) return L("从未", "never");
@@ -301,6 +333,7 @@ const IC = {
   folder: () => svg(16, [["path", { d: "M2.25 4.5A1.25 1.25 0 0 1 3.5 3.25h2.9l1.4 1.6h4.7a1.25 1.25 0 0 1 1.25 1.25v5.9a1.25 1.25 0 0 1-1.25 1.25h-9a1.25 1.25 0 0 1-1.25-1.25V4.5Z" }]]),
   dots: () => svg(16, [["circle", { cx: 3.5, cy: 8, r: 1, fill: "currentColor", stroke: "none" }], ["circle", { cx: 8, cy: 8, r: 1, fill: "currentColor", stroke: "none" }], ["circle", { cx: 12.5, cy: 8, r: 1, fill: "currentColor", stroke: "none" }]]),
   close: () => svg(15, [["path", { d: "M4 4l7 7M11 4l-7 7" }]], "0 0 15 15"),
+  sort: () => svg(9, [["path", { d: "M4.5 1.5v6M2 5l2.5 2.5L7 5" }]], "0 0 9 9"),
 };
 const chev = () => { const c = IC.chev(); c.classList.add("ch"); return c; };
 const stop = (f) => (e) => { e.stopPropagation(); f(e); };
@@ -509,7 +542,7 @@ function paintChrome() {
   if (active) {
     const first = !ind.style.getPropertyValue("--y");
     if (first) ind.classList.add("still");
-    ind.style.setProperty("--y", active.offsetTop + "px");
+    placeNavMark();
     if (first) requestAnimationFrame(() => requestAnimationFrame(() => ind.classList.remove("still")));
   }
 
@@ -534,6 +567,12 @@ function paintChrome() {
 
   const tools = $("page-tools");
   if (tools.firstChild) tools.replaceChildren();
+}
+
+/** The buttons move when the sidebar turns into a bar and back. */
+function placeNavMark() {
+  const on = $("tabs").querySelector("button.on");
+  if (on) $("tabs").querySelector(".nav-ind").style.setProperty("--y", on.offsetTop + "px");
 }
 
 function paintRun() {
@@ -943,28 +982,26 @@ function heroMemoryCard(o) {
 }
 
 function heroLedgerCard(o) {
-  const mu = o.month_usage || { tokens: 0, cost: 0, calls: 0, input: 0, output: 0, cache_read: 0, ready: true };
-  const tok = mu.tokens != null ? mu.tokens : ((mu.input || 0) + (mu.output || 0));
-  const usd = fmtUsd(mu);
-  const promptTotal = (mu.input || 0) + (mu.cache_read || 0);
-  const hr = promptTotal > 0 ? Math.round(((mu.cache_read || 0) / promptTotal) * 100) + "%" : "—";
+  const mu = o.month_usage || {};
+  const dates = periodText(mu);
+  const cost = mu.cost_state && mu.cost_state !== "none"
+    ? h("div", { class: "hero-sub" }, h("span", { "data-tip": costTip(mu) }, L(`API 标价折算 ${costText(mu)}`, `API list-price equiv. ${costText(mu)}`)))
+    : h("div", { class: "hero-sub" }, L("这段时间没有请求", "No requests in this period"));
 
   return h("section", { class: "card hero-card", id: "hero-ledger" },
     h("div", { class: "hero-head" },
-      h("span", { class: "hero-label" }, IC.chart(), L("本月用量", "Monthly Usage")),
-      h("span", { class: "mem-pill" }, L("近 30 天", "Last 30d"))),
+      h("span", { class: "hero-label" }, IC.chart(), L("近 30 天用量", "Last 30 days usage")),
+      dates ? h("span", { class: "mem-pill" }, dates) : null),
     h("div", { class: "hero-metric" },
       h("div", { class: "hero-figure" },
-        h("span", { class: "hero-num" }, fmtTok(tok)),
+        h("span", { class: "hero-num" }, fmtTok(mu.tokens)),
         h("span", { class: "hero-unit" }, "Tokens")),
-      h("div", { class: "hero-sub" }, usd === "—"
-        ? L("暂无公开 API 牌价折算", "API list-price equiv. unavailable")
-        : L(`${approxUsd(usd)} API 标价折算`, `${approxUsd(usd)} API list-price equiv.`)),
+      cost,
       h("div", { class: "hero-meta" }, mu.ready === false
         ? L("正在后台统计会话 Token 用量…", "Counting local token usage in background…")
-        : L(`${n(mu.calls || 0)} 次模型请求 · 缓存命中率 ${hr}`, `${enPl(mu.calls || 0, "request")} · ${hr} cache hit rate`))),
+        : L(`${n(mu.calls)} 次模型请求 · 缓存命中率 ${hitRate(mu)}`, `${enPl(mu.calls || 0, "request")} · ${hitRate(mu)} cache hit rate`))),
     h("div", { class: "hero-foot" },
-      h("button", { type: "button", class: "btn", id: "hero-share-card", onclick: () => openShareModal("30d") }, IC.card(), L("生成分享卡", "Share card")),
+      h("button", { type: "button", class: "btn", id: "hero-share-card", onclick: () => openShareModal({ range: "30d" }) }, IC.card(), L("生成分享卡", "Share card")),
       h("button", { type: "button", class: "btn ghost", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看用量", "View usage"))));
 }
 
@@ -1597,15 +1634,13 @@ async function toggleRow(r) {
 
 function usageLine(u) {
   const t = u.total;
-  const cost = fmtUsd(t);
   const models = u.models.map((m) => modelLabel(m.model) + (u.models.length > 1 ? L(`（${n(m.calls)} 次）`, ` (${n(m.calls)})`) : ""));
-  return [
+  return [[
     models.length ? L("模型：", "Model: ") + models.join(L("、", ", ")) : null,
     `${L("Token：", "Tokens: ")}${L("输入", "in")} ${fmtTok(t.input)}`,
     `${L("输出", "out")} ${fmtTok(t.output)}`,
     `${L("缓存读取", "cache")} ${fmtTok(t.cache_read)}`,
-    cost === "—" ? null : L(`标价折算 ${cost}`, `${cost} list equiv.`),
-  ].filter(Boolean).join(" · ");
+  ].filter(Boolean).join(" · "), " · ", h("span", { "data-tip": costTip(t) }, L(`标价折算 ${costText(t)}`, `list equiv. ${costText(t)}`))];
 }
 
 function detail(r) {
@@ -2687,6 +2722,17 @@ function bucketLabel(ms, unit, isShort) {
   return d.toLocaleDateString(lang, isShort ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric", weekday: "short" });
 }
 
+const usageRanges = () => [["today", L("今天", "Today")], ["7d", L("7 天", "7 days")], ["30d", L("30 天", "30 days")], ["all", L("全部", "All")]];
+/** What the Usage page is showing: also what a share card made there shows. */
+const usageScope = () => ({ range: S.use.range, agent: S.use.agent, session: S.use.session, project: S.use.project });
+function scopeParams(scope) {
+  const p = new URLSearchParams({ range: scope.range });
+  if (scope.agent) p.set("agent", scope.agent);
+  if (scope.session) p.set("session", scope.session.key);
+  if (scope.project) p.set("project", scope.project);
+  return p;
+}
+
 function pickUsage(patch) {
   Object.assign(S.use, { limit: 50, open: "", at: -1, error: "" }, patch, { stale: true });
   paint();
@@ -2694,7 +2740,7 @@ function pickUsage(patch) {
 }
 
 function showRequests(session) {
-  Object.assign(S.use, { range: "all", agent: "", session, by: "request", model: "", sort: "newest", limit: 50, open: "", data: null, reqs: null, at: -1, error: "" });
+  Object.assign(S.use, { range: "all", agent: "", session, project: "", by: "request", model: "", unpriced: false, sort: "newest:desc", limit: 50, open: "", data: null, reqs: null, at: -1, error: "" });
   go("usage");
 }
 
@@ -2705,28 +2751,48 @@ function took(ms) {
   return L(`${Math.floor(s / 60)} 分 ${s % 60} 秒`, `${Math.floor(s / 60)}m ${s % 60}s`);
 }
 
+/** The first `want` requests that match. The server hands out 500 at a time. */
+async function loadRequests(q, want) {
+  const items = new Map();
+  let total = 0;
+  for (let offset = 0; offset < want; offset += 500) {
+    q.set("limit", String(Math.min(500, want - offset)));
+    q.set("offset", String(offset));
+    const page = await api("/api/usage/requests?" + q);
+    total = page.total;
+    // By id: a request that arrives in between pushes others onto the next page once more.
+    for (const x of page.items) items.set(x.id, x);
+    if (!page.items.length || offset + page.items.length >= total) break;
+  }
+  return { items: [...items.values()], total };
+}
+
 async function loadUsage() {
   const u = S.use;
   const seq = (loadUsage.seq = (loadUsage.seq || 0) + 1);
-  const p = new URLSearchParams({ range: u.range });
-  if (u.agent) p.set("agent", u.agent);
-  if (u.session) p.set("session", u.session.key);
+  const p = scopeParams(u);
   try {
     const q = new URLSearchParams(p);
     if (u.model) q.set("model", u.model === NO_MODEL ? "" : u.model);
-    q.set("sort", u.sort);
-    q.set("limit", String(u.limit));
-    const [data, reqs] = await Promise.all([api("/api/usage?" + p), u.by === "request" ? api("/api/usage/requests?" + q) : null]);
+    if (u.unpriced) q.set("unpriced", "true");
+    const [sort, dir] = u.sort.split(":");
+    q.set("sort", sort);
+    q.set("dir", dir);
+    const inProject = new URLSearchParams(p);
+    inProject.delete("project");
+    const [data, projects, reqs] = await Promise.all([
+      api("/api/usage?" + p),
+      api("/api/usage/projects?" + inProject),
+      u.by === "request" ? loadRequests(q, u.limit) : null,
+    ]);
     if (seq !== loadUsage.seq) return;
-    if (!u.agent && !u.session && ["7d", "30d", "all"].includes(u.range)) {
-      S.share.cache[u.range] = data;
-    }
-    const shown = JSON.stringify([data, reqs]);
+    const shown = JSON.stringify([data, projects, reqs]);
     const auto = !u.stale;
     const same = data.ready && !u.stale && !u.error && shown === loadUsage.shown && $("main").querySelector(".usage");
     loadUsage.shown = shown;
     if (same) return;
     u.data = data;
+    u.projects = projects.items;
     if (reqs) u.reqs = reqs;
     u.error = "";
     const ae = document.activeElement;
@@ -2743,33 +2809,48 @@ async function loadUsage() {
   if (S.page === "usage") paint();
 }
 
+function projectSelect() {
+  const u = S.use;
+  const all = u.projects.map((x) => x.project);
+  if (u.project && !all.includes(u.project)) all.push(u.project);
+  if (!all.length) return null;
+  const names = all.map(projName);
+  // Two folders of the same name: say which.
+  const label = (p, i) => (names.filter((x) => x === names[i]).length > 1 ? tilde(p) : names[i]);
+  return h("select", { id: "usage-project", class: "pick", "aria-label": L("项目", "Project"), onchange: (e) => pickUsage({ project: e.target.value }) },
+    h("option", { value: "" }, L("全部项目", "All projects")),
+    all.map((p, i) => h("option", { value: p, selected: u.project === p }, label(p, i))));
+}
+
 function usagePage() {
   const u = S.use;
   const r = u.data;
   const pick = pickUsage;
-  const ranges = [["today", L("今天", "Today")], ["7d", L("7 天", "7 days")], ["30d", L("30 天", "30 days")], ["all", L("全部", "All")]];
-  const shareRange = ["7d", "30d", "all"].includes(u.range) ? u.range : "30d";
+  // A table scrolled sideways stays where it is when it is drawn again.
+  const wrap = $("main").querySelector(".table-wrap");
+  const x = wrap ? wrap.scrollLeft : 0;
+  if (x) queueMicrotask(() => { const w = $("main").querySelector(".table-wrap"); if (w) w.scrollLeft = x; });
 
   const out = [h("div", { class: "filters" },
     h("div", { class: "seg segs", "data-seg": "usage-range", role: "group", "aria-label": L("时间范围", "Time range") },
-      ranges.map(([id, label]) => h("button", {
+      usageRanges().map(([id, label]) => h("button", {
         type: "button",
         id: "usage-range-" + id,
         class: u.range === id ? "on" : "",
         "aria-pressed": String(u.range === id),
         onclick: () => pick({ range: id }),
       }, label))),
-    h("span", { class: "sp" }),
     h("span", { class: "fsel" },
       h("select", { id: "usage-agent", class: "pick", "aria-label": L("工具", "Tool"), onchange: (e) => pick({ agent: e.target.value }) },
         h("option", { value: "" }, L("全部工具", "All tools")),
         Object.entries(AG).map(([k, a]) => h("option", { value: k, selected: u.agent === k }, a.name))),
-      h("button", {
-        type: "button",
-        id: "open-share-card",
-        class: "btn",
-        onclick: () => openShareModal(shareRange),
-      }, IC.card(), L("生成分享卡", "Share card"))))];
+      projectSelect()),
+    h("button", {
+      type: "button",
+      id: "open-share-card",
+      class: "btn",
+      onclick: () => openShareModal(usageScope()),
+    }, IC.card(), L("生成分享卡", "Share card")))];
 
   if (u.session) {
     out.push(h("section", { class: "card" }, h("div", { class: "free" },
@@ -2795,28 +2876,38 @@ function usagePage() {
   const t = r.total;
   if (!t.calls) {
     if (r.ready) {
+      const filtered = u.agent || u.project || u.session;
       out.push(h("section", { class: "card" }, h("div", { class: "empty" },
         h("span", { class: "ic" }, IC.chart()),
-        h("span", { class: "h" }, L("该时间段内暂无 Token 记录", "No tokens recorded in this period")))));
+        h("span", { class: "h" }, filtered
+          ? L("这段时间里，当前筛选下没有请求", "No requests match these filters in this period")
+          : L("该时间段内暂无 Token 记录", "No tokens recorded in this period")),
+        filtered
+          ? h("button", { type: "button", id: "usage-clear", class: "btn ghost sm", onclick: () => pick({ agent: "", project: "", session: null }) }, L("清除筛选", "Clear filters"))
+          : null)));
     }
     return out;
   }
 
+  const costTile = tile(costAmount(t), L("API 标价折算", "API list-price equiv."), unpricedNote(t) || L("折算参考，非实际账单", "Reference value, not a bill"));
+  costTile.dataset.tip = [costTip(t), roundingTip()].filter(Boolean).join(L("", " "));
   const body = h("div", { class: "usage" + (u.stale ? " stale" : "") },
     h("section", { class: "card tiles four" },
       tile(fmtTok(t.input + t.output), "Tokens", L(`输入 ${fmtTok(t.input)} · 输出 ${fmtTok(t.output)}`, `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`)),
       tile(fmtTok(t.cache_read), L("缓存读取", "Cache read"), L(`命中率 ${hitRate(t)}`, `${hitRate(t)} hit rate`)),
-      tile(n(t.calls), L("请求次数", "Requests"), t.reasoning ? L(`思考 ${fmtTok(t.reasoning)}（含在输出）`, `${fmtTok(t.reasoning)} thinking, in output`) : L("去重后实际请求", "Deduplicated calls")),
-      tile(fmtUsd(t), L("API 标价折算", "API list-price equiv."), t.unpriced_calls ? L(`${n(t.unpriced_calls)} 次无公开牌价`, `${requestsEn(t.unpriced_calls)} unpriced`) : L("折算参考，非实际账单", "Reference value, not a bill"))),
+      tile(n(t.calls), L("请求次数", "Requests"), requestsNote(t)),
+      costTile),
     usageChart(r),
     usageTable(r),
-    h("p", { class: "note" }, L(
-      "仅统计本机用量（含子代理与后台任务）。折算金额按各厂商公开 API 标价估算；会话归档或清理后，历史用量记录依然完整保留。",
-      "Counts usage on this Mac (including sub-agents and background runs) at public API list prices. Usage totals persist even after sessions are archived.",
+    h("p", { class: "note", id: "usage-note" }, L(
+      "仅统计本机用量（含子代理与后台任务），会话归档或清理后仍保留。金额按各厂商公开 API 标价折算，不是账单；“未计价”表示暂无公开牌价。每行单独四舍五入，相加可能与总计相差几分钱。",
+      "Counts usage on this computer, including sub-agents and background runs; it stays after sessions are archived. Amounts use public API list prices and are not a bill. “Unpriced” means no public API pricing. Rows are rounded one by one, so they may not add up to the total to the cent.",
     )));
   out.push(body);
   return out;
 }
+
+const requestsNote = (t) => (t.reasoning ? L(`思考 ${fmtTok(t.reasoning)}（含在输出）`, `${fmtTok(t.reasoning)} thinking, in output`) : L("去重后实际请求", "Deduplicated calls"));
 
 function niceMax(v) {
   const p = 10 ** Math.floor(Math.log10(Math.max(v, 1)));
@@ -2877,7 +2968,7 @@ function usageChart(r) {
       line("out", fmtTok(b.output), L("输出", "output")),
       line("in", fmtTok(b.input), L("输入", "input")),
       line("", fmtTok(b.cache_read), L("缓存读取", "cache read")),
-      b.calls ? line("", fmtUsd(b), L("标价折算", "list equiv.")) : null);
+      b.calls ? line("", costAmount(b), [L("标价折算", "list equiv."), unpricedNote(b)].filter(Boolean).join(" · ")) : null);
     plot.append(tipEl);
     const c = cols[i];
     const w = tipEl.offsetWidth;
@@ -2888,7 +2979,7 @@ function usageChart(r) {
 
   return h("section", { class: "card chart" },
     h("div", { class: "chart-head" },
-      h("span", { class: "t" }, title),
+      h("span", { class: "t" }, title, " ", h("span", { class: "dates" }, periodText(r))),
       h("span", { class: "legend" }, h("i", { class: "out" }), L("输出", "Output"), h("i", { class: "in" }), L("输入", "Input"))),
     h("div", { class: "chart-body" },
       h("div", { class: "yaxis", "aria-hidden": "true" }, [top, top / 2, 0].map((v) => h("span", {}, fmtTok(v).replace(".0", "")))),
@@ -2897,21 +2988,23 @@ function usageChart(r) {
     live);
 }
 
+/** Part of all tokens, as the tables and the share card write it. */
+function tokenShare(part, all) {
+  const p = (part / Math.max(all, 1)) * 100;
+  return p > 0 && p < 1 ? "<1%" : Math.round(p) + "%";
+}
+
+function costCell(s) {
+  const note = unpricedNote(s);
+  return h("td", { class: "cost" }, h("span", { "data-tip": costTip(s) },
+    costAmount(s),
+    note ? [h("span", { class: "sr" }, " · "), h("span", { class: "sub" }, note)] : null));
+}
+
 function usageTable(r) {
   const u = S.use;
   const time = { hour: L("小时", "Hour"), day: L("日期", "Day"), month: L("月份", "Month") }[r.unit];
   const tabs = [["model", L("模型", "Model")], ["tool", L("工具", "Tool")], ["time", time], ["request", L("请求明细", "Requests")]];
-  const rows = u.by === "tool"
-    ? r.agents.map((a) => ({ name: a.name, agentKey: a.agent, s: a }))
-    : u.by === "time"
-      ? r.buckets.filter((b) => b.calls).reverse().map((b) => ({ name: bucketLabel(b.start, r.unit), s: b }))
-      : r.models.map((m) => ({ name: modelLabel(m.model), sub: m.agents.map((a) => (AG[a] && AG[a].name) || a).join(L("、", ", ")), s: m }));
-  const max = Math.max(...rows.map((x) => x.s.input + x.s.output), 1);
-  const all = Math.max(r.total.input + r.total.output, 1);
-  const share = (s) => {
-    const p = ((s.input + s.output) / all) * 100;
-    return p > 0 && p < 1 ? "<1%" : Math.round(p) + "%";
-  };
   const head = h("div", { class: "table-head" },
     h("div", { class: "seg", "data-seg": "usage-by", role: "group", "aria-label": L("分组", "Group by") },
       tabs.map(([id, label]) => h("button", {
@@ -2922,30 +3015,65 @@ function usageTable(r) {
         onclick: () => { if (id === "request") pickUsage({ by: id }); else { u.by = id; paint(); } },
       }, label))));
   if (u.by === "request") return requestTable(r, head);
+
+  const rows = u.by === "tool"
+    ? r.agents.map((a) => ({ name: a.name, agentKey: a.agent, s: a }))
+    : u.by === "time"
+      ? r.buckets.filter((b) => b.calls).map((b) => ({ name: bucketLabel(b.start, r.unit), at: b.start, s: b }))
+      : r.models.map((m) => ({ name: modelLabel(m.model), sub: m.agents.map((a) => (AG[a] && AG[a].name) || a).join(L("、", ", ")), s: m }));
+  const cols = [
+    ["name", tabs.find((x) => x[0] === u.by)[1], (x) => x.at ?? x.name],
+    ["tokens", L("占比", "Share"), (x) => x.s.input + x.s.output],
+    ["input", L("输入", "Input"), (x) => x.s.input],
+    ["output", L("输出", "Output"), (x) => x.s.output],
+    ["cache", L("缓存读取", "Cache read"), (x) => x.s.cache_read],
+    ["hit", L("命中率", "Hit rate"), (x) => (x.s.input + x.s.cache_read ? x.s.cache_read / (x.s.input + x.s.cache_read) : null)],
+    ["calls", L("请求", "Requests"), (x) => x.s.calls],
+    ["cost", L("标价折算", "List equiv."), (x) => (x.s.cost_state === "unpriced" ? null : x.s.cost)],
+  ];
+  const order = u.order[u.by];
+  const value = cols.find((c) => c[0] === order.key)[2];
+  const up = order.dir === "asc" ? 1 : -1;
+  rows.sort((a, b) => {
+    const x = value(a);
+    const y = value(b);
+    // What isn't known goes last, whichever way the rest is sorted.
+    if (x == null || y == null) return (x == null) - (y == null);
+    return up * (typeof x === "string" ? x.localeCompare(y) : x - y);
+  });
+  const max = Math.max(...rows.map((x) => x.s.input + x.s.output), 1);
+  const all = r.total.input + r.total.output;
+  const sortHead = ([key, label]) => {
+    const on = order.key === key;
+    const first = key === "name" && u.by !== "time" ? "asc" : "desc";
+    return h("th", { scope: "col", "aria-sort": on ? (order.dir === "asc" ? "ascending" : "descending") : "none" },
+      h("button", {
+        type: "button",
+        id: "usage-sort-" + key,
+        class: "sort" + (on ? " on " + order.dir : ""),
+        "data-tip": key === "cost" ? roundingTip() : null,
+        "aria-describedby": key === "cost" ? "usage-note" : null,
+        onclick: () => {
+          u.order[u.by] = { key, dir: on ? (order.dir === "asc" ? "desc" : "asc") : first };
+          paint();
+        },
+      }, label, IC.sort()));
+  };
   return h("section", { class: "card" }, head,
     h("div", { class: "table-wrap" }, h("table", { class: "utable" },
-      h("thead", {}, h("tr", {}, [
-        tabs.find((x) => x[0] === u.by)[1],
-        L("占比", "Share"),
-        L("输入", "Input"),
-        L("输出", "Output"),
-        L("缓存读取", "Cache read"),
-        L("命中率", "Hit rate"),
-        L("请求", "Requests"),
-        L("标价折算", "List equiv."),
-      ].map((c) => h("th", { scope: "col" }, c)))),
+      h("thead", {}, h("tr", {}, cols.map(sortHead))),
       h("tbody", {}, rows.map(({ name, sub, agentKey, s }) => h("tr", {},
         h("th", { scope: "row" },
           agentKey
             ? h("div", { class: "nm-cell" }, brandMark(agentKey, true, false), h("div", { class: "nm-text" }, h("span", { class: "nm" }, name)))
             : [h("span", { class: "nm" }, name), sub ? h("span", { class: "sub" }, sub) : null]),
-        h("td", { class: "share" }, h("span", { class: "meter" }, h("span", { style: `width:${((s.input + s.output) / max) * 100}%` })), h("span", { class: "pc" }, share(s))),
+        h("td", { class: "share" }, h("span", { class: "meter" }, h("span", { style: `width:${((s.input + s.output) / max) * 100}%` })), h("span", { class: "pc" }, tokenShare(s.input + s.output, all))),
         h("td", {}, fmtTok(s.input)),
         h("td", {}, fmtTok(s.output)),
         h("td", {}, fmtTok(s.cache_read)),
         h("td", {}, hitRate(s)),
         h("td", {}, n(s.calls)),
-        h("td", {}, fmtUsd(s))))))));
+        costCell(s)))))));
 }
 
 const KIND = {
@@ -2953,7 +3081,8 @@ const KIND = {
   background: () => L("后台任务", "Background run"),
   compact: () => L("压缩上下文", "Compaction"),
 };
-const reqCost = (q) => (q.unpriced_calls ? "—" : q.cost > 0 && q.cost < 0.00005 ? "<$0.0001" : "$" + q.cost.toFixed(q.cost < 1 ? 4 : 2));
+/** One request's cost is small: four decimals, and "—" says all there is to say. */
+const reqCost = (q) => h("span", { "data-tip": q.cost_state === "unpriced" ? noPriceTip() : null }, costAmount(q, 4));
 function reqTime(ms) {
   const d = new Date(ms);
   const time = d.toLocaleTimeString("en-GB");
@@ -2962,27 +3091,75 @@ function reqTime(ms) {
     : `${d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" })} ${time}`;
 }
 
+/** The conversation a request belongs to, at the message it wrote. */
+async function openRequest(q, rowEl) {
+  const seq = (openRequest.seq = (openRequest.seq || 0) + 1);
+  const only = L("仅定位到所属会话", "Only the conversation could be located");
+  let found = { message_index: null, exact: false, role: null };
+  if (rowEl) rowEl.classList.add("busy");
+  try {
+    found = await api(`/api/session/${encodeURIComponent(q.session)}/locate?ts=${q.ts}`);
+  } catch {
+    // The transcript itself may still open; if it can't, the drawer says why.
+  }
+  if (rowEl) rowEl.classList.remove("busy");
+  if (seq !== openRequest.seq || S.page !== "usage" || S.dlg) return;
+  const at = found.message_index;
+  openTranscript({ key: q.session, agent: q.agent, title: q.title || L("(无标题)", "(untitled)") }, {
+    at,
+    tools: found.role === "tool",
+    note: found.exact ? null : at == null ? only : only + L("，这里是最接近的一条消息", ". This is the closest message"),
+  });
+}
+
 function requestTable(r, head) {
   const u = S.use;
-  head.append(h("span", { class: "sp" }), h("span", { class: "fsel" },
+  const sorts = [
+    ["newest:desc", L("最新优先", "Newest first")],
+    ["newest:asc", L("最早优先", "Oldest first")],
+    ["tokens:desc", L("Token 最多", "Most tokens")],
+    ["cost:desc", L("金额最高", "Highest cost")],
+    ["cost:asc", L("金额最低", "Lowest cost")],
+    ["slowest:desc", L("耗时最长", "Slowest")],
+  ];
+  head.append(h("span", { class: "fsel" },
+    h("label", { class: "check" },
+      h("input", { type: "checkbox", id: "req-unpriced", checked: u.unpriced, onchange: (e) => pickUsage({ unpriced: e.target.checked }) }),
+      L("仅未计价", "Unpriced only")),
     h("select", { id: "req-model", class: "pick", "aria-label": L("模型", "Model"), onchange: (e) => pickUsage({ model: e.target.value }) },
       h("option", { value: "" }, L("全部模型", "All models")),
       [...new Set([...r.models.map((m) => m.model || NO_MODEL), ...(u.model ? [u.model] : [])])].map((m) =>
         h("option", { value: m, selected: u.model === m }, m === NO_MODEL ? modelLabel("") : m))),
     h("select", { id: "req-sort", class: "pick", "aria-label": L("排序", "Sort"), onchange: (e) => pickUsage({ sort: e.target.value }) },
-      [["newest", L("最新优先", "Newest first")], ["tokens", L("Token 最多", "Most tokens")], ["slowest", L("耗时最长", "Slowest")]]
-        .map(([v, l]) => h("option", { value: v, selected: u.sort === v }, l)))));
+      sorts.map(([v, l]) => h("option", { value: v, selected: u.sort === v }, l)))));
   if (!u.reqs) return h("section", { class: "card" }, head, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
   const { items, total } = u.reqs;
-  if (!items.length) return h("section", { class: "card" }, head, h("div", { class: "empty" }, h("span", { class: "h" }, L("没有符合条件的请求", "No matching requests"))));
+  if (!items.length) {
+    return h("section", { class: "card" }, head, h("div", { class: "empty" },
+      h("span", { class: "h" }, u.unpriced && !u.model
+        ? L("这里的请求都有公开牌价", "Every request here has a public price")
+        : L("没有符合条件的请求", "No matching requests")),
+      h("button", { type: "button", id: "req-clear", class: "btn ghost sm", onclick: () => pickUsage({ model: "", unpriced: false }) }, L("显示全部请求", "Show all requests"))));
+  }
   const cols = [L("模型", "Model"), L("时间", "Time"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("耗时", "Duration"), L("标价折算", "List equiv.")];
   const rows = items.flatMap((q) => {
     const open = u.open === q.id;
-    const flip = () => { u.open = open ? "" : q.id; paint(); const b = $("req-" + q.id); if (b) b.focus({ preventScroll: true }); };
-    const row = h("tr", { class: "rq" + (open ? " open" : ""), onclick: () => { if (!String(getSelection())) flip(); } },
-      h("th", { scope: "row" },
-        h("button", { type: "button", id: "req-" + q.id, class: "nm", "aria-expanded": String(open), onclick: stop(flip) }, modelLabel(q.model)),
-        h("span", { class: "sub" }, [(AG[q.agent] && AG[q.agent].name) || q.agent, q.effort, KIND[q.kind] && KIND[q.kind](), q.title].filter(Boolean).join(" · "))),
+    const flip = () => { u.open = open ? "" : q.id; paint(); };
+    const show = () => (q.session ? openRequest(q, row) : flip());
+    const row = h("tr", { class: "rq" + (open ? " open" : ""), onclick: () => { if (!String(getSelection())) show(); } },
+      h("th", { scope: "row" }, h("div", { class: "rq-name" },
+        h("button", {
+          type: "button",
+          id: "req-more-" + q.id,
+          class: "icon-btn rq-more",
+          "aria-expanded": String(open),
+          "aria-label": L("请求详情", "Request details"),
+          "data-tip": L("请求详情", "Request details"),
+          onclick: stop(flip),
+        }, IC.chev()),
+        h("div", { class: "nm-text" },
+          h("button", { type: "button", id: "req-" + q.id, class: "nm", "aria-label": L(`${modelLabel(q.model)}，在对话中查看`, `${modelLabel(q.model)}, show in conversation`), onclick: stop(show) }, modelLabel(q.model)),
+          h("span", { class: "sub" }, [(AG[q.agent] && AG[q.agent].name) || q.agent, q.effort, KIND[q.kind] && KIND[q.kind](), q.title].filter(Boolean).join(" · "))))),
       h("td", {}, reqTime(q.ts)),
       h("td", {}, fmtTok(q.input)),
       h("td", {}, fmtTok(q.output)),
@@ -2997,8 +3174,8 @@ function requestTable(r, head) {
       h("tbody", {}, rows))),
     h("div", { class: "more" },
       h("span", {}, L(`${n(items.length)} / ${n(total)} 次请求`, `${n(items.length)} of ${requestsEn(total)}`)),
-      items.length < total && u.limit < 500
-        ? h("button", { type: "button", id: "usage-more", class: "btn ghost sm", onclick: () => pickUsage({ limit: Math.min(500, u.limit + 100), open: u.open }) }, L("加载更多", "Show more"))
+      items.length < total
+        ? h("button", { type: "button", id: "usage-more", class: "btn ghost sm", onclick: () => pickUsage({ limit: u.limit + 100, open: u.open }) }, L("加载更多", "Show more"))
         : null));
 }
 
@@ -3008,6 +3185,8 @@ function requestDetail(q) {
   const pairs = [
     [L("模型", "Model"), modelLabel(q.model) + (q.raw_model && q.raw_model !== q.model ? L(`（原始值 ${q.raw_model}）`, ` (raw ${q.raw_model})`) : "")],
     [L("时间", "Time"), new Date(q.ts).toLocaleString(lang)],
+    [L("会话", "Session"), q.title],
+    [L("项目", "Project"), q.project ? tilde(q.project) : ""],
     [L("来源", "From"), [(AG[q.agent] && AG[q.agent].name) || q.agent, KIND[q.kind] ? KIND[q.kind]() : L("主对话", "Main conversation")].join(" · ")],
     [L("思考强度", "Effort"), q.effort ? q.effort + (q.fast ? L(" · 快速模式", " · fast mode") : "") : ""],
     [L("发送上下文", "Context sent"), L(`${n(prompt)} tokens，${hitRate(q)} 来自缓存`, `${n(prompt)} tokens, ${hitRate(q)} from cache`)],
@@ -3025,8 +3204,8 @@ function requestDetail(q) {
       q.session ? h("button", {
         type: "button",
         class: "btn ghost sm",
-        onclick: () => openTranscript({ key: q.session, title: q.title }),
-      }, L("查看对话内容", "Open transcript")) : null,
+        onclick: () => openRequest(q),
+      }, L("在对话中查看", "Show in conversation")) : null,
       S.use.session ? null : h("button", {
         type: "button",
         class: "btn ghost sm",
@@ -3035,17 +3214,69 @@ function requestDetail(q) {
 }
 
 // ------------------------------------------------------------------ Editorial 2x Retina <canvas> Usage Share Card
-/** Strictly sanitize model identifiers so no path/email/username can ever appear on a share card. */
-function safeShareModelName(raw) {
-  const s = String(raw || "").trim();
-  if (!s) return L("未知模型", "Unknown model");
-  if (s.includes("@") || s.startsWith("/") || s.startsWith("~") || /^[A-Za-z]:\\/.test(s)) {
-    const tail = s.split(/[\\/@:]/).filter(Boolean).pop() || "";
-    return tail.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 28) || L("自定义模型", "Custom model");
+/** `text`, shortened until it is at most `max` wide. A model's name keeps its end, where versions and sizes stand. */
+function fitText(ctx, text, max, middle) {
+  if (ctx.measureText(text).width <= max) return text;
+  const chars = Array.from(text);
+  const cut = (keep) => {
+    const tail = middle ? Math.floor(keep * 0.4) : 0;
+    return chars.slice(0, keep - tail).join("").trimEnd() + "…" + (tail ? chars.slice(-tail).join("") : "");
+  };
+  let lo = 0;
+  let hi = chars.length - 1;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(cut(mid)).width <= max) lo = mid;
+    else hi = mid - 1;
   }
-  const last = s.includes("/") ? s.split("/").pop() : s;
-  const clean = last.replace(/[^A-Za-z0-9._ -]/g, "").trim();
-  return (clean.length > 28 ? clean.slice(0, 27) + "…" : clean) || L("未知模型", "Unknown model");
+  return cut(lo);
+}
+
+const rangeName = (range) => ({
+  today: L("今天", "Today"),
+  "7d": L("近 7 天", "Last 7 days"),
+  "30d": L("近 30 天", "Last 30 days"),
+  all: L("全部时间", "All time"),
+}[range] || range);
+
+/** The card's rows: the biggest models by name, everything else (and what the user hides) as one. They add up to the total. */
+function shareModels(report, hidden, room) {
+  const byName = new Map();
+  let tokens = 0;
+  let count = 0;
+  for (const m of report.models || []) {
+    if (hidden.has(m.model)) {
+      tokens += m.input + m.output;
+      count += 1;
+      continue;
+    }
+    // Two paths can end in the same name.
+    const name = m.label || modelLabel("");
+    const x = byName.get(name) || { name, tokens: 0, count: 0 };
+    x.tokens += m.input + m.output;
+    x.count += 1;
+    byName.set(name, x);
+  }
+  const rows = [...byName.values()].sort((a, b) => b.tokens - a.tokens);
+  if (rows.length + (count ? 1 : 0) > room) {
+    for (const x of rows.splice(room - 1)) {
+      tokens += x.tokens;
+      count += x.count;
+    }
+  }
+  if (count) {
+    const name = rows.length ? L(`其他 ${count} 个模型`, `${count} other ${count === 1 ? "model" : "models"}`) : L(`${count} 个模型`, enPl(count, "model"));
+    rows.push({ name, tokens, other: true });
+  }
+  return rows;
+}
+
+/** What the card is about besides tool and time, or "" if that is everything. */
+function shareSubject(scope, named) {
+  const parts = [];
+  if (scope.project) parts.push(named ? L("项目：", "Project: ") + projName(scope.project) : L("单个项目", "One project"));
+  if (scope.session) parts.push(named ? L("会话：", "Session: ") + (scope.session.title || L("(无标题)", "(untitled)")) : L("单个会话", "One session"));
+  return parts.join("  ·  ");
 }
 
 function roundRectPath(ctx, x, y, w, ht, r) {
@@ -3097,10 +3328,11 @@ function drawCanvasBrandMark(ctx, agentKey, x, y, boxSize, pal) {
   ctx.restore();
 }
 
-function drawShareCard(canvas, report, theme, range) {
+/** 1200×675, drawn at twice that. Nothing is written on it that the dialog doesn't show too. */
+function drawShareCard(canvas, report, { theme, scope, named, hidden }) {
   const W = 1200;
   const H = 675;
-  const SCALE = 2; // 2x Retina (2400x1350 physical pixels)
+  const SCALE = 2;
   canvas.width = W * SCALE;
   canvas.height = H * SCALE;
   const ctx = canvas.getContext("2d");
@@ -3148,8 +3380,24 @@ function drawShareCard(canvas, report, theme, range) {
         logoFg: "#FCFBF8",
       };
 
-  const fontSans = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif';
-  const fontMono = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+  const rootStyle = getComputedStyle(document.documentElement);
+  const fontSans = rootStyle.getPropertyValue("--font").trim() || "sans-serif";
+  const fontMono = rootStyle.getPropertyValue("--mono").trim() || "monospace";
+  const write = (text, x, y, { size = 14, weight = 400, color = pal.fg2, mono = false, max = 0, middle = false, right = false } = {}) => {
+    ctx.font = `${weight} ${size}px ${mono ? fontMono : fontSans}`;
+    ctx.fillStyle = color;
+    ctx.textAlign = right ? "right" : "left";
+    const shown = max ? fitText(ctx, text, max, middle) : text;
+    ctx.fillText(shown, x, y);
+    ctx.textAlign = "left";
+    return ctx.measureText(shown).width;
+  };
+  /** A figure is never cut: a long one is written smaller. */
+  const figure = (text, x, y, size, max) => {
+    let px = size;
+    do { ctx.font = `600 ${px}px ${fontSans}`; } while (ctx.measureText(text).width > max && --px > 12);
+    write(text, x, y, { size: px, weight: 600, color: pal.fg1 });
+  };
 
   // Flat editorial stock ground + crisp inner archival sheet (zero radial glows, zero hue gradients)
   ctx.fillStyle = pal.ground;
@@ -3193,23 +3441,12 @@ function drawShareCard(canvas, report, theme, range) {
   }
 
   ctx.textBaseline = "middle";
-  ctx.fillStyle = pal.fg1;
-  ctx.font = `600 21px ${fontSans}`;
-  ctx.fillText("hibernut", 110, 75);
+  const brandW = write("hibernut", 110, 75, { size: 21, weight: 600, color: pal.fg1 });
 
-  const brandW = ctx.measureText("hibernut").width;
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `400 14.5px ${fontSans}`;
-  ctx.fillText(L("·  本地 AI 编程记忆与 Token 用量", "·  Local AI Coding Memory & Token Usage"), 110 + brandW + 10, 75);
-
-  const rangeLabel = {
-    "30d": L("近 30 天", "Last 30 days"),
-    "7d": L("近 7 天", "Last 7 days"),
-    all: L("全部累计", "All time"),
-  }[range] || L("近 30 天", "Last 30 days");
-
-  ctx.font = `500 13.5px ${fontSans}`;
-  const pillW = Math.ceil(ctx.measureText(rangeLabel).width) + 28;
+  // Which days this is about
+  const when = [rangeName(scope.range), periodText(report, true)].filter(Boolean).join("  ·  ");
+  ctx.font = `500 14px ${fontSans}`;
+  const pillW = Math.ceil(ctx.measureText(when).width) + 28;
   const pillX = W - 64 - pillW;
   roundRectPath(ctx, pillX, 60, pillW, 30, 7);
   ctx.fillStyle = pal.pillBg;
@@ -3217,298 +3454,321 @@ function drawShareCard(canvas, report, theme, range) {
   ctx.strokeStyle = pal.hairline;
   ctx.lineWidth = 1;
   ctx.stroke();
-  ctx.fillStyle = pal.pillFg;
-  ctx.textAlign = "center";
-  ctx.fillText(rangeLabel, pillX + pillW / 2, 75);
-  ctx.textAlign = "left";
+  write(when, pillX + 14, 75, { weight: 500, color: pal.pillFg });
+  write(L("·  AI 编程 Token 用量", "·  AI coding token usage"), 110 + brandW + 10, 75, { size: 14.5, color: pal.fg3, max: pillX - 140 - brandW });
 
-  hRule(114);
+  hRule(110);
 
-  // Totals extraction (pure numbers only — zero private strings)
-  const tot = (report && report.total) || { input: 0, output: 0, cache_read: 0, calls: 0, cost: 0, unpriced_calls: 0 };
-  const freshTokens = (tot.input || 0) + (tot.output || 0);
-  const promptSum = (tot.input || 0) + (tot.cache_read || 0);
-  const cachePct = promptSum > 0 ? Math.round(((tot.cache_read || 0) / promptSum) * 100) + "%" : "0%";
-  const costText = fmtUsd(tot) === "—" ? "$0.00" : fmtUsd(tot);
-
-  // Upper KPI Band (3 hairline-divided editorial columns, y = 136..268)
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${fontSans}`;
-  ctx.fillText(L("累计消耗 Token（输入 + 输出）", "Total tokens (input + output)"), 64, 148);
-
-  ctx.fillStyle = pal.fg1;
-  ctx.font = `600 62px ${fontSans}`;
-  ctx.fillText(fmtTok(freshTokens), 62, 202);
-
-  ctx.fillStyle = pal.fg2;
-  ctx.font = `400 14.5px ${fontMono}`;
-  ctx.fillText(
-    L(`输入 ${fmtTok(tot.input || 0)}  ·  输出 ${fmtTok(tot.output || 0)}  ·  缓存读取 ${fmtTok(tot.cache_read || 0)}`,
-      `In ${fmtTok(tot.input || 0)}  ·  Out ${fmtTok(tot.output || 0)}  ·  Cache ${fmtTok(tot.cache_read || 0)}`),
-    64,
-    252,
-  );
-
-  vRule(624, 136, 268);
-
-  // Column 2: API List-Price Equiv. (clean primary ink)
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${fontSans}`;
-  ctx.fillText(L("API 标价折算", "API list-price equiv."), 654, 148);
-
-  ctx.fillStyle = pal.fg1;
-  ctx.font = `600 36px ${fontSans}`;
-  ctx.fillText(approxUsd(costText), 654, 202);
-
-  ctx.fillStyle = pal.fg2;
-  ctx.font = `400 14px ${fontSans}`;
-  ctx.fillText(L(`${n(tot.calls || 0)} 次模型请求`, enPl(tot.calls || 0, "model request")), 654, 252);
-
-  vRule(922, 136, 268);
-
-  // Column 3: Cache Hit Rate (clean primary ink)
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${fontSans}`;
-  ctx.fillText(L("缓存命中率", "Cache hit rate"), 952, 148);
-
-  ctx.fillStyle = pal.fg1;
-  ctx.font = `600 36px ${fontSans}`;
-  ctx.fillText(cachePct, 952, 202);
-
-  ctx.fillStyle = pal.fg2;
-  ctx.font = `400 14px ${fontSans}`;
-  ctx.fillText(L("上下文缓存复用", "Prompt cache reuse"), 952, 252);
-
-  hRule(290);
-
-  // Lower Two-Column Breakdown (y = 314..554, split by vertical hairline at x = 584)
-  vRule(584, 314, 554);
-
-  // Left Column: Tool Breakdown with Official Vector Path2D Marks
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${fontSans}`;
-  ctx.fillText(L("工具构成", "By tool"), 64, 328);
-
-  const rawAgents = Array.isArray(report && report.agents) ? report.agents : [];
-  const toolOrder = ["claude", "codex", "agy"];
-  const toolBarColors = { claude: "#D97757", codex: pal.codexBar, agy: pal.accent };
-  const toolRows = toolOrder.map((key) => {
-    const found = rawAgents.find((a) => a.agent === key);
-    const tks = found ? ((found.input || 0) + (found.output || 0)) : 0;
-    return { key, name: AG[key].name, tokens: tks, color: toolBarColors[key] };
-  }).sort((a, b) => b.tokens - a.tokens);
-
-  const toolSum = Math.max(toolRows.reduce((acc, x) => acc + x.tokens, 0), 1);
-
-  const barX = 64;
-  const barY = 352;
-  const barW = 488;
-  const barH = 10;
-  roundRectPath(ctx, barX, barY, barW, barH, 5);
-  ctx.fillStyle = pal.track;
-  ctx.fill();
-
-  const activeTools = toolRows.filter((t) => t.tokens > 0);
-  if (activeTools.length) {
-    ctx.save();
-    roundRectPath(ctx, barX, barY, barW, barH, 5);
-    ctx.clip();
-    let curX = barX;
-    activeTools.forEach((tr, idx) => {
-      const segW = idx === activeTools.length - 1 ? (barX + barW - curX) : Math.max(6, Math.round((tr.tokens / toolSum) * barW));
-      ctx.fillStyle = tr.color;
-      ctx.fillRect(curX, barY, Math.max(0, segW - (idx < activeTools.length - 1 ? 2 : 0)), barH);
-      curX += segW;
-    });
-    ctx.restore();
+  // Which tools, and which project or session if it is only one
+  const tot = report.total;
+  const tokensOf = (x) => x.input + x.output;
+  const tools = scope.agent
+    ? [scope.agent]
+    : (report.agents || []).filter((a) => a.calls > 0).map((a) => a.agent);
+  let bx = 64;
+  for (const key of tools.filter((k) => AG[k])) {
+    ctx.font = `500 14px ${fontSans}`;
+    const w = Math.ceil(ctx.measureText(AG[key].name).width) + 46;
+    roundRectPath(ctx, bx, 124, w, 30, 8);
+    ctx.fillStyle = pal.pillBg;
+    ctx.fill();
+    ctx.strokeStyle = pal.hairline;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    drawCanvasBrandMark(ctx, key, bx + 4, 128, 22, pal);
+    write(AG[key].name, bx + 33, 139, { weight: 500, color: pal.fg1 });
+    bx += w + 8;
   }
+  const subject = shareSubject(scope, named);
+  if (subject) write(subject, tools.length ? bx + 8 : bx, 139, { size: 14.5, max: W - 72 - bx });
 
-  toolRows.forEach((tr, idx) => {
-    const ry = 402 + idx * 56;
-    drawCanvasBrandMark(ctx, tr.key, barX, ry - 14, 28, pal);
-
-    ctx.fillStyle = pal.fg1;
-    ctx.font = `500 16px ${fontSans}`;
-    ctx.fillText(tr.name, barX + 40, ry);
-
-    const pctNum = freshTokens > 0 ? Math.round((tr.tokens / toolSum) * 100) : 0;
-    const pctStr = tr.tokens > 0 && pctNum === 0 ? "<1%" : `${pctNum}%`;
-    ctx.textAlign = "right";
-    ctx.fillStyle = pal.fg1;
-    ctx.font = `500 15.5px ${fontMono}`;
-    ctx.fillText(fmtTok(tr.tokens), barX + barW - 60, ry);
-    ctx.fillStyle = pal.fg3;
-    ctx.font = `400 14.5px ${fontMono}`;
-    ctx.fillText(pctStr, barX + barW, ry);
-    ctx.textAlign = "left";
-  });
-
-  // Right Column: Top 3 Models (single-hue hierarchy: accent on #1, neutral steps on #2 & #3)
-  const mBarX = 616;
-  const mBarW = 520;
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `500 14px ${fontSans}`;
-  ctx.fillText(L("主力模型", "Top models"), mBarX, 328);
-
-  const models = (Array.isArray(report && report.models) ? report.models : []).slice(0, 3);
-  const topModelTokens = Math.max(...models.map((m) => (m.input || 0) + (m.output || 0)), 1);
-
-  if (!models.length) {
-    ctx.fillStyle = pal.fg3;
-    ctx.font = `400 15px ${fontSans}`;
-    ctx.fillText(L("该周期暂无模型记录", "No model usage in this period"), mBarX, 434);
+  if (!tot.calls) {
+    write(L("这段时间没有请求", "No requests in this period"), 64, 344, { size: 30, weight: 600, color: pal.fg1 });
   } else {
-    models.forEach((m, idx) => {
-      const my = 374 + idx * 66;
-      const mTok = (m.input || 0) + (m.output || 0);
-      const pctNum = freshTokens > 0 ? Math.round((mTok / Math.max(freshTokens, 1)) * 100) : 0;
-      const pctStr = mTok > 0 && pctNum === 0 ? "<1%" : `${pctNum}%`;
+    // Four figures, the same as on the Usage page
+    const label = { weight: 500, color: pal.fg3 };
+    write(L("Token（输入 + 输出）", "Tokens (input + output)"), 64, 190, label);
+    figure(fmtTok(tokensOf(tot)), 62, 240, 60, 390);
+    write(L(`输入 ${fmtTok(tot.input)}  ·  输出 ${fmtTok(tot.output)}`, `${fmtTok(tot.input)} in  ·  ${fmtTok(tot.output)} out`), 64, 286, { max: 390 });
 
-      ctx.fillStyle = pal.fg1;
-      ctx.font = `500 15px ${fontMono}`;
-      ctx.fillText(safeShareModelName(m.model), mBarX, my);
+    vRule(476, 180, 296);
+    write(L("API 标价折算", "API list-price equiv."), 502, 190, label);
+    figure(costAmount(tot), 502, 240, 34, 222);
+    write(unpricedNote(tot) || L("折算参考，非实际账单", "Reference value, not a bill"), 502, 286, { max: 222 });
 
-      ctx.textAlign = "right";
-      ctx.fillStyle = pal.fg2;
-      ctx.font = `400 14.5px ${fontMono}`;
-      ctx.fillText(`${fmtTok(mTok)}  ${pctStr}`, mBarX + mBarW, my);
-      ctx.textAlign = "left";
+    vRule(738, 180, 296);
+    write(L("请求次数", "Requests"), 764, 190, label);
+    figure(n(tot.calls), 764, 240, 34, 160);
+    if (tot.reasoning) write(requestsNote(tot), 764, 286, { max: 166 });
 
-      roundRectPath(ctx, mBarX, my + 17, mBarW, 7, 3.5);
+    vRule(944, 180, 296);
+    write(L("缓存命中率", "Cache hit rate"), 970, 190, label);
+    figure(hitRate(tot), 970, 240, 34, 160);
+    write(L(`缓存读取 ${fmtTok(tot.cache_read)}`, `${fmtTok(tot.cache_read)} cache read`), 970, 286, { max: 166 });
+
+    hRule(316);
+
+    const all = tokensOf(tot);
+    const toolRows = (report.agents || []).filter((a) => a.calls > 0 && AG[a.agent]);
+    // With one tool its badge says it all, and the models get the whole width.
+    const wide = toolRows.length < 2;
+    if (!wide) {
+      vRule(584, 340, 556);
+      write(L("工具构成", "By tool"), 64, 350, label);
+      const barColors = { claude: "#D97757", codex: pal.codexBar, agy: pal.accent };
+      const [barX, barY, barW] = [64, 374, 488];
+      ctx.save();
+      roundRectPath(ctx, barX, barY, barW, 10, 5);
+      ctx.clip();
+      ctx.fillStyle = pal.track;
+      ctx.fillRect(barX, barY, barW, 10);
+      let x = barX;
+      toolRows.forEach((a, i) => {
+        const w = (tokensOf(a) / Math.max(all, 1)) * barW;
+        ctx.fillStyle = barColors[a.agent];
+        ctx.fillRect(x, barY, i < toolRows.length - 1 ? Math.max(w - 2, 1) : barX + barW - x, 10);
+        x += w;
+      });
+      ctx.restore();
+      toolRows.forEach((a, i) => {
+        const y = 422 + i * 50;
+        drawCanvasBrandMark(ctx, a.agent, barX, y - 14, 28, pal);
+        write(AG[a.agent].name, barX + 40, y, { size: 16, weight: 500, color: pal.fg1 });
+        write(fmtTok(tokensOf(a)), barX + barW - 60, y, { size: 15.5, weight: 500, color: pal.fg1, mono: true, right: true });
+        write(tokenShare(tokensOf(a), all), barX + barW, y, { size: 14.5, color: pal.fg3, mono: true, right: true });
+      });
+    }
+
+    const mx = wide ? 64 : 616;
+    const mw = W - 64 - mx;
+    write(L("模型", "Models"), mx, 350, label);
+    const models = shareModels(report, hidden, 4);
+    const most = Math.max(...models.map((m) => m.tokens), 1);
+    models.forEach((m, i) => {
+      const y = 386 + i * 48;
+      const right = `${fmtTok(m.tokens)}  ${tokenShare(m.tokens, all).padStart(4)}`;
+      const w = write(right, mx + mw, y, { size: 14.5, mono: true, right: true });
+      write(m.name, mx, y, { size: 15, weight: 500, color: m.other ? pal.fg2 : pal.fg1, mono: !m.other, max: mw - w - 24, middle: !m.other });
+      roundRectPath(ctx, mx, y + 14, mw, 7, 3.5);
       ctx.fillStyle = pal.track;
       ctx.fill();
-
-      const fillW = Math.max(8, Math.round((mTok / topModelTokens) * mBarW));
-      roundRectPath(ctx, mBarX, my + 17, fillW, 7, 3.5);
-      ctx.fillStyle = idx === 0 ? pal.accent : idx === 1 ? pal.bar2 : pal.bar3;
-      ctx.fill();
+      if (m.tokens > 0) {
+        roundRectPath(ctx, mx, y + 14, Math.max(8, (m.tokens / most) * mw), 7, 3.5);
+        ctx.fillStyle = m.other ? pal.bar3 : i === 0 ? pal.accent : pal.bar2;
+        ctx.fill();
+      }
     });
   }
 
-  hRule(576);
+  hRule(580);
 
-  // Editorial Footer (zero private paths, hostnames, emails, titles, or "0 B freed")
+  // About the whole library, not just what the card counts
   const o = S.ov || {};
-  const mem = o.memory || S.mem.status || {};
-  const remembered = Math.max(Number(o.sessions || 0), Number(mem.indexed_sessions || 0));
-  const freedBytes = overviewMetrics(o).freed;
-  const chunkCount = Number(mem.total_chunks ?? mem.indexed_chunks ?? 0);
-
-  const footLeft = freedBytes > 0
-    ? L(`已索引 ${n(remembered)} 个会话  ·  已释放 ${bytes(freedBytes)}`, `${sessionsN(remembered)} indexed  ·  ${bytes(freedBytes)} freed`)
-    : chunkCount > 0
-      ? L(`已索引 ${n(remembered)} 个会话  ·  ${n(chunkCount)} 段对话`, `${sessionsN(remembered)} indexed  ·  ${enPl(chunkCount, "passage")}`)
-      : L(`已索引 ${n(remembered)} 个会话`, `${sessionsN(remembered)} indexed`);
-  ctx.fillStyle = pal.fg2;
-  ctx.font = `500 14px ${fontSans}`;
-  ctx.fillText(footLeft, 64, 612);
-
-  ctx.textAlign = "right";
-  ctx.fillStyle = pal.fg3;
-  ctx.font = `400 14px ${fontMono}`;
-  ctx.fillText("100% local  ·  hibernut.com", W - 64, 612);
-  ctx.textAlign = "left";
+  const cov = o.coverage || (S.mem.status && S.mem.status.coverage);
+  const freed = overviewMetrics(o).freed;
+  const foot = [];
+  if (cov && cov.discovered_sessions > 0) {
+    foot.push(cov.complete
+      ? L(`hibernut 已索引 ${n(cov.fts_indexed_sessions)} 个会话`, `${enPl(cov.fts_indexed_sessions, "session")} indexed in hibernut`)
+      : L(`hibernut 已索引 ${n(cov.fts_indexed_sessions)} / ${n(cov.discovered_sessions)} 个会话`, `${n(cov.fts_indexed_sessions)} of ${enPl(cov.discovered_sessions, "session")} indexed in hibernut`));
+  }
+  if (freed > 0) foot.push(L(`已释放 ${bytes(freed)}`, `${bytes(freed)} freed`));
+  write(foot.join("  ·  "), 64, 613, { weight: 500 });
+  write(L("在本机统计  ·  hibernut.com", "Counted on this computer  ·  hibernut.com"), W - 64, 613, { color: pal.fg3, right: true });
 }
 
-async function openShareModal(initialRange) {
-  if (initialRange && ["7d", "30d", "all"].includes(initialRange)) {
-    S.share.range = initialRange;
-  }
-  const canvas = h("canvas", { id: "share-canvas", width: "2400", height: "1350" });
-  const dlLink = h("a", {
-    id: "share-download-link",
-    class: "btn ghost",
-    download: "hibernut-usage.png",
-    href: "#",
-    onclick: () => toast(L("已开始下载 PNG 分享卡", "Downloading PNG share card"), "ok"),
-  }, L("下载 PNG", "Download PNG"));
+/** What the card says, for those who can't see it. */
+function shareCardText(report, { scope, named }) {
+  const t = report.total;
+  return [
+    L("分享卡", "Share card"),
+    rangeName(scope.range),
+    periodText(report, true),
+    scope.agent ? AG[scope.agent].name : L("全部工具", "All tools"),
+    shareSubject(scope, named),
+    t.calls ? `${fmtTok(t.input + t.output)} Tokens` : L("没有请求", "No requests"),
+    t.calls ? L(`${n(t.calls)} 次请求`, requestsEn(t.calls)) : "",
+    t.calls ? costText(t) : "",
+  ].filter(Boolean).join(L("，", ", "));
+}
 
-  const copyBtn = h("button", {
-    type: "button",
-    id: "share-copy-btn",
-    class: "btn",
-    "data-dlg-ok": "1",
-    onclick: () => {
-      canvas.toBlob((blob) => {
-        if (!blob) { toast(L("生成图片失败", "Could not generate PNG"), "err"); return; }
-        if (navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined") {
-          navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]).then(
-            () => toast(L("分享卡图片已复制到剪贴板", "Share card copied to clipboard"), "ok"),
-            () => toast(L("当前环境限制剪贴板写入，请点击「下载 PNG」保存", "Clipboard blocked by browser — click Download PNG instead"), "info"),
-          );
-        } else {
-          toast(L("当前环境不支持复制图片，请点击「下载 PNG」", "Image clipboard unavailable — click Download PNG"), "info");
-        }
-      }, "image/png");
-    },
-  }, L("复制图片", "Copy image"));
-
+/** A share card of what `scope` covers: { range, agent, session, project }, as on the Usage page. */
+function openShareModal(scope) {
+  const sh = S.share;
+  sh.scope = { range: "30d", agent: "", session: null, project: "", ...scope };
+  Object.assign(sh, { named: true, report: null, error: "", loading: false });
   let ctl;
-  const rangeHost = h("div", { class: "seg", "data-seg": "share-range", role: "group", "aria-label": L("统计周期", "Time range") });
+  let timer = 0;
+  const canvas = h("canvas", { id: "share-canvas", role: "img" });
+  const rangeHost = h("div", { class: "seg", "data-seg": "share-range", role: "group", "aria-label": L("时间范围", "Time range") });
   const themeHost = h("div", { class: "seg", "data-seg": "share-theme", role: "group", "aria-label": L("卡片主题", "Card theme") });
+  const filterHost = h("div", { class: "share-filters" });
+  const stage = h("div", { class: "share-stage" });
+  const status = h("p", { class: "share-status", role: "status" });
+  const modelHost = h("div", { class: "share-models" });
+  const actions = h("div", { class: "actions tight" });
+  const isOpen = () => S.dlg && dlg.isConnected && !dlg.closest(".closing");
 
-  const syncDownloadHref = () => {
-    try { dlLink.href = canvas.toDataURL("image/png"); } catch {}
+  const load = async () => {
+    const seq = (openShareModal.seq = (openShareModal.seq || 0) + 1);
+    clearTimeout(timer);
+    sh.loading = true;
+    sh.error = "";
+    draw();
+    let report = null;
+    let error = "";
+    try { report = await api("/api/usage?" + scopeParams(sh.scope)); } catch (e) { error = e.message; }
+    if (seq !== openShareModal.seq || !isOpen()) return;
+    Object.assign(sh, { report, error, loading: false });
+    draw();
+    // Still being counted: look again until it is done.
+    if (report && !report.ready) timer = setTimeout(() => { if (isOpen()) load(); }, 2000);
+  };
+  const pick = (patch) => { Object.assign(sh.scope, patch); load(); };
+
+  const copyImage = () => canvas.toBlob((blob) => {
+    if (!blob) { toast(L("生成图片失败，请再试一次", "Could not make the image. Try again"), "err"); return; }
+    const instead = L("无法复制图片，请改用“下载 PNG”", "Could not copy the image. Use Download PNG instead");
+    if (!(navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined")) { toast(instead, "err"); return; }
+    navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]).then(
+      () => toast(L("图片已复制", "Image copied"), "ok"),
+      () => toast(instead, "err"),
+    );
+  }, "image/png");
+
+  const drawFilters = () => {
+    const chip = (id, label, icon, patch) => h("span", { class: "fchip" }, icon, h("span", { class: "fchip-t" }, label),
+      h("button", { type: "button", id, class: "icon-btn", "aria-label": L(`移除筛选“${label}”`, `Remove filter “${label}”`), onclick: () => pick(patch) }, IC.close()));
+    const { agent, project, session } = sh.scope;
+    filterHost.replaceChildren(...[
+      agent ? chip("share-no-agent", AG[agent].name, brandSvg(agent, 13), { agent: "" }) : null,
+      project ? chip("share-no-project", L("项目：", "Project: ") + projName(project), null, { project: "" }) : null,
+      session ? chip("share-no-session", L("会话：", "Session: ") + (session.title || L("(无标题)", "(untitled)")), null, { session: null }) : null,
+      project || session
+        ? h("label", { class: "check" },
+            h("input", { type: "checkbox", id: "share-named", checked: sh.named, onchange: (e) => { sh.named = e.target.checked; draw(); } }),
+            project && session ? L("图上显示项目名和会话标题", "Show project and session names on the image")
+              : project ? L("图上显示项目名", "Show the project name on the image") : L("图上显示会话标题", "Show the session title on the image"))
+        : null,
+    ].filter(Boolean));
+    filterHost.hidden = !filterHost.childElementCount;
   };
 
-  const fallbackReportFromOverview = () => {
-    const mu = (S.ov && S.ov.month_usage) || { input: 0, output: 0, cache_read: 0, calls: 0, cost: 0 };
-    return { total: mu, agents: [], models: [] };
+  const drawModels = () => {
+    const models = (sh.report && sh.report.models) || [];
+    modelHost.hidden = !models.length;
+    modelHost.replaceChildren(
+      h("div", { class: "share-models-head", id: "share-models-label" }, L("可以写在图上的模型名（只写用量最大的几个）", "Model names allowed on the image (only the biggest are named)")),
+      h("div", { class: "share-model-list", role: "group", "aria-labelledby": "share-models-label" }, models.map((m, i) => h("label", { class: "check" },
+        h("input", {
+          type: "checkbox",
+          id: "share-model-" + i,
+          checked: !sh.hidden.has(m.model),
+          onchange: (e) => { if (e.target.checked) sh.hidden.delete(m.model); else sh.hidden.add(m.model); draw(); },
+        }),
+        h("span", { class: "nm" }, m.label || modelLabel("")),
+        h("span", { class: "muted" }, fmtTok(m.input + m.output))))));
   };
 
-  const repaintModal = () => {
-    themeHost.replaceChildren(
-      ...[["dark", L("深色黑曜", "Dark")], ["light", L("暖白纸感", "Paper")]].map(([id, label]) =>
-        h("button", {
-          type: "button",
-          class: S.share.theme === id ? "on" : "",
-          onclick: () => { S.share.theme = id; repaintModal(); },
-        }, label)),
-    );
-    rangeHost.replaceChildren(
-      ...[["30d", L("近 30 天", "30d")], ["7d", L("近 7 天", "7d")], ["all", L("全部", "All")]].map(([id, label]) =>
-        h("button", {
-          type: "button",
-          class: S.share.range === id ? "on" : "",
-          onclick: () => { S.share.range = id; ensureRangeData(id); repaintModal(); },
-        }, label)),
-    );
+  const draw = () => {
+    const fid = dlg.contains(document.activeElement) ? document.activeElement.id : "";
+    const r = sh.report;
+    const seg = (host, id, list, now, set) => host.replaceChildren(...list.map(([v, label]) => h("button", {
+      type: "button",
+      id: `share-${id}-${v}`,
+      class: v === now ? "on" : "",
+      "aria-pressed": String(v === now),
+      onclick: () => set(v),
+    }, label)));
+    seg(rangeHost, "range", usageRanges(), sh.scope.range, (range) => pick({ range }));
+    seg(themeHost, "theme", [["dark", L("深色", "Dark")], ["light", L("浅色", "Light")]], sh.theme, (theme) => { sh.theme = theme; draw(); });
     requestAnimationFrame(() => placeSegs(dlg));
-    const rep = S.share.cache[S.share.range] || (S.share.range === "30d" ? fallbackReportFromOverview() : { total: {}, agents: [], models: [] });
-    drawShareCard(canvas, rep, S.share.theme, S.share.range);
-    syncDownloadHref();
+    drawFilters();
+    drawModels();
+
+    if (r) {
+      drawShareCard(canvas, r, sh);
+      canvas.setAttribute("aria-label", shareCardText(r, sh));
+    }
+    stage.setAttribute("aria-busy", String(sh.loading));
+    stage.replaceChildren(r
+      ? h("button", { type: "button", id: "share-zoom", class: "share-shot", "aria-label": L("放大预览", "Enlarge preview"), onclick: zoom }, canvas)
+      : sh.error
+        ? h("div", { class: "empty" },
+            h("span", { class: "h selectable" }, L("读取用量出错：", "Could not load usage: ") + sh.error),
+            h("button", { type: "button", id: "share-retry", class: "btn", onclick: load }, L("重试", "Try again")))
+        : h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+
+    const empty = r && r.ready && !r.total.calls;
+    status.textContent = sh.error ? "" : empty
+      ? L("这个范围内没有请求，没有可以分享的数字。换个时间，或去掉筛选。", "There are no requests in this range, so nothing to share. Pick another period or remove a filter.")
+      : r && !r.ready
+        ? L("还在统计用量，数完就能导出。", "Still counting usage. You can export once it is done.")
+        : L("图上只有总数、工具名和勾选的模型名。没勾选的模型算进“其他”，总数不变。", "The image shows totals, tool names and the ticked model names. Models you untick count as “other”; totals stay the same.");
+    const off = !r || !r.ready || !r.total.calls || sh.loading;
+    const file = r ? ["hibernut-usage", sh.scope.agent, r.start_date, r.end_date !== r.start_date ? r.end_date : ""].filter(Boolean).join("-") + ".png" : "";
+    actions.replaceChildren(
+      off
+        ? h("button", { type: "button", id: "share-download-link", class: "btn ghost", disabled: true }, L("下载 PNG", "Download PNG"))
+        : h("a", {
+            id: "share-download-link",
+            class: "btn ghost",
+            href: "#",
+            download: file,
+            onclick: (e) => {
+              try { e.currentTarget.href = canvas.toDataURL("image/png"); } catch {
+                e.preventDefault();
+                toast(L("生成图片失败，请再试一次", "Could not make the image. Try again"), "err");
+              }
+            },
+          }, L("下载 PNG", "Download PNG")),
+      h("button", { type: "button", id: "share-copy-btn", class: "btn", "data-dlg-ok": "1", disabled: off, onclick: copyImage }, L("复制图片", "Copy image")));
+
+    if (fid && document.activeElement !== $(fid)) {
+      const back = $(fid) || rangeHost.querySelector(".on");
+      if (back && !back.disabled) back.focus({ preventScroll: true });
+      else rangeHost.querySelector(".on").focus({ preventScroll: true });
+    }
   };
 
-  const ensureRangeData = async (rg) => {
-    if (S.share.cache[rg]) {
-      repaintModal();
-      return;
-    }
-    try {
-      const rep = await api("/api/usage?range=" + encodeURIComponent(rg));
-      S.share.cache[rg] = rep;
-      if (S.dlg && S.dlg.el.contains(canvas)) repaintModal();
-    } catch (e) {
-      toast(e.message, "err");
-    }
+  /** The whole card at a size one can read; on a phone it is wider than the screen and scrolls. */
+  const zoom = () => {
+    const big = h("canvas", { width: String(canvas.width), height: String(canvas.height), role: "img", "aria-label": canvas.getAttribute("aria-label") });
+    big.getContext("2d").drawImage(canvas, 0, 0);
+    const dialog = S.dlg;
+    const was = { ...dialog };
+    const close = () => {
+      Object.assign(dialog, was);
+      view.remove();
+      if ($("share-zoom")) $("share-zoom").focus({ preventScroll: true });
+    };
+    const view = h("div", { class: "share-view", role: "dialog", "aria-modal": "true", "aria-label": L("分享卡预览", "Share card preview"), onclick: close },
+      h("div", { class: "share-view-scroll" }, big),
+      h("button", { type: "button", class: "icon-btn", "aria-label": L("关闭预览", "Close preview"), onclick: stop(close) }, IC.close()));
+    // Esc, Enter and Tab belong to the preview while it is there.
+    Object.assign(dialog, { el: view, cancel: close, ok: close, close: (v) => { close(); was.close(v); } });
+    was.el.append(view);
+    view.querySelector("button").focus({ preventScroll: true });
   };
 
   const dlg = h("div", { class: "dialog share-dlg", role: "dialog", "aria-modal": "true", "aria-labelledby": "share-dlg-title" },
     h("div", { class: "share-head" },
-      h("h2", { id: "share-dlg-title" }, L("用量分享卡", "Usage Share Card")),
-      h("button", { type: "button", class: "icon-btn", "aria-label": L("关闭", "Close"), onclick: () => ctl.close(false) }, IC.close())),
+      h("h2", { id: "share-dlg-title" }, L("用量分享卡", "Usage share card")),
+      h("button", { type: "button", id: "share-close", class: "icon-btn", "aria-label": L("关闭", "Close"), onclick: () => ctl.close(false) }, IC.close())),
     h("div", { class: "share-controls" }, rangeHost, themeHost),
-    h("div", { class: "share-stage" }, canvas),
-    h("div", { class: "share-foot" },
-      h("span", { class: "share-privacy" }, L(
-        "仅绘制汇总数字与公开模型名，不包含项目路径、设备名、账号邮箱或会话标题。",
-        "Draws aggregated counts and public model names only — never paths, hostnames, emails, or titles.",
-      )),
-      h("div", { class: "actions tight" }, dlLink, copyBtn)));
+    filterHost,
+    stage,
+    modelHost,
+    h("div", { class: "share-foot" }, status, actions));
 
-  ctl = openModal(dlg);
-  repaintModal();
-  await ensureRangeData(S.share.range);
+  ctl = openModal(dlg, () => clearTimeout(timer));
+  $("share-close").focus({ preventScroll: true });
+  // From the Usage page: start with the very numbers that are on it.
+  const u = S.use;
+  if (S.page === "usage" && u.data && u.data.ready && !u.stale && String(scopeParams(sh.scope)) === String(scopeParams(u))) {
+    sh.report = u.data;
+    draw();
+  } else load();
 }
 
 // ----------------------------------------------------------------- Router & Refresh
@@ -3692,8 +3952,20 @@ window.addEventListener("hashchange", () => {
   const p = hashPage();
   if (p !== S.page) go(p);
 });
+let paneW = $("pane").clientWidth;
+let chartTimer = 0;
 window.addEventListener("resize", () => {
   placeSegs($("main"));
+  placeNavMark();
+  // The chart has as many dates under it as fit; draw it again once the width stays put.
+  clearTimeout(chartTimer);
+  if (S.page === "usage" && S.use.data) {
+    chartTimer = setTimeout(() => {
+      if ($("pane").clientWidth === paneW) return;
+      paneW = $("pane").clientWidth;
+      if (S.page === "usage") paint();
+    }, 150);
+  }
   if (S.dlg && S.dlg.el) placeSegs(S.dlg.el);
 }, { passive: true });
 $("drawer-close").addEventListener("click", closeDrawer);
