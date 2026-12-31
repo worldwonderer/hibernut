@@ -36,7 +36,7 @@ AI 编程工具会把每个会话都留在硬盘上：完整对话、工具输�
 - **归档**：手动挑选旧会话归档，或者让 hibernut 自动归档超过 30 天未修改的会话。第一次打开时由你选，选好之前不会归档任何东西。
 - **搜索**：活跃和已归档的会话一起搜，不用联网，可以按关键词，也可以按意思。
 - **恢复**：把会话放回原来的目录，用 `claude --resume`、`codex resume` 或 `agy --resume` 继续。
-- **用量**：每个请求只算一次，子代理和 `codex exec` 也算在内，会话归档后数据还在，可以导出成图片。
+- **用量**：工具记录下来的每个请求都只算一次，子代理和 `codex exec` 也算在内，会话归档后数据还在，可以导出成图片。
 
 ## 怎么用
 
@@ -104,6 +104,8 @@ hibernut service install                     # 在后台自动备份和归档，
 
 `recall` 找的是对话片段，只对上一部分词也会列出来。`search` 要求每个词都出现，先后不限；要按原文找一整句，就在单引号里再加一层双引号：`hibernut search '"跨域带不上 Cookie"'`。`archive --query` 也按这个规则挑选会话。
 
+超过 2,000 个字符的消息，`show` 只显示开头，并会注明。`export` 把整个对话写成 Markdown。
+
 `export --brief` 和 **复制给其他工具** 给出的内容一样：最早的提问加上最近的消息，最多 16,000 个字符，不含工具调用，密钥已遮盖。
 
 自动归档需要 hibernut 在后台运行（打开桌面版，或者运行 `hibernut service install`），并且在你保存恢复密钥之后才会开始。`hibernut init` 会列出你的会话，同时也等于选择了 30 天自动归档，除非你之前设置过 `auto-archive`。`4b9e1c2a` 代表会话 ID 的开头几位，用 `hibernut sessions` 可以查到。
@@ -118,7 +120,7 @@ hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.s
 hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
 ```
 
-只要有会话失败，或者备份位置连不上，`archive`、`backup` 和 `sync` 就以 1 退出，报告照样输出。第一次运行 `archive --yes` 会把恢复密钥输出到 stderr，并视为已经保存；在 CI 里请先运行 `hibernut key export <文件>`，免得密钥进日志。备份密码用环境变量 `HIBERNUT_PASSPHRASE` 传入，或者用 `--passphrase-stdin` 从标准输入读取。
+只要有会话失败，或者备份位置连不上，`archive`、`backup` 和 `sync` 就以 1 退出，报告照样输出。你指定的会话只要有一个没删掉，`delete` 也以 1 退出。第一次运行 `archive --yes` 会把恢复密钥输出到 stderr，并视为已经保存；在 CI 里请先运行 `hibernut key export <文件>`，免得密钥进日志。备份密码用环境变量 `HIBERNUT_PASSPHRASE` 传入，或者用 `--passphrase-stdin` 从标准输入读取。
 
 </details>
 
@@ -159,11 +161,11 @@ hibernut mcp install claude codex
 | `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | 只读，直接返回结果 |
 | `restore_session`、`archive_sessions` | 只提交请求，你在 hibernut 里批准之后才会执行 |
 
-`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。设置里可以关掉 AI 访问。
+`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。超过 4,000 个字符的消息，`read_session` 会先缩短，并告诉 AI 怎样接着往下读。设置里可以关掉 AI 访问。
 
 ### 3 · 用量和分享卡
 
-**用量** 页和 `hibernut usage` 按模型、工具、日期或单个请求显示输入、输出、缓存读取、命中率和请求数，范围可以是今天、7 天、30 天或全部。费用按内置的 API 标价表折算，只是等价金额，不是你的账单。没有公开价格的模型标为「未计价」，不会算成 $0。
+**用量** 页和 `hibernut usage` 按模型、工具、日期或单个请求显示输入、输出、缓存读取、命中率和请求数，范围可以是今天、7 天、30 天或全部。费用按内置的 API 标价表折算，只是等价金额，不是你的账单。没有公开价格的模型标为「未计价」，不会算成 $0。Claude Code 有些后台请求不写进记录，所以它自己统计的总数可能高出百分之几。
 
 **分享卡** 是一张 2400×1350 的 PNG，内容就是你当前筛选的时间、工具、项目或会话，在本机绘制。卡片上有总数、工具名和你勾选的模型名。只有按项目或会话筛选时，才会出现项目名或会话标题，也可以去掉。模型名里的路径、主机名和邮箱会被截掉。
 
