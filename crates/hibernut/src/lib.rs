@@ -13,6 +13,7 @@ pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod engine;
+mod han;
 pub mod i18n;
 pub mod index;
 pub mod lock;

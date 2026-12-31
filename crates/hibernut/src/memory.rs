@@ -23,6 +23,7 @@
 use crate::agents::AgentKind;
 use crate::config::Paths;
 use crate::engine::{Engine, Progress};
+use crate::han::{fold, fold_lower};
 use crate::index::{Index, SessionRow, State};
 use crate::transcript::{parse_ts, Role, Turn};
 use crate::util::now_ms;
@@ -96,6 +97,7 @@ pub struct MemoryStatus {
     pub unembedded_sessions: u64,
     pub total_chunks: u64,
     pub embedded_chunks: u64,
+    /// The whole of index.db, with its log.
     pub index_bytes: u64,
     pub synced_packs: u64,
     pub paused: bool,
@@ -161,7 +163,8 @@ pub struct RecallMatch {
     pub exact: Vec<String>,
     /// In another form, or only part of the word: `web` in `WebP`.
     pub partial: Vec<String>,
-    /// How this passage writes them where that differs: `shrank` for `shrink`.
+    /// How this passage writes them where that differs: `shrank` for `shrink`,
+    /// 備份 for 备份.
     pub forms: Vec<String>,
 }
 
@@ -1157,7 +1160,10 @@ fn signed_name(text: &str, start: usize, end: usize) -> Option<&str> {
 /// - `engine::sync_one` → itself, and the words `engine` and `sync_one`, whose
 ///   parts `sync` and `one` aren't whole words. Nor is the `web` of `WebP`;
 /// - `C++` and `.NET` → themselves, and what is left without the signs.
+///
+/// Traditional Chinese comes out as Simplified.
 fn each_token(text: &str, mut f: impl FnMut(&str, bool)) {
+    let text = &*fold(text);
     let mut it = text.char_indices().peekable();
     while let Some((start, c)) = it.next() {
         let mut end = start + c.len_utf8();
@@ -1347,8 +1353,9 @@ struct Term {
     after: Option<usize>,
 }
 
-fn parse_query(raw: &str) -> Vec<Term> {
+fn parse_query(typed: &str) -> Vec<Term> {
     let mut out: Vec<Term> = vec![];
+    let raw = &*fold(typed);
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
         let same = |x: char| if is_cjk(c) { is_cjk(x) } else { is_code_char(x) && !is_cjk(x) };
@@ -1362,11 +1369,14 @@ fn parse_query(raw: &str) -> Vec<Term> {
         if is_cjk(c) {
             let mut follows = false;
             let many = run.chars().count() > 2;
+            let mut show = typed[start..].chars();
             each_token(run, |t, _| {
                 let stops = t.chars().filter(|c| is_stop_char(*c)).count();
                 // Overlapping pairs say most things twice.
                 let weight = [if many { 0.6 } else { 1.0 }, 0.12, 0.02][stops.min(2)];
-                out.push(Term { show: t.into(), text: t.into(), parts: vec![], cjk: true, follows, ident: false, weight, after: None });
+                let as_typed = show.clone().take(t.chars().count()).collect();
+                show.next();
+                out.push(Term { show: as_typed, text: t.into(), parts: vec![], cjk: true, follows, ident: false, weight, after: None });
                 follows = true;
             });
             continue;
@@ -1495,86 +1505,113 @@ fn passage(title: &str, body: &str, segs: &[Seg]) -> String {
     out.trim().to_string()
 }
 
-/// Store a session's text for search, in place of what was there.
-fn store_chunks(index: &Index, row: &SessionRow, chunks: &[ChunkRecord], unreadable: bool) -> Result<()> {
+/// Take a passage out of the index. `title`: the one it was stored with.
+fn delete_chunk(index: &Index, title: &str, id: i64, ch: &ChunkRecord) -> Result<()> {
+    index.conn.prepare_cached("DELETE FROM memory_chunks WHERE id=?")?.execute([id])?;
+    index.conn.prepare_cached("DELETE FROM memory_vectors WHERE chunk_id=?")?.execute([id])?;
+    // It doesn't keep what it was given (see `index::SCHEMA`).
+    index.conn.prepare_cached("INSERT INTO memory_fts(memory_fts, rowid, title, tokens) VALUES('delete',?1,?2,?3)")?.execute(params![id, title_tokens(title), ch.tokens()])?;
+    Ok(())
+}
+
+fn title_tokens(title: &str) -> String {
+    tokenize_for_fts(title).join(" ")
+}
+
+/// The passages stored of a session, by their number, and the title they have.
+fn stored_chunks(index: &Index, key: &str) -> Result<(String, HashMap<u32, (i64, ChunkRecord)>)> {
+    let title = index.conn.prepare_cached("SELECT title FROM memory_sources WHERE key=?")?.query_row([key], |r| r.get(0)).optional()?.unwrap_or_default();
+    let mut st = index.conn.prepare_cached(&format!("SELECT {CHUNK_COLS}, id FROM memory_chunks WHERE key=?"))?;
+    let rows = st.query_map([key], |r| row_to_chunk(r).and_then(|c| Ok((c.chunk_idx, (r.get(CHUNK_COLS_N)?, c)))))?;
+    Ok((title, rows.collect::<Result<_, _>>()?))
+}
+
+/// Store a session's text for search, in place of what was there. Passages that
+/// are the same stay as they are, with their vectors: mostly all but the last
+/// one of a conversation that goes on. Returns how many were written.
+fn store_chunks(index: &Index, row: &SessionRow, chunks: &[ChunkRecord], unreadable: bool) -> Result<usize> {
     let clean = crate::redact::sanitize_memory;
     let title = clean(&row.meta.title);
-    let project = clean(&row.meta.project);
-    let title_tokens = tokenize_for_fts(&title).join(" ");
-    atomically(index, || {
-        delete_session_memory_inner(index, &row.key)?;
+    let tokens_of_title = title_tokens(&title);
+    index.atomically(|| {
+        let (old_title, mut old) = stored_chunks(index, &row.key)?;
+        let mut written = 0;
         for ch in chunks {
-            // Whoever made it: a pack may come from another computer.
-            let mut ch = ch.clone();
-            ch.body = clean(&ch.body);
-            let tokens = ch.tokens();
+            // It's found and embedded by the title, too.
+            let mut was = old.remove(&ch.chunk_idx);
+            let same = |was: &Option<(i64, ChunkRecord)>, body: &str| old_title == title && was.as_ref().is_some_and(|w| w.1.body == body && w.1.segs == ch.segs);
+            let mut body = Cow::Borrowed(ch.body.as_str());
+            if !same(&was, &body) {
+                // Whoever made it: a pack may come from another computer.
+                body = Cow::Owned(clean(&ch.body));
+            }
+            if same(&was, &body) {
+                let (id, w) = was.take().unwrap();
+                let place = |c: &ChunkRecord| (c.ts, c.turn_start, c.turn_end, c.msg_start, c.msg_end);
+                if place(&w) != place(ch) {
+                    index
+                        .conn
+                        .prepare_cached("UPDATE memory_chunks SET ts=?2, turn_start=?3, turn_end=?4, msg_start=?5, msg_end=?6 WHERE id=?1")?
+                        .execute(params![id, ch.ts, ch.turn_start, ch.turn_end, ch.msg_start, ch.msg_end])?;
+                }
+                continue;
+            }
+            if let Some((id, w)) = was {
+                delete_chunk(index, &old_title, id, &w)?;
+            }
+            let ch = ChunkRecord { body: body.into_owned(), ..ch.clone() };
             index
                 .conn
-                .prepare_cached(
-                    "INSERT INTO memory_chunks(key, chunk_idx, agent, session_id, device, title, project, ts, turn_start, turn_end, msg_start, msg_end, body, segs, tokens)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-                )?
-                .execute(params![
-                    row.key, ch.chunk_idx, row.agent.slug(), row.session_id, row.device, title, project, ch.ts, ch.turn_start, ch.turn_end, ch.msg_start, ch.msg_end,
-                    ch.body, serde_json::to_string(&ch.segs)?, tokens
-                ])?;
+                .prepare_cached("INSERT INTO memory_chunks(key, chunk_idx, ts, turn_start, turn_end, msg_start, msg_end, body, segs) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
+                .execute(params![row.key, ch.chunk_idx, ch.ts, ch.turn_start, ch.turn_end, ch.msg_start, ch.msg_end, ch.body, serde_json::to_string(&ch.segs)?])?;
             index
                 .conn
                 .prepare_cached("INSERT INTO memory_fts(rowid, title, tokens) VALUES(?1,?2,?3)")?
-                .execute(params![index.conn.last_insert_rowid(), title_tokens, tokens])?;
+                .execute(params![index.conn.last_insert_rowid(), tokens_of_title, ch.tokens()])?;
+            written += 1;
+        }
+        for (id, w) in old.into_values() {
+            delete_chunk(index, &old_title, id, &w)?;
         }
         index
             .conn
             .prepare_cached(
-                "INSERT INTO memory_sources(key, agent, session_id, device, fingerprint, snapshot, chunk_count, updated, unreadable)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO memory_sources(key, title, fingerprint, snapshot, chunk_count, updated, unreadable) VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(key) DO UPDATE SET title=?2, fingerprint=?3, snapshot=?4, chunk_count=?5, updated=?6, unreadable=?7, model_id=CASE WHEN ?8 THEN '' ELSE model_id END",
             )?
-            .execute(params![row.key, row.agent.slug(), row.session_id, row.device, row.fingerprint, row.snapshot, chunks.len() as i64, now_ms(), unreadable])?;
-        Ok(())
+            .execute(params![row.key, title, row.fingerprint, row.snapshot, chunks.len() as i64, now_ms(), unreadable, written > 0])?;
+        Ok(written)
     })
 }
 
-/// Add vectors to a session's chunks (id, scale, vector), unless its text has
-/// changed since they were read.
+/// Add vectors to passages of a session (id, scale, vector). The session has
+/// them once none is missing, unless its text has changed since it was read.
 fn store_vectors(index: &Index, key: &str, fingerprint: &str, model_id: &str, dims: usize, vectors: &[(i64, f32, Vec<u8>)]) -> Result<bool> {
-    let mut same = true;
-    atomically(index, || {
-        let n = index.conn.prepare_cached("UPDATE memory_sources SET model_id=?3 WHERE key=?1 AND fingerprint=?2 AND chunk_count=?4")?.execute(params![key, fingerprint, model_id, vectors.len() as i64])?;
-        same = n == 1 && vectors.iter().all(|v| index.conn.prepare_cached("SELECT 1 FROM memory_chunks WHERE id=?1 AND key=?2").and_then(|mut s| s.exists(params![v.0, key])).unwrap_or(false));
-        if !same {
-            index.conn.prepare_cached("UPDATE memory_sources SET model_id='' WHERE key=?1")?.execute([key])?;
-            return Ok(());
-        }
+    index.atomically(|| {
         for (id, scale, vec) in vectors {
             index
                 .conn
-                .prepare_cached("INSERT OR REPLACE INTO memory_vectors(chunk_id, model_id, dims, scale, vec) VALUES(?1,?2,?3,?4,?5)")?
-                .execute(params![id, model_id, dims as i64, *scale as f64, vec])?;
+                .prepare_cached("INSERT OR REPLACE INTO memory_vectors(chunk_id, model_id, dims, scale, vec) SELECT id,?3,?4,?5,?6 FROM memory_chunks WHERE id=?1 AND key=?2")?
+                .execute(params![id, key, model_id, dims as i64, *scale as f64, vec])?;
         }
-        Ok(())
-    })?;
-    Ok(same)
+        let n = index
+            .conn
+            .prepare_cached(&format!("UPDATE memory_sources SET model_id=?2 WHERE key=?1 AND fingerprint=?3 AND NOT EXISTS({NO_VECTOR})"))?
+            .execute(params![key, model_id, fingerprint])?;
+        Ok(n == 1)
+    })
 }
 
-fn atomically(index: &Index, f: impl FnOnce() -> Result<()>) -> Result<()> {
-    index.conn.execute_batch("SAVEPOINT memory")?;
-    match f() {
-        Ok(()) => Ok(index.conn.execute_batch("RELEASE memory")?),
-        Err(e) => {
-            let _ = index.conn.execute_batch("ROLLBACK TO memory; RELEASE memory");
-            Err(e)
-        }
+/// The passages of session ?1 without a vector of model ?2.
+const NO_VECTOR: &str = "SELECT c.id FROM memory_chunks c LEFT JOIN memory_vectors v ON v.chunk_id=c.id AND v.model_id=?2 WHERE c.key=?1 AND v.chunk_id IS NULL";
+
+/// Part of a transaction: see `Index::atomically`.
+pub fn delete_session_memory(index: &Index, key: &str) -> Result<()> {
+    let (title, chunks) = stored_chunks(index, key)?;
+    for (id, ch) in chunks.into_values() {
+        delete_chunk(index, &title, id, &ch)?;
     }
-}
-
-/// Its first statement writes, so the write lock is taken before anything is read.
-pub fn delete_session_memory_inner(index: &Index, key: &str) -> Result<()> {
     index.conn.prepare_cached("DELETE FROM memory_sources WHERE key=?")?.execute([key])?;
-    let ids: Vec<i64> = index.conn.prepare_cached("DELETE FROM memory_chunks WHERE key=? RETURNING id")?.query_map([key], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    for id in ids {
-        index.conn.prepare_cached("DELETE FROM memory_fts WHERE rowid=?")?.execute([id])?;
-        index.conn.prepare_cached("DELETE FROM memory_vectors WHERE chunk_id=?")?.execute([id])?;
-    }
     Ok(())
 }
 
@@ -1645,7 +1682,7 @@ fn todo(index: &Index, model: &str) -> Result<Vec<(String, bool)>> {
 }
 
 /// Read a session (from disk or its backup) and make it searchable by text.
-/// Returns how many passages it has.
+/// Returns how many passages are new.
 fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
     let messages = match engine.read_transcript(&row.key, None) {
         Ok((_, m)) => m,
@@ -1664,25 +1701,26 @@ fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
         }
     };
     let chunks = chunk_transcript(&messages, if row.mtime > 0 { row.mtime } else { row.meta.started });
-    store_chunks(&engine.index, row, &chunks, false)?;
+    let written = store_chunks(&engine.index, row, &chunks, false)?;
     if row.state != State::Local {
         // `scan` doesn't read these. After the index was lost there is only
         // the first and last message, from the list of backups.
-        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&messages, 200_000))?;
+        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&messages, usize::MAX))?;
     }
-    Ok(chunks.len())
+    Ok(written)
 }
 
-/// Give an indexed session its vectors, from the text already in the index.
+/// Give the passages of an indexed session the vectors they lack, from the text
+/// already in the index.
 fn embed_session(engine: &Engine, key: &str, embedder: &ActiveEmbedder) -> Result<usize> {
     let ix = &engine.index;
-    let Some(fp) = ix.conn.prepare_cached("SELECT fingerprint FROM memory_sources WHERE key=?")?.query_row([key], |r| r.get::<_, String>(0)).optional()? else { return Ok(0) };
+    let Some((fp, title)) = ix.conn.prepare_cached("SELECT fingerprint, title FROM memory_sources WHERE key=?")?.query_row([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(0) };
     let passages: Vec<(i64, String)> = ix
         .conn
-        .prepare_cached("SELECT id, title, body, segs FROM memory_chunks WHERE key=? ORDER BY chunk_idx")?
-        .query_map([key], |r| {
-            let segs: Vec<Seg> = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
-            Ok((r.get(0)?, passage(&r.get::<_, String>(1)?, &r.get::<_, String>(2)?, &segs)))
+        .prepare_cached(&format!("SELECT id, body, segs FROM memory_chunks WHERE id IN ({NO_VECTOR}) ORDER BY chunk_idx"))?
+        .query_map([key, embedder.model_id()], |r| {
+            let segs: Vec<Seg> = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+            Ok((r.get(0)?, passage(&title, &r.get::<_, String>(1)?, &segs)))
         })?
         .collect::<Result<_, _>>()?;
     let (ids, texts): (Vec<i64>, Vec<String>) = passages.into_iter().unzip();
@@ -1811,16 +1849,15 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
     if row.meta.project.is_empty() {
         row.meta.project = pack.project;
     }
-    // Chunks are numbered in order: `store_vectors` counts on it.
     let (chunks, vecs): (Vec<ChunkRecord>, Vec<(f32, Vec<u8>)>) = pack.chunks.into_iter().map(|c| (c.chunk, (c.scale, c.vec))).unzip();
     store_chunks(&engine.index, &row, &chunks, false)?;
     if row.state != State::Local {
         // As in `index_text`: it won't be read here again.
         let said: Vec<Turn> = chunks.iter().flat_map(|c| segments(&c.body, &c.segs)).map(|(s, t)| Turn { role: s.0, text: t.to_string(), ts: String::new(), echo: false }).collect();
-        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&said, 200_000))?;
+        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&said, usize::MAX))?;
     }
     if !pack.model_id.is_empty() && vecs.iter().all(|v| v.1.len() == pack.dims) {
-        let ids: Vec<i64> = engine.index.conn.prepare_cached("SELECT id FROM memory_chunks WHERE key=? ORDER BY id")?.query_map([&row.key], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let ids: Vec<i64> = engine.index.conn.prepare_cached("SELECT id FROM memory_chunks WHERE key=? ORDER BY chunk_idx")?.query_map([&row.key], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let vecs: Vec<_> = ids.into_iter().zip(vecs).map(|(id, (scale, vec))| (id, scale, vec)).collect();
         store_vectors(&engine.index, &row.key, &row.fingerprint, &pack.model_id, pack.dims, &vecs)?;
     }
@@ -1845,10 +1882,8 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
     };
     let coverage = coverage(&engine.index, if model_ready { &spec.id } else { "" })?;
     let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| engine.index.conn.query_row(sql, p, |r| r.get::<_, i64>(0)).map(|n| n.max(0) as u64);
-    let total_chunks = count("SELECT COUNT(*) FROM memory_chunks", &[])?;
+    let total_chunks = count("SELECT COALESCE(SUM(chunk_count), 0) FROM memory_sources", &[])?;
     let embedded_chunks = if model_ready { count("SELECT COUNT(*) FROM memory_vectors WHERE model_id=?", &[&spec.id])? } else { 0 };
-    let text_bytes = count("SELECT COALESCE(SUM(length(body) + length(tokens) + length(title) + 64), 0) FROM memory_chunks", &[])?;
-    let vec_bytes = count("SELECT COALESCE(SUM(length(vec) + 24), 0) FROM memory_vectors", &[])?;
     let synced_packs = engine.store.local.list("memory").map(|v| v.len() as u64).unwrap_or(0);
 
     Ok(MemoryStatus {
@@ -1869,7 +1904,7 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
         coverage,
         total_chunks,
         embedded_chunks,
-        index_bytes: text_bytes + vec_bytes,
+        index_bytes: engine.index.disk_bytes(),
         synced_packs,
         paused: paused(engine)?,
     })
@@ -1884,7 +1919,7 @@ fn drop_orphans(engine: &Engine) -> Result<usize> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for k in &orphans {
-        atomically(&engine.index, || delete_session_memory_inner(&engine.index, k))?;
+        engine.index.atomically(|| delete_session_memory(&engine.index, k))?;
     }
     Ok(orphans.len())
 }
@@ -1913,6 +1948,9 @@ pub fn catch_up(engine: &Engine, budget: std::time::Duration, mut go_on: impl Fn
         // One that can't be read is noted as such.
         let _ = index_text(engine, &row);
         done += 1;
+    }
+    if done > 0 {
+        engine.index.tidy()?;
     }
     Ok(done)
 }
@@ -1994,7 +2032,7 @@ pub fn rebuild(engine: &mut Engine, progress: Progress) -> Result<BackfillReport
     engine.index.conn.execute_batch(
         "BEGIN IMMEDIATE;
          DELETE FROM memory_vectors;
-         DELETE FROM memory_fts;
+         INSERT INTO memory_fts(memory_fts) VALUES('delete-all');
          DELETE FROM memory_chunks;
          DELETE FROM memory_sources;
          DELETE FROM kv WHERE substr(k, 1, 13)='mem-imported:';
@@ -2008,7 +2046,14 @@ pub fn rebuild(engine: &mut Engine, progress: Progress) -> Result<BackfillReport
             }
         }
     }
-    backfill(engine, None, false, progress)
+    let mut rep = backfill(engine, None, false, progress)?;
+    engine.index.tidy()?;
+    // Also what came from the packs.
+    let st = status(engine)?;
+    rep.indexed_sessions = (st.coverage.fts_indexed_sessions - st.coverage.unreadable_sessions) as usize;
+    rep.chunks_written = st.total_chunks as usize;
+    rep.chunks_embedded = st.embedded_chunks as usize;
+    Ok(rep)
 }
 
 /// Index specific session keys incrementally (called by `Engine::backup` and `Engine::archive`),
@@ -2275,7 +2320,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
 
     // 3. Look closely at each: which words it has, where, and who said them.
     let needles = needles(&terms);
-    let lower_query = query.to_lowercase();
+    let lower_query = fold_lower(&query);
     // One word is found as a term already.
     let phrase = (terms.len() > 1).then_some(lower_query.as_str());
     let mut titles: HashMap<&str, Found> = HashMap::new();
@@ -2314,7 +2359,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
                     }
                     whole += s * weights[i];
                 }
-                c.phrase |= seg.0 != Role::Tool && phrase.is_some_and(|p| text.to_lowercase().contains(p));
+                c.phrase |= seg.0 != Role::Tool && phrase.is_some_and(|p| fold_lower(text).contains(p));
                 c.message = c.message.max(whole / total_weight);
                 // Open at what was said rather than at a log, unless only the log has it.
                 let whole = if seg.0 == Role::Tool { whole * 0.6 } else { whole + 1e-4 };
@@ -2469,10 +2514,12 @@ fn segments_out(c: &ChunkRecord) -> Vec<RecallSegment> {
         .collect()
 }
 
-/// The words of the query this passage (or its title) has, as typed. Chinese
-/// has no spaces: pairs found next to each other are joined again.
+/// The words of the query (`query`: all of it, folded and in lower case) that
+/// this passage or its title has, as typed. Chinese has no spaces: pairs found next to each other are joined again.
 fn matched_terms(query: &str, terms: &[Term], c: &Candidate, title: Option<&Found>) -> RecallMatch {
-    let hay = c.chunk.body.to_lowercase();
+    let body = &c.chunk.body;
+    let folded = fold(body);
+    let hay = fold_lower(body);
     let mut m = RecallMatch::default();
     let mut joined = false;
     for (i, t) in terms.iter().enumerate() {
@@ -2489,9 +2536,10 @@ fn matched_terms(query: &str, terms: &[Term], c: &Candidate, title: Option<&Foun
             continue;
         }
         if t.cjk && t.follows && joined {
-            if let (Some(last), Some(end)) = (m.exact.last_mut(), t.text.chars().last()) {
+            if let (Some(last), Some(end)) = (m.exact.last_mut(), t.show.chars().last()) {
                 let longer = format!("{last}{end}");
-                if query.contains(&longer) && hay.contains(&longer) {
+                let same = fold(&longer);
+                if query.contains(&*same) && hay.contains(&*same) {
                     *last = longer;
                     continue;
                 }
@@ -2499,6 +2547,15 @@ fn matched_terms(query: &str, terms: &[Term], c: &Candidate, title: Option<&Foun
         }
         m.exact.push(t.show.clone());
         joined = t.cjk;
+    }
+    // In the other script: 備份 for 备份.
+    for typed in m.exact.iter().filter(|t| t.starts_with(is_cjk)) {
+        for (at, found) in folded.match_indices(&*fold(typed)) {
+            let written = &body[at..at + found.len()];
+            if written != typed && !m.forms.iter().any(|f| f == written) {
+                m.forms.push(written.to_string());
+            }
+        }
     }
     let stems: HashMap<Cow<str>, &str> = terms.iter().filter(|t| !t.cjk && t.weight >= 0.1).map(|t| (stem(&t.text), t.text.as_str())).collect();
     let mut other = |tok: &str, whole: bool| {

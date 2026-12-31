@@ -492,12 +492,12 @@ pub fn thread_names(root: &Path) -> HashMap<String, String> {
 }
 
 pub fn describe(root: &Root, found: &Found, names: &HashMap<String, String>) -> Result<(Meta, String)> {
-    let mut parsed = read(root, found, crate::transcript::Parsed::new(crate::transcript::SUMMARY_BUDGET))?;
+    let mut parsed = read(root, found, crate::transcript::Parsed::new(crate::transcript::FULL_BUDGET))?;
     if let Some(name) = names.get(&found.id) {
         parsed.meta.title = name.clone();
         parsed.meta.title_derived = false;
     }
-    let text = crate::transcript::search_text(&parsed.turns, 200_000);
+    let text = crate::transcript::search_text(&parsed.turns, usize::MAX);
     Ok((parsed.meta, text))
 }
 

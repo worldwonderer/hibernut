@@ -7,8 +7,11 @@
 use crate::agents::{AgentKind, Meta};
 use crate::usage::{Event, RequestFilter, Scope, Sort};
 use anyhow::Result;
+use crate::han::{fold, fold_lower};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +49,8 @@ pub struct Index {
     /// The file it was opened from. None in memory.
     file: Option<FileId>,
     path: PathBuf,
+    /// Something was deleted for good since the log was last cut.
+    deleted: Cell<bool>,
     /// Only while it's being closed, so after `conn`.
     closing: Option<std::fs::File>,
 }
@@ -54,6 +59,9 @@ pub struct Index {
 impl Drop for Index {
     fn drop(&mut self) {
         if self.file.is_some() {
+            if self.deleted.get() {
+                self.cut_log();
+            }
             self.closing = gate(&self.path, false);
         }
     }
@@ -74,6 +82,12 @@ type FileId = same_file::Handle;
 fn file_id(path: &Path) -> Option<FileId> {
     same_file::Handle::from_path(path).ok()
 }
+
+const BUSY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How large the log may get (bytes). SQLite starts it over by itself only when
+/// nobody else happens to write: two that index at the same time never let it.
+const LOG_LIMIT: u64 = 32 << 20;
 
 /// In `kv` of an index that was just made: it doesn't know yet what is in the
 /// local store.
@@ -303,8 +317,10 @@ pub struct ProjectRow {
 
 /// Bump when what is searched is made or kept differently. An index of another
 /// version loses it, and the next scan makes it again from the sessions.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const DROP_SEARCH: &str = "
+DROP TABLE IF EXISTS fts_places;
+DROP TABLE IF EXISTS texts;
 DROP TABLE IF EXISTS fts;
 DROP TABLE IF EXISTS fts_keys;
 DROP TABLE IF EXISTS memory_fts_terms;
@@ -314,6 +330,11 @@ DROP TABLE IF EXISTS memory_chunks;
 DROP TABLE IF EXISTS memory_vectors;
 ";
 
+/// Both full-text tables only have the words, not the text: it's in `texts` and
+/// `memory_chunks` already. To take something out they have to be told again
+/// what it was. `secure-delete`: then the words are gone at once, too. SQLite 3.46
+/// then forgets to note that the format is version 5, and takes the index for
+/// damaged. Nor may a row come back under the number it had: words would be lost.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_pack ON chunks(pack);
@@ -332,8 +353,11 @@ CREATE TABLE IF NOT EXISTS sessions(
   fingerprint TEXT NOT NULL DEFAULT '', snapshot TEXT NOT NULL DEFAULT '', backed_up INTEGER NOT NULL DEFAULT 0,
   archived_at INTEGER NOT NULL DEFAULT 0, meta_fp TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS sessions_sid ON sessions(session_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(key UNINDEXED, title, body, tokenize='trigram');
-CREATE TABLE IF NOT EXISTS fts_keys(key TEXT PRIMARY KEY, rid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, piece INTEGER NOT NULL, title TEXT NOT NULL, body BLOB NOT NULL, UNIQUE(key, piece));
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, body, tokenize='trigram', content='', columnsize=0);
+REPLACE INTO fts_config(k, v) VALUES('version', 5);
+INSERT INTO fts(fts, rank) VALUES('secure-delete', 1);
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_places USING fts5vocab(fts, instance);
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL, updated INTEGER NOT NULL, sessions INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, summary TEXT NOT NULL,
   created INTEGER NOT NULL, status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '');
@@ -349,18 +373,16 @@ CREATE TABLE IF NOT EXISTS usage_files(root TEXT NOT NULL, rel TEXT NOT NULL, si
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS deleted(id TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS memory_sources(
-  key TEXT PRIMARY KEY, agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
+  key TEXT PRIMARY KEY, title TEXT NOT NULL,
   fingerprint TEXT NOT NULL, snapshot TEXT NOT NULL DEFAULT '', model_id TEXT NOT NULL DEFAULT '',
   chunk_count INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL, unreadable INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS memory_chunks(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, chunk_idx INTEGER NOT NULL,
-  agent TEXT NOT NULL, session_id TEXT NOT NULL, device TEXT NOT NULL,
-  title TEXT NOT NULL, project TEXT NOT NULL, ts INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, chunk_idx INTEGER NOT NULL, ts INTEGER NOT NULL,
   turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL, msg_start INTEGER NOT NULL, msg_end INTEGER NOT NULL,
-  body TEXT NOT NULL, segs TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
-CREATE INDEX IF NOT EXISTS memory_chunks_key ON memory_chunks(key, chunk_idx);
-CREATE INDEX IF NOT EXISTS memory_chunks_filter ON memory_chunks(agent, ts);
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.+#''');
+  body TEXT NOT NULL, segs TEXT NOT NULL, UNIQUE(key, chunk_idx));
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.+#''', content='');
+REPLACE INTO memory_fts_config(k, v) VALUES('version', 5);
+INSERT INTO memory_fts(memory_fts, rank) VALUES('secure-delete', 1);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_terms USING fts5vocab(memory_fts, row);
 CREATE TABLE IF NOT EXISTS memory_vectors(
   chunk_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
@@ -430,9 +452,50 @@ impl Index {
         // as replaced, and not the other way round.
         let file = file_id(path);
         let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.busy_timeout(BUSY)?;
+        // Later it would take the write lock, and change nothing.
+        if std::fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL")?;
+        }
+        // What is deleted is overwritten.
+        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON; PRAGMA journal_size_limit={LOG_LIMIT};"))?;
         Index::set_up(conn, file, path)
+    }
+
+    /// Copy the log into the database and start a new one, unless others are in
+    /// the way for longer than a moment.
+    fn cut_log(&self) {
+        let _ = self.conn.busy_timeout(std::time::Duration::from_millis(if self.deleted.get() { 2000 } else { 100 }));
+        if self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).is_ok_and(|busy| busy == 0) {
+            self.deleted.set(false);
+        }
+        let _ = self.conn.busy_timeout(BUSY);
+    }
+
+    /// After a lot was written or deleted: give pages that are left over back to
+    /// the system. A few are used again soon.
+    pub fn tidy(&self) -> Result<()> {
+        let n = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+        if !self.conn.is_autocommit() || n("PRAGMA freelist_count")? <= (n("PRAGMA page_count")? / 5).max(2000) {
+            return Ok(());
+        }
+        // In steps, so that nobody waits long.
+        for _ in 0..n("PRAGMA freelist_count")? / 5000 + 1 {
+            let tx = self.begin()?;
+            {
+                // It stops at a row for each page.
+                let mut st = tx.prepare("PRAGMA incremental_vacuum(5000)")?;
+                let mut pages = st.query([])?;
+                while pages.next()?.is_some() {}
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// How much room the index takes on the disk.
+    pub fn disk_bytes(&self) -> u64 {
+        ["", "-wal"].iter().filter_map(|end| std::fs::metadata(beside(&self.path, end)).ok()).map(|m| m.len()).sum()
     }
 
     /// Whether this is still the index at `path`. Another process may have put
@@ -462,12 +525,19 @@ impl Index {
     fn set_up(conn: Connection, file: Option<FileId>, path: &Path) -> Result<Index> {
         // Without its file until it's done: `open` may hold the gate alone, and
         // closing it again would wait for that.
-        let mut index = Index { conn, file: None, path: path.to_path_buf(), closing: None };
-        let version = || index.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+        let mut index = Index { conn, file: None, path: path.to_path_buf(), deleted: Cell::new(false), closing: None };
+        index.conn.create_scalar_function("fold", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+            Ok(c.get_raw(0).as_str_or_null()?.map(|t| fold(t).into_owned()))
+        })?;
+        let number = |pragma: &str| index.conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, i64>(0));
+        let version = || number("user_version");
         if version()? == SCHEMA_VERSION {
+            index.shrink(number("auto_vacuum")?);
             index.file = file;
             return Ok(index);
         }
+        // All of the old search tables is about to go, with every page they had.
+        index.conn.execute_batch("PRAGMA secure_delete=OFF")?;
         let tx = index.begin()?;
         // Another process may have just done it.
         let had = version()?;
@@ -480,8 +550,19 @@ impl Index {
             }
         }
         tx.commit()?;
+        index.conn.execute_batch("PRAGMA secure_delete=ON")?;
+        index.shrink(number("auto_vacuum")?);
         index.file = file;
         Ok(index)
+    }
+
+    /// One from before free pages were given back: write it anew without them.
+    /// If someone is in the way, the next one to open it does.
+    fn shrink(&self, auto_vacuum: i64) {
+        if auto_vacuum == 0 && self.conn.path().is_some_and(|p| !p.is_empty()) {
+            let _ = self.conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+            self.cut_log();
+        }
     }
 
     // ---------- kv ----------
@@ -848,9 +929,13 @@ impl Index {
     }
 
     pub fn remove_session(&self, key: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM sessions WHERE key=?", [key])?;
-        self.delete_text(key)?;
-        self.atomically(|| crate::memory::delete_session_memory_inner(self, key))?;
+        self.atomically(|| {
+            self.conn.execute("DELETE FROM sessions WHERE key=?", [key])?;
+            self.delete_text(key)?;
+            crate::memory::delete_session_memory(self, key)
+        })?;
+        // The log still has it.
+        self.deleted.set(true);
         Ok(())
     }
 
@@ -913,18 +998,23 @@ impl Index {
                     wh.push("0".into());
                     continue;
                 }
+                let w = fold(&w);
                 let literal = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
                 let like = format!("%{literal}%");
-                // The index knows nothing shorter than three characters.
+                // The index has every three characters in a row. Of a shorter word it
+                // knows what comes after it, too.
                 let text = if w.chars().count() >= 3 {
                     args.push(Box::new(fts_phrase(&w)));
-                    "fts MATCH ?"
+                    "SELECT rowid FROM fts WHERE fts MATCH ?"
                 } else {
-                    args.push(Box::new(like.clone()));
-                    args.push(Box::new(like.clone()));
-                    r"body LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\'"
+                    let w = w.to_lowercase();
+                    args.push(Box::new(format!("{w}\u{10FFFF}")));
+                    args.push(Box::new(w));
+                    "SELECT doc FROM fts_places WHERE term<? AND term>=?"
                 };
-                wh.push(format!(r"(key IN (SELECT key FROM fts WHERE {text}) OR title LIKE ? ESCAPE '\' OR project LIKE ? ESCAPE '\' OR session_id LIKE ? ESCAPE '\')"));
+                wh.push(format!(
+                    r"(key IN (SELECT key FROM texts WHERE id IN ({text})) OR fold(title) LIKE ? ESCAPE '\' OR fold(project) LIKE ? ESCAPE '\' OR session_id LIKE ? ESCAPE '\')"
+                ));
                 args.push(Box::new(like.clone()));
                 args.push(Box::new(like));
                 args.push(Box::new(format!("{literal}%")));
@@ -963,70 +1053,108 @@ impl Index {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    fn text_rowid(&self, key: &str) -> Result<Option<i64>> {
-        Ok(self.conn.prepare_cached("SELECT rid FROM fts_keys WHERE key=?")?.query_row([key], |r| r.get(0)).optional()?)
+    /// Run `f` as one unit, also when another process writes at the same time: it
+    /// has the write lock before anything is read. Inside a transaction it's a part of that.
+    pub fn atomically<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.conn.is_autocommit() {
+            let tx = self.begin()?;
+            let r = f()?;
+            tx.commit()?;
+            return Ok(r);
+        }
+        self.conn.execute_batch("SAVEPOINT part")?;
+        let r = f();
+        self.conn.execute_batch(if r.is_ok() { "RELEASE part" } else { "ROLLBACK TO part; RELEASE part" })?;
+        r
     }
 
-    /// Run `f` as one unit, also when another process writes at the same time
-    /// (a savepoint nests inside the scan's transaction or starts its own).
-    fn atomically(&self, f: impl FnOnce() -> Result<()>) -> Result<()> {
-        self.conn.execute_batch("SAVEPOINT text")?;
-        match f() {
-            Ok(()) => Ok(self.conn.execute_batch("RELEASE text")?),
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK TO text; RELEASE text");
-                Err(e)
-            }
+    /// A session's title and text as they are kept: rows and pieces.
+    fn text(&self, key: &str) -> Result<(Vec<i64>, String, Vec<String>)> {
+        let mut st = self.conn.prepare_cached("SELECT id, title, body FROM texts WHERE key=? ORDER BY piece")?;
+        let mut rows = st.query([key])?;
+        let (mut ids, mut titles, mut pieces) = (vec![], String::new(), vec![]);
+        while let Some(r) = rows.next()? {
+            ids.push(r.get(0)?);
+            titles.push_str(r.get_ref(1)?.as_str()?);
+            pieces.push(unpack(r.get_ref(2)?.as_blob()?)?);
         }
-    }
-
-    /// Its first statement writes, so the write lock is taken before anything is read.
-    fn delete_text_inner(&self, key: &str) -> Result<()> {
-        let rids: Vec<i64> =
-            self.conn.prepare_cached("DELETE FROM fts_keys WHERE key=? RETURNING rid")?.query_map([key], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        for rid in rids {
-            self.conn.prepare_cached("DELETE FROM fts WHERE rowid=?")?.execute([rid])?;
-        }
-        Ok(())
+        Ok((ids, titles, pieces))
     }
 
     fn delete_text(&self, key: &str) -> Result<()> {
-        self.atomically(|| self.delete_text_inner(key))
+        let (ids, title, was) = self.text(key)?;
+        for (id, words) in ids.iter().zip(searched(&title, &was)) {
+            self.forget_words(*id, &words)?;
+        }
+        self.conn.prepare_cached("DELETE FROM texts WHERE key=?")?.execute([key])?;
+        Ok(())
     }
 
+    fn forget_words(&self, id: i64, (title, body): &(String, String)) -> Result<()> {
+        self.conn.prepare_cached("INSERT INTO fts(fts, rowid, title, body) VALUES('delete',?,?,?)")?.execute(params![id, title, body])?;
+        Ok(())
+    }
+
+    /// Only pieces that are different are written.
     pub fn set_text(&self, key: &str, title: &str, body: &str) -> Result<()> {
         let (title, body) = (crate::redact::sanitize_memory(title), crate::redact::sanitize_memory(body));
+        let now: Vec<String> = pieces(&body).map(str::to_string).collect();
         self.atomically(|| {
-            self.delete_text_inner(key)?;
-            self.conn.prepare_cached("INSERT INTO fts(key, title, body) VALUES(?,?,?)")?.execute([key, &title, &body])?;
-            let rid = self.conn.last_insert_rowid();
-            self.conn.prepare_cached("INSERT INTO fts_keys(key, rid) VALUES(?,?)")?.execute(params![key, rid])?;
+            let (ids, old_title, was) = self.text(key)?;
+            let (old_words, new_words) = (searched(&old_title, &was), searched(&title, &now));
+            for i in 0..was.len().max(now.len()) {
+                if old_words.get(i) == new_words.get(i) && was.get(i) == now.get(i) && (i > 0 || old_title == title) {
+                    continue;
+                }
+                if let Some(words) = old_words.get(i) {
+                    self.forget_words(ids[i], words)?;
+                    self.conn.prepare_cached("DELETE FROM texts WHERE id=?")?.execute([ids[i]])?;
+                }
+                if let Some((title_words, words)) = new_words.get(i) {
+                    self.conn
+                        .prepare_cached("INSERT INTO texts(key, piece, title, body) VALUES(?,?,?,?)")?
+                        .execute(params![key, i as i64, if i == 0 { &title } else { "" }, pack(&now[i])?])?;
+                    self.conn.prepare_cached("INSERT INTO fts(rowid, title, body) VALUES(?,?,?)")?.execute(params![self.conn.last_insert_rowid(), title_words, words])?;
+                }
+            }
             Ok(())
         })
     }
 
     pub fn has_text(&self, key: &str) -> Result<bool> {
-        Ok(self.text_rowid(key)?.is_some())
+        Ok(self.conn.prepare_cached("SELECT 1 FROM texts WHERE key=?")?.exists([key])?)
     }
 
     /// A short snippet around the query as a whole, or else its first word there is.
     pub fn snippet(&self, key: &str, q: &str) -> Result<String> {
-        let Some(rid) = self.text_rowid(key)? else { return Ok(String::new()) };
-        let body: Option<String> = self.conn.query_row("SELECT body FROM fts WHERE rowid=?", [rid], |r| r.get(0)).optional()?;
-        let Some(body) = body else { return Ok(String::new()) };
-        let lower = body.to_lowercase();
-        let found = std::iter::once(q.trim().to_string()).chain(search_words(q)).find_map(|w| lower.find(&w.to_lowercase()));
-        if let Some(mut pos) = found {
-            // Lowercasing can change byte lengths (K → k, İ → i̇): land on a char boundary of `body`.
-            pos = pos.min(body.len());
-            while !body.is_char_boundary(pos) {
-                pos -= 1;
+        let words: Vec<String> = std::iter::once(q.trim()).chain(search_words(q).iter().map(String::as_str)).map(fold_lower).collect();
+        let mut st = self.conn.prepare_cached("SELECT body FROM texts WHERE key=?1 AND piece BETWEEN ?2 AND ?3 ORDER BY piece")?;
+        // Which of them comes first, and in which piece.
+        let mut best: Option<(usize, i64)> = None;
+        let mut rows = st.query(params![key, 0, i64::MAX])?;
+        let mut text = String::new();
+        let mut n = 0;
+        while let (Some(r), true) = (rows.next()?, best.is_none_or(|b| b.0 > 0)) {
+            text.drain(..tail(&text));
+            text.push_str(&unpack(r.get_ref(0)?.as_blob()?)?);
+            let lower = fold_lower(&text);
+            if let Some(i) = words[..best.map_or(words.len(), |b| b.0)].iter().position(|w| lower.contains(w)) {
+                best = Some((i, n));
             }
-            let start = body[..pos].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
-            let tail: String = body[pos..].chars().take(120).collect();
-            return Ok(crate::util::one_line(&format!("{}{}", &body[start..pos], tail), 200));
+            n += 1;
         }
-        Ok(String::new())
+        drop(rows);
+        let Some((i, n)) = best else { return Ok(String::new()) };
+        let around = st.query_map(params![key, n - 1, n + 1], |r| r.get::<_, Vec<u8>>(0))?.map(|b| unpack(&b?)).collect::<Result<Vec<_>>>()?;
+        let body = around.concat();
+        // Lowercasing can change byte lengths (K → k, İ → i̇): land on a char boundary of `body`.
+        let mut pos = fold_lower(&body).find(&words[i]).unwrap_or(0).min(body.len());
+        while !body.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        let start = body[..pos].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
+        let tail: String = body[pos..].chars().take(120).collect();
+        Ok(crate::util::one_line(&format!("{}{}", &body[start..pos], tail), 200))
     }
 
     // ---------- devices ----------
@@ -1056,6 +1184,10 @@ impl Index {
     /// Start writing. Taking the write lock right away means waiting for another
     /// writer; reading first and writing later fails at once if there was one.
     pub fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
+        let large = || std::fs::metadata(beside(&self.path, "-wal")).is_ok_and(|m| m.len() > LOG_LIMIT);
+        if self.conn.is_autocommit() && self.file.is_some() && (self.deleted.get() || large()) {
+            self.cut_log();
+        }
         Ok(rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?)
     }
 
@@ -1277,7 +1409,6 @@ impl Index {
 
     /// Make `usage_cost(…)` available in queries: the list price in USD, or NULL.
     fn add_usage_cost(&self) -> Result<()> {
-        use rusqlite::functions::FunctionFlags;
         self.conn.create_scalar_function("usage_cost", 9, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
             let n = |i| c.get::<i64>(i).map(|v| v as u64);
             let e = Event {
@@ -1390,6 +1521,65 @@ pub struct Request {
     pub result: String,
 }
 
+/// What is looked for of a word, in characters. The start of a longer one tells
+/// enough, and SQLite takes no pattern of more than 50,000 bytes.
+const LONGEST_WORD: usize = 128;
+/// A text is kept and indexed in pieces of this many characters. When a
+/// conversation goes on, only the last one is written again.
+const PIECE: usize = 4096;
+
+/// At least one, also of nothing.
+fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let (piece, more) = rest?.split_at(rest?.char_indices().nth(PIECE).map_or(rest?.len(), |(i, _)| i));
+        rest = Some(more).filter(|m| !m.is_empty());
+        Some(piece)
+    })
+}
+
+/// Pieces are small and many: getting ready for each would take longer than the work.
+fn pack(piece: &str) -> Result<Vec<u8>> {
+    thread_local!(static PACKS: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> = const { std::cell::RefCell::new(None) });
+    PACKS.with_borrow_mut(|c| {
+        let c = match c {
+            Some(c) => c,
+            None => c.insert(zstd::bulk::Compressor::new(3)?),
+        };
+        Ok(c.compress(piece.as_bytes())?)
+    })
+}
+
+fn unpack(piece: &[u8]) -> Result<String> {
+    thread_local!(static UNPACKS: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) });
+    UNPACKS.with_borrow_mut(|d| {
+        let d = match d {
+            Some(d) => d,
+            None => d.insert(zstd::bulk::Decompressor::new()?),
+        };
+        Ok(String::from_utf8(d.decompress(piece, PIECE * 4)?)?)
+    })
+}
+
+/// Where the last characters of a piece start, as many as a word may have.
+fn tail(piece: &str) -> usize {
+    piece.char_indices().rev().nth(LONGEST_WORD - 1).map_or(0, |(at, _)| at)
+}
+
+/// What `fts` has of each piece: (title, text), the title with the first one.
+/// Each begins with the end of the one before, or a word where they meet would
+/// be in neither. After the end come two line breaks: see how short words are found.
+fn searched(title: &str, pieces: &[String]) -> Vec<(String, String)> {
+    let mut before = "";
+    let mut out = vec![];
+    for piece in pieces {
+        let title = if out.is_empty() { format!("{}\n\n", fold(title)) } else { String::new() };
+        out.push((title, format!("{}{}\n\n", fold(&before[tail(before)..]), fold(piece))));
+        before = piece;
+    }
+    out
+}
+
 /// What a search looks for: each word by itself, and "what is quoted" as one.
 fn search_words(q: &str) -> Vec<String> {
     let unseen = |c: char| c.is_control() && !c.is_whitespace();
@@ -1415,13 +1605,14 @@ fn search_words(q: &str) -> Vec<String> {
             }
         };
         rest = rest.trim_start_matches(space);
+        let word: String = word.chars().take(LONGEST_WORD).collect();
         if !word.is_empty() && !out.contains(&word) {
             out.push(word);
         }
     }
     // Nothing but quotes must not stand for "any session".
     if out.is_empty() {
-        out.push(q.trim_matches(space).replace(unseen, " "));
+        out.push(q.trim_matches(space).replace(unseen, " ").chars().take(LONGEST_WORD).collect());
     }
     // A pasted text: its first words tell it apart, also if it was wrapped anew.
     out.truncate(50);
@@ -1538,6 +1729,11 @@ mod tests {
         ] {
             assert_eq!(find(q), ids, "{q}");
         }
+        // Too long to be a pattern for SQLite, or endless to look for: its start counts.
+        ix.set_text("claude:s4", "Two lines", &format!("{} end", "x".repeat(300))).unwrap();
+        for (q, ids) in [("x".repeat(1_000_000), "s4"), ("测".repeat(17_000), ""), (format!("\"{}\"", "x y ".repeat(20_000)), "")] {
+            assert_eq!(find(&q), ids);
+        }
         for q in ["a AND", "NOT", "(orders", "orders*", "title:x", "NEAR(a b)", "^a", "-orders", "a\"b", "'", "\\", "{x}", "a\0b orders", "\0\0\0", "+++", "\"a\"\"b\""] {
             find(q);
         }
@@ -1551,6 +1747,149 @@ mod tests {
         assert!(snippet("orders checkpoint batch").contains("keeps a checkpoint after"));
         assert!(snippet("\"every batch\"").contains("every batch"));
         assert_eq!(snippet("orders"), "", "only in the title");
+    }
+
+    #[test]
+    fn both_chinese_scripts_find_each_other() {
+        let ix = Index::open_memory().unwrap();
+        for (id, title, project, body) in [("s1", "資料庫備份", "/w/測試", "先驗證，再還原。結果：扣費正常"), ("s2", "数据库备份", "/w/测试", "先验证，再还原。结果：扣费正常")] {
+            let meta = Meta { title: title.into(), project: project.into(), ..Default::default() };
+            ix.upsert_local("claude", AgentKind::Claude, id, "me", Some(&meta), 1, 1, 1, "fp").unwrap();
+            ix.set_text(&format!("claude:{id}"), title, body).unwrap();
+        }
+        let find = |q: &str| ix.list_sessions(&Filter { query: Some(q.into()), ..Default::default() }).unwrap().1;
+        // In the text, the title and the folder; of one, two and more characters, also the last ones.
+        for q in ["验证", "驗證", "先验证", "先驗證", "还原。结果", "還原。結果", "備份", "备份", "测试", "測試", "扣費正", "费", "費", "常", "正常"] {
+            assert_eq!(find(q), 2, "{q}");
+        }
+        assert_eq!((find("资料库"), find("数据"), find("常正")), (1, 1, 0));
+        // Shown as written.
+        assert_eq!(ix.snippet("claude:s1", "验证").unwrap(), "先驗證，再還原。結果：扣費正常");
+        assert_eq!(ix.snippet("claude:s2", "驗證").unwrap(), "先验证，再还原。结果：扣费正常");
+    }
+
+    /// All words of the text table: (term, doc, column, place).
+    fn words(ix: &Index) -> Vec<(String, i64, String, i64)> {
+        let mut st = ix.conn.prepare("SELECT p.term, t.piece, p.col, p.offset FROM fts_places p JOIN texts t ON t.id=p.doc ORDER BY 1,2,3,4").unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn a_long_text_is_found_to_the_end_and_only_its_last_piece_is_written_again() {
+        let ix = Index::open_memory().unwrap();
+        let line = |i: usize| format!("第{i}行：line {i} 的內容 of the conversation\n");
+        let mut body: String = (0..12_000).map(line).collect();
+        assert!(body.len() > 500_000);
+        ix.upsert_local("claude", AgentKind::Claude, "s", "me", Some(&Meta { title: "t".into(), ..Default::default() }), 1, 1, 1, "fp").unwrap();
+        let find = |q: &str| ix.list_sessions(&Filter { query: Some(q.into()), ..Default::default() }).unwrap().1;
+        ix.set_text("claude:s", "t", &body).unwrap();
+        // Also where two pieces meet.
+        let chars: Vec<char> = body.chars().collect();
+        for at in (PIECE - 60..chars.len() - 60).step_by(PIECE) {
+            for d in [0, 30, 57, 60] {
+                let q: String = chars[at + d..at + d + 60].iter().collect();
+                assert_eq!(find(&format!("\"{q}\"")), 1, "{at} {d}: {q}");
+            }
+        }
+        assert!(find("第11999行") == 1 && ix.snippet("claude:s", "第11999行").unwrap().contains("line 11999"));
+        // The snippet goes on in the next piece.
+        let q: String = chars[2 * PIECE - 40..2 * PIECE].iter().collect();
+        let near: String = chars[2 * PIECE - 40..2 * PIECE + 60].iter().collect();
+        assert!(ix.snippet("claude:s", &format!("\"{q}\"")).unwrap().contains(&crate::util::one_line(&near, 200)), "{q}");
+
+        let rows = || -> Vec<(i64, Vec<u8>)> { ix.conn.prepare("SELECT id, body FROM texts ORDER BY piece").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect() };
+        let (before, changes) = (rows(), ix.conn.total_changes());
+        ix.set_text("claude:s", "t", &body).unwrap();
+        assert_eq!(ix.conn.total_changes(), changes, "nothing is new");
+        body += &line(12_000);
+        ix.set_text("claude:s", "t", &body).unwrap();
+        let after = rows();
+        assert_eq!(before[..before.len() - 1], after[..before.len() - 1]);
+        assert!(find("第12000行") == 1 && find("第12001行") == 0);
+    }
+
+    /// The full-text table keeps no text, so it has to be told what to forget. After
+    /// any change it is as if it was made at once.
+    #[test]
+    fn changed_texts_leave_no_words_behind() {
+        let line = |n: u64| format!("{}\n", ["備份在第", "the checkpoint ", "İstanbul K8s é", "a\u{0}b", "😀 emoji "][n as usize % 5].repeat(1 + n as usize % 40));
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(Index::open(&path).unwrap());
+        let ix = Index::open(&path).unwrap();
+        let mut lines: Vec<String> = vec![];
+        for round in 0..120 {
+            let at = next() as usize % (lines.len() + 1);
+            match next() % 6 {
+                0 => lines.truncate(at),
+                1 if at < lines.len() => lines[at] = line(next()),
+                _ => (0..next() % 30).for_each(|_| lines.push(line(next()))),
+            }
+            let title = format!("標題 {}", round / 10);
+            ix.set_text("a", &title, &lines.concat()).unwrap();
+            if round % 20 == 19 {
+                let new = Index::open_memory().unwrap();
+                new.set_text("a", &title, &lines.concat()).unwrap();
+                assert!(words(&ix) == words(&new), "round {round}");
+                assert!(check(&path).unwrap(), "round {round}");
+            }
+        }
+        ix.remove_session("a").unwrap();
+        assert_eq!(ix.conn.query_row("SELECT COUNT(*) FROM fts_places", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    /// Someone who reads all the time, or writes, keeps SQLite from starting the log over.
+    #[test]
+    fn the_log_and_the_file_get_small_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let size = |end: &str| std::fs::metadata(beside(&path, end)).unwrap().len();
+        let ix = Index::open(&path).unwrap();
+        let reads = Index::open(&path).unwrap();
+        reads.conn.execute_batch("BEGIN; SELECT COUNT(*) FROM kv").unwrap();
+        for i in 0..50 {
+            ix.kv_set(&format!("{i}"), &"x".repeat(1_000_000)).unwrap();
+        }
+        assert!(size("-wal") > LOG_LIMIT);
+        assert_eq!(ix.disk_bytes(), size("") + size("-wal"));
+        reads.conn.execute_batch("COMMIT").unwrap();
+        ix.begin().unwrap().commit().unwrap();
+        assert_eq!(size("-wal"), 0);
+        let full = size("");
+        ix.conn.execute("DELETE FROM kv WHERE k<>'new'", []).unwrap();
+        ix.tidy().unwrap();
+        ix.cut_log();
+        assert!(size("") < full / 10, "{} of {full}", size(""));
+        assert!(check(&path).unwrap());
+    }
+
+    #[test]
+    fn a_deleted_text_is_gone_from_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let secret = "The zebra crossing was painted purple overnight";
+        let on_disk = || -> Vec<u8> { ["", "-wal"].iter().flat_map(|end| std::fs::read(beside(&path, end)).unwrap_or_default()).collect() };
+        let has = |t: &str| memchr::memmem::find(&on_disk(), t.as_bytes()).is_some();
+        // Another program has it open the whole time, so the log stays.
+        let other = Index::open(&path).unwrap();
+        let ix = Index::open(&path).unwrap();
+        for (id, text) in [("a", secret), ("b", "Something else about the crossing")] {
+            ix.upsert_local("claude", AgentKind::Claude, id, "me", Some(&Meta { title: text.into(), first_user: text.into(), ..Default::default() }), 1, 1, 1, "fp").unwrap();
+            ix.set_text(&format!("claude:{id}"), text, text).unwrap();
+        }
+        assert!(has(secret));
+        ix.remove_session("claude:a").unwrap();
+        drop(ix);
+        assert!(!has(secret));
+        let terms: Vec<String> = other.conn.prepare("SELECT DISTINCT term FROM fts_places").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(terms.iter().any(|t| t == "cro") && !terms.iter().any(|t| t == "zeb" || t == "urp"));
+        assert!(!has("zeb"));
     }
 
     #[test]
@@ -1576,7 +1915,7 @@ mod tests {
         ix.set_text("b", "t", "other body").unwrap();
         ix.set_text("a", "t", "second body").unwrap();
         assert!(ix.has_text("a").unwrap());
-        let n: i64 = ix.conn.query_row("SELECT COUNT(*) FROM fts", [], |r| r.get(0)).unwrap();
+        let n: i64 = ix.conn.query_row("SELECT COUNT(*) FROM texts", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
         assert!(ix.snippet("a", "second").unwrap().contains("second"));
         assert_eq!(ix.snippet("a", "first").unwrap(), "");
@@ -1611,13 +1950,16 @@ mod tests {
             let ix = Index::open(&path).unwrap();
             ix.upsert_local("claude", AgentKind::Claude, "a", "me", Some(&Meta { title: "t".into(), ..Default::default() }), 1, 1, 1, "fp").unwrap();
             ix.set_text("claude:a", "t", "old").unwrap();
-            ix.conn.execute_batch("PRAGMA user_version=1; DROP TABLE memory_chunks; CREATE TABLE memory_chunks(id INTEGER)").unwrap();
+            ix.conn.execute_batch("PRAGMA user_version=1; DROP TABLE memory_chunks; CREATE TABLE memory_chunks(id INTEGER); PRAGMA auto_vacuum=NONE; VACUUM;").unwrap();
         }
         for _ in 0..2 {
             let ix = Index::open(&path).unwrap();
             assert!(!ix.has_text("claude:a").unwrap());
             assert_eq!(ix.session_meta_fp("claude:a").unwrap().as_deref(), Some(""));
             assert_eq!(ix.conn.query_row("SELECT COUNT(msg_start) FROM memory_chunks", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            // What was dropped is given back.
+            assert_eq!(ix.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+            assert_eq!(ix.conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
     }
 

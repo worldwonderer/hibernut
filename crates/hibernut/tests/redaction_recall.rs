@@ -442,7 +442,7 @@ fn an_older_versions_text_never_stands_in_for_the_latest() {
     assert_eq!(packs.len(), 2);
     let latest = e.index.session(&format!("claude:{id}")).unwrap().unwrap().snapshot;
     packs.sort_by_key(|(k, _)| memory::pack_snapshot_id(k) == latest);
-    e.index.conn.execute_batch("DELETE FROM memory_sources; DELETE FROM memory_fts; DELETE FROM memory_chunks; DELETE FROM kv WHERE k LIKE 'mem-imported:%'").unwrap();
+    e.index.conn.execute_batch("DELETE FROM memory_sources; INSERT INTO memory_fts(memory_fts) VALUES('delete-all'); DELETE FROM memory_chunks; DELETE FROM kv WHERE k LIKE 'mem-imported:%'").unwrap();
     for (k, sealed) in &packs {
         memory::import_encrypted_pack(&e, k, sealed).unwrap();
     }
@@ -468,6 +468,125 @@ fn a_lost_index_finds_put_away_sessions_again() {
     memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
     assert_eq!(ask(&e, "wombat").hits.len(), 1);
     assert_eq!(e.index.list_sessions(&Filter { query: Some("wombat".into()), ..Default::default() }).unwrap().1, 1);
+}
+
+/// A conversation that goes on is read again and again. Passages that are the
+/// same stay, with their vectors; the rest is as if it was indexed at once.
+#[test]
+fn a_growing_session_only_writes_what_is_new() {
+    let w = World::new(true);
+    let id = "aaaaaaaa-1111-4222-8333-444444444444";
+    let mut says: Vec<Say> = (0..40).flat_map(|i| [user(format!("question {i} about module{i}")), ai(format!("module{i}: {}", "it is fine because of the checkpoint. ".repeat(30)))]).collect();
+    let mut e = w.engine(|_| ());
+    let index = |e: &mut Engine, says: &[Say]| {
+        w.claude(id, "/w/x", says);
+        e.scan(&no_progress).unwrap();
+        e.memory_backfill(None, &no_progress).unwrap()
+    };
+    let rows = |e: &Engine| -> Vec<(i64, String, i64, i64)> {
+        let mut st = e.index.conn.prepare("SELECT c.id, c.body, v.rowid, c.ts FROM memory_chunks c JOIN memory_vectors v ON v.chunk_id=c.id ORDER BY c.chunk_idx").unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    let terms = |e: &Engine| -> Vec<(String, i64, i64)> {
+        let mut st = e.index.conn.prepare("SELECT term, doc, cnt FROM memory_fts_terms ORDER BY 1").unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    index(&mut e, &says);
+    let first = rows(&e);
+    assert!(first.len() > 20);
+    says.extend([user("and the wombat?"), ai("The wombat did it.")]);
+    let rep = index(&mut e, &says);
+    assert!(rep.chunks_written <= 2 && rep.chunks_embedded == rep.chunks_written, "{rep:?}");
+    let grown = rows(&e);
+    assert_eq!(first[..first.len() - 1], grown[..first.len() - 1]);
+    assert!(ask(&e, "wombat").hits[0].text.contains("The wombat did it"));
+    let st = e.memory_status().unwrap();
+    assert_eq!((st.embedded_sessions, st.embedded_chunks, st.total_chunks), (1, grown.len() as u64, grown.len() as u64));
+
+    // Something else in the middle, and shorter.
+    says[30] = user("a question about gardening instead");
+    says.truncate(60);
+    index(&mut e, &says);
+    assert!(ask(&e, "wombat").hits.iter().all(|h| !h.text.contains("wombat")) && ask(&e, "gardening").hits[0].text.contains("gardening instead"));
+    let (now, words) = (rows(&e), terms(&e));
+    assert!(now[0] == first[0] && now.len() < first.len());
+    let rep = e.memory_rebuild(&no_progress).unwrap();
+    assert_eq!((rep.indexed_sessions, rep.chunks_written, rep.chunks_embedded), (1, now.len(), now.len()));
+    assert_eq!(terms(&e), words);
+    assert_eq!(rows(&e).into_iter().map(|r| (r.1, r.3)).collect::<Vec<_>>(), now.into_iter().map(|r| (r.1, r.3)).collect::<Vec<_>>());
+}
+
+/// `search` covers all of a session, however much is said and shown in it.
+#[test]
+fn search_reads_long_sessions_to_the_end() {
+    let w = World::new(false);
+    let says: Vec<Say> = (0..300).flat_map(|i| [user(format!("question {i}")), ai(format!("answer {i} {}", "很長的說明 with details, ".repeat(400)))]).chain([user("and the wombat?"), ai("It did it.")]).collect();
+    w.claude(&numbered(1), "/w/x", &says);
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    let find = |e: &Engine, q: &str| e.index.list_sessions(&Filter { query: Some(q.into()), ..Default::default() }).unwrap().1;
+    assert_eq!((find(&e, "wombat"), find(&e, "很长的说明")), (1, 1));
+    // Also once it is only read from its archive.
+    e.archive(&[format!("claude:{}", numbered(1))], ArchiveMode::Keep, false, &no_progress).unwrap();
+    e.memory_rebuild(&no_progress).unwrap();
+    assert_eq!(find(&e, "wombat"), 1);
+}
+
+#[test]
+fn recall_finds_both_chinese_scripts() {
+    let w = World::new(false);
+    w.claude(&numbered(1), "/w/x", &[user("怎么做备份"), ai("備份之前先驗證資料，備份之後再測試還原。")]);
+    w.claude(&numbered(2), "/w/x", &[user("別的問題"), ai("这里说的是网络设置。")]);
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    for (q, id, forms) in [("验证", 1, vec!["驗證"]), ("驗證", 1, vec![]), ("測試還原", 1, vec![]), ("测试还原", 1, vec!["測試還原"]), ("網絡設置", 2, vec!["网络设置"])] {
+        let r = ask(&e, q);
+        assert_eq!(r.hits.iter().map(|h| h.session_id.clone()).collect::<Vec<_>>(), [numbered(id)], "{q}");
+        // As typed, and as this passage writes it, for marking it.
+        assert_eq!((&r.hits[0].matched.exact, &r.hits[0].matched.forms), (&vec![q.to_string()], &forms.iter().map(|f| f.to_string()).collect()), "{q}");
+    }
+    assert!(ask(&e, "备份").hits[0].text.contains("備份之前先驗證"));
+}
+
+/// Sessions that are archived come back from their packs: they count too.
+#[test]
+fn rebuilding_says_how_much_there_is() {
+    let w = World::new(false);
+    for i in 0..3 {
+        w.claude(&numbered(i), "/w/x", &[user(format!("question {i}")), ai("yes")]);
+    }
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    e.archive(&[0, 1].map(|i| format!("claude:{}", numbered(i))), ArchiveMode::Keep, false, &no_progress).unwrap();
+    let rep = e.memory_rebuild(&no_progress).unwrap();
+    let st = e.memory_status().unwrap();
+    assert_eq!((rep.indexed_sessions, rep.chunks_written as u64, rep.remaining_sessions), (3, st.total_chunks, 0));
+    assert!(st.total_chunks >= 3 && st.index_bytes >= std::fs::metadata(e.paths.index_db()).unwrap().len());
+}
+
+/// Deleted for good means that nothing of it can be read in the index.
+#[test]
+fn a_deleted_session_leaves_nothing_in_the_index() {
+    let w = World::new(false);
+    let said = "The zebra crossing was painted purple overnight";
+    w.claude(&numbered(1), "/w/x", &[user("what happened"), ai(said)]);
+    w.claude(&numbered(2), "/w/x", &[user("something else"), ai("Nothing was painted.")]);
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    let on_disk = || ["index.db", "index.db-wal"].map(|f| String::from_utf8_lossy(&std::fs::read(w.paths().data_dir.join(f)).unwrap_or_default()).into_owned()).concat();
+    assert!(on_disk().contains(said));
+    let mut other = w.engine(|_| ());
+    let rep = other.delete(&[format!("claude:{}", numbered(1))], &no_progress).unwrap();
+    assert_eq!(rep.deleted.len(), 1, "{rep:?}");
+    drop(other);
+    assert!(!on_disk().contains("zebra") && !on_disk().contains("purple"));
+    let left: i64 = e.index.conn.query_row("SELECT COUNT(*) FROM memory_fts_terms WHERE term IN ('zebra', 'purple')", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(ask(&e, "painted").hits.len(), 1);
 }
 
 /// With masking off the person sees their own conversation as it is; what is

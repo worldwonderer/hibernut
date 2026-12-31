@@ -2195,8 +2195,8 @@ fn memory_status_cmd(json: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "  记忆片段：{} 个（含向量 {} 个）· 占用 {}",
-            "  Chunks:          {} ({} embedded) · {}",
+            "  记忆片段：{} 个（含向量 {} 个）· 索引文件 {}",
+            "  Chunks:          {} ({} embedded) · index file {}",
             st.total_chunks,
             st.embedded_chunks,
             human_bytes(st.index_bytes)
