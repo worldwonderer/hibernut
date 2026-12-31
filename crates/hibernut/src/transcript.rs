@@ -1005,6 +1005,25 @@ pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
     out
 }
 
+impl Parsed {
+    /// What an export of it doesn't have. `tools`: with the tool calls.
+    pub fn missing(&self, tools: bool) -> Option<String> {
+        let (calls, long): (Vec<usize>, Vec<usize>) = self.cut.iter().partition(|i| self.turns.get(**i).is_some_and(|t| t.role == Role::Tool));
+        let mut says = vec![];
+        if !long.is_empty() {
+            let which = long.iter().map(|i| format!("#{}", i + 1)).collect::<Vec<_>>().join(crate::i18n::s("、", ", "));
+            says.push(crate::t!("以下消息太长，只保留了开头：{which}。", "Too long, so only the beginning is here: {which}."));
+        }
+        if tools && !calls.is_empty() {
+            says.push(crate::i18n::s("较长的工具调用和输出有删节。", "Long tool calls and outputs are shortened.").into());
+        }
+        if self.truncated {
+            says.push(crate::i18n::s("会话太长，结尾部分没有包含在内。", "The conversation is too long; its end is not included.").into());
+        }
+        Some(says.join(crate::i18n::s("", " "))).filter(|s| !s.is_empty())
+    }
+}
+
 /// `to_markdown` with a line about the conversation below its title.
 pub fn with_note(md: String, note: Option<String>) -> String {
     match note {
