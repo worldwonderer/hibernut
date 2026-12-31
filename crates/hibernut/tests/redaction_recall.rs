@@ -840,7 +840,7 @@ fn everything_said_is_found_and_shown() {
     assert!(w.cli(&["recall", "quokkafault"]).contains("quokkafault"));
     for args in [&["show", "dddddddd"][..], &["export", "dddddddd"][..]] {
         let out = w.cli(args);
-        for said in ["wombatend\n", "**You** · #5\n\nechidnaword as well\n", "**You** · #7\n\n/fix the numbatpage\n"] {
+        for said in [if args[0] == "show" { " more characters]\n" } else { "wombatend\n" }, "**You** · #5\n\nechidnaword as well\n", "**You** · #7\n\n/fix the numbatpage\n"] {
             assert!(out.contains(said), "{args:?} {said}: {}", &out[out.len().saturating_sub(600)..]);
         }
     }

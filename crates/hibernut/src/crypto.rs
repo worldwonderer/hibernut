@@ -279,7 +279,7 @@ mod tests {
         use std::io::Read;
         let mut raw = vec![];
         ArmoredReader::new(costly.as_bytes()).read_to_end(&mut raw).unwrap();
-        let at = raw.windows(2).position(|b| b == b" 3").unwrap();
+        let at = raw.windows(3).position(|b| b == b" 3\n").unwrap();
         raw.splice(at..at + 2, *b" 40");
         let costly = WrappedKey { key: String::from_utf8_lossy(&raw).into_owned(), ..w };
         let bad = age::decrypt(&{ let mut i = age::scrypt::Identity::new(SecretString::from("correct horse".to_string())); i.set_max_work_factor(WORK_MAX); i }, &raw).unwrap_err();
