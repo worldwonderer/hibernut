@@ -196,15 +196,15 @@ If you lose both, the computer that made the backups can still open them, and yo
 
 ## Measured
 
-Release build of 0.3.0 on an Apple M1 Pro, with an invented library: 600 sessions, 1.1 GB with pasted screenshots, 7,826 passages in English and Chinese.
+Release build of 0.3.1 on an Apple M4, with an invented library: 600 sessions, 1.1 GB with pasted screenshots, 7,826 passages in English and Chinese.
 
 | | Full‑text | Full‑text + semantic |
 | :-- | :-- | :-- |
-| Search in the app, already open (median) | about 20 ms | about 39 ms |
-| `hibernut recall`, each time a new process (median) | about 44 ms | about 420 ms |
-| First MCP call after an AI tool starts hibernut (median) | about 54 ms | about 400 ms |
+| Search in the app, already open (median) | about 14 ms | about 24 ms |
+| `hibernut recall`, each time a new process (median) | about 23 ms | about 250 ms |
+| First MCP call after an AI tool starts hibernut (median) | about 24 ms | about 240 ms |
 
-A new process has to open the index, look for new sessions, and load the model if semantic search is on. The first full‑text index of this library took about 5 seconds. The command‑line program is 16 MB on Apple silicon; the semantic model is a separate 223 MB download.
+A new process has to open the index, look for new sessions, and load the model if semantic search is on. The first full‑text index of this library took about 3 seconds. The command‑line program is 16 MB on Apple silicon; the semantic model is a separate 223 MB download.
 
 ## Supported tools
 
