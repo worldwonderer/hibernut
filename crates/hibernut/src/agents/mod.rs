@@ -612,7 +612,10 @@ mod tests {
             .env_remove("CLAUDE_CONFIG_DIR")
             .output()
             .unwrap();
-        let want = format!("{}\r\n{}\r\n--resume\r\ns-1\r\nafter=", project.display(), store.parent().unwrap().display());
-        assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), want, "{}", String::from_utf8_lossy(&run.stderr));
+        let got = std::fs::read_to_string(&out).unwrap_or_default();
+        let (place, rest) = got.split_once("\r\n").unwrap_or_else(|| panic!("{got:?}\n{}", String::from_utf8_lossy(&run.stderr)));
+        // It may write a short name (`RUNNER~1`) out in full.
+        assert_eq!(Path::new(place).canonicalize().unwrap(), project.canonicalize().unwrap());
+        assert_eq!(rest, format!("{}\r\n--resume\r\ns-1\r\nafter=", store.parent().unwrap().display()));
     }
 }
