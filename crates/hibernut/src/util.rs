@@ -185,13 +185,13 @@ pub fn fit(s: &str, w: usize) -> String {
 
 /// Free bytes on the disk holding `path` (None where we can't tell).
 pub fn free_space(path: &Path) -> Option<u64> {
+    let mut p = path;
+    while !p.exists() {
+        p = p.parent()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let mut p = path;
-        while !p.exists() {
-            p = p.parent()?;
-        }
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
         // SAFETY: statvfs fills the struct we pass; c is a valid C string.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -201,11 +201,22 @@ pub fn free_space(path: &Path) -> Option<u64> {
         #[allow(clippy::unnecessary_cast)]
         Some(st.f_bavail as u64 * st.f_frsize as u64)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
-        None
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(folder: *const u16, for_me: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let name: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: the name ends in 0, `free` lives until the call returns, and
+        // the other two may be null.
+        let ok = unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
+        ok.then_some(free)
     }
+    #[cfg(not(any(unix, windows)))]
+    None
 }
 
 /// Lower the current thread's CPU and disk priority, for scheduled work that
@@ -462,6 +473,15 @@ pub fn pick_folder(prompt: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_space_is_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Also for a folder that isn't there yet.
+        for p in [tmp.path().to_path_buf(), tmp.path().join("not/yet")] {
+            assert!(free_space(&p).is_some_and(|n| n > 1_000_000 && n < 1 << 60), "{:?}", free_space(&p));
+        }
+    }
 
     #[test]
     fn a_process_runs_until_it_ends() {
