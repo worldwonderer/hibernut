@@ -451,13 +451,13 @@ fn main() -> anyhow::Result<()> {
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
         let mut new_status = None;
-        // macOS may end the page's process to get memory back, and the window
-        // would stay blank until the app is started again.
+        // macOS may end the page's process to get memory back. WebKit then loads
+        // the page again without its cookie, and the service turns it away.
         #[cfg(target_os = "macos")]
         if let (Event::UserEvent(UserEvent::Status(_)) | Event::WindowEvent { event: WindowEvent::Focused(true), .. }, Some(w)) = (&event, webview.as_ref()) {
-            let (proxy, ours) = (page_proxy.clone(), format!("\"{origin}/"));
-            let _ = w.evaluate_script_with_callback("location.href", move |at| {
-                if !at.starts_with(&ours) {
+            let proxy = page_proxy.clone();
+            let _ = w.evaluate_script_with_callback("typeof findCommand", move |is| {
+                if is != "\"function\"" {
                     let _ = proxy.send_event(UserEvent::PageGone);
                 }
             });
