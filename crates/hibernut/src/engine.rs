@@ -1032,13 +1032,15 @@ impl Engine {
         // Walking the folders can take a while on a big machine; say so.
         progress("scan", 0, 0, "");
         let bg = crate::util::is_background();
+        let names = agents::names::Names::load(&self.paths.folders_file());
         let per_root: Vec<agents::Listing> = std::thread::scope(|s| {
             let hs: Vec<_> = roots
                 .iter()
                 .map(|r| {
+                    let names = &names;
                     s.spawn(move || {
                         crate::util::inherit_background(bg);
-                        agents::look(r)
+                        agents::look_with(r, names)
                     })
                 })
                 .collect();
@@ -1067,6 +1069,7 @@ impl Engine {
         }
         let total = all_found.len();
         progress("scan", 0, total, "");
+        let fingerprints = crate::util::par_map(all_found.iter().collect(), crate::util::io_threads(), |(_, f)| f.fingerprint());
         let mut tx = Some(self.index.begin()?);
         let mut committed = std::time::Instant::now();
         // Commit now and then so readers (the web UI) see sessions appear
@@ -1096,15 +1099,24 @@ impl Engine {
         let mut todo: Vec<usize> = vec![];
         // If a key turns up twice, the last one found is the one kept.
         let last: HashMap<String, usize> = all_found.iter().enumerate().map(|(i, (_, f))| (session_key(&f.root, &f.id), i)).collect();
-        for (i, (root, f)) in all_found.iter().enumerate() {
+        let known = self.index.local_fingerprints(&device)?;
+        for (i, ((root, f), fp)) in all_found.iter().zip(fingerprints).enumerate() {
             maybe_commit!();
             let key = session_key(&f.root, &f.id);
-            if last.get(&key) != Some(&i) || left(root, f, &key)? {
+            if last.get(&key) != Some(&i) {
                 continue;
             }
-            let fp = f.fingerprint();
-            let need_meta = self.index.session_meta_fp(&key)?.as_deref() != Some(fp.as_str()) || !self.index.has_text(&key)?;
-            if need_meta || (kept_titles.contains(&key) && agents::has_tool_title(root, &f.id, &ctx)) {
+            let new_title = kept_titles.contains(&key) && agents::has_tool_title(root, &f.id, &ctx);
+            let has_text = self.index.has_text(&key)?;
+            // Mostly there is nothing new, and nothing to write.
+            if has_text && !new_title && known.get(&key) == Some(&fp) {
+                seen.insert(key);
+                continue;
+            }
+            if left(root, f, &key)? {
+                continue;
+            }
+            if new_title || !has_text || self.index.session_meta_fp(&key)?.as_deref() != Some(agents::text_fingerprint(root, f, &ctx).as_str()) {
                 todo.push(i);
             } else {
                 self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp)?;
@@ -1148,7 +1160,8 @@ impl Engine {
                         continue;
                     }
                     self.settle_title(&key, &mut meta, None)?;
-                    self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
+                    self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
+                    self.index.set_meta(&key, &meta, Some(&agents::text_fingerprint(root, f, ctx)))?;
                     self.index.set_text(&key, &meta.title, &text)?;
                     rep.changed += 1;
                     done += 1;
@@ -1179,7 +1192,7 @@ impl Engine {
         }
         let mut back: HashSet<String> = HashSet::new();
         for r in roots.iter().filter(|r| missing.iter().any(|(_, row)| row.root == r.label)).collect::<Vec<_>>() {
-            let l = agents::look(r);
+            let l = agents::look_with(r, &names);
             back.extend(l.found.iter().map(|f| session_key(&f.root, &f.id)));
             if !l.unread.is_empty() {
                 missing.retain(|(_, row)| row.root != r.label);
@@ -1206,10 +1219,14 @@ impl Engine {
         if roots.iter().any(|r| r.agent == AgentKind::Codex) {
             self.note_forks(&all_found, rep.unread.iter().any(|u| agents::agent_of_label(&u.label) == Some(AgentKind::Codex)))?;
         }
-        self.index.kv_set(UNREAD, &serde_json::to_string(&rep.unread)?)?;
+        let unread = serde_json::to_string(&rep.unread)?;
+        if self.index.kv_get(UNREAD)?.as_ref() != Some(&unread) {
+            self.index.kv_set(UNREAD, &unread)?;
+        }
         if let Some(t) = tx.take() {
             t.commit()?;
         }
+        names.save();
         progress("scan", total, total, "");
         Ok((rep, all_found))
     }
@@ -2746,6 +2763,8 @@ impl Engine {
             self.forget_forks(&rep.deleted)?;
         }
         if !rep.deleted.is_empty() {
+            // It has the names of their files. The next scan makes it again.
+            let _ = std::fs::remove_file(self.paths.folders_file());
             // Reclaim the backup space now; sync then removes it from destinations.
             self.reclaim(freed, false, progress)?;
             if !self.store.remotes.is_empty() {

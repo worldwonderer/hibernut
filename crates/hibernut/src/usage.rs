@@ -92,7 +92,7 @@ pub fn sources(root: &Root) -> Vec<Source> {
             let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
             for path in list(&root.path).flat_map(|project| list(&project)) {
                 match path.is_dir() {
-                    true => crate::agents::walk_files(&root.path, &path, &mut stats),
+                    true => crate::agents::walk_files(&root.path, &path, &Default::default(), &mut stats),
                     false => stats.extend(stat(&root.path, &path)),
                 }
             }

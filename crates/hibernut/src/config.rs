@@ -35,6 +35,10 @@ impl Paths {
     pub fn index_db(&self) -> PathBuf {
         self.data_dir.join("index.db")
     }
+    /// What the last scan remembers of the session folders, see `agents::names`.
+    pub fn folders_file(&self) -> PathBuf {
+        self.data_dir.join("folders")
+    }
     pub fn identity_file(&self) -> PathBuf {
         self.data_dir.join("identity.txt")
     }

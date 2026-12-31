@@ -8,7 +8,7 @@
 //! in `brain/<id>/.system_generated/subagents/<thread>.json` of the one that
 //! started it, and in the database.
 
-use super::{stat, walk_files, Found, Meta, Root};
+use super::{stat, walk_files, Found, Meta, Names, Root};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -44,6 +44,10 @@ fn conversations(root: &Root) -> Result<Vec<String>> {
 }
 
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    discover_all(root, &Names::default())
+}
+
+pub fn discover_all(root: &Root, names: &Names) -> Result<Vec<Found>> {
     let ids = conversations(root)?;
     let mut threads: HashMap<String, Vec<String>> = HashMap::new();
     let started = started_by(root, &ids);
@@ -56,7 +60,7 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     let own: Vec<String> = ids.into_iter().filter(|id| !started.contains_key(id)).collect();
     let found = crate::util::par_map(own, crate::util::io_threads(), |id| {
         let threads = threads.get(&id).map(Vec::as_slice).unwrap_or_default();
-        session(root, &annotations, id, threads)
+        session(root, &annotations, names, id, threads)
     });
     Ok(found.into_iter().flatten().collect())
 }
@@ -147,11 +151,11 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
     }
     let mut threads = all.split_off(1);
     threads.retain(|t| here(t) && began_with(&parents, &here, t).as_deref() == Some(id));
-    session(root, &annotation_paths(root), id.to_string(), &threads)
+    session(root, &annotation_paths(root), &Names::default(), id.to_string(), &threads)
 }
 
 /// `threads`: those it started, whose files go with it.
-fn session(root: &Root, annotations: &[std::path::PathBuf], id: String, threads: &[String]) -> Option<Found> {
+fn session(root: &Root, annotations: &[std::path::PathBuf], names: &Names, id: String, threads: &[String]) -> Option<Found> {
     let conv = root.path.join("conversations");
     let brain = root.path.join("brain");
     let mut files = vec![];
@@ -163,11 +167,11 @@ fn session(root: &Root, annotations: &[std::path::PathBuf], id: String, threads:
         }
         let b = brain.join(id);
         if b.is_dir() {
-            walk_files(&root.path, &b, &mut files);
+            walk_files(&root.path, &b, names, &mut files);
         }
         for a in annotations.iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(id)).unwrap_or(false)) {
             if a.is_dir() {
-                walk_files(&root.path, a, &mut files);
+                walk_files(&root.path, a, names, &mut files);
             } else if let Some(s) = stat(&root.path, a) {
                 files.push(s);
             }
@@ -233,8 +237,8 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
     let mut meta = Meta::default();
     let mut text = String::new();
     if let Some(t) = super::primary_file(root.agent, &found.id, &found.rels()) {
-        let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t), crate::transcript::SUMMARY_BUDGET)?;
-        text = crate::transcript::search_text(&parsed.turns, 200_000);
+        let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t), crate::transcript::FULL_BUDGET)?;
+        text = crate::transcript::search_text(&parsed.turns, usize::MAX);
         meta = parsed.meta;
     }
     if let Some(s) = summaries.get(&found.id) {

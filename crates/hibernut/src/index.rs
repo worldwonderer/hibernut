@@ -725,6 +725,13 @@ impl Index {
         Ok(self.conn.query_row("SELECT meta_fp FROM sessions WHERE key=?", [key], |r| r.get(0)).optional()?)
     }
 
+    /// The sessions here whose text has been read, and what their files were like then.
+    pub fn local_fingerprints(&self, device: &str) -> Result<HashMap<String, String>> {
+        let mut st = self.conn.prepare("SELECT key, fingerprint FROM sessions WHERE state='local' AND device=? AND meta_fp<>''")?;
+        let rows = st.query_map([device], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_local(
         &self,
@@ -1064,13 +1071,26 @@ impl Index {
              WHERE ?6+?7+?8+?10 > input+cache_read+cache_write+output
                 OR (?6+?7+?8+?10 = input+cache_read+cache_write+output AND (?5 <> model OR ?16 > ms))",
         )?;
+        // Of a conversation that goes on, nearly all are known: asking for them in
+        // one go is much faster than trying each.
+        let known = if events.len() > 32 { self.usage_counts(session)? } else { HashMap::new() };
         for e in events {
+            if known.get(&e.id).is_some_and(|(total, model, ms)| *total > e.total() || *total == e.total() && *model == e.model && *ms >= e.ms) {
+                continue;
+            }
             st.execute(params![
                 &e.id[..], agent.slug(), session, e.ts, e.model, e.input as i64, e.cache_read as i64, e.cache_write as i64,
                 e.cache_write_1h as i64, e.output as i64, e.reasoning as i64, e.fast, e.effort, e.kind, e.request, e.ms
             ])?;
         }
         Ok(())
+    }
+
+    /// The requests of a session: all its tokens, the model and how long it took.
+    fn usage_counts(&self, session: &str) -> Result<HashMap<[u8; 16], (u64, String, i64)>> {
+        let mut st = self.conn.prepare_cached("SELECT id, input+cache_read+cache_write+output, model, ms FROM usage_events WHERE session=?")?;
+        let rows = st.query_map([session], |r| Ok((r.get(0)?, (r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Take over from a damaged index what can still be read there and nothing
@@ -1139,9 +1159,19 @@ impl Index {
         Ok(archived)
     }
 
+    /// Whether `span` has so many of all requests that reading the table in its
+    /// own order is faster than going through the index on `ts`: ten times for all.
+    fn most_usage(&self, (from, to): (i64, i64)) -> Result<bool> {
+        let mut st = self.conn.prepare_cached("SELECT COUNT(*)*4 > (SELECT COUNT(*) FROM usage_events) FROM usage_events WHERE ts>=? AND ts<?")?;
+        Ok(st.query_row([from, to], |r| r.get(0))?)
+    }
+
     /// Hand every request in `span` (ms, end excluded) that `scope` lets through to `f`.
     pub fn each_usage(&self, span: (i64, i64), scope: Scope, mut f: impl FnMut(AgentKind, &Event)) -> Result<()> {
-        let (cond, args) = usage_where(span, scope);
+        let (mut cond, args) = usage_where(span, scope);
+        if scope.session.is_none() && self.most_usage(span)? {
+            cond = cond.replace("u.ts", "+u.ts"); // not by the index on it
+        }
         let sql = format!(
             "SELECT u.agent, u.ts, u.model, u.input, u.cache_read, u.cache_write, u.cache_write_1h, u.output, u.reasoning, u.fast FROM usage_events u WHERE {cond}"
         );
@@ -1422,6 +1452,42 @@ mod tests {
         ix.set_state("claude:2c81d0e4-aaaa", State::Archived).unwrap();
         let f = Filter { states: vec![State::Archived], ..Default::default() };
         assert_eq!(ix.list_sessions(&f).unwrap().1, 1);
+    }
+
+    /// Of the requests of a long session only what is new counts, also when most
+    /// of them are known; and all are found, however many of them are asked for.
+    #[test]
+    fn requests_that_are_known() {
+        let ix = Index::open_memory().unwrap();
+        let event = |n: u8, output: u64, ms: i64| Event { id: [n; 16], ts: n as i64, model: "m".into(), output, ms, ..Default::default() };
+        let mut events: Vec<Event> = (0..100).map(|n| event(n, 10, 5)).collect();
+        ix.add_usage(AgentKind::Claude, "claude:a", &events).unwrap();
+        // One that another session had first stays there.
+        ix.add_usage(AgentKind::Claude, "claude:b", &[event(100, 10, 5)]).unwrap();
+        let writes = ix.conn.total_changes();
+        ix.add_usage(AgentKind::Claude, "claude:a", &events).unwrap();
+        assert_eq!(ix.conn.total_changes(), writes);
+        events[1].output = 11;
+        events[2].output = 9;
+        events[3].ms = 6;
+        events[4].ms = 4;
+        events[5].model = "n".into();
+        events.extend([event(100, 10, 5), event(101, 10, 5)]);
+        ix.add_usage(AgentKind::Claude, "claude:a", &events).unwrap();
+        assert_eq!(ix.conn.total_changes(), writes + 4);
+        let get = |span: (i64, i64)| {
+            let mut all: Vec<(i64, u64, String)> = vec![];
+            ix.each_usage(span, Scope::default(), |_, e| all.push((e.ts, e.output, e.model.clone()))).unwrap();
+            all.sort();
+            all
+        };
+        let all = get((i64::MIN, i64::MAX));
+        assert_eq!(all.len(), 102);
+        assert_eq!((all[1].1, all[2].1, all[5].2.as_str()), (11, 10, "n"));
+        assert_eq!(ix.usage_times("claude:a").unwrap().len(), 101);
+        for (from, to) in [(0, 102), (10, 101), (90, 93), (101, 200), (200, 300)] {
+            assert_eq!(get((from, to)), all.iter().filter(|e| (from..to).contains(&e.0)).cloned().collect::<Vec<_>>());
+        }
     }
 
     #[test]

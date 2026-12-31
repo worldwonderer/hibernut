@@ -9,9 +9,11 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod names;
 
 use crate::config::Config;
 use anyhow::Result;
+use names::Names;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -165,13 +167,13 @@ impl Found {
     /// Changes whenever any file is added, removed, resized or touched.
     pub fn fingerprint(&self) -> String {
         let mut h = blake3::Hasher::new();
-        let mut files = self.files.clone();
+        let mut files: Vec<&FileStat> = self.files.iter().collect();
         files.sort_by(|a, b| a.rel.cmp(&b.rel));
         for f in files {
             h.update(f.rel.as_bytes());
             h.update(&f.size.to_le_bytes());
             h.update(&f.mtime.to_le_bytes());
-            h.update(f.link.unwrap_or_default().as_bytes());
+            h.update(f.link.as_deref().unwrap_or_default().as_bytes());
         }
         h.finalize().to_hex()[..32].to_string()
     }
@@ -235,6 +237,11 @@ pub struct Listing {
 /// `discover` for the scan. A folder that isn't there is no problem: then the
 /// tool isn't installed, or doesn't use it.
 pub fn look(root: &Root) -> Listing {
+    look_with(root, &Names::default())
+}
+
+/// `look`, with what is remembered of the folders.
+pub fn look_with(root: &Root, names: &Names) -> Listing {
     let mut unread = vec![];
     let subs: &[&str] = match root.agent {
         AgentKind::Claude => &["projects"],
@@ -247,9 +254,9 @@ pub fn look(root: &Root) -> Listing {
     }
     let found = match root.agent {
         _ if !root.path.is_dir() => Ok(vec![]),
-        AgentKind::Claude => claude::discover_all(root, &mut unread),
+        AgentKind::Claude => claude::discover_all(root, names, &mut unread),
         AgentKind::Codex => codex::discover_all(root, &mut unread),
-        AgentKind::Agy => agy::discover(root),
+        AgentKind::Agy => agy::discover_all(root, names),
     };
     let found = found.unwrap_or_else(|e| {
         let e = e.downcast::<std::io::Error>().unwrap_or_else(|e| std::io::Error::other(format!("{e:#}")));
@@ -322,6 +329,25 @@ pub fn has_tool_title(root: &Root, id: &str, ctx: &DescribeCtx) -> bool {
         AgentKind::Codex => ctx.codex_names(root).contains_key(id),
         AgentKind::Agy => ctx.agy_summaries(root).get(id).is_some_and(|s| !s.title.is_empty()),
     }
+}
+
+/// Changes whenever `describe` may come to something else: goes by the files it
+/// reads, not by everything the session has, and by what the tool says elsewhere.
+pub fn text_fingerprint(root: &Root, found: &Found, ctx: &DescribeCtx) -> String {
+    let own = format!("{}/", found.id);
+    let read = |f: &&FileStat| match root.agent {
+        // What its helpers write is in its folder.
+        AgentKind::Claude => !f.rel.contains(&own) || f.rel.ends_with("/custom-title.json"),
+        AgentKind::Codex => true,
+        AgentKind::Agy => f.rel.ends_with("transcript_full.jsonl") || f.rel.ends_with("transcript.jsonl"),
+    };
+    let files = Found { files: found.files.iter().filter(read).cloned().collect(), ..found.clone() }.fingerprint();
+    let said = match root.agent {
+        AgentKind::Claude => String::new(),
+        AgentKind::Codex => ctx.codex_names(root).get(&found.id).cloned().unwrap_or_default(),
+        AgentKind::Agy => ctx.agy_summaries(root).get(&found.id).map(|s| format!("{s:?}")).unwrap_or_default(),
+    };
+    blake3::hash(format!("{files} {said}").as_bytes()).to_hex()[..32].to_string()
 }
 
 /// Read a session's files from disk and work out its metadata and text.
@@ -464,18 +490,17 @@ pub(crate) fn stat(root: &Path, path: &Path) -> Option<FileStat> {
 /// All files and links in a session's folder `dir` (recursively), relative to
 /// `root`. Links to folders aren't followed: what is in there isn't the
 /// session's, or it's listed where it is.
-pub(crate) fn walk_files(root: &Path, dir: &Path, out: &mut Vec<FileStat>) {
-    for entry in walkdir::WalkDir::new(dir).min_depth(1).into_iter().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(ASIDE) {
-            continue;
+pub(crate) fn walk_files(root: &Path, dir: &Path, names: &Names, out: &mut Vec<FileStat>) {
+    let files = names.walk(dir);
+    // Most sessions have few, but one can have as many as all others together.
+    let threads = if files.len() < 2_000 { 1 } else { crate::util::io_threads() };
+    let found = crate::util::par_map(files, threads, |(path, link)| {
+        if path.file_name().unwrap_or_default().to_string_lossy().starts_with(ASIDE) {
+            return None;
         }
-        let ty = entry.file_type();
-        if ty.is_file() {
-            out.extend(stat(root, entry.path()));
-        } else if ty.is_symlink() {
-            out.extend(stat_link(root, dir, entry.path()));
-        }
-    }
+        if link { stat_link(root, dir, &path) } else { stat(root, &path) }
+    });
+    out.extend(found.into_iter().flatten());
 }
 
 /// A link in a session's folder `dir`. One to a file elsewhere counts as that
