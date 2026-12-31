@@ -1089,7 +1089,8 @@ impl Engine {
         }
         let total = all_found.len();
         progress("scan", 0, total, "");
-        let fingerprints = crate::util::par_map(all_found.iter().collect(), crate::util::io_threads(), |(_, f)| f.fingerprint());
+        // The second one also has the title that a tool keeps elsewhere.
+        let fingerprints = crate::util::par_map(all_found.iter().collect(), crate::util::io_threads(), |(r, f)| (f.fingerprint(), agents::text_fingerprint(r, f, &ctx)));
         let mut tx = Some(self.index.begin()?);
         let mut committed = std::time::Instant::now();
         // Commit now and then so readers (the web UI) see sessions appear
@@ -1136,10 +1137,10 @@ impl Engine {
             if left(root, f, &key)? {
                 continue;
             }
-            if new_title || !has_text || self.index.session_meta_fp(&key)?.as_deref() != Some(agents::text_fingerprint(root, f, &ctx).as_str()) {
+            if new_title || !has_text || self.index.session_meta_fp(&key)?.as_ref() != Some(&fp.1) {
                 todo.push(i);
             } else {
-                self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp)?;
+                self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp.0)?;
             }
             seen.insert(key);
         }
@@ -1221,7 +1222,16 @@ impl Engine {
         if tx.is_none() {
             tx = Some(self.index.begin()?);
         }
+        let mut started_by: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for r in roots.iter().filter(|r| r.agent == AgentKind::Agy && missing.iter().any(|(_, row)| row.root == r.label)) {
+            started_by.insert(r.label.clone(), agents::agy::all_started_by(r));
+        }
         for (key, row) in missing {
+            maybe_commit!();
+            // Not gone: only now it's known which one started this thread.
+            if let Some(by) = started_by.get(&row.root).and_then(|s| s.get(&row.session_id)) {
+                self.index.move_usage(&key, &session_key(&row.root, by))?;
+            }
             if back.contains(&key) || self.index.session_state(&key)? != Some(State::Local) || self.unfinished(&key)? {
                 continue;
             }
@@ -1246,6 +1256,7 @@ impl Engine {
         if let Some(t) = tx.take() {
             t.commit()?;
         }
+        self.index.purge()?;
         names.save();
         progress("scan", total, total, "");
         Ok((rep, all_found))
@@ -2704,6 +2715,8 @@ impl Engine {
                 d = dir.parent().map(Path::to_path_buf);
             }
         }
+        // Those that were empty before, too: they'd look like a session.
+        dirs.extend(own_dirs.iter().flat_map(walkdir::WalkDir::new).flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()));
         // Remove now-empty session folders, deepest first; never the agent's top folders.
         let keep: HashSet<PathBuf> = ["conversations", "brain", "annotations", "sessions", "archived_sessions"]
             .iter()
@@ -2807,6 +2820,8 @@ impl Engine {
             self.forget_forks(&rep.deleted)?;
         }
         if !rep.deleted.is_empty() {
+            // If it can't be done now, the next scan does it.
+            let _ = self.index.purge();
             // It has the names of their files. The next scan makes it again.
             let _ = std::fs::remove_file(self.paths.folders_file());
             // Reclaim the backup space now; sync then removes it from destinations.

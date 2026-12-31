@@ -2809,6 +2809,7 @@ function fmtDay(ms) {
 
 const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
 const roleBadge = (role) => h("span", { class: "role " + role }, roleName(role));
+const segBadge = (seg) => roleBadge(seg.role === "user" && notAsked(seg.text) ? "auto" : seg.role);
 
 /** Messages are counted from 0 in the API and from 1 on screen. Turns (轮) are something else: a question and all that follows it. */
 function messageText(first, last) {
@@ -2998,7 +2999,7 @@ function segmentRows(segs, id, find, mainIndex) {
     if (seg.message_index !== mainIndex && mainIndex !== ALL) {
       out.push(h("div", { class: "msg" },
         foldLine(key, open,
-          roleBadge(seg.role),
+          segBadge(seg),
           h("span", { class: "msg-no" }, messageText(seg.message_index)),
           open ? h("span", { class: "msg-text" }) : oneLine(seg.text, find)),
         open ? segBody(seg, find) : null));
@@ -3007,7 +3008,7 @@ function segmentRows(segs, id, find, mainIndex) {
     const cut = excerpt(seg.text, find);
     const more = cut.before || cut.after;
     out.push(h("div", { class: "msg main" },
-      h("div", { class: "msg-head" }, roleBadge(seg.role), h("span", { class: "msg-no" }, messageText(seg.message_index))),
+      h("div", { class: "msg-head" }, segBadge(seg), h("span", { class: "msg-no" }, messageText(seg.message_index))),
       !open && cut.before ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
       segBody(seg, find, open ? seg.text : cut.text),
       !open && cut.after ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,

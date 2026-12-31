@@ -28,19 +28,25 @@ fn conversations(root: &Root) -> Result<Vec<String>> {
             }
         }
     }
-    // Sessions that only have a brain folder (older versions) still count.
+    // Sessions that only have a brain folder (older versions) still count, but
+    // not what is left of one that was archived.
     let brain = root.path.join("brain");
     if brain.is_dir() {
         for e in std::fs::read_dir(&brain)?.flatten() {
             if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 let id = e.file_name().to_string_lossy().to_string();
-                if id.len() >= 32 && have.insert(id.clone()) {
+                if id.len() >= 32 && !have.contains(&id) && has_files(&e.path()) {
                     ids.push(id);
                 }
             }
         }
     }
+    ids.sort_unstable();
     Ok(ids)
+}
+
+fn has_files(dir: &Path) -> bool {
+    walkdir::WalkDir::new(dir).into_iter().flatten().any(|e| !e.file_type().is_dir())
 }
 
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
@@ -67,15 +73,25 @@ pub fn discover_all(root: &Root, names: &Names) -> Result<Vec<Found>> {
 
 /// Of these conversations, those that are threads of another one of them, and
 /// the one it all began with. If that isn't here, a thread stands on its own.
+/// So does one that is noted by two that have nothing to do with each other, as
+/// after a folder was copied: it must not go when one of them is deleted.
 fn started_by(root: &Root, ids: &[String]) -> HashMap<String, String> {
     let mut parents = known_parents(&root.path);
     let threads = crate::util::par_map(ids.iter().collect(), crate::util::io_threads(), |id: &String| threads_of(root, id));
+    let here: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let known: HashSet<String> = parents.keys().cloned().collect();
+    let mut twice: Vec<(String, &String)> = vec![];
     for (id, threads) in ids.iter().zip(threads) {
-        for t in threads {
-            parents.entry(t).or_insert_with(|| id.clone());
+        for t in threads.into_iter().filter(|t| !known.contains(t)) {
+            let by = parents.entry(t.clone()).or_insert_with(|| id.clone());
+            if by != id {
+                twice.push((t, id));
+            }
         }
     }
-    let here: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let top = |id: &str| began_with(&parents, &|p| here.contains(p), id).unwrap_or_else(|| id.to_string());
+    let unclear: Vec<String> = twice.into_iter().filter(|(t, by)| top(&parents[t]) != top(by)).map(|(t, _)| t).collect();
+    parents.retain(|t, _| !unclear.contains(t));
     let began = |id: &String| began_with(&parents, &|p| here.contains(p), id).map(|by| (id.clone(), by));
     ids.iter().filter_map(began).collect()
 }
@@ -127,15 +143,19 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
     if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
         return None;
     }
-    let conv = root.path.join("conversations");
-    let here = |id: &str| conv.join(format!("{id}.db")).exists() || conv.join(format!("{id}.pb")).exists() || (id.len() >= 32 && root.path.join("brain").join(id).is_dir());
-    if !here(id) {
+    let conv = |end: &str| root.path.join("conversations").join(format!("{id}{end}")).exists();
+    let here = conv(".db") || conv(".pb") || (id.len() >= 32 && has_files(&root.path.join("brain").join(id)));
+    if !here {
         return None;
     }
-    // Only its own notes and those of its threads. Those of all the others
-    // would tell whether it's a thread too, but nobody asks for one: it isn't
-    // listed.
+    // Going by its own notes and those of its threads, which is quick. Most
+    // have none. Only the notes of all others tell whose they really are.
     let mut parents = known_parents(&root.path);
+    let threads = |of: &[String]| -> Option<Vec<String>> {
+        let ids = conversations(root).ok()?;
+        let started = started_by(root, &ids);
+        (!started.contains_key(id)).then(|| ids.into_iter().filter(|t| of.contains(t) && started.get(t).is_some_and(|by| by == id)).collect())
+    };
     let mut all = vec![id.to_string()];
     let mut next = 0;
     while let Some(at) = all.get(next).cloned() {
@@ -146,11 +166,8 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
         all.extend(more);
         next += 1;
     }
-    if began_with(&parents, &here, id).is_some() {
-        return None;
-    }
-    let mut threads = all.split_off(1);
-    threads.retain(|t| here(t) && began_with(&parents, &here, t).as_deref() == Some(id));
+    let started = all.split_off(1);
+    let threads = if started.is_empty() && !parents.contains_key(id) { vec![] } else { threads(&started)? };
     session(root, &annotation_paths(root), &Names::default(), id.to_string(), &threads)
 }
 

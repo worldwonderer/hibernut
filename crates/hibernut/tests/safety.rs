@@ -408,6 +408,66 @@ fn threads_go_with_the_conversation_that_started_them() {
     assert!(ids[..3].iter().flat_map(|id| files(id)).all(|f| !f.exists()) && there(&ids[3]));
 }
 
+/// It becomes known only later who started a thread: when that one is archived
+/// already, the thread stays what it is. Else it moves there, with what it used.
+#[test]
+fn a_thread_that_is_noted_late() {
+    let ids = [1, 2, 3, 4].map(|n| format!("5a5a5a5a-1111-4222-8333-00000000000{n}"));
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let keys = ids.clone().map(|id| conversation(base, &id));
+    let db = rusqlite::Connection::open(base.join("agy-ide/conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id, parent_conversation_id)").unwrap();
+    std::fs::create_dir_all(base.join(format!("agy-ide/brain/{}/.tempmediaStorage", ids[0]))).unwrap();
+    let step = json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon-high","input_tokens":700,"output_tokens":9});
+    let log = base.join(format!("agy-ide/brain/{}/.system_generated/logs/transcript_full.jsonl", ids[3]));
+    old(log, &format!("{step}\n"));
+
+    let mut e = engine(base);
+    e.scan(&no_progress).unwrap();
+    e.scan_usage(&no_progress).unwrap();
+    assert_eq!(e.archive(&keys[..1], ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    assert!(!base.join(format!("agy-ide/brain/{}", ids[0])).exists(), "no empty folders stay");
+    // As older versions left it.
+    std::fs::create_dir_all(base.join(format!("agy-ide/brain/{}/.tempmediaStorage", ids[0]))).unwrap();
+    for (by, thread) in [(0, 1), (2, 3)] {
+        db.execute("INSERT INTO conversation_summaries VALUES(?, ?)", [&ids[thread], &ids[by]]).unwrap();
+    }
+    e.scan(&no_progress).unwrap();
+    let states: Vec<_> = keys.iter().map(|k| e.index.session_state(k).unwrap()).collect();
+    use hibernut::index::State::{Archived, Local};
+    assert_eq!(states, [Some(Archived), Some(Local), Some(Local), None]);
+    assert_eq!(e.index.usage_times(&keys[2]).unwrap().iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["subagent"]);
+    assert!(e.index.usage_times(&keys[3]).unwrap().is_empty());
+
+    e.delete(&keys[..1], &no_progress).unwrap();
+    assert!(base.join(format!("agy-ide/conversations/{}.db", ids[1])).exists());
+}
+
+/// A record that `verify` writes again says that its version must stay, too.
+#[test]
+fn a_protected_version_stays_protected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    session(base);
+    let key = format!("claude:{ID}");
+    let mut e = engine(base);
+    e.backup(None, "manual", &no_progress).unwrap();
+    assert_eq!(e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    let version = e.index.all_snapshots().unwrap().remove(0);
+    assert!(version.pinned);
+    let record = base.join(format!("home/data/store/snapshots/{}/{}", version.device, version.id));
+    std::fs::write(&record, b"cut short").unwrap();
+    assert_eq!(e.verify(false, &no_progress).unwrap().mended, 1);
+    drop(e);
+    std::fs::remove_file(base.join("home/data/index.db")).unwrap();
+    let mut e = engine(base);
+    e.reindex(&no_progress).unwrap();
+    e.scan(&no_progress).unwrap();
+    assert!(e.index.all_snapshots().unwrap()[0].pinned);
+    assert_eq!(e.index.session_state(&key).unwrap(), Some(hibernut::index::State::Archived));
+}
+
 /// A conversation where nothing was said yet isn't one without a backup.
 #[test]
 fn an_empty_conversation_says_so() {

@@ -772,7 +772,7 @@ fn read(engine: &mut Engine, a: &Value, fresh: bool) -> Result<String> {
         return Ok(header(from, total, &more) + &title + &texts.concat());
     }
     if let Some(at) = from.filter(|&at| at > 0) {
-        let long = message(&messages[offset], opts(offset)).1.chars().count();
+        let long = messages.get(offset).map_or(0, |m| message(m, opts(offset)).1.chars().count());
         if at >= long {
             return Ok(crate::t!("消息 #{} 没有更多内容了：它共 {long} 个字符。", "Nothing more in message #{}: it has {long} characters.", offset + 1));
         }

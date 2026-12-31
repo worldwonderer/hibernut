@@ -958,8 +958,9 @@ fn segments<'a>(body: &'a str, segs: &[Seg]) -> Vec<(Seg, &'a str)> {
         .collect()
 }
 
-fn role_header(role: Role) -> &'static str {
-    match role {
+fn role_header(t: &Turn) -> &'static str {
+    match t.role {
+        Role::User if t.automatic() => "**Automatic**",
         Role::User => "**User**",
         Role::Assistant => "**Assistant**",
         Role::Tool => "`Tool`",
@@ -989,7 +990,7 @@ pub fn chunk_transcript(messages: &[Turn], fallback_ts: i64) -> Vec<ChunkRecord>
         if clean.is_empty() {
             continue;
         }
-        let who = role_header(t.role);
+        let who = role_header(t);
         let parts = split_preserving_fences(&clean, MAX_CHUNK_CHARS.saturating_sub(32));
         let multi = parts.len() > 1;
         for (pi, part) in parts.into_iter().enumerate() {
@@ -1823,7 +1824,9 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
         return Ok(false);
     };
     // An older version's text would pass for the current one's.
-    let current = row.snapshot.is_empty() || pack.snapshot == row.snapshot || (!row.fingerprint.is_empty() && pack.fingerprint == row.fingerprint);
+    // One that is here may have gone on since the backup.
+    let same_files = !row.fingerprint.is_empty() && pack.fingerprint == row.fingerprint;
+    let current = same_files || (row.state != State::Local || row.fingerprint.is_empty()) && (row.snapshot.is_empty() || pack.snapshot == row.snapshot);
     if !current {
         if engine.index.has_snapshot(&pack.snapshot)? {
             done()?;

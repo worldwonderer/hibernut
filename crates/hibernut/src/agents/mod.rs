@@ -701,6 +701,22 @@ mod tests {
         let log = |n| format!("brain/{}/.system_generated/logs/transcript.jsonl", id(n));
         assert_eq!(primary_file(AgentKind::Agy, &id(1), &[log(2), log(1)]), Some(log(1)));
         assert_eq!(primary_file(AgentKind::Agy, &id(1), &[log(2)]), None);
+
+        // 6 and 7 both have a note of 11, as after a folder was copied: it is
+        // nobody's. That 2 notes 3, too, changes nothing.
+        write(&root.path.join(format!("conversations/{}.db", id(11))), "x");
+        for (by, thread) in [(6, 11), (7, 11), (1, 3)] {
+            write(&root.path.join(format!("brain/{}/.system_generated/subagents/{}.json", id(by), id(thread))), "{}");
+        }
+        // Folders alone are no conversation: 5 still isn't here.
+        std::fs::create_dir_all(root.path.join(format!("brain/{}/.tempmediaStorage", id(5)))).unwrap();
+        let found = discover(&root).unwrap();
+        let own: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
+        assert_eq!(own, [1, 6, 7, 8, 9, 11].map(id));
+        for f in found {
+            assert!(f.id == id(11) || !f.files.iter().any(|s| s.rel == format!("conversations/{}.db", id(11))));
+            same(discover_one(&root, &f.id), Some(f));
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Secrets never get into the index nor out of any surface, and recall finds
 //! the right session, says how much it covers and where a passage is.
 
-use hibernut::config::{Config, Paths};
+use hibernut::config::{Config, Destination, DestinationKind, Paths};
 use hibernut::engine::{no_progress, ArchiveMode, Engine};
 use hibernut::index::{Filter, State};
 use hibernut::memory::{self, RecallMode, RecallQuery, RecallResult, ScopedTestMemory};
@@ -846,6 +846,44 @@ fn everything_said_is_found_and_shown() {
     }
     let help = w.cli(&["search", "--help"]);
     assert!(help.contains("not in tool calls"), "{help}");
+}
+
+/// A session went on after its backup: its text of then isn't that of now. And
+/// what a tool wrote in the person's place isn't said to be theirs.
+#[test]
+fn a_rebuild_keeps_what_was_said_since_the_backup() {
+    let w = World::new(false);
+    let id = "dddddddd-1111-4222-8333-555555555555";
+    let says = [user("where do the numbats sleep"), ai("in logs"), user("This session is being continued from a previous conversation about wombats"), ai("right")];
+    let p = w.claude(id, "/w/zoo", &says[..2]);
+    let mut e = w.engine(|_| ());
+    let drive = w.base().join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    e.add_destination(Destination { name: "drive".into(), kind: DestinationKind::Folder { path: drive } }, Some("correct horse battery")).unwrap();
+    memory::rebuild(&mut e, &no_progress).unwrap();
+    e.backup(None, "manual", &no_progress).unwrap();
+    e.sync(&no_progress).unwrap();
+    assert!(e.store.local.list("memory").unwrap().len() == 1);
+    drop(e);
+    let old = std::fs::read_to_string(&p).unwrap();
+    w.claude(id, "/w/zoo", &says);
+    assert!(std::fs::read_to_string(&p).unwrap().starts_with(&old));
+    for _ in 0..2 {
+        let out = w.cli(&["recall", "wombats"]);
+        assert!(out.contains("wombats") && !out.contains("No matching"), "{out}");
+        w.cli(&["memory", "rebuild"]);
+    }
+    let out = &w.mcp(&[("recall_memory", json!({"query": "wombats"}))])[0];
+    assert!(out.contains("**Automatic** · #3") && out.contains("**User** · #1"), "{out}");
+}
+
+/// Nothing was said in it, so there is nothing to read on.
+#[test]
+fn an_empty_session_can_be_asked_for() {
+    let w = World::new(false);
+    w.claude("dddddddd-1111-4222-8333-555555555555", "/w/zoo", &[user("<command-name>/model</command-name>")]);
+    let out = w.mcp(&[("read_session", json!({"id": "dddddddd", "from": 5})), ("read_session", json!({"id": "dddddddd"}))]);
+    assert_eq!(out.len(), 2);
 }
 
 #[test]

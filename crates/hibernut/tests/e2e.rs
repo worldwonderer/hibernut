@@ -713,6 +713,10 @@ fn a_scan_reads_only_what_changed() {
         1,
     );
     assert_eq!(meta.title, "Release notes");
+    // It may also come after the last word was said.
+    rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute("UPDATE conversation_summaries SET title='Notes for 2.0'", []).unwrap();
+    assert_eq!(a.scan(&no_progress).unwrap().changed, 1);
+    assert_eq!((a.index.session(&agy_key).unwrap().unwrap().meta.title.as_str(), a.scan(&no_progress).unwrap().changed), ("Notes for 2.0", 0));
 
     // Deleting a session leaves no names of its files behind.
     let names = write(&a.paths.folders_file(), b"names");

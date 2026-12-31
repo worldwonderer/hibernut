@@ -501,30 +501,41 @@ fn accounts(text: &str, out: &mut Vec<(usize, usize)>) {
     );
     let b = text.as_bytes();
     let is_user = |c: &u8| is_word(*c) || matches!(c, b'.' | b'+' | b'@');
-    let mut second = |from: usize, named: bool| {
-        let Some((start, mut end, slash)) = second_of_pair(text, from) else { return };
+    // Where it ends, if there is one.
+    let mut second = |from: usize, named: bool| -> Option<usize> {
+        let (start, mut end, slash) = second_of_pair(text, from)?;
         let v = &text[start..end];
         if gives_itself_away(v) || (named && slash && could_be_password(v)) {
-            // `Ab1!c,d2`: a comma may be part of it.
-            while b.get(end).is_some_and(|c| b",;.:?*()[]{}".contains(c)) && b.get(end + 1).is_some_and(u8::is_ascii_alphanumeric) {
-                end += 1 + b[end + 1..].iter().take_while(|c| c.is_ascii_graphic() && !b"\"'`\\,;|<>()[]{}".contains(c)).count();
+            // `Ab1!c,d2`: a comma may be part of it. But not of a whole list.
+            while end - start < 64 && b.get(end).is_some_and(|c| b",;.:?*()[]{}".contains(c)) && b.get(end + 1).is_some_and(u8::is_ascii_alphanumeric) {
+                end += 1 + b[end + 1..].iter().take(VALUE).take_while(|c| c.is_ascii_graphic() && !b"\"'`\\,;|<>()[]{}".contains(c)).count();
             }
             out.push((start, end));
+            return Some(end);
         }
+        None
     };
+    // What is in a value already is no account.
     let mut done = 0;
     for m in p.captures_iter(text) {
         let whole = m.get(0).unwrap();
+        if whole.start() < done {
+            continue;
+        }
         // `user-guide/…` has no label.
         if b[whole.end() - 1].is_ascii_alphanumeric() {
             continue;
         }
         let user = b[whole.end()..].iter().take(65).take_while(|c| is_user(c)).count();
         if (1..=64).contains(&user) {
-            second(whole.end() + user, m.get(1).is_some());
+            done = second(whole.end() + user, m.get(1).is_some()).unwrap_or(done);
         }
     }
+    done = 0;
     for (at, _) in text.match_indices('@') {
+        if at < done {
+            continue;
+        }
         let name = b[done..at].iter().rev().take(65).take_while(|c| is_user(c) && **c != b'@').count();
         let host = b[at + 1..].iter().take(254).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')).count();
         let host = text[at + 1..at + 1 + host].trim_end_matches(['.', '-']);
@@ -535,7 +546,7 @@ fn accounts(text: &str, out: &mut Vec<(usize, usize)>) {
             continue;
         }
         done = at + 1 + host.len();
-        second(done, false);
+        done = second(done, false).unwrap_or(done);
     }
 }
 
@@ -1780,6 +1791,14 @@ mod tests {
         assert!(wrong.is_empty(), "{} change twice\n{}", wrong.len(), wrong[..wrong.len().min(12)].join("\n"));
     }
 
+    #[test]
+    fn a_long_list_of_accounts() {
+        let list: String = (0..500).map(|i| format!("me{i}@example.com/Ab{i}!cdef,")).collect();
+        let m = mask(&list);
+        assert!(!m.contains("!cdef"), "{m}");
+        assert!(mask("账号 me@example.com 密码 Ab1!cdef,然后点登录").ends_with(",然后点登录"));
+    }
+
     /// Time grows with the size, also for text made to be slow.
     #[test]
     fn long_text_is_quick() {
@@ -1793,7 +1812,7 @@ mod tests {
         assert!(!m.contains("hunter2") && !m.contains("abcdef0123"));
         let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 5 });
         assert!(took < limit, "{took:?}");
-        for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "a@b.cc ", "login a/", "password a1 ", "\"token=\"", "token:a:b:", "cookie:a;", "cookie: a=b; ", "authorization:", "authorization: x ", "key: “a", "key:\n a", "\"KEY\",\"a\""] {
+        for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "a@b.cc ", "me@example.com/Ab1!cdef,", "me@example.com,Ab1!cdef,", "login a/Ab1!cdef,", "login a/", "password a1 ", "\"token=\"", "token:a:b:", "cookie:a;", "cookie: a=b; ", "authorization:", "authorization: x ", "key: “a", "key:\n a", "\"KEY\",\"a\""] {
             let t0 = std::time::Instant::now();
             mask(&bad.repeat(mb / bad.len()));
             assert!(t0.elapsed() < limit, "{bad:?} took {:?}", t0.elapsed());

@@ -79,7 +79,14 @@ impl Names {
                 text.extend([&path, "\n", folders.trim_end(), "\n"]);
             }
         }
-        if let Ok(b) = zstd::encode_all(text.as_bytes(), 1) {
+        // With a checksum: a file under a wrong name would be missed quietly.
+        let pack = || -> std::io::Result<Vec<u8>> {
+            let mut z = zstd::Encoder::new(vec![], 1)?;
+            z.include_checksum(true)?;
+            std::io::Write::write_all(&mut z, text.as_bytes())?;
+            z.finish()
+        };
+        if let Ok(b) = pack() {
             let _ = crate::util::write_atomic(file, &b);
         }
     }
@@ -309,6 +316,14 @@ mod tests {
         // Nor is a damaged file a problem.
         fs::write(&file, "not zstd").unwrap();
         check(&Names::load(&file), &dir, "damaged");
+        settle(&file, &dir);
+        let whole = fs::read(&file).unwrap();
+        for bit in 0..whole.len() * 8 {
+            let mut b = whole.clone();
+            b[bit / 8] ^= 1 << (bit % 8);
+            fs::write(&file, b).unwrap();
+            check(&Names::load(&file), &dir, "one bit is wrong");
+        }
     }
 
     #[test]

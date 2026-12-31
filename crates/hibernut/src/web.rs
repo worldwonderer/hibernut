@@ -90,7 +90,8 @@ fn kick_scan(app: &Shared) {
 fn kick_scan_after(app: &Shared, age_ms: i64) {
     {
         let mut s = app.scan.lock().unwrap();
-        if s.running || now_ms() - s.last < age_ms {
+        // One in the future: the clock was set back.
+        if s.running || (0..age_ms).contains(&(now_ms() - s.last)) {
             return;
         }
         *s = ScanState { running: true, ..Default::default() };
@@ -1637,11 +1638,11 @@ fn scheduler_loop(app: Shared) {
             hb.beat(&paths);
             continue;
         }
-        if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
+        if (0..cfg.backup_interval_min.max(1) as i64 * 60_000).contains(&(now_ms() - last_backup)) {
             hb.beat(&paths);
             continue;
         }
-        let do_prune = now_ms() - last_prune > 86_400_000;
+        let do_prune = !(0..=86_400_000).contains(&(now_ms() - last_prune));
         let job_kind = if has_backup_work { "backup" } else { "archive" };
         let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
         // Its own way to get the result: once it's done, `app.job` may soon

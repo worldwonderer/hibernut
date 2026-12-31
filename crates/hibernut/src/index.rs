@@ -93,6 +93,9 @@ const LOG_LIMIT: u64 = 32 << 20;
 /// local store.
 const NEW: &str = "new";
 
+/// In `kv`: sessions were removed, and `purge` is still to come.
+const PURGE: &str = "purge";
+
 /// Whether SQLite says that the file itself is broken. One that is locked,
 /// can't be read or has no room to grow isn't.
 pub fn is_damaged(e: &anyhow::Error) -> bool {
@@ -332,9 +335,8 @@ DROP TABLE IF EXISTS memory_vectors;
 
 /// Both full-text tables only have the words, not the text: it's in `texts` and
 /// `memory_chunks` already. To take something out they have to be told again
-/// what it was. `secure-delete`: then the words are gone at once, too. SQLite 3.46
-/// then forgets to note that the format is version 5, and takes the index for
-/// damaged. Nor may a row come back under the number it had: words would be lost.
+/// what it was. The words stay in the file until `purge`: with `secure-delete`
+/// they'd be gone at once, but a long session would block all others for a minute.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_pack ON chunks(pack);
@@ -355,8 +357,6 @@ CREATE TABLE IF NOT EXISTS sessions(
 CREATE INDEX IF NOT EXISTS sessions_sid ON sessions(session_id);
 CREATE TABLE IF NOT EXISTS texts(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, piece INTEGER NOT NULL, title TEXT NOT NULL, body BLOB NOT NULL, UNIQUE(key, piece));
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, body, tokenize='trigram', content='', columnsize=0);
-REPLACE INTO fts_config(k, v) VALUES('version', 5);
-INSERT INTO fts(fts, rank) VALUES('secure-delete', 1);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts_places USING fts5vocab(fts, instance);
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL, updated INTEGER NOT NULL, sessions INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, summary TEXT NOT NULL,
@@ -381,8 +381,6 @@ CREATE TABLE IF NOT EXISTS memory_chunks(
   turn_start INTEGER NOT NULL, turn_end INTEGER NOT NULL, msg_start INTEGER NOT NULL, msg_end INTEGER NOT NULL,
   body TEXT NOT NULL, segs TEXT NOT NULL, UNIQUE(key, chunk_idx));
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.+#''', content='');
-REPLACE INTO memory_fts_config(k, v) VALUES('version', 5);
-INSERT INTO memory_fts(memory_fts, rank) VALUES('secure-delete', 1);
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_terms USING fts5vocab(memory_fts, row);
 CREATE TABLE IF NOT EXISTS memory_vectors(
   chunk_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
@@ -767,7 +765,11 @@ impl Index {
         Ok(self.snapshots_of(root, session_id)?.into_iter().next())
     }
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
-        self.conn.execute("UPDATE snapshots SET pinned=? WHERE id=?", params![pinned as i64, id])?;
+        // Also in the record: `verify` may have to write that again.
+        self.conn.execute(
+            "UPDATE snapshots SET pinned=?1, manifest=json_set(manifest, '$.pinned', json(?2)) WHERE id=?3",
+            params![pinned as i64, if pinned { "true" } else { "false" }, id],
+        )?;
         Ok(())
     }
     pub fn remove_snapshot(&self, id: &str) -> Result<()> {
@@ -807,9 +809,9 @@ impl Index {
     }
 
     /// The sessions here whose text has been read, and what their files were like then.
-    pub fn local_fingerprints(&self, device: &str) -> Result<HashMap<String, String>> {
-        let mut st = self.conn.prepare("SELECT key, fingerprint FROM sessions WHERE state='local' AND device=? AND meta_fp<>''")?;
-        let rows = st.query_map([device], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    pub fn local_fingerprints(&self, device: &str) -> Result<HashMap<String, (String, String)>> {
+        let mut st = self.conn.prepare("SELECT key, fingerprint, meta_fp FROM sessions WHERE state='local' AND device=? AND meta_fp<>''")?;
+        let rows = st.query_map([device], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -932,9 +934,24 @@ impl Index {
         self.atomically(|| {
             self.conn.execute("DELETE FROM sessions WHERE key=?", [key])?;
             self.delete_text(key)?;
-            crate::memory::delete_session_memory(self, key)
+            crate::memory::delete_session_memory(self, key)?;
+            self.kv_set(PURGE, "1")
         })?;
         // The log still has it.
+        self.deleted.set(true);
+        Ok(())
+    }
+
+    /// After sessions were removed: write the full-text tables anew without
+    /// their words, all at once. Takes about a second for 300 MB.
+    pub fn purge(&self) -> Result<()> {
+        if self.kv_get(PURGE)?.is_none() {
+            return Ok(());
+        }
+        self.atomically(|| {
+            self.conn.execute_batch("INSERT INTO fts(fts) VALUES('optimize'); INSERT INTO memory_fts(memory_fts) VALUES('optimize');")?;
+            self.kv_remove(PURGE)
+        })?;
         self.deleted.set(true);
         Ok(())
     }
@@ -1215,6 +1232,12 @@ impl Index {
                 e.cache_write_1h as i64, e.output as i64, e.reasoning as i64, e.fast, e.effort, e.kind, e.request, e.ms
             ])?;
         }
+        Ok(())
+    }
+
+    /// Count what session `from` used under `to`, which started it.
+    pub fn move_usage(&self, from: &str, to: &str) -> Result<()> {
+        self.conn.execute("UPDATE usage_events SET session=?2, kind=CASE kind WHEN '' THEN 'subagent' ELSE kind END WHERE session=?1", [from, to])?;
         Ok(())
     }
 
@@ -1842,6 +1865,8 @@ mod tests {
         }
         ix.remove_session("a").unwrap();
         assert_eq!(ix.conn.query_row("SELECT COUNT(*) FROM fts_places", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        ix.purge().unwrap();
+        assert!(check(&path).unwrap() && ix.kv_get(PURGE).unwrap().is_none());
     }
 
     /// Someone who reads all the time, or writes, keeps SQLite from starting the log over.
@@ -1885,6 +1910,7 @@ mod tests {
         }
         assert!(has(secret));
         ix.remove_session("claude:a").unwrap();
+        ix.purge().unwrap();
         drop(ix);
         assert!(!has(secret));
         let terms: Vec<String> = other.conn.prepare("SELECT DISTINCT term FROM fts_places").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
