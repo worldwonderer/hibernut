@@ -39,7 +39,7 @@ fn media_type(b: &[u8]) -> Option<&'static str> {
     // `ftyp`, then the brand, its version and the others it goes by.
     if b.get(4..8) == Some(b"ftyp") {
         let end = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-        let mut brands = b[8..end.clamp(8, b.len())].chunks_exact(4).enumerate();
+        let mut brands = b[8..end.clamp(8, b.len())].as_chunks::<4>().0.iter().enumerate();
         if brands.any(|(i, brand)| i != 1 && (brand == b"avif" || brand == b"avis")) {
             return Some("image/avif");
         }
