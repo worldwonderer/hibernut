@@ -3693,8 +3693,8 @@ fn memory_double_secret_redaction_everywhere_and_surfaces() {
 
         // 1. Inspect SQLite memory tables (`memory_chunks`, `memory_fts`, `memory_sources`) AND raw DB bytes.
         for sql in [
-            "SELECT title || ' ' || project || ' ' || body || ' ' || tokens FROM memory_chunks",
-            "SELECT title || ' ' || tokens FROM memory_fts",
+            "SELECT s.title || ' ' || c.body FROM memory_chunks c JOIN memory_sources s ON s.key=c.key",
+            "SELECT upper(term) FROM memory_fts_terms",
         ] {
             let mut st = e.index.conn.prepare(sql).unwrap();
             let rows: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
@@ -3732,13 +3732,13 @@ fn memory_double_secret_redaction_everywhere_and_surfaces() {
         e.index
             .conn
             .execute(
-                "UPDATE memory_chunks SET body = body || char(10) || ?1, tokens = tokens || ' marker_second_pass_probe'",
+                "UPDATE memory_chunks SET body = body || char(10) || ?1",
                 [&injected],
             )
             .unwrap();
         e.index
             .conn
-            .execute_batch("DELETE FROM memory_fts; INSERT INTO memory_fts(rowid, title, tokens) SELECT id, title, tokens FROM memory_chunks;")
+            .execute_batch("INSERT INTO memory_fts(memory_fts) VALUES('delete-all'); INSERT INTO memory_fts(rowid, title, tokens) SELECT id, '', body FROM memory_chunks;")
             .unwrap();
 
         let r_probe = e.recall(&hibernut::memory::RecallQuery { query: "marker_second_pass_probe".into(), neighbors: 1, ..Default::default() }).unwrap();
