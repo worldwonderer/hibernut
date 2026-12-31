@@ -3,7 +3,7 @@
 
 use hibernut::config::{Config, Paths};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -82,6 +82,12 @@ impl Pc {
 
     /// An old session in an existing project folder, which is returned.
     fn session(&self, id: &str, text: &str) -> PathBuf {
+        self.write(id, text);
+        folder(&self.base.join("work/app"))
+    }
+
+    /// The same; its file is returned.
+    fn write(&self, id: &str, text: &str) -> PathBuf {
         let project = folder(&self.base.join("work/app"));
         let cwd = project.to_string_lossy();
         let line = json!({"type":"user","cwd":cwd,"sessionId":id,"timestamp":"2026-11-01T10:00:00Z","message":{"role":"user","content":text}});
@@ -89,12 +95,48 @@ impl Pc {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, format!("{line}\n")).unwrap();
         std::fs::File::options().write(true).open(&p).unwrap().set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400)).unwrap();
-        project
+        p
+    }
+
+    /// The MCP server, to talk to it for a while.
+    fn chat(&self) -> Chat {
+        let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Chat { child, out }
+    }
+
+    /// Ids as `sessions` shows them.
+    fn shown_ids(&self) -> Vec<String> {
+        let out = self.ok(&["sessions"]);
+        out.lines().take_while(|l| !l.is_empty()).map(|l| l.split_whitespace().next().unwrap().to_string()).collect()
     }
 
     fn copies(&self, id: &str) -> usize {
         let dirs = std::fs::read_dir(self.base.join("claude")).unwrap().flatten();
         dirs.filter(|d| d.path().join(format!("{id}.jsonl")).exists()).count()
+    }
+}
+
+struct Chat {
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Chat {
+    /// The text one tool call returns.
+    fn ask(&mut self, name: &str, args: Value) -> String {
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        writeln!(self.child.stdin.as_mut().unwrap(), "{call}").unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -228,4 +270,226 @@ fn an_answered_request_stays_answered() {
     let out = pc.run(&["deny", &id]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("approved"));
     assert!(pc.tool("check_request", json!({"request_id": id})).1.contains("Approved and done"));
+}
+
+const C: &str = "cccccccc-1111-4222-8333-000000000003";
+const D: &str = "dddddddd-1111-4222-8333-000000000004";
+
+#[test]
+fn a_session_made_meanwhile_is_found() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    pc.session(A, "alpha");
+    let mut ai = pc.chat();
+    assert!(ai.ask("search_sessions", json!({})).contains(A));
+    pc.session(B, "beta");
+    assert!(ai.ask("read_session", json!({"id": &B[..8]})).contains("beta"));
+    pc.session(C, "about an ocelot");
+    assert!(ai.ask("search_sessions", json!({"query": "ocelot"})).contains(C));
+    pc.session(D, "about a narwhal");
+    assert!(ai.ask("recall_memory", json!({"query": "narwhal"})).contains(D));
+    // Still not there: said without the whole of a long question.
+    let none = ai.ask("recall_memory", json!({"query": "zyzzyva ".repeat(3000)}));
+    assert!(none.contains("4/4 sessions indexed") && none.len() < 600, "{none}");
+
+    // On the command line too.
+    for (n, cmd) in ["show", "export", "versions"].into_iter().enumerate() {
+        let id = format!("eeeeeeee-1111-4222-8333-00000000000{n}");
+        pc.session(&id, "epsilon");
+        assert!(pc.ok(&[cmd, &id]).contains("epsilon"));
+    }
+}
+
+/// A filter that isn't understood must not turn into no filter.
+#[test]
+fn mcp_refuses_wrong_arguments() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    pc.session(A, "alpha");
+    let mut ai = pc.chat();
+    for (tool, args, says) in [
+        ("recall_memory", json!({"query": "alpha", "agent": ["claude"]}), "agent must be a single string"),
+        ("recall_memory", json!({"query": "alpha", "project": 5}), "project must be"),
+        ("recall_memory", json!({"query": "alpha", "since_days": 0}), "since_days must be 1 or more"),
+        ("recall_memory", json!({"query": ["alpha"]}), "query must be"),
+        ("recall_memory", json!({"question": "alpha"}), "recall_memory has no argument question (it takes: agent, limit"),
+        ("search_sessions", json!({"query": 5}), "query must be"),
+        ("search_sessions", json!({"project": ["x"]}), "project must be"),
+        ("search_sessions", json!({"since_days": -3}), "since_days must be 1 or more"),
+        ("search_sessions", json!(["alpha"]), "must be a JSON object"),
+        ("read_session", json!({"id": A, "include_tools": "yes"}), "include_tools must be true or false"),
+        ("read_session", json!({"id": A, "last": 0}), "last must be 1 or more"),
+        ("read_session", json!({"id": A, "last": 2, "from": 0}), "from goes with offset"),
+        ("restore_session", json!({"id": A, "as_new": 1}), "as_new must be true or false"),
+        ("archive_sessions", json!({"older_than_days": 0}), "older_than_days must be 1 or more"),
+        ("archive_sessions", json!({"id": A}), "no argument id"),
+    ] {
+        let text = ai.ask(tool, args.clone());
+        assert!(text.contains(says), "{tool} {args}: {text}");
+    }
+    assert!(ai.ask("read_session", json!({"id": A, "include_tools": "true", "limit": "1", "last": null})).contains("alpha"));
+    assert!(pc.ok(&["approve"]).contains("No requests"));
+}
+
+#[test]
+fn mcp_agrees_only_to_versions_it_follows() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let version = |v: &str| {
+        let ask = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":v}});
+        pc.mcp(&[ask.to_string().as_bytes()])[0]["result"]["protocolVersion"].as_str().unwrap().to_string()
+    };
+    for v in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+        assert_eq!(version(v), v);
+    }
+    assert_eq!(version("1999-01-01"), "2025-11-25");
+    // Several requests in one line, a part of 2025-03-26.
+    let r = pc.mcp(&[
+        br#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/x"},5,{"jsonrpc":"2.0","id":"b","method":"nope"}]"#,
+        br#"[{"jsonrpc":"2.0","method":"notifications/x"}]"#,
+        br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+    ]);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!((&r[0][0], &r[0][1]["error"]["code"]), (&json!({"jsonrpc":"2.0","id":1,"result":{}}), &json!(-32600)));
+    assert_eq!((&r[0][2]["id"], &r[0][2]["error"]["code"], &r[1]["id"]), (&json!("b"), &json!(-32601), &json!(2)));
+}
+
+/// What can't work isn't put to the user first.
+#[test]
+fn mcp_asks_only_for_what_can_work() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let project = pc.session(A, "alpha");
+    pc.ok(&["archive", A, "--yes"]);
+    std::fs::remove_dir(&project).unwrap();
+    let mut ai = pc.chat();
+    let text = ai.ask("restore_session", json!({"id": A}));
+    assert!(text.contains("pass its full path to restore_session as project_dir") && text.contains(&*project.to_string_lossy()) && !text.contains("--"), "{text}");
+    let gone = t.path().join("gone").to_string_lossy().to_string();
+    assert!(ai.ask("restore_session", json!({"id": A, "project_dir": gone})).contains("does not exist"));
+    // One that was just used stays.
+    std::fs::File::options().write(true).open(pc.write(B, "beta")).unwrap().set_modified(SystemTime::now()).unwrap();
+    let text = ai.ask("archive_sessions", json!({"ids": [B]}));
+    assert!(text.contains("No sessions to archive") && text.contains(B) && text.contains("In use"), "{text}");
+    assert!(pc.ok(&["approve"]).contains("No requests"));
+
+    let new = folder(&t.path().join("new")).to_string_lossy().to_string();
+    let text = ai.ask("restore_session", json!({"id": A, "project_dir": new}));
+    let id = text.split_whitespace().nth(2).unwrap().trim_end_matches(':').to_string();
+    // It went away before the user said yes.
+    std::fs::remove_dir(&new).unwrap();
+    assert!(!pc.run(&["approve", &id]).status.success());
+    let text = ai.ask("check_request", json!({"request_id": id}));
+    assert!(text.contains("make a new request"), "{text}");
+    folder(Path::new(&new));
+    let text = ai.ask("restore_session", json!({"id": A, "project_dir": new}));
+    pc.ok(&["approve", text.split_whitespace().nth(2).unwrap().trim_end_matches(':')]);
+    assert_eq!(pc.copies(A), 1);
+
+    // With the others left out, what can be done is asked for.
+    pc.session(C, "gamma");
+    let text = ai.ask("archive_sessions", json!({"ids": [B, C, C]}));
+    assert!(text.contains("Archive 1 session(s)") && text.contains("\"gamma\"") && text.contains(&format!("Can't be archived: \n- {B}")), "{text}");
+}
+
+/// An archive an AI asked for goes where the others go.
+#[test]
+fn an_ais_archive_goes_to_the_backup_location() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    pc.session(A, "alpha");
+    pc.ok(&["dest", "add", "folder", t.path().join("nas").to_str().unwrap()]);
+    pc.ok(&["key", "saved"]);
+    let text = pc.tool("archive_sessions", json!({"ids": [A]})).1;
+    pc.ok(&["approve", text.split_whitespace().nth(2).unwrap().trim_end_matches(':')]);
+    assert_eq!(pc.json(&["sessions"]).1["items"][0]["state"], "moved");
+}
+
+/// Whoever is east or west of Greenwich counts by their own calendar.
+#[cfg(unix)]
+#[test]
+fn stats_go_by_local_months() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let p = pc.write(A, "alpha");
+    let text = std::fs::read_to_string(&p).unwrap().replace("2026-11-01T10:00:00Z", "2026-11-01T03:00:00Z");
+    std::fs::write(&p, text).unwrap();
+    let ask = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_stats"}});
+    let mut child = pc.command(&["mcp"]).env("TZ", "America/Los_Angeles").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{ask}").unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.contains("- 2026-10: 1") && !out.contains("2026-11"), "{out}");
+}
+
+/// Ids of the same minute start the same in Codex. What is shown can be used.
+#[test]
+fn ids_can_be_used_as_shown() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let near = "aaaaaaaa-1191-4222-8333-000000000001";
+    for (id, text) in [(A, "alpha"), (near, "omega"), (B, "beta")] {
+        pc.session(id, text);
+    }
+    let mut ids = pc.shown_ids();
+    ids.sort();
+    assert_eq!(ids, [&A[..12], &near[..12], &B[..8]]);
+    assert!(pc.ok(&["show", &near[..12]]).contains("omega"));
+    let out = pc.run(&["show", "aaaaaaaa"]);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && ids[..2].iter().all(|id| err.contains(&format!("  {id}  "))), "{err}");
+    let plan = pc.ok(&["archive", "--dry-run"]);
+    assert!(ids.iter().all(|id| plan.contains(&format!("  {id}"))), "{plan}");
+    assert!(pc.ok(&["search", "omega"]).contains(&format!("{} C", &near[..12])));
+    assert!(pc.ok(&["recall", "omega"]).contains(&format!("hibernut show {}\n", &near[..12])));
+}
+
+#[test]
+fn deleting_nothing_fails() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    std::fs::File::options().write(true).open(pc.write(A, "alpha")).unwrap().set_modified(SystemTime::now()).unwrap();
+    let out = pc.run(&["delete", A, "--yes"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text.contains("Nothing was deleted") && text.contains(&format!("Skipped (in use): {A} alpha")) && !text.contains('✓'), "{text}");
+    // Some of them, and one named twice.
+    pc.session(B, "beta");
+    let out = pc.run(&["delete", A, B, "--yes"]);
+    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stdout).contains("✓ Deleted 1 session"));
+    pc.session(C, "gamma");
+    assert!(pc.ok(&["delete", C, &C[..8], "--yes"]).contains("✓ Deleted 1 session"));
+    assert_eq!((pc.copies(A), pc.copies(B), pc.copies(C)), (1, 0, 0));
+}
+
+#[test]
+fn one_folder_is_one_location() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let nas = t.path().join("nas");
+    pc.ok(&["dest", "add", "folder", nas.to_str().unwrap(), "--name", "shelf"]);
+    let again = nas.join("..").join("nas");
+    for path in [&nas, &again] {
+        let out = pc.run(&["dest", "add", "folder", path.to_str().unwrap(), "--name", "other"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("already in use as backup location “shelf”"));
+    }
+    pc.ok(&["dest", "add", "folder", t.path().join("disk").to_str().unwrap(), "--name", "other"]);
+    assert_eq!(pc.ok(&["dest", "list"]).lines().count(), 2);
+}
+
+/// What isn't there of a long message is said, wherever it is left out.
+#[test]
+fn a_shortened_message_says_so() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let long = |n: usize| format!("{}tailword", "plain words ".repeat(n));
+    pc.session(A, &long(300));
+    let shown = pc.ok(&["show", A]);
+    assert!(shown.contains("[1608 more characters]") && !shown.contains("tailword"), "{shown}");
+    assert!(shown.contains(&format!("shown only in part: 1. For all of it: hibernut export {}", &A[..8])));
+    let export = pc.ok(&["export", A]);
+    assert!(export.contains("tailword") && !export.contains("Too long"));
+    // So long that not all of it is read: then the export says so.
+    pc.session(B, &long(3000));
+    let export = pc.ok(&["export", B]);
+    assert!(export.contains("tailword") || export.contains("only the beginning is here: #1."), "{}", &export[..300]);
 }

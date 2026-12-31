@@ -36,7 +36,7 @@ AI 编程工具会把每个会话都留在硬盘上：完整对话、工具输�
 - **归档**：手动挑选旧会话归档，或者让 hibernut 自动归档超过 30 天未修改的会话。第一次打开时由你选，选好之前不会归档任何东西。
 - **搜索**：活跃和已归档的会话一起搜，不用联网，可以按关键词，也可以按意思。
 - **恢复**：把会话放回原来的目录，用 `claude --resume`、`codex resume` 或 `agy --resume` 继续。
-- **用量**：每个请求只算一次，子代理和 `codex exec` 也算在内，会话归档后数据还在，可以导出成图片。
+- **用量**：工具记录下来的每个请求都只算一次，子代理和 `codex exec` 也算在内，会话归档后数据还在，可以导出成图片。
 
 ## 怎么用
 
@@ -104,6 +104,10 @@ hibernut service install                     # 在后台自动备份和归档，
 
 `recall` 找的是对话片段，只对上一部分词也会列出来。`search` 要求每个词都出现，先后不限；要按原文找一整句，就在单引号里再加一层双引号：`hibernut search '"跨域带不上 Cookie"'`。`archive --query` 也按这个规则挑选会话。
 
+`search` 搜的是标题，以及你和 AI 说过的话。`recall` 还会搜工具调用和工具输出：输出太长时只留开头 300 个和结尾 600 个字符，因为报错多半在结尾。
+
+超过 2,000 个字符的消息，`show` 只显示开头，并会注明。`export` 把整个对话写成 Markdown。
+
 `export --brief` 和 **复制给其他工具** 给出的内容一样：最早的提问加上最近的消息，最多 16,000 个字符，不含工具调用，密钥已遮盖。
 
 自动归档需要 hibernut 在后台运行（打开桌面版，或者运行 `hibernut service install`），并且在你保存恢复密钥之后才会开始。`hibernut init` 会列出你的会话，同时也等于选择了 30 天自动归档，除非你之前设置过 `auto-archive`。`4b9e1c2a` 代表会话 ID 的开头几位，用 `hibernut sessions` 可以查到。
@@ -118,7 +122,7 @@ hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.s
 hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
 ```
 
-只要有会话失败，或者备份位置连不上，`archive`、`backup` 和 `sync` 就以 1 退出，报告照样输出。第一次运行 `archive --yes` 会把恢复密钥输出到 stderr，并视为已经保存；在 CI 里请先运行 `hibernut key export <文件>`，免得密钥进日志。备份密码用环境变量 `HIBERNUT_PASSPHRASE` 传入，或者用 `--passphrase-stdin` 从标准输入读取。
+只要有会话失败，或者备份位置连不上，`archive`、`backup` 和 `sync` 就以 1 退出，报告照样输出。你指定的会话只要有一个没删掉，`delete` 也以 1 退出。第一次运行 `archive --yes` 会把恢复密钥输出到 stderr，并视为已经保存；在 CI 里请先运行 `hibernut key export <文件>`，免得密钥进日志。备份密码用环境变量 `HIBERNUT_PASSPHRASE` 传入，或者用 `--passphrase-stdin` 从标准输入读取。
 
 </details>
 
@@ -130,7 +134,7 @@ hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.f
 
 hibernut 直接索引对话原文，不用大模型写摘要，所以报错码、参数和当时的理由都是原样。
 
-- **全文和语义**：SQLite `FTS5` 全文索引，能处理中文、代码标识符，以及 `C++`、`.env` 这类带符号的名称；启用语义搜索后再加上多语言模型的 `int8` 向量。每条结果都会标明匹配了哪些词，或者是按意思找到的。
+- **全文和语义**：SQLite `FTS5` 全文索引，能处理中文（简体和繁体可以互相搜到）、代码标识符，以及 `C++`、`.env` 这类带符号的名称；启用语义搜索后再加上多语言模型的 `int8` 向量。每条结果都会标明匹配了哪些词，或者是按意思找到的。
 - **出处**：工具、项目、日期、会话 ID、消息编号，以及前后的片段。
 - **覆盖范围**：还没读完所有会话时，hibernut 会告诉你目前能搜到多少个。
 - **在本机运行**：模型（`ibm-granite/granite-embedding-107m-multilingual`，223 MB，Apache‑2.0）在你的 CPU 上运行，建索引用低优先级后台线程，可以暂停。搜索不需要联网。
@@ -159,11 +163,11 @@ hibernut mcp install claude codex
 | `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | 只读，直接返回结果 |
 | `restore_session`、`archive_sessions` | 只提交请求，你在 hibernut 里批准之后才会执行 |
 
-`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。设置里可以关掉 AI 访问。
+`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。超过 4,000 个字符的消息，`read_session` 会先缩短，并告诉 AI 怎样接着往下读。设置里可以关掉 AI 访问。
 
 ### 3 · 用量和分享卡
 
-**用量** 页和 `hibernut usage` 按模型、工具、日期或单个请求显示输入、输出、缓存读取、命中率和请求数，范围可以是今天、7 天、30 天或全部。费用按内置的 API 标价表折算，只是等价金额，不是你的账单。没有公开价格的模型标为「未计价」，不会算成 $0。
+**用量** 页和 `hibernut usage` 按模型、工具、日期或单个请求显示输入、输出、缓存读取、命中率和请求数，范围可以是今天、7 天、30 天或全部。费用按内置的 API 标价表折算，只是等价金额，不是你的账单。没有公开价格的模型标为「未计价」，不会算成 $0。Claude Code 有些后台请求不写进记录，所以它自己统计的总数可能高出百分之几。
 
 **分享卡** 是一张 2400×1350 的 PNG，内容就是你当前筛选的时间、工具、项目或会话，在本机绘制。卡片上有总数、工具名和你勾选的模型名。只有按项目或会话筛选时，才会出现项目名或会话标题，也可以去掉。模型名里的路径、主机名和邮箱会被截掉。
 
@@ -192,15 +196,15 @@ hibernut mcp install claude codex
 
 ## 实测
 
-0.3.0 正式构建，Apple M1 Pro，虚构的会话库：600 个会话，连同截图共 1.1 GB，7,826 个中英文片段。
+0.3.1 正式构建，Apple M4，虚构的会话库：600 个会话，连同截图共 1.1 GB，7,826 个中英文片段。
 
 | | 全文 | 全文 + 语义 |
 | :-- | :-- | :-- |
-| 应用已打开时搜索（中位数） | 约 20 ms | 约 39 ms |
-| `hibernut recall`，每次都是新进程（中位数） | 约 44 ms | 约 420 ms |
-| AI 工具启动 hibernut 后的第一次 MCP 调用（中位数） | 约 54 ms | 约 400 ms |
+| 应用已打开时搜索（中位数） | 约 14 ms | 约 24 ms |
+| `hibernut recall`，每次都是新进程（中位数） | 约 23 ms | 约 250 ms |
+| AI 工具启动 hibernut 后的第一次 MCP 调用（中位数） | 约 24 ms | 约 240 ms |
 
-新进程要先打开索引、检查有没有新会话，启用语义搜索时还要加载模型。这个会话库第一次建全文索引大约用了 5 秒。命令行程序在 Apple 芯片上是 16 MB；语义模型 223 MB，另外下载。
+新进程要先打开索引、检查有没有新会话，启用语义搜索时还要加载模型。这个会话库第一次建全文索引大约用了 3 秒。命令行程序在 Apple 芯片上是 16 MB；语义模型 223 MB，另外下载。
 
 ## 支持的工具
 
@@ -217,12 +221,14 @@ hibernut 会给出完整的命令，需要先进入项目目录的也会带上�
 
 只有你自己的对话会列为会话。子代理线程跟着启动它的会话一起归档。后台 `codex exec` 的文件留在原处。两者的用量都计入「用量」。
 
+会话里的链接会原样保留。链接指向别处的文件时，会把那个文件的内容一起存下来；指向别处的文件夹时，文件夹里的内容既不会保存，也不会移除。
+
 ## 隐私与安全
 
 - **扫描只读不写。** 列出、搜索会话和统计用量都不会改动会话文件。归档时，存好的副本校验通过之后才移除原文件。
 - **不碰登录文件**：不读取也不备份 `~/.codex/auth.json`、`~/.claude.json` 和 OAuth Token。
 - **哪些是加密的**：归档的会话和用于同步的记忆包，不论在本机还是在备份位置。
-- **哪些没有加密**：本机的搜索索引 `index.db`。里面是遮盖过密钥的会话文字，只有你的系统账户能读。如果要防硬盘被人拿走，请开启 FileVault、BitLocker 或 LUKS。
+- **哪些没有加密**：本机的搜索索引 `index.db`。里面是遮盖过密钥的会话文字，只有你的系统账户能读；旁边的 `folders` 记着会话文件夹里的文件名，也一样。如果要防硬盘被人拿走，请开启 FileVault、BitLocker 或 LUKS。
 - **密钥遮盖**：密码、API Key、Token、私钥和 URL 里的凭据在写入索引之前替换为 `***`，显示或交给 AI 之前再处理一遍。它靠名称和已知格式识别，会有漏网的，比如写在普通句子里的密码（“my password is correcthorsebattery”）。归档的会话本身不遮盖，恢复出来和原来一模一样。
 - **联网**：只连接你添加的备份位置、GitHub（每天检查一次更新，可以关掉），以及启用语义搜索时的 Hugging Face 或其镜像。代理优先用环境变量 `HTTPS_PROXY`，没有设置时用 macOS 或 Windows 系统设置里的 HTTPS 代理；局域网里的服务器直接连接。不支持 SOCKS 代理。没有遥测。更新包会核对该版本的 SHA‑256 校验和。
 
@@ -295,6 +301,7 @@ cargo test
 
 ## 致谢
 
+- 简繁对应用的是 [OpenCC](https://github.com/BYVoid/OpenCC)（Apache‑2.0）的字表。
 - 本地会话记忆检索受 [huggingface/funes](https://github.com/huggingface/funes)（Apache‑2.0）启发。
 - [LINUX DO](https://linux.do)
 

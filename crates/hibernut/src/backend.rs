@@ -20,6 +20,10 @@ pub trait Backend: Send + Sync {
     fn persist(&self, _key: &str) -> Result<()> {
         Ok(())
     }
+    /// The same with their sizes, where the listing has them.
+    fn sizes(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
+        Ok(self.list(prefix)?.into_iter().map(|k| (k, None)).collect())
+    }
     /// Total bytes stored (best effort).
     fn usage(&self) -> Result<u64> {
         Ok(0)
@@ -79,6 +83,10 @@ impl Backend for LocalBackend {
         }
         out.sort();
         Ok(out)
+    }
+    fn sizes(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
+        let size = |k: &String| std::fs::metadata(self.path(k)).ok().map(|m| m.len());
+        Ok(self.list(prefix)?.into_iter().map(|k| { let n = size(&k); (k, n) }).collect())
     }
     fn delete(&self, key: &str) -> Result<()> {
         match std::fs::remove_file(self.path(key)) {
@@ -221,13 +229,19 @@ pub mod remote {
             })
         }
         fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            Ok(self.sizes(prefix)?.into_iter().map(|(k, _)| k).collect())
+        }
+        fn sizes(&self, prefix: &str) -> Result<Vec<(String, Option<u64>)>> {
             let (op, prefix) = (self.op.clone(), prefix.trim_end_matches('/').to_string() + "/");
             block(async move {
                 match op.list_with(&prefix).recursive(true).await {
                     Ok(entries) => Ok(entries
                         .into_iter()
                         .filter(|e| e.metadata().mode().is_file())
-                        .map(|e| e.path().trim_start_matches('/').to_string())
+                        .map(|e| {
+                            let size = e.metadata().metakey().contains(opendal::Metakey::ContentLength).then(|| e.metadata().content_length());
+                            (e.path().trim_start_matches('/').to_string(), size)
+                        })
                         .collect()),
                     Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(vec![]),
                     Err(e) => Err(anyhow::Error::from(e)),

@@ -1,7 +1,7 @@
 //! Claude Code: `~/.claude/projects/<project-dir>/<session>.jsonl`, plus an
 //! optional `<session>/` folder next to it (subagents, tool results, title).
 
-use super::{denied, list, stat, walk_files, Found, Meta, Root};
+use super::{denied, list, stat, walk_files, Found, Meta, Names, Root};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,18 @@ fn projects_base(root: &Path) -> Cow<'_, Path> {
         Cow::Owned(sub)
     } else {
         Cow::Borrowed(root)
+    }
+}
+
+/// The folder with the projects in it, for whichever of the two is set.
+pub fn projects_dir(set: &Path) -> PathBuf {
+    // A new computer may only have the outer one, or not even that.
+    if set.ends_with(".claude") {
+        set.join("projects")
+    } else if set.ends_with("projects") {
+        set.to_path_buf()
+    } else {
+        projects_base(set).into_owned()
     }
 }
 
@@ -65,11 +77,11 @@ pub fn config_dir(root: &Path) -> Option<&Path> {
 }
 
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
-    discover_all(root, &mut vec![])
+    discover_all(root, &Names::default(), &mut vec![])
 }
 
 /// Also hands back the folders that are there but can't be read.
-pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
+pub fn discover_all(root: &Root, names: &Names, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
     let mut out = vec![];
     let base = projects_base(&root.path);
     for proj_path in list(&base, unread) {
@@ -92,7 +104,7 @@ pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) ->
             }
             let dir = proj_path.join(&id);
             if dir.is_dir() {
-                walk_files(&root.path, &dir, &mut files);
+                walk_files(&root.path, &dir, names, &mut files);
             }
             if !files.is_empty() {
                 out.push(Found { agent: root.agent, root: root.label.clone(), id, files });
@@ -118,7 +130,7 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
         let mut files = vec![s];
         let dir = proj_path.join(id);
         if dir.is_dir() {
-            walk_files(&root.path, &dir, &mut files);
+            walk_files(&root.path, &dir, &Names::default(), &mut files);
         }
         return Some(Found { agent: root.agent, root: root.label.clone(), id: id.to_string(), files });
     }
@@ -129,9 +141,9 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
     let main = found
         .files
         .iter()
-        .find(|f| f.rel.ends_with(".jsonl") && !f.rel.contains(&format!("{}/", found.id)))
+        .find(|f| f.link.is_none() && f.rel.ends_with(".jsonl") && !f.rel.contains(&format!("{}/", found.id)))
         .ok_or_else(|| anyhow::anyhow!("no transcript"))?;
-    let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&main.rel), crate::transcript::SUMMARY_BUDGET)?;
+    let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&main.rel), crate::transcript::FULL_BUDGET)?;
     // The desktop app keeps the title it shows in <session>/custom-title.json.
     if let Some(t) = found.files.iter().find(|f| f.rel.ends_with("/custom-title.json")) {
         if let Ok(text) = std::fs::read_to_string(root.path.join(&t.rel)) {
@@ -143,7 +155,7 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
             }
         }
     }
-    let text = crate::transcript::search_text(&parsed.turns, 200_000);
+    let text = crate::transcript::search_text(&parsed.turns);
     Ok((parsed.meta, text))
 }
 

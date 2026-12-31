@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize, &str) + Sync);
 
 /// Bump when session parsing changes, so cached titles get refreshed.
-const META_VERSION: &str = "5";
+const META_VERSION: &str = "6";
 
 /// Notes in the index's `kv` about sessions being put away or woken.
 const UNFINISHED: &str = "unfinished:";
@@ -280,6 +280,21 @@ pub struct MonthUsage {
     pub ready: bool,
 }
 
+/// All session ids, sorted.
+pub struct ShortIds(Vec<String>);
+
+impl ShortIds {
+    /// The first 8 characters of an id, or more if another one starts the same:
+    /// Codex ids do when they were made within about a minute.
+    pub fn of<'a>(&self, id: &'a str) -> &'a str {
+        let at = self.0.partition_point(|o| o.as_str() < id);
+        // In this order, the most similar ones are next to it.
+        let near = self.0[at.saturating_sub(1)..].iter().take(3).filter(|o| *o != id);
+        let same = near.map(|o| o.bytes().zip(id.bytes()).take_while(|(a, b)| a == b).count()).max().unwrap_or(0);
+        &id[..id.ceil_char_boundary((same + 1).max(8))]
+    }
+}
+
 /// Restore refused because the project folder is gone; the UI asks for a new one.
 #[derive(Debug)]
 pub struct PathGone {
@@ -334,10 +349,14 @@ pub struct PruneReport {
 
 #[derive(Debug, Default, Serialize)]
 pub struct VerifyReport {
+    /// Whether everything was read, and not only looked for.
+    pub deep: bool,
     pub snapshots: usize,
     pub chunks_checked: usize,
     pub missing_chunks: usize,
     pub corrupt_chunks: usize,
+    /// Damaged lists of versions that were written again.
+    pub mended: usize,
     pub problems: Vec<String>,
 }
 
@@ -629,7 +648,7 @@ impl Engine {
     fn out_of_sight(&self, m: &Manifest) -> bool {
         use std::io::ErrorKind::{NotADirectory, NotFound};
         let Some(root) = self.root(&m.root) else { return false };
-        m.files.iter().any(|f| std::fs::metadata(root.path.join(&f.stat.rel)).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory)))
+        m.files.iter().any(|f| std::fs::symlink_metadata(root.path.join(&f.stat.rel)).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory)))
     }
 
     /// Nothing may be changed going by an index that isn't used any more.
@@ -674,7 +693,7 @@ impl Engine {
     /// computer switches to their key so that they open here: true then.
     /// If it fails, nothing has changed, here or there. See `KeyError`.
     pub fn add_destination(&mut self, d: crate::config::Destination, passphrase: Option<&str>) -> Result<bool> {
-        self.ensure_new_name(&d.name)?;
+        self.ensure_new_place(&d)?;
         let remote = backend::open_destination(&d)?;
         let remote = remote.as_ref();
         // Only looks. A wrong passphrase is found out before anything is written.
@@ -745,8 +764,13 @@ impl Engine {
         Ok((None, wrapped))
     }
 
-    fn ensure_new_name(&self, name: &str) -> Result<()> {
-        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == name), "{}", crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name."));
+    fn ensure_new_place(&self, d: &crate::config::Destination) -> Result<()> {
+        let name = &d.name;
+        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == *name), "{}", crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name."));
+        // The same place under two names would look like two copies.
+        if let Some(o) = self.cfg.destinations.iter().find(|o| same_place(&o.kind, &d.kind)) {
+            bail!("{}", crate::t!("这里已经是备份位置「{}」了，不用重复添加", "This place is already in use as backup location “{}”", o.name));
+        }
         Ok(())
     }
 
@@ -758,7 +782,7 @@ impl Engine {
         // meanwhile mustn't be undone by saving the settings below.
         self.ensure_current_key()?;
         self.cfg = Config::load_or_init(&self.paths)?;
-        self.ensure_new_name(&d.name)?;
+        self.ensure_new_place(&d)?;
         if joined {
             // Another process may have backed up since `key_for`.
             self.check_no_backups(remote)?;
@@ -770,7 +794,7 @@ impl Engine {
             // Again: a slow location may have taken a while too.
             self.ensure_current_key()?;
             self.cfg = Config::load_or_init(&self.paths)?;
-            self.ensure_new_name(&d.name)?;
+            self.ensure_new_place(&d)?;
         }
         self.forget_destination(&d.name)?;
         let (old_cfg, old_wrapped) = (self.cfg.clone(), std::fs::read(self.paths.wrapped_key_file()).ok());
@@ -1028,13 +1052,15 @@ impl Engine {
         // Walking the folders can take a while on a big machine; say so.
         progress("scan", 0, 0, "");
         let bg = crate::util::is_background();
+        let names = agents::names::Names::load(&self.paths.folders_file());
         let per_root: Vec<agents::Listing> = std::thread::scope(|s| {
             let hs: Vec<_> = roots
                 .iter()
                 .map(|r| {
+                    let names = &names;
                     s.spawn(move || {
                         crate::util::inherit_background(bg);
-                        agents::look(r)
+                        agents::look_with(r, names)
                     })
                 })
                 .collect();
@@ -1063,6 +1089,8 @@ impl Engine {
         }
         let total = all_found.len();
         progress("scan", 0, total, "");
+        // The second one also has the title that a tool keeps elsewhere.
+        let fingerprints = crate::util::par_map(all_found.iter().collect(), crate::util::io_threads(), |(r, f)| (f.fingerprint(), agents::text_fingerprint(r, f, &ctx)));
         let mut tx = Some(self.index.begin()?);
         let mut committed = std::time::Instant::now();
         // Commit now and then so readers (the web UI) see sessions appear
@@ -1092,18 +1120,28 @@ impl Engine {
         let mut todo: Vec<usize> = vec![];
         // If a key turns up twice, the last one found is the one kept.
         let last: HashMap<String, usize> = all_found.iter().enumerate().map(|(i, (_, f))| (session_key(&f.root, &f.id), i)).collect();
-        for (i, (root, f)) in all_found.iter().enumerate() {
+        let known = self.index.local_fingerprints(&device)?;
+        for (i, ((root, f), fp)) in all_found.iter().zip(fingerprints).enumerate() {
             maybe_commit!();
             let key = session_key(&f.root, &f.id);
-            if last.get(&key) != Some(&i) || left(root, f, &key)? {
+            if last.get(&key) != Some(&i) {
                 continue;
             }
-            let fp = f.fingerprint();
-            let need_meta = self.index.session_meta_fp(&key)?.as_deref() != Some(fp.as_str()) || !self.index.has_text(&key)?;
-            if need_meta || (kept_titles.contains(&key) && agents::has_tool_title(root, &f.id, &ctx)) {
+            let new_title = kept_titles.contains(&key) && agents::has_tool_title(root, &f.id, &ctx);
+            let has_text = self.index.has_text(&key)?;
+            // Mostly there is nothing new, and nothing to write.
+            let same = known.get(&key).is_some_and(|k| k.0 == fp.0 && (k.1 == fp.1 || !agents::is_known_elsewhere(root, &f.id, &ctx)));
+            if has_text && !new_title && same {
+                seen.insert(key);
+                continue;
+            }
+            if left(root, f, &key)? {
+                continue;
+            }
+            if new_title || !has_text || self.index.session_meta_fp(&key)?.as_ref() != Some(&fp.1) {
                 todo.push(i);
             } else {
-                self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp)?;
+                self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &fp.0)?;
             }
             seen.insert(key);
         }
@@ -1144,7 +1182,8 @@ impl Engine {
                         continue;
                     }
                     self.settle_title(&key, &mut meta, None)?;
-                    self.index.upsert_local(&f.root, f.agent, &f.id, &device, Some(&meta), f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
+                    self.index.upsert_local(&f.root, f.agent, &f.id, &device, None, f.size(), f.mtime(), f.files.len() as u32, &f.fingerprint())?;
+                    self.index.set_meta(&key, &meta, Some(&agents::text_fingerprint(root, f, ctx)))?;
                     self.index.set_text(&key, &meta.title, &text)?;
                     rep.changed += 1;
                     done += 1;
@@ -1175,7 +1214,7 @@ impl Engine {
         }
         let mut back: HashSet<String> = HashSet::new();
         for r in roots.iter().filter(|r| missing.iter().any(|(_, row)| row.root == r.label)).collect::<Vec<_>>() {
-            let l = agents::look(r);
+            let l = agents::look_with(r, &names);
             back.extend(l.found.iter().map(|f| session_key(&f.root, &f.id)));
             if !l.unread.is_empty() {
                 missing.retain(|(_, row)| row.root != r.label);
@@ -1184,7 +1223,16 @@ impl Engine {
         if tx.is_none() {
             tx = Some(self.index.begin()?);
         }
+        let mut started_by: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for r in roots.iter().filter(|r| r.agent == AgentKind::Agy && missing.iter().any(|(_, row)| row.root == r.label)) {
+            started_by.insert(r.label.clone(), agents::agy::all_started_by(r));
+        }
         for (key, row) in missing {
+            maybe_commit!();
+            // Not gone: only now it's known which one started this thread.
+            if let Some(by) = started_by.get(&row.root).and_then(|s| s.get(&row.session_id)) {
+                self.index.move_usage(&key, &session_key(&row.root, by))?;
+            }
             if back.contains(&key) || self.index.session_state(&key)? != Some(State::Local) || self.unfinished(&key)? {
                 continue;
             }
@@ -1202,10 +1250,20 @@ impl Engine {
         if roots.iter().any(|r| r.agent == AgentKind::Codex) {
             self.note_forks(&all_found, rep.unread.iter().any(|u| agents::agent_of_label(&u.label) == Some(AgentKind::Codex)))?;
         }
-        self.index.kv_set(UNREAD, &serde_json::to_string(&rep.unread)?)?;
+        let unread = serde_json::to_string(&rep.unread)?;
+        if self.index.kv_get(UNREAD)?.as_ref() != Some(&unread) {
+            self.index.kv_set(UNREAD, &unread)?;
+        }
         if let Some(t) = tx.take() {
             t.commit()?;
         }
+        // If others are writing, the next scan does it.
+        if let Err(e) = self.index.purge() {
+            if crate::index::is_damaged(&e) {
+                return Err(e);
+            }
+        }
+        names.save();
         progress("scan", total, total, "");
         Ok((rep, all_found))
     }
@@ -1337,8 +1395,8 @@ impl Engine {
     /// Whether its copy could be read.
     fn add_usage_archived(&self, row: &SessionRow) -> Result<bool> {
         let Ok(m) = self.manifest(&row.snapshot) else { return Ok(false) };
-        let files = m.files.iter().filter(|e| usage::is_source(row.agent, &e.stat.rel));
-        let read: std::io::Result<Vec<_>> = files.map(|e| usage::read(row.agent, &mut self.file_reader(e), e.stat.mtime)).collect();
+        let files = m.files.iter().filter(|e| e.stat.link.is_none() && usage::is_source(row.agent, &e.stat.rel));
+        let read: std::io::Result<Vec<_>> = files.map(|e| usage::read_file(row.agent, &row.session_id, &e.stat.rel, &mut self.file_reader(e), e.stat.mtime)).collect();
         let Ok(events) = read else { return Ok(false) };
         let tx = self.index.begin()?;
         self.index.add_usage(row.agent, &row.key, &events.concat())?;
@@ -1429,7 +1487,17 @@ impl Engine {
             (Some(f), _) => self.may_lack_files(root, f)?,
         };
         anyhow::ensure!(!part, "{}", unread.map(|u| u.text()).unwrap_or_default());
+        if let Some(f) = &found {
+            self.ensure_readable(root, f)?;
+        }
         Ok(found)
+    }
+
+    /// A folder in a session that can't be read must not be left out quietly.
+    fn ensure_readable(&self, root: &Root, f: &Found) -> Result<()> {
+        let unread = agents::unread_in(root, f).and_then(|u| first_unread(root, vec![u]));
+        anyhow::ensure!(unread.is_none(), "{}", unread.map(|u| u.text()).unwrap_or_default());
+        Ok(())
     }
 
     /// Whether a session that was found has files that weren't. Only for one of
@@ -1647,6 +1715,11 @@ impl Engine {
             Some(p) => self.index.snapshot_manifest(&p.id)?.and_then(|j| serde_json::from_str(&j).ok()),
             None => None,
         };
+        self.ensure_readable(root, f)?;
+        if matches!(reason, "archive" | "move") {
+            // Else it would be saved here each time, and never go.
+            ensure_all_own(root, f)?;
+        }
         let mut entries = vec![];
         for stat in &f.files {
             let path = root.path.join(&stat.rel);
@@ -1656,7 +1729,7 @@ impl Engine {
         // Nothing actually changed (only touched)?
         if let Some(pm) = &prev_manifest {
             let same = pm.files.len() == entries.len()
-                && entries.iter().all(|e| pm.files.iter().any(|p| p.stat.rel == e.stat.rel && p.hash == e.hash));
+                && entries.iter().all(|e| pm.files.iter().any(|p| p.stat.rel == e.stat.rel && p.stat.link == e.stat.link && p.hash == e.hash));
             if same {
                 // Only touched, or read again.
                 unchanged.extend(prev.map(|s| (key, SnapshotRow { fingerprint: f.fingerprint(), ..s })));
@@ -1703,6 +1776,9 @@ impl Engine {
     }
 
     fn read_into_packer(&self, path: &Path, stat: &FileStat, packer: &mut Packer, rep: &mut BackupReport) -> Result<FileEntry> {
+        if let Some(to) = &stat.link {
+            return Ok(FileEntry { stat: stat.clone(), hash: blake3::hash(to.as_bytes()).to_hex().to_string(), chunks: vec![], mode: 0 });
+        }
         let is_db = path.extension().map(|e| e == "db" || e == "db-wal").unwrap_or(false);
         if !is_db {
             // Stream: new chunks go straight into packs, so memory stays flat for huge files.
@@ -1723,7 +1799,7 @@ impl Engine {
             })?;
             let after = std::fs::metadata(path)?;
             return Ok(FileEntry {
-                stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after) },
+                stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after), link: None },
                 hash,
                 chunks,
                 mode: file_mode(&after),
@@ -1756,7 +1832,7 @@ impl Engine {
                     }
                 }
                 return Ok(FileEntry {
-                    stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after) },
+                    stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after), link: None },
                     hash,
                     chunks,
                     mode: file_mode(&after),
@@ -1794,20 +1870,44 @@ impl Engine {
 
     /// Resolve user input (id prefix or key) to exactly one session.
     pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
-        let found = self.index.find_sessions(needle.trim())?;
+        let needle = needle.trim();
+        let found = self.index.find_sessions(needle)?;
         match found.len() {
-            0 if needle.trim().is_empty() => bail!("{}", crate::t!("缺少会话 ID", "Missing session ID")),
+            0 if needle.is_empty() => bail!("{}", crate::t!("缺少会话 ID", "Missing session ID")),
             0 => bail!("{}", crate::t!("找不到匹配的会话：{needle}，请检查 ID 或关键词", "No session matches {needle}. Check the ID or search term.")),
             1 => Ok(found.into_iter().next().unwrap()),
             _ => {
                 if let Some(exact) = found.iter().find(|r| r.session_id == needle || r.key == needle) {
                     return Ok(exact.clone());
                 }
-                let list: Vec<String> = found.iter().take(5).map(|r| format!("{} {}", agents::short_id(&r.session_id), r.meta.title)).collect();
+                let ids = self.short_ids()?;
+                let line = |r: &SessionRow| {
+                    let when = chrono::DateTime::from_timestamp_millis(r.mtime).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+                    format!("{}  {}  {}", ids.of(&r.session_id), when.unwrap_or_default(), crate::redact::one_line(&crate::redact::mask(&r.meta.title), 60))
+                };
+                let mut list: Vec<String> = found.iter().take(10).map(line).collect();
+                if found.len() > list.len() {
+                    list.push("…".into());
+                }
                 let list = list.join("\n  ");
-                bail!("{}", crate::t!("有多个会话匹配 {needle}，请多输几位：\n  {list}", "Multiple sessions match {needle}. Enter a few more characters:\n  {list}"))
+                bail!("{}", crate::t!("有多个会话匹配 {needle}，请用下面的某个 ID：\n  {list}", "Multiple sessions match {needle}. Use one of these IDs:\n  {list}"))
             }
         }
+    }
+
+    /// `resolve`, looking for new sessions first if none that is known matches.
+    pub fn resolve_new(&mut self, needle: &str, progress: Progress) -> Result<SessionRow> {
+        if !needle.trim().is_empty() && self.index.find_sessions(needle.trim())?.is_empty() {
+            self.scan(progress)?;
+        }
+        self.resolve(needle)
+    }
+
+    /// To show session ids so that they can be typed in again as shown.
+    pub fn short_ids(&self) -> Result<ShortIds> {
+        let mut st = self.index.conn.prepare("SELECT DISTINCT session_id FROM sessions ORDER BY session_id")?;
+        let ids = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ShortIds(ids))
     }
 
     /// The conversation of a session, from disk if it's here, else from its backup.
@@ -1870,6 +1970,8 @@ impl Engine {
     /// Read the conversation into `parsed`, from disk if it's here, else from its backup.
     fn read_conversation(&self, key: &str, snapshot: Option<&str>, mut parsed: Parsed) -> Result<(SessionRow, Parsed)> {
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+        let empty = || crate::t!("这个会话里没有任何对话内容", "There are no messages in this session");
+        let mut here = false;
         if row.state == State::Local && snapshot.is_none() {
             if let Some(root) = self.root(&row.root) {
                 let found = match self.find_on_disk(&root, &row.session_id) {
@@ -1881,12 +1983,13 @@ impl Engine {
                     if row.agent == AgentKind::Codex {
                         return Ok((row, agents::codex::read(&root, &found, parsed)?));
                     }
-                    let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
+                    let rels = found.rels();
                     if let Some(p) = agents::primary_file(row.agent, &row.session_id, &rels) {
                         parsed.read(row.agent, std::fs::File::open(root.path.join(&p))?, None);
                         return Ok((row, parsed.finish()));
                     }
-                    readable_format(row.agent, &rels)?;
+                    readable_format(row.agent, &row.session_id, &rels)?;
+                    here = true;
                 }
             }
         }
@@ -1895,6 +1998,7 @@ impl Engine {
             None if !row.snapshot.is_empty() => row.snapshot.clone(),
             None => match self.index.latest_snapshot(&row.root, &row.session_id)? {
                 Some(s) => s.id,
+                None if here => bail!("{}", empty()),
                 None => {
                     let root = self.root(&row.root).filter(|_| row.state == State::Local);
                     let unread = root.and_then(|r| first_unread(&r, agents::look(&r).unread));
@@ -1904,9 +2008,9 @@ impl Engine {
         };
         let m = self.manifest(&snap)?;
         self.find_packs_of(&m)?;
-        let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
-        readable_format(row.agent, &rels)?;
-        let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(|| crate::t!("备份里没有对话内容", "The backup has no conversation in it"))?;
+        let rels = m.rels();
+        readable_format(row.agent, &row.session_id, &rels)?;
+        let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(empty)?;
         // The parser takes an error for the end. A copy that can't be read
         // mustn't pass for a conversation without messages.
         let open = |rel: &String| Watched { inner: self.file_reader(m.files.iter().find(|f| f.stat.rel == *rel).unwrap()), error: None };
@@ -2149,7 +2253,7 @@ impl Engine {
             if mine && ((row.state == State::Archived && mode == ArchiveMode::Move) || (row.state == State::Moved && mode == ArchiveMode::Keep)) {
                 shift.push((key.clone(), row.size));
             } else if mine && row.state == if mode == ArchiveMode::Keep { State::Archived } else { State::Moved } {
-                rep.add(self.archive_item(key, archive::ALREADY, if mode == ArchiveMode::Keep { crate::t!("已经归档了", "Already archived") } else { crate::t!("已经移走了", "Already moved out") }));
+                rep.add(self.archive_item(key, archive::ALREADY, archive::already_text(row.state)));
             } else if row.state != State::Local || !mine {
                 rep.add(self.archive_item(key, archive::NOT_HERE, crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
@@ -2417,6 +2521,10 @@ impl Engine {
             return Err(why(archive::GRACE, archive::grace_text()));
         }
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+        if matches!(row.state, State::Archived | State::Moved) {
+            // By another process, since this one looked.
+            return Err(why(archive::ALREADY, archive::already_text(row.state)));
+        }
         let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
         let found = self.find_whole(&root, &row.session_id)?.ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
         if let Some(u) = self.forks_unknown(&row)? {
@@ -2448,6 +2556,12 @@ impl Engine {
         // Every file on disk must be in the snapshot, byte for byte, and restorable.
         for stat in &found.files {
             let e = m.files.iter().find(|e| e.stat.rel == stat.rel).ok_or_else(|| why(archive::CHANGED, crate::t!("备份缺少 {}", "The backup is missing {}", stat.rel)))?;
+            if stat.link != e.stat.link {
+                return Err(why(archive::CHANGED, crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel)));
+            }
+            if stat.link.is_some() {
+                continue;
+            }
             let disk = hash_file(&root.path.join(&stat.rel))?;
             if disk != e.hash {
                 return Err(why(archive::CHANGED, crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel)));
@@ -2563,10 +2677,15 @@ impl Engine {
     /// with `commit`, or none.
     fn remove_originals(&self, root: &Root, row: &SessionRow, found: &Found, commit: impl FnOnce() -> Result<()>) -> Result<u64> {
         self.check_finished(&row.key)?;
+        ensure_all_own(root, found)?;
+        let own_dirs = agents::own_dirs(root, found);
+        let freed = found.files.iter().filter(|s| !agents::is_link(&root.path.join(&s.rel))).map(|s| s.size).sum();
         let files = found.files.iter().map(|s| {
             let p = root.path.join(&s.rel);
             let was = match size_and_time(&p) {
-                Some(st) if stamp_matches_stat(st, s.size, s.mtime) => Some(st),
+                // Only the link goes, whatever became of the file it leads to.
+                Some(st) if agents::is_link(&p) => Some(st),
+                Some(st) if s.link.is_none() && stamp_matches_stat(st, s.size, s.mtime) => Some(st),
                 _ => Some(Stamp::stale(s.size)),
             };
             (p, false, was)
@@ -2590,11 +2709,9 @@ impl Engine {
         if swap.clean().is_ok() {
             self.note_finished(&row.key)?;
         }
-        let mut freed = 0;
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         for stat in &found.files {
             let p = root.path.join(&stat.rel);
-            freed += stat.size;
             let mut d = p.parent().map(Path::to_path_buf);
             while let Some(dir) = d {
                 if dir == root.path || !dir.starts_with(&root.path) {
@@ -2604,6 +2721,8 @@ impl Engine {
                 d = dir.parent().map(Path::to_path_buf);
             }
         }
+        // Those that were empty before, too: they'd look like a session.
+        dirs.extend(own_dirs.iter().filter(|d| !agents::is_link(d)).flat_map(walkdir::WalkDir::new).flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()));
         // Remove now-empty session folders, deepest first; never the agent's top folders.
         let keep: HashSet<PathBuf> = ["conversations", "brain", "annotations", "sessions", "archived_sessions"]
             .iter()
@@ -2612,7 +2731,7 @@ impl Engine {
         let mut dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !keep.contains(d)).collect();
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for d in dirs {
-            if is_session_dir(root, &d, &row.session_id) {
+            if own_dirs.iter().any(|own| d.starts_with(own)) {
                 let _ = std::fs::remove_dir(&d);
             }
         }
@@ -2707,6 +2826,10 @@ impl Engine {
             self.forget_forks(&rep.deleted)?;
         }
         if !rep.deleted.is_empty() {
+            // If it can't be done now, the next scan does it.
+            let _ = self.index.purge();
+            // It has the names of their files. The next scan makes it again.
+            let _ = std::fs::remove_file(self.paths.folders_file());
             // Reclaim the backup space now; sync then removes it from destinations.
             self.reclaim(freed, false, progress)?;
             if !self.store.remotes.is_empty() {
@@ -2745,6 +2868,7 @@ impl Engine {
         let mut holds = None;
         let mut present = None;
         let mut only_here = vec![];
+        let ids = self.short_ids()?;
         let f = Filter { states: vec![State::Moved, State::Archived, State::Gone], device: Some(self.cfg.device_id.clone()), ..Default::default() };
         for row in self.index.list_sessions(&f)?.0 {
             // Those a tool deleted don't stand in the way of removing the only
@@ -2775,7 +2899,7 @@ impl Engine {
             }
             let there = present.as_deref().unwrap_or_default();
             if !all_open || there.is_empty() || !whole || self.check_present(&packs, there).is_err() {
-                only_here.push(short_name(&row));
+                only_here.push(short_name(&ids, &row));
             }
         }
         let n = only_here.len();
@@ -3014,7 +3138,7 @@ impl Engine {
     pub fn already_here(&self, row: &SessionRow, project_dir: Option<&str>) -> Result<Option<RestoreReport>> {
         let here = Some(row).filter(|r| r.state == State::Local && r.device == self.cfg.device_id).and_then(|r| self.root(&r.root));
         let here = here.and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)));
-        if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists())) {
+        if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).symlink_metadata().is_ok())) {
             let project = project_dir.map(project_folder).transpose()?.unwrap_or_else(|| row.meta.project.clone());
             let resume_proj = if row.agent == AgentKind::Claude && !project.is_empty() && !Path::new(&project).exists() {
                 ""
@@ -3022,8 +3146,7 @@ impl Engine {
                 project.as_str()
             };
             let resume = self.resume_command(&row.root, &row.session_id, resume_proj);
-            let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
-            let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &rels)).components().collect();
+            let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &found.rels())).components().collect();
             let hash = hash_file(&main).ok();
             // Nothing was written; it's as good as its backup if that has the same.
             let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.fingerprint == found.fingerprint());
@@ -3244,7 +3367,9 @@ impl Engine {
         // Where each file goes, and what it has there once that was checked.
         let mut rels: Vec<String> = vec![];
         let mut hashes: HashMap<PathBuf, String> = HashMap::new();
-        for e in &m.files {
+        let plain = m.files.iter().any(|e| e.stat.link.is_some()) && !opts.dry_run && !links_work(&root.path);
+        let files = if plain { without_links(&m.files) } else { m.files.clone() };
+        for e in &files {
             let mut rel = e.stat.rel.clone();
             if opts.as_new {
                 rel = renamed(&rel);
@@ -3255,7 +3380,7 @@ impl Engine {
                     rel = format!("{}{}", agents::claude::project_dir_name(&project), &rel[pos..]);
                 }
             }
-            let text_like = rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst");
+            let text_like = e.stat.link.is_none() && (rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst"));
             let transform = text_like && (opts.as_new || map.is_some());
             rels.push(rel.clone());
             let target = root.path.join(&rel);
@@ -3268,7 +3393,13 @@ impl Engine {
                 } else {
                     e.hash.clone()
                 };
-                if hash_file(&target)? == want {
+                let same = match &e.stat.link {
+                    Some(to) => same_link(&target, to),
+                    // One that leads to a folder, or nowhere, has no content.
+                    None if agents::is_link(&target) => hash_file(&target).is_ok_and(|h| h == want),
+                    None => hash_file(&target)? == want,
+                };
+                if same {
                     rep.skipped_same += 1;
                     hashes.insert(target.clone(), want);
                     if rel.ends_with(".db-wal") || rel.ends_with(".db-shm") {
@@ -3279,6 +3410,16 @@ impl Engine {
                 if !opts.force {
                     return Err(differs(&rel));
                 }
+            }
+            if let Some(link) = agents::link_on_the_way(&root, &new_id, &rel) {
+                bail!(
+                    "{}",
+                    crate::t!(
+                        "{} 现在是一个指向别处的文件夹链接，恢复会写到那个文件夹里，所以没有恢复。请先把这个链接移走或改名，再试一次。",
+                        "{} is a link to another folder now, and restoring would write into that one, so nothing was restored. Move or rename the link, then try again.",
+                        link.display()
+                    )
+                );
             }
             rep.bytes += e.stat.size;
             writes.push((target, e, transform, was));
@@ -3313,19 +3454,19 @@ impl Engine {
         }
         // Its database would take in a newer log that is still lying there.
         let mut logs: Vec<(PathBuf, Option<Stamp>)> = vec![];
-        let db = format!("conversations/{}.db", m.session_id);
-        if agent == AgentKind::Agy && m.files.iter().any(|e| e.stat.rel == db) {
-            let comes = writes.iter().any(|w| w.0 == root.path.join(&db));
+        for db in m.files.iter().map(|e| &e.stat.rel).filter(|r| agent == AgentKind::Agy && r.starts_with("conversations/") && r.ends_with(".db")) {
+            let mut goes = writes.iter().any(|w| w.0 == root.path.join(db));
             for end in ["-wal", "-shm"] {
-                let rel = format!("conversations/{}.db{end}", m.session_id);
+                let rel = format!("{db}{end}");
                 let path = root.path.join(&rel);
                 let was = size_and_time(&path);
                 // An empty one says nothing.
                 let log = end == "-wal" && was.is_some_and(|w| w.0 > 0);
-                if was.is_some() && (log || comes || !logs.is_empty()) && m.files.iter().all(|e| e.stat.rel != rel) {
+                if was.is_some() && (log || goes) && m.files.iter().all(|e| e.stat.rel != rel) {
                     if log && !opts.force {
                         return Err(differs(&rel));
                     }
+                    goes = true;
                     logs.push((path, was));
                 }
             }
@@ -3336,7 +3477,8 @@ impl Engine {
         // Nothing to write: it is all here as it should be.
         rep.already_local = rep.files == 0;
         rep.woken = !rep.already_local && !opts.dry_run;
-        let main: PathBuf = root.path.join(main_file(agent, &new_id, &rels)).components().collect();
+        let texts: Vec<String> = files.iter().zip(&rels).filter(|(e, _)| e.stat.link.is_none()).map(|(_, r)| r.clone()).collect();
+        let main: PathBuf = root.path.join(main_file(agent, &new_id, &texts)).components().collect();
         rep.path = main.to_string_lossy().into();
         rep.dir = folder_of(&main);
         if opts.dry_run {
@@ -3352,14 +3494,16 @@ impl Engine {
             }
             // It only looks at tools that are switched on.
             let own = self.current_snapshot(&m.root, &m.session_id)?.filter(|s| s.device == self.cfg.device_id);
-            let kept: HashSet<String> = match own {
-                Some(s) => self.manifest(&s.id)?.files.into_iter().map(|e| e.hash).collect(),
-                None => HashSet::new(),
-            };
+            let own = own.map(|s| self.manifest(&s.id)).transpose()?.map(|m| m.files).unwrap_or_default();
+            let kept: HashSet<&String> = own.iter().map(|e| &e.hash).collect();
             // Backups don't see what is left of a session without its main file.
             let rest = self.find_on_disk(&root, &m.session_id).is_none();
             for p in replaced.into_iter().filter(|p| !p.to_string_lossy().ends_with(".db-shm")) {
-                if kept.contains(&hash_file(p)?) || size_and_time(p).is_some_and(|s| s.0 == 0) {
+                let saved = match agents::is_link(p) {
+                    true => own.iter().any(|e| root.path.join(&e.stat.rel) == *p),
+                    false => kept.contains(&hash_file(p)?),
+                };
+                if saved || size_and_time(p).is_some_and(|s| s.0 == 0) {
                     continue;
                 }
                 if !rest {
@@ -3390,6 +3534,10 @@ impl Engine {
                 let write = || -> Result<String> {
                     if let Some(p) = target.parent() {
                         std::fs::create_dir_all(p)?;
+                    }
+                    if let Some(to) = &e.stat.link {
+                        agents::make_link(to, new, leads_to_folder(&files, e, target))?;
+                        return Ok(e.hash.clone());
                     }
                     // Private until it gets its own mode below, not the other way round.
                     let file = crate::util::private_file().write(true).create(true).truncate(true).open(new)?;
@@ -3568,6 +3716,7 @@ impl Engine {
         // Up to 0.1.5 the note was a hash of hibernut.json, which an unplugged
         // drive's folder may have too. The drive has most of the packs.
         let mut not_there = vec![];
+        let ids = self.short_ids()?;
         let noted = format!("synced:{}", rep.destination);
         let last = self.index.kv_get(&noted)?.filter(|_| !known_place);
         if last.is_some() && last == Some(blake3::hash(&remote.get("hibernut.json")?).to_hex().to_string()) {
@@ -3583,7 +3732,7 @@ impl Engine {
             for row in self.index.list_sessions(&f)?.0 {
                 let Some(s) = self.put_away_snapshot(&row)? else { continue };
                 if self.packs_of(&self.manifest(&s.id)?)?.iter().any(|p| !there.contains(&pack_key(p))) {
-                    not_there.push(short_name(&row));
+                    not_there.push(short_name(&ids, &row));
                 }
             }
             if most && not_there.is_empty() {
@@ -4504,7 +4653,8 @@ impl Engine {
     }
 
     /// Rebuild the local index from the local store (e.g. after deleting index.db).
-    pub fn reindex(&mut self, progress: Progress) -> Result<usize> {
+    /// Hands back how many versions were read, and how many can't be.
+    pub fn reindex(&mut self, progress: Progress) -> Result<(usize, usize)> {
         // Deleted ones may have files left here, if that was cut short.
         self.apply_records(20)?;
         // Whether index.db doesn't know any more what was synced. A new one still
@@ -4513,14 +4663,19 @@ impl Engine {
         lost |= !self.add_listed_packs()?;
         let snaps = self.store.local.list("snapshots")?;
         let total = snaps.len();
+        let (mut loaded, mut unreadable) = (0, 0);
         for (i, k) in snaps.iter().enumerate() {
             progress("reindex", i, total, k);
-            if self.index.is_deleted(id_of(k))? {
+            if hidden(k) || self.index.is_deleted(id_of(k))? {
                 continue;
             }
             // A damaged one comes back from a destination.
-            let Some(m) = self.store.local.get(k).ok().and_then(|sealed| self.read_version(&sealed)) else { continue };
+            let Some(m) = self.store.local.get(k).ok().and_then(|sealed| self.read_version(&sealed)) else {
+                unreadable += 1;
+                continue;
+            };
             self.import_manifest(&m)?;
+            loaded += 1;
         }
         self.scan_found(progress)?;
         if let Ok(mem_keys) = self.store.local.list("memory") {
@@ -4540,7 +4695,7 @@ impl Engine {
         if self.all_at_hand() {
             self.read_incomplete_again()?;
         }
-        Ok(total)
+        Ok((loaded, unreadable))
     }
 
     /// Take in the packs that have a list here and that index.db doesn't know.
@@ -4831,10 +4986,15 @@ impl Engine {
 
     // ---------------------------------------------------------------- verify
 
+    /// Look for damaged backups. Without `deep` that only takes a moment: the
+    /// lists of the versions are read, and packs looked for but not opened.
     pub fn verify(&self, deep: bool, progress: Progress) -> Result<VerifyReport> {
-        let mut rep = VerifyReport::default();
+        let mut rep = VerifyReport { deep, ..Default::default() };
+        self.check_own_versions(&mut rep)?;
+        let bad = self.check_packs(&mut rep)?;
         let snaps = self.index.all_snapshots()?;
         rep.snapshots = snaps.len();
+        let ids = self.short_ids()?;
         let mut checked: HashSet<String> = HashSet::new();
         let total = snaps.len();
         for (i, s) in snaps.iter().enumerate() {
@@ -4849,8 +5009,10 @@ impl Engine {
                     match self.index.chunk(h)? {
                         None => {
                             rep.missing_chunks += 1;
-                            rep.problems.push(crate::t!("{} / {} 缺少数据块", "{} / {} is missing data chunks", agents::short_id(&s.session_id), f.stat.rel));
+                            rep.problems.push(crate::t!("{} / {} 缺少数据块", "{} / {} is missing data chunks", ids.of(&s.session_id), f.stat.rel));
                         }
+                        // Already said.
+                        Some((pack, ..)) if bad.contains(&pack) => rep.missing_chunks += 1,
                         Some((pack, off, len)) if deep => match self.store.read_pack(&pack) {
                             Ok(raw) => {
                                 let ok = raw
@@ -4887,6 +5049,99 @@ impl Engine {
             rep.problems.push(damaged_text(damaged));
         }
         Ok(rep)
+    }
+
+    /// The lists of this computer's versions: one that is damaged or gone is
+    /// written again if index.db has it, or a backup location.
+    fn check_own_versions(&self, rep: &mut VerifyReport) -> Result<()> {
+        let whole = |k: &str| self.store.local.get(k).is_ok_and(|sealed| self.read_version(&sealed).is_some());
+        let mut all: std::collections::BTreeSet<String> = self.store.local.list("snapshots")?.into_iter().filter(|k| !hidden(k)).collect();
+        all.extend(self.index.all_snapshots()?.iter().filter(|s| s.device == self.cfg.device_id).map(|s| format!("snapshots/{}/{}", s.device, s.id)));
+        all.retain(|k| !whole(k));
+        if all.is_empty() {
+            return Ok(());
+        }
+        // One may have been deleted or replaced just now.
+        let _lock = self.lock()?;
+        let mut lost = 0;
+        for k in all {
+            let id = id_of(&k);
+            if self.index.is_deleted(id)? || whole(&k) {
+                continue;
+            }
+            if self.index.has_snapshot(id)? {
+                self.store.write_manifest(&self.manifest(id)?)?;
+            } else if !self.store.local.exists(&k)? {
+                continue;
+            } else if let Ok(Some(m)) = self.version_from_destination(&k) {
+                self.index.kv_remove("chunks-found")?;
+                self.import_manifest(&m)?;
+            } else {
+                lost += 1;
+                continue;
+            }
+            rep.mended += 1;
+        }
+        if lost > 0 {
+            rep.problems.push(crate::t!(
+                "本机有 {lost} 个版本的记录已损坏，也没有找到完好的副本，所以恢复不了这些版本",
+                "{lost} saved version(s) can't be restored: their record on this computer is damaged, and no good copy of it was found"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether every pack that a version needs is there in full, by its size.
+    /// Hands back those that can't be read now. A backup location that isn't
+    /// connected is a problem as well: nobody can say that it's all there.
+    fn check_packs(&self, rep: &mut VerifyReport) -> Result<HashSet<String>> {
+        let away = self.not_connected()?;
+        for d in self.cfg.destinations.iter().filter(|d| away.contains(&d.name)) {
+            rep.problems.push(backend::unreachable_text(&d.name, d.kind.is_cloud()));
+        }
+        let mut places: Vec<(String, HashMap<String, Option<u64>>)> = vec![];
+        let remotes = self.store.remotes.iter().filter(|r| !away.contains(&r.label()));
+        for r in std::iter::once(&self.store.local).chain(remotes) {
+            match r.sizes("packs") {
+                Ok(packs) => places.push((r.label(), packs.into_iter().map(|(k, n)| (id_of(&k).to_string(), n)).collect())),
+                Err(e) => rep.problems.push(format!("{}: {e:#}", r.label())),
+            }
+        }
+        let mut needed = HashSet::new();
+        for h in self.needed_chunks(|_| true)? {
+            needed.extend(self.index.chunk(&h)?.map(|c| c.0));
+        }
+        let mut packs = self.index.packs()?;
+        packs.retain(|p| needed.contains(&p.0));
+        let mut bad = HashSet::new();
+        let mut unseen = 0;
+        for (id, stored, ..) in packs {
+            let (mut whole, mut cut) = (false, false);
+            for (place, packs) in &places {
+                match packs.get(&id) {
+                    None => {}
+                    // The size isn't known of one that another computer made.
+                    Some(Some(n)) if *n == 0 || stored > 0 && *n != stored => {
+                        cut = true;
+                        rep.problems.push(crate::t!("{place}：备份包 {id} 不完整", "{place}: backup pack {id} is incomplete"));
+                    }
+                    Some(_) => whole = true,
+                }
+            }
+            if whole {
+                continue;
+            }
+            if !cut && away.is_empty() {
+                rep.problems.push(crate::t!("找不到备份包 {id}", "Backup pack {id} is missing"));
+            }
+            unseen += (!cut && !away.is_empty()) as usize;
+            bad.insert(id);
+        }
+        if unseen > 0 {
+            let names = away.join(crate::i18n::s("、", ", "));
+            rep.problems.push(crate::t!("有 {unseen} 个备份包不在本机，要等「{names}」连上才能检查", "{unseen} backup pack(s) aren't on this computer and can only be checked once “{names}” is connected"));
+        }
+        Ok(bad)
     }
 
     // -------------------------------------------------------------- overview
@@ -5192,8 +5447,8 @@ pub fn damaged_text(n: usize) -> String {
 }
 
 /// A session as messages list it.
-fn short_name(r: &SessionRow) -> String {
-    format!("{} {}", agents::short_id(&r.session_id), crate::util::one_line(&r.meta.title, 30))
+fn short_name(ids: &ShortIds, r: &SessionRow) -> String {
+    format!("{} {}", ids.of(&r.session_id), crate::util::one_line(&r.meta.title, 30))
 }
 
 /// The first few of them.
@@ -5228,10 +5483,76 @@ fn snapshot_row(m: &Manifest) -> SnapshotRow {
     }
 }
 
-/// Is `dir` a folder that belongs only to this session (safe to remove if empty)?
-fn is_session_dir(root: &Root, dir: &Path, id: &str) -> bool {
-    let Ok(rel) = dir.strip_prefix(&root.path) else { return false };
-    rel.components().any(|c| c.as_os_str().to_string_lossy().contains(id))
+/// Fails for a session that is in another place through a link to a folder. What
+/// is there may be more than the session, or needed by something else.
+fn ensure_all_own(root: &Root, found: &Found) -> Result<()> {
+    let link = found.files.iter().find_map(|f| agents::link_on_the_way(root, &found.id, &f.rel));
+    anyhow::ensure!(
+        link.is_none(),
+        "{}",
+        crate::t!(
+            "{} 是一个指向别处的文件夹链接。hibernut 不会移除链接另一头的文件，所以这个会话只能留在原处。如果要归档或删除它，请先用文件夹本身换下这个链接。",
+            "{} is a link to a folder somewhere else. hibernut doesn't remove files at the other end of a link, so this session stays. To archive or delete it, put the folder itself in place of the link first.",
+            link.unwrap_or_default().display()
+        )
+    );
+    Ok(())
+}
+
+/// Where in its session a link leads to, as `rel`. None if that is elsewhere.
+fn link_target(e: &FileEntry) -> Option<String> {
+    let to = e.stat.link.as_ref().filter(|to| !to.starts_with('/'))?;
+    let mut parts: Vec<&str> = e.stat.rel.split('/').collect();
+    parts.pop();
+    for part in to.split('/') {
+        match part {
+            "." => {}
+            ".." => _ = parts.pop()?,
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Windows has two kinds of links. `at`: where this one goes.
+fn leads_to_folder(files: &[FileEntry], e: &FileEntry, at: &Path) -> bool {
+    let inside = link_target(e).map(|to| to + "/");
+    inside.is_some_and(|dir| files.iter().any(|f| f.stat.rel.starts_with(&dir)))
+        || at.parent().zip(e.stat.link.as_ref()).is_some_and(|(p, to)| p.join(to).is_dir())
+}
+
+/// Whether what is there is the link that was saved.
+fn same_link(at: &Path, to: &str) -> bool {
+    let there = || at.parent().is_some_and(|p| same_file::is_same_file(at, p.join(to)).unwrap_or(false));
+    agents::is_link(at) && (std::fs::read_link(at).is_ok_and(|l| l == Path::new(to)) || there())
+}
+
+/// Whether links can be made where a session goes. Some drives have none, and
+/// Windows only lets those make one who may.
+fn links_work(dir: &Path) -> bool {
+    let Some(dir) = dir.ancestors().find(|d| d.is_dir()) else { return false };
+    let probe = dir.join(format!("{}{}", agents::ASIDE, uuid::Uuid::new_v4().simple()));
+    let works = agents::make_link(".", &probe, true).is_ok();
+    let _ = agents::remove_file(&probe);
+    works
+}
+
+/// The files of a session with those its links lead to in their place. One that
+/// leads out of it, or to a folder it is in, is left out.
+fn without_links(files: &[FileEntry]) -> Vec<FileEntry> {
+    let (links, mut out): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|e| e.stat.link.is_some());
+    let real = out.len();
+    for l in &links {
+        let Some(to) = link_target(l).filter(|to| !l.stat.rel.starts_with(&format!("{to}/"))) else { continue };
+        for i in 0..real {
+            if let Some(rest) = out[i].stat.rel.strip_prefix(&to).filter(|r| r.is_empty() || r.starts_with('/')) {
+                let mut copy = out[i].clone();
+                copy.stat.rel = format!("{}{rest}", l.stat.rel);
+                out.push(copy);
+            }
+        }
+    }
+    out
 }
 
 /// The id in `packs/<xx>/<id>`, `index/<id>` or `snapshots/<device>/<id>`.
@@ -5355,8 +5676,8 @@ fn forks_first(forks: &HashMap<String, Vec<String>>) -> HashMap<String, usize> {
 }
 
 /// Fails for a conversation that is all there but can't be shown.
-fn readable_format(agent: AgentKind, rels: &[String]) -> Result<()> {
-    if agent == AgentKind::Agy && agents::agy::only_old_format(rels) {
+fn readable_format(agent: AgentKind, id: &str, rels: &[String]) -> Result<()> {
+    if agent == AgentKind::Agy && agents::agy::only_old_format(id, rels) {
         return Err(why(
             archive::OLD_FORMAT,
             crate::t!(
@@ -5375,6 +5696,21 @@ fn main_file(agent: AgentKind, id: &str, rels: &[String]) -> String {
 
 fn folder_of(p: &Path) -> String {
     p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Do two backup locations write to the same place?
+fn same_place(a: &crate::config::DestinationKind, b: &crate::config::DestinationKind) -> bool {
+    use crate::config::DestinationKind::{Folder, Webdav, S3};
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.components().collect());
+    let url = |e: &str| e.trim().trim_end_matches('/').to_lowercase();
+    let root = |r: &str| Some(r.trim_matches('/')).filter(|r| !r.is_empty()).unwrap_or("hibernut-store").to_string();
+    match (a, b) {
+        (Folder { path: a }, Folder { path: b }) => real(a) == real(b),
+        (Webdav { endpoint: a, username: ua, root: ra, .. }, Webdav { endpoint: b, username: ub, root: rb, .. }) => (url(a), ua, root(ra)) == (url(b), ub, root(rb)),
+        (S3 { endpoint: a, bucket: ba, root: ra, .. }, S3 { endpoint: b, bucket: bb, root: rb, .. }) => (url(a), ba, root(ra)) == (url(b), bb, root(rb)),
+        // Two accounts of Google Drive can't be told apart from here.
+        _ => false,
+    }
 }
 
 /// A folder a session is pointed to: it must be there. Handed back the way a
@@ -5556,5 +5892,41 @@ mod tests {
             e.note_forks(&found, true).unwrap();
             assert_eq!(e.forks().unwrap().contains_key(&key), noted);
         }
+    }
+
+    /// Where links can't be made, a session has the files they lead to instead.
+    #[test]
+    fn files_in_place_of_links() {
+        let file = |rel: &str, link: Option<&str>| FileEntry {
+            stat: FileStat { rel: rel.into(), link: link.map(str::to_string), ..Default::default() },
+            hash: rel.into(),
+            chunks: vec![],
+            mode: 0,
+        };
+        let files = [
+            file("brain/i/tool/index.js", None),
+            file("brain/i/tool/lib/a.js", None),
+            file("brain/i/toolbox", None),
+            file("brain/i/.bin/tool", Some("../tool/index.js")),
+            file("brain/i/copy", Some("tool")),
+            file("brain/i/tool/itself", Some("..")),
+            file("brain/i/away", Some("/work/tool")),
+            file("brain/i/up", Some("../../../../work")),
+            file("brain/i/nothing", Some("gone")),
+        ];
+        let got: Vec<(String, String)> = without_links(&files).into_iter().map(|e| (e.stat.rel, e.hash)).collect();
+        let same = |rel: &str| (rel.to_string(), rel.to_string());
+        let copy = |rel: &str, of: &str| (rel.to_string(), of.to_string());
+        assert_eq!(got, [
+            same("brain/i/tool/index.js"),
+            same("brain/i/tool/lib/a.js"),
+            same("brain/i/toolbox"),
+            copy("brain/i/.bin/tool", "brain/i/tool/index.js"),
+            copy("brain/i/copy/index.js", "brain/i/tool/index.js"),
+            copy("brain/i/copy/lib/a.js", "brain/i/tool/lib/a.js"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(cfg!(windows) || links_work(&dir.path().join("not/there/yet")));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

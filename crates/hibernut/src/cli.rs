@@ -3,7 +3,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Arg, ArgAction, Command, CommandFactory, FromArgMatches, Parser, Subcommand};
-use crate::agents::{self, AgentKind};
+use crate::agents::AgentKind;
 use crate::config::{Destination, DestinationKind, Paths};
 use crate::crypto::KeyError;
 use crate::engine::{Engine, PathGone};
@@ -17,6 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod sessions;
+pub(crate) use sessions::folder_arg;
 
 #[derive(Parser)]
 #[command(name = "hibernut", version, about = "Archive old AI coding sessions, recall verbatim passages, and track token usage.")]
@@ -107,7 +108,10 @@ enum Cmd {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Search all sessions (including archived ones and other computers')
+    /// Search what was said in all sessions (including archived ones and other computers')
+    ///
+    /// Looks in titles and in what you and the AI wrote, not in tool calls and
+    /// their output. `recall` also looks there, in shortened form.
     Search {
         /// Words to look for, all of them. An exact phrase: '"like this"'
         query: Vec<String>,
@@ -906,16 +910,34 @@ fn run(cli: Cli) -> Result<()> {
             sessions::sessions(sessions::Pick { agent, device, account, query, limit, by_size }, archived, can_archive, all, json)
         }
         Cmd::Show { id, tools, version } => {
-            let e = Engine::open()?;
-            let row = e.resolve(&id)?;
+            let mut e = Engine::open()?;
+            let row = e.resolve_new(&id, &progress)?;
             let version = version.map(|v| resolve_version(&e, &row, &v)).transpose()?;
-            let (row, turns) = e.transcript(&row.key, version.as_deref())?;
+            let (row, parsed) = e.conversation(&row.key, version.as_deref())?;
             let hide = |t: &str| crate::redact::for_output(t, e.cfg.ai.mask_secrets);
             println!("{} · {} · {}", hide(&row.meta.title), row.agent.name(), hide(&row.meta.project));
             println!("{}", "─".repeat(60));
-            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000, hide: e.cfg.ai.mask_secrets, first: 0 });
-            let md = crate::transcript::with_note(md, e.continues_text(&row, e.cfg.ai.mask_secrets));
-            println!("{md}");
+            let opts = |first| crate::transcript::RenderOpts { tools: true, clip: 0, hide: e.cfg.ai.mask_secrets, first };
+            let md = crate::transcript::to_markdown(&row.meta.title, &[], opts(0));
+            let md = crate::transcript::with_note(md, parsed.missing(tools));
+            println!("{}", crate::transcript::with_note(md, e.continues_text(&row, e.cfg.ai.mask_secrets)).trim_end());
+            let mut shortened = 0;
+            for (i, t) in parsed.turns.iter().enumerate().filter(|(_, t)| tools || t.role != crate::transcript::Role::Tool) {
+                let (head, body) = crate::mcp::message(t, opts(i));
+                let part = crate::mcp::beginning(&body, 2000);
+                println!("\n{head}\n\n{part}{}", if part.len() < body.len() { "…" } else { "" });
+                if part.len() < body.len() {
+                    let more = body[part.len()..].chars().count();
+                    println!("{}", t!("[还有 {more} 个字符]", "[{more} more characters]"));
+                    shortened += 1;
+                }
+            }
+            if shortened > 0 {
+                let ids = e.short_ids()?;
+                // An export is of the latest version.
+                let all = if version.is_none() { t!("，全文请运行：hibernut export {}", ". For all of it: hibernut export {}", ids.of(&row.session_id)) } else { String::new() };
+                println!("{}", t!("\n有 {shortened} 条长消息只显示了开头{all}", "\nLong messages shown only in part: {shortened}{all}"));
+            }
             Ok(())
         }
         Cmd::Search { query, limit, json } => sessions::search(&query, limit, json),
@@ -929,7 +951,13 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Delete { ids, yes } => {
             let mut e = Engine::open()?;
-            let rows: Vec<_> = ids.iter().map(|i| e.resolve(i)).collect::<Result<_>>()?;
+            let mut rows: Vec<crate::index::SessionRow> = vec![];
+            for id in &ids {
+                let row = e.resolve_new(id, &progress)?;
+                if rows.iter().all(|r| r.key != row.key) {
+                    rows.push(row);
+                }
+            }
             for r in &rows {
                 println!("  {}  {}", r.session_id, r.meta.title);
             }
@@ -949,11 +977,13 @@ fn run(cli: Cli) -> Result<()> {
             if !yes && !confirm(&prompt)? {
                 return Ok(());
             }
-            let keys: Vec<String> = rows.into_iter().map(|r| r.key).collect();
+            let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
             let rep = e.delete(&keys, &progress)?;
             let dn = rep.deleted.len();
             let dnoun = en_sessions(dn);
-            if rep.freed > 0 {
+            if dn == 0 {
+                println!("{}", s("✗ 没有删除任何会话。", "✗ Nothing was deleted."));
+            } else if rep.freed > 0 {
                 println!(
                     "{}",
                     t!("✓ 已删除 {dn} 个会话，本机释放 {}", "✓ Deleted {dn} {dnoun}, freeing {} locally", human_bytes(rep.freed))
@@ -961,11 +991,16 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("{}", t!("✓ 已删除 {dn} 个会话", "✓ Deleted {dn} {dnoun}"));
             }
+            let name = |k: &String| rows.iter().find(|r| r.key == *k).map_or(k.clone(), |r| format!("{} {}", r.session_id, crate::util::one_line(&r.meta.title, 40)));
             for k in &rep.skipped_in_use {
-                println!("{}", t!("  跳过（正在使用）：{k}", "  Skipped (in use): {k}"));
+                println!("{}", t!("  跳过（正在使用）：{}", "  Skipped (in use): {}", name(k)));
             }
             for (k, why) in &rep.skipped_other {
-                println!("{}", t!("  跳过 {k}：{why}", "  Skipped {k}: {why}"));
+                println!("{}", t!("  跳过 {}：{why}", "  Skipped {}: {why}", name(k)));
+            }
+            // They were asked for by name, so a script has to know.
+            if dn < rows.len() {
+                return Err(Partly(String::new()).into());
             }
             Ok(())
         }
@@ -974,8 +1009,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Wake { session, project_dir, force, json } => sessions::wake(&session, project_dir, force, json),
         Cmd::Versions { id } => {
-            let e = Engine::open()?;
-            let row = e.resolve(&id)?;
+            let mut e = Engine::open()?;
+            let row = e.resolve_new(&id, &progress)?;
             println!("{}", t!("「{}」的历史版本：", "Versions of “{}”:", row.meta.title));
             for (i, s) in e.index.versions_of(&row.root, &row.session_id, &e.cfg.device_id)?.iter().enumerate() {
                 let when = chrono::DateTime::from_timestamp_millis(s.created)
@@ -1009,19 +1044,20 @@ fn run(cli: Cli) -> Result<()> {
                 t!(
                     "恢复某个版本：hibernut restore {} --version <序号或 id> [--as-new]",
                     "Restore a version: hibernut restore {} --version <number or id> [--as-new]",
-                    agents::short_id(&row.session_id)
+                    e.short_ids()?.of(&row.session_id)
                 )
             );
             Ok(())
         }
         Cmd::Export { id, out, tools, no_mask, brief } => {
-            let e = Engine::open()?;
-            let row = e.resolve(&id)?;
+            let mut e = Engine::open()?;
+            let row = e.resolve_new(&id, &progress)?;
             let md = if brief {
                 e.brief(&row.key)?.text
             } else {
-                let (row, turns) = e.transcript(&row.key, None)?;
-                let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0, hide: !no_mask, first: 0 });
+                let (row, parsed) = e.conversation(&row.key, None)?;
+                let md = crate::transcript::to_markdown(&row.meta.title, &parsed.turns, crate::transcript::RenderOpts { tools, clip: 0, hide: !no_mask, first: 0 });
+                let md = crate::transcript::with_note(md, parsed.missing(tools));
                 crate::transcript::with_note(md, e.continues_text(&row, !no_mask))
             };
             match out {
@@ -1064,11 +1100,27 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Verify { deep } => {
             let e = Engine::open()?;
             let rep = e.verify(deep, &progress)?;
-            if rep.problems.is_empty() {
-                let how = if deep { s("（已逐块解密校验）", " (every chunk decrypted and checked)") } else { "" };
+            if rep.mended > 0 {
+                println!("{}", t!("{} 个版本的记录损坏或丢失，已重新写好。", "The record of {} version(s) was damaged or missing and has been written again.", rep.mended));
+            }
+            if rep.problems.is_empty() && deep {
                 println!(
                     "{}",
-                    t!("✓ {} 个版本、{} 个数据块全部完好{how}", "✓ All {} versions and {} chunks are intact{how}", rep.snapshots, rep.chunks_checked)
+                    t!(
+                        "✓ {} 个版本、{} 个数据块全部完好（已逐块解密校验）",
+                        "✓ All {} versions and {} chunks are intact (every chunk decrypted and checked)",
+                        rep.snapshots,
+                        rep.chunks_checked
+                    )
+                );
+            } else if rep.problems.is_empty() {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ {} 个版本的记录都能读取，备份文件都在，大小也对。没有检查文件内容；要逐块校验，请运行 hibernut verify --deep",
+                        "✓ The records of all {} versions can be read, and every backup file is there with the right size. The content wasn't checked; hibernut verify --deep does that",
+                        rep.snapshots
+                    )
                 );
             } else {
                 println!("{}", t!("✗ 发现 {} 个问题：", "✗ Found {} issues:", rep.problems.len()));
@@ -1081,8 +1133,11 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Reindex => {
             let mut e = Engine::open()?;
-            let n = e.reindex(&progress)?;
+            let (n, unreadable) = e.reindex(&progress)?;
             println!("{}", t!("✓ 已从备份读取 {n} 个版本", "✓ Loaded {n} versions from backup"));
+            if unreadable > 0 {
+                println!("{}", t!("另有 {unreadable} 个版本读不出来。运行 hibernut verify 查看详情", "{unreadable} more can't be read. Run hibernut verify for details"));
+            }
             Ok(())
         }
         Cmd::Key { cmd } => {
@@ -2000,6 +2055,7 @@ fn recall_cmd(
         )
     );
     covered();
+    let ids = e.short_ids()?;
     for (i, h) in res.hits.iter().enumerate() {
         let when = chrono::DateTime::from_timestamp_millis(h.ts)
             .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
@@ -2021,7 +2077,7 @@ fn recall_cmd(
             h.agent.name(),
             proj,
             when,
-            agents::short_id(&h.session_id),
+            ids.of(&h.session_id),
             fmt_messages(h.message_start, h.message_end),
             h.score,
             state_note
@@ -2044,7 +2100,7 @@ fn recall_cmd(
         t!(
             "\n查看完整会话：hibernut show {}",
             "\nRead full session: hibernut show {}",
-            agents::short_id(&res.hits[0].session_id)
+            ids.of(&res.hits[0].session_id)
         )
     );
     Ok(())
@@ -2176,8 +2232,8 @@ fn memory_status_cmd(json: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "  记忆片段：{} 个（含向量 {} 个）· 占用 {}",
-            "  Chunks:          {} ({} embedded) · {}",
+            "  记忆片段：{} 个（含向量 {} 个）· 索引文件 {}",
+            "  Chunks:          {} ({} embedded) · index file {}",
             st.total_chunks,
             st.embedded_chunks,
             human_bytes(st.index_bytes)

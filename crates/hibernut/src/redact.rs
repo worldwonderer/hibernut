@@ -17,7 +17,7 @@ pub const MASK: &str = "***";
 /// How far past a cut `clip` looks for the rest of a secret.
 pub const LOOKAHEAD: usize = 1024;
 /// And how far back for its start (a private key block is 1.5–4 KB).
-const LOOKBACK: usize = 8192;
+pub const LOOKBACK: usize = 8192;
 /// Enough of a value to tell what it is. A secret is then followed to its end.
 const VALUE: usize = 1024;
 
@@ -113,6 +113,34 @@ pub fn cut_at(text: &str, mut cut: usize) -> &str {
     &text[..cut]
 }
 
+/// The end of a text from byte `from` on, without part of a secret at its
+/// start, nor one whose name was cut off, nor the rest of a blob.
+pub fn cut_from(text: &str, mut from: usize) -> &str {
+    const BLOB: usize = 800;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let b = text.as_bytes();
+    let before = b[..from].iter().rev().take(BLOB).take_while(|c| is_b64(**c)).count();
+    let after = b[from..].iter().take_while(|c| is_b64(**c)).count();
+    if before > 0 && before + after >= BLOB {
+        from += after;
+    }
+    let mut back = from.saturating_sub(LOOKBACK);
+    while !text.is_char_boundary(back) {
+        back -= 1;
+    }
+    let whole = spans(&text[back..]);
+    loop {
+        let kept = spans(&text[from..]);
+        let lost = whole.iter().map(|(s, e)| (back + s, back + e)).find(|&(s, e)| e > from && !kept.iter().any(|(ks, ke)| from + ks <= s && from + ke >= e));
+        match lost {
+            Some((_, end)) => from = end,
+            None => return &text[from..],
+        }
+    }
+}
+
 /// `util::one_line`, cut like `clip`.
 pub fn one_line(text: &str, max: usize) -> String {
     clip(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
@@ -198,6 +226,7 @@ pub fn spans(text: &str) -> Vec<(usize, usize)> {
     auth_schemes(text, &mut out);
     command_passwords(text, &mut out);
     named_values(text, &mut out);
+    accounts(text, &mut out);
     out.retain(|(s, e)| s < e);
     out.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
@@ -455,6 +484,126 @@ fn command_passwords(text: &str, out: &mut Vec<(usize, usize)>) {
             out.push((start, end));
         }
     }
+}
+
+/// `账号：me@example.com / X`, `login: admin / X`, `user/pass: admin/X`, `me@example.com X`:
+/// a password right after the account, without a name of its own.
+fn accounts(text: &str, out: &mut Vec<(usize, usize)>) {
+    static P: OnceLock<Regex> = OnceLock::new();
+    // The first group names the password too, so what comes second must be one.
+    let p = re(
+        &P,
+        concat!(
+            r"(?:((?:账号|帐号|账户|用户名)[/和与、]?密码|账密|(?i-u:\b(?:user(?:name|s)?|login|account)(?: ?/ ?| and |[ _-])(?:password|passwd|pass|pwd)\b))",
+            r"|账号|帐号|账户|用户名|登录名|(?i-u:\b(?:login|log in|sign in|account|user ?name|user|credentials)\b))",
+            r#"["'`*]{0,3}[ \t]*(?:[:：=]|(?i-u:is|are|with|as)\b|是|为)?[ \t]*["'`*]{0,3}"#
+        ),
+    );
+    let b = text.as_bytes();
+    let is_user = |c: &u8| is_word(*c) || matches!(c, b'.' | b'+' | b'@');
+    // Where it ends, if there is one.
+    let mut second = |from: usize, named: bool| -> Option<usize> {
+        let (start, mut end, slash) = second_of_pair(text, from)?;
+        let v = &text[start..end];
+        if gives_itself_away(v) || (named && slash && could_be_password(v)) {
+            // `Ab1!c,d2`: a comma may be part of it. But not of a whole list.
+            while end - start < 64 && b.get(end).is_some_and(|c| b",;.:?*()[]{}".contains(c)) && b.get(end + 1).is_some_and(u8::is_ascii_alphanumeric) {
+                end += 1 + b[end + 1..].iter().take(VALUE).take_while(|c| c.is_ascii_graphic() && !b"\"'`\\,;|<>()[]{}".contains(c)).count();
+            }
+            out.push((start, end));
+            return Some(end);
+        }
+        None
+    };
+    // An account may be in the value before it, and its password after that.
+    let mut done = 0;
+    for m in p.captures_iter(text) {
+        let whole = m.get(0).unwrap();
+        // `user-guide/…` has no label.
+        if b[whole.end() - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let user = b[whole.end()..].iter().take(65).take_while(|c| is_user(c)).count();
+        if (1..=64).contains(&user) && whole.end() + user >= done {
+            done = second(whole.end() + user, m.get(1).is_some()).unwrap_or(done);
+        }
+    }
+    done = 0;
+    let mut seen = 0;
+    for (at, _) in text.match_indices('@') {
+        let name = b[seen..at].iter().rev().take(65).take_while(|c| is_user(c) && **c != b'@').count();
+        let host = b[at + 1..].iter().take(254).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')).count();
+        let host = text[at + 1..at + 1 + host].trim_end_matches(['.', '-']);
+        let Some((site, top)) = host.rsplit_once('.') else { continue };
+        // Not `git@github.com:me/app` in a link.
+        let link = at - name >= 1 && b[at - name - 1] == b'/';
+        if !(1..=64).contains(&name) || site.is_empty() || top.len() < 2 || !top.bytes().all(|c| c.is_ascii_alphabetic()) || link {
+            continue;
+        }
+        seen = at + 1 + host.len();
+        if seen >= done {
+            done = second(seen, false).unwrap_or(done);
+        }
+    }
+}
+
+/// What follows an account name that ends at `at`, after a space, a slash or
+/// the like: where it starts and ends, and whether it was more than a space.
+fn second_of_pair(text: &str, at: usize) -> Option<(usize, usize, bool)> {
+    let b = text.as_bytes();
+    let blanks = |i: usize| i + b[i..].iter().take(8).take_while(|c| matches!(c, b' ' | b'\t')).count();
+    let quotes = |i: usize| i + b[i..].iter().take(3).take_while(|c| matches!(c, b'"' | b'\'' | b'`' | b'*')).count();
+    let closed = quotes(at) + usize::from(matches!(b.get(quotes(at)), Some(b'>' | b')')));
+    let i = blanks(closed);
+    let mark = text[i..].chars().next().filter(|c| matches!(c, '/' | '|' | ',' | '，' | '、' | '；' | ';')).map_or(0, char::len_utf8);
+    if i == closed && mark == 0 {
+        return None;
+    }
+    let open = blanks(i + mark);
+    let start = quotes(open);
+    let ends = |c: u8| !c.is_ascii_graphic() || b"\"'`\\,;|<>()[]{}".contains(&c);
+    let end = start + b[start..].iter().take(VALUE).take_while(|c| !ends(**c)).count();
+    let end = start + text[start..end].trim_end_matches(['.', ':', '?', '*']).len();
+    // `a/b/c` is a path.
+    (end > start && !(mark == 1 && b[i] == b'/' && open == i + 1 && i == closed && text[start..end].contains('/'))).then_some((start, end, mark > 0))
+}
+
+/// Can this be the password where one is expected? Not a version, a file, an address…
+fn could_be_password(v: &str) -> bool {
+    is_mixed(v)
+        && v.len() >= 6
+        && !v.contains(['=', '(', '[', '{', '<', ','])
+        && !v.contains("://")
+        && !(is_uuid(v) || is_path(v) || is_reference(v) || is_placeholder(v) || is_env_name(v) || is_known_word(v) || is_code(v, false))
+        && v.trim_start_matches(['v', 'V']).bytes().any(|c| !(c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'+' | b'/' | b':' | b'%')))
+}
+
+/// Can this only be a password, even in the middle of a sentence? It has
+/// letters, digits and a sign, or changes between small and capital letters
+/// and digits the way no word does.
+fn gives_itself_away(v: &str) -> bool {
+    if v.len() < 8 || v.len() > 64 || !could_be_password(v) || !has_digit(v) || v.contains('/') {
+        return false;
+    }
+    let b = v.as_bytes();
+    let digits = |i: usize| b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let sign = |i: usize| match b[i] {
+        b'!' | b'&' | b'*' => true,
+        // `US$1200`, `Ticket#4521`
+        b'$' | b'#' => i + 1 + digits(i + 1) < b.len(),
+        // `react@18.2.0`, `react@^18.2.0`, `me@example.com`
+        b'@' => {
+            let i = i + 1 + b[i + 1..].iter().take_while(|c| matches!(c, b'^' | b'~')).count();
+            let site = v[i..].rsplit_once('.').is_some_and(|(_, top)| top.len() >= 2 && top.bytes().all(|c| c.is_ascii_alphabetic()));
+            !(site || (digits(i) > 0 && b.get(i + digits(i)) == Some(&b'.')))
+        }
+        // `Hello%20World`
+        b'%' => !(b.len() > i + 2 && b[i + 1..i + 3].iter().all(u8::is_ascii_hexdigit)),
+        b'^' => i > 0,
+        _ => false,
+    };
+    let random = v.bytes().all(|c| c.is_ascii_alphanumeric()) && v.bytes().filter(u8::is_ascii_digit).count() >= 2 && turns(v) * 2 > v.len() && v.bytes().any(|c| c.is_ascii_uppercase()) && v.bytes().any(|c| c.is_ascii_lowercase());
+    random || (0..b.len()).any(sign)
 }
 
 // ------------------------------------------------------------------ name = value
@@ -736,7 +885,7 @@ fn quoted(text: &str, at: usize) -> Option<Quoted> {
 
 impl Named<'_> {
     fn find(&self, out: &mut Vec<(usize, usize)>) {
-        let Some((sep, at, tight)) = self.separator() else { return };
+        let Some((sep, at, tight)) = self.separator() else { return self.after_space(out) };
         let (text, b) = (self.text, self.text.as_bytes());
         match self.name {
             Name::Authorization => return self.authorization(sep, at, out),
@@ -752,6 +901,9 @@ impl Named<'_> {
         }
         if b.get(at) == Some(&b'[') && sep != Sep::Space {
             return self.list(at + 1, out);
+        }
+        if tight && self.closes_quote(at) {
+            return;
         }
         if let Some(q) = quoted(text, at) {
             let v = &text[q.start..q.end];
@@ -788,6 +940,49 @@ impl Named<'_> {
                 out.push((q.start, q.end));
             }
         }
+    }
+
+    /// `密码 X`, `username admin password X`
+    fn after_space(&self, out: &mut Vec<(usize, usize)>) {
+        let b = self.text.as_bytes();
+        let gap = |c: &u8| matches!(c, b' ' | b'\t');
+        let at = self.end + b[self.end..].iter().take(3).take_while(|c| matches!(c, b'"' | b'\'' | b'`' | b'*')).count();
+        let at = at + b[at..].iter().take(8).take_while(|c| gap(c)).count();
+        if self.name != Name::Password || !gap(&b[at - 1]) {
+            return;
+        }
+        let end = self.value_end(Sep::Space, at, false, VALUE);
+        let v = &self.text[at..end];
+        if gives_itself_away(v) || (could_be_password(v) && self.after_account()) {
+            out.push((at, end));
+        }
+    }
+
+    /// Is there an account right before the name: `账号 admin 密码`?
+    fn after_account(&self) -> bool {
+        static P: OnceLock<Regex> = OnceLock::new();
+        let p = re(&P, r#"(?:账号|帐号|账户|用户名|登录名|(?i-u:\b(?:login|account|user ?name|user)))["'`*]{0,3}[ \t:：=是为]{1,4}["'`*]{0,3}([A-Za-z0-9_.+@-]{2,64})["'`*]{0,3}[ \t,，、/;；]{0,3}(?:的|(?i-u:and)[ \t])?["'`*]{0,3}$"#);
+        let mut from = self.start.saturating_sub(120);
+        while !self.text.is_char_boundary(from) {
+            from += 1;
+        }
+        p.captures(&self.text[from..self.start]).is_some_and(|c| c[1].eq_ignore_ascii_case("admin") || !is_known_word(&c[1]))
+    }
+
+    /// Does the quote at `at` close one from before the name, as in `` `token=` ``
+    /// and `split("token=")`, instead of opening a value?
+    fn closes_quote(&self, at: usize) -> bool {
+        let b = self.text.as_bytes();
+        let Some(q) = b.get(at).copied().filter(|c| matches!(c, b'"' | b'\'' | b'`')) else { return false };
+        let from = at.saturating_sub(VALUE);
+        let line = b[from..at].iter().rposition(|c| *c == b'\n').map_or(from, |p| from + p + 1);
+        if line == from && from > 0 {
+            return false;
+        }
+        // The `'` in `don't` opens nothing.
+        let quotes = (line..at).filter(|&i| b[i] == q && !(i > 0 && (b[i - 1] == b'\\' || (q == b'\'' && b[i - 1].is_ascii_alphabetic() && b[i + 1].is_ascii_alphabetic())))).count();
+        // A value that begins with a blank or a bracket is hardly one.
+        quotes % 2 == 1 && self.text[at + 1..].chars().next().is_none_or(|c| c.is_whitespace() || !c.is_ascii() || ")]},;:.".contains(c))
     }
 
     /// What follows the name, where the value starts, and whether both touch.
@@ -1064,7 +1259,7 @@ impl Named<'_> {
 
     fn quoted_secret(&self, v: &str) -> bool {
         let t = v.trim();
-        if t.is_empty() || is_placeholder(t) || is_reference(t) || is_env_name(t) || is_known_word(t) {
+        if !t.contains(char::is_alphanumeric) || is_placeholder(t) || is_reference(t) || is_env_name(t) || is_known_word(t) {
             return false;
         }
         if self.name == Name::Maybe {
@@ -1411,6 +1606,28 @@ mod tests {
             c("把 AUTH_SECRET=abcd1234 写进 .env", &["abcd1234"], &["把 AUTH_SECRET=", " 写进 .env"]),
             c("密钥: \"带空格 abc\"", &["带空格", "abc"], &["密钥: "]),
             c("token：abc123def456，已过期", &["abc123"], &["token：", "，已过期"]),
+            // An account and its password
+            c("密码 Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["密码 "]),
+            c("账号 admin 密码 Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["账号 admin 密码 "]),
+            c("用户名 admin 密码 kiwi2026，先登录", &["kiwi2026"], &["用户名 admin 密码 ", "，先登录"]),
+            c("用户名：admin，密码 kiwi2026", &["kiwi2026"], &["用户名：admin，密码 "]),
+            c("账号密码：admin / Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["账号密码：admin / "]),
+            c("账号密码 admin/kiwi2026", &["kiwi2026"], &["账号密码 admin/"]),
+            c("账号/密码：admin，kiwi2026", &["kiwi2026"], &["账号/密码：admin，"]),
+            c("账密：admin/Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["账密：admin/"]),
+            c("管理员账号: root@example.com / `Kiwiwiwi#2026Abcd`", &["Kiwiwiwi", "2026Abcd"], &["管理员账号: root@example.com / `"]),
+            c("测试账号 test@example.com / Kiwiwiwi#2026Abcd，直接登录", &["Kiwiwiwi", "2026Abcd"], &["测试账号 test@example.com / ", "，直接登录"]),
+            c("用 `test@example.com` / `Kiwi@2026x` 登录", &["Kiwi@2026x"], &["用 `test@example.com` / `", "` 登录"]),
+            c("login: root@example.com / Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["login: root@example.com / "]),
+            c("log in as admin / Kiwi2026!", &["Kiwi2026"], &["log in as admin / "]),
+            c("user/pass: admin/Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["user/pass: admin/"]),
+            c("account password: admin / kiwi2026", &["kiwi2026"], &["account password: admin / "]),
+            c("username admin password kiwi2026", &["kiwi2026"], &["username admin password "]),
+            c("Test account test@example.com Kiwiwiwi#2026Abcd", &["Kiwiwiwi", "2026Abcd"], &["Test account test@example.com "]),
+            c("账号密码：admin / Kiwi#2026x,echo99;quoll", &["Kiwi#2026x", "echo99", "quoll"], &["账号密码：admin / "]),
+            c(r#"{"a":"x\"y","password":" kiwi horse"}"#, &["kiwi", "horse"], &["password"]),
+            c("the password Kx7mPq29Lw does not work", &["Kx7mPq29Lw"], &["the password ", " does not work"]),
+            c("| test@example.com | Kiwi$2026x | admin |", &["Kiwi$2026x"], &["| test@example.com | ", " | admin |"]),
         ]
     }
 
@@ -1429,6 +1646,23 @@ mod tests {
             "MONKEY=banana", "turkey: sandwich", "public_key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE", "token: TokenKind,", "secret = load_secret()", "password = getpass()", "pass: 45 tests", "tokens = tokenize(text)", "const token = await getToken();",
             "starts with \"-----BEGIN CERTIFICATE-----\"", "[\"AUTH_SECRET\", \"S3_BUCKET\"]", "[\"--token\", \"--verbose\"]", "add the token to user1234profile", "- name: AUTH_SECRET\n  valueFrom:\n    secretKeyRef: x1",
             "secret:\n  enabled2: true", "token (see v2docs)", "把 token 改为 JWT", "client_secret=a,f(x)", "x-api-key: see the docs", "curl -u https://example.com",
+            // A name in quotes that ends in `=`
+            "`password=` are read", "use `--token=`, then go", "`token=`: not needed", "GET /x?client_run_token=` → `{state: 1}`", "line.starts_with(\"password=\") && done(\"x1\")", "split on 'token=' and 'id='", "`AUTH_SECRET=`", "去掉 `token=`，再试 `id=1`",
+            "password=\" → \"", "token: `→`",
+            // Accounts without a password
+            "login / logout", "login / OAuth2Callback", "login page v2.3.1 / 2026-12-01", "login: admin / editor", "log in with GitHub / Google", "login with OAuth2/OpenID", "login failed: HTTP/1.1 401", "user: admin / role: owner2",
+            "username and password", "username and password are required", "username/password: string", "username/password login, v2.10.3+ only", "user/pass: see docs/setup2.md", "the user and pass2 fields", "user and password field2",
+            "account: acme / us-east-1", "account 4821 / 2026-12-31", "Account ID 12345678 / prod", "account a81bc81b-dead-4eef-8e5d-abd300000000", "accounts/page2.tsx", "docs/user-guide/file-tree.md:19:##", "login-page / Kiwi#2026x", "user id 42, name x86_64", "account balance US$12345678",
+            "credentials: same-origin / include", "sign in as admin, then open Settings2",
+            "账号密码登录", "账号密码：必填", "账号密码见 wiki/page2", "账号 / 密码", "账号、密码都要校验", "用户名和密码不能为空", "账号密码错误 E1001", "账号 admin 已停用", "账号：admin / 管理员", "账号 admin 2026-12-31 创建", "账号 admin / 角色 owner",
+            "账户 acme / cn-hangzhou-2", "登录 / 注册", "登录名 user_2026", "用户名长度 6-20 位", "用户名 admin 的密码忘了", "用户名 user2026 已存在",
+            "密码 8 位以上", "密码 SHA256 加盐", "密码 PBKDF2-HMAC-SHA256", "密码 Base64Encoded", "密码 v2.3.1 起必填", "密码 field2", "密码 需要包含大小写字母和数字", "密码 MIN_LENGTH_8", "忘记密码 /reset-password2", "口令 TOTP2 验证", "密码 A1",
+            "password field", "password reset link", "password Office365", "password SHA256Hash", "password must be 8+ characters", "password v2.0.1", "password utf8mb4_bin", "password page2.tsx:120", "password Bug#4521", "password $PASSWORD1", "password react@18.2.0",
+            "password policy: 8-64 chars, 1 digit", "the password input1 and input2", "reset password for user2026",
+            // Addresses with something behind them
+            "me@example.com 2026-12-31", "me@example.com / 2026Q4", "me@example.com 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "me@example.com https://example.com/a?b=C3#d", "Author: Me <me@example.com> Fix1234", "me@example.com, you@example.com",
+            "git@github.com:acme/app2.git", "ssh://git@github.com/Acme/App2#v1", "me@example.com 改成 you2@example.com", "react@18.2.0 vite@^5.2.0", "me@example.com PR#1234567", "me@example.com iPhone15", "me@example.com UTC+08:00", "发给 me@example.com（v2.1.0）",
+            "me@example.com x86_64-apple-darwin", "me@example.com Hello%20World%202026",
         ]
     }
 
@@ -1488,6 +1722,28 @@ mod tests {
         assert_eq!(clip("  short ", 13), "short");
     }
 
+    /// The same for the end of a text.
+    #[test]
+    fn an_end_never_begins_with_part_of_a_secret() {
+        let mut wrong = vec![];
+        for (text, gone, _) in secrets() {
+            let gone: Vec<_> = gone.iter().filter(|g| g.len() >= 5).collect();
+            for (at, _) in text.char_indices() {
+                let m = mask(cut_from(&text, at));
+                for g in &gone {
+                    let end: String = g.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                    if m.contains(end.as_str()) {
+                        wrong.push(format!("{end:?} of {g:?} left cutting {text:?} at {at}: {m:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(cut_from("nothing to hide", 8), "to hide");
+        let blob = format!("{} done", "Ab1+".repeat(500));
+        assert_eq!(cut_from(&blob, 1800), " done");
+    }
+
     #[test]
     fn headlines() {
         assert_eq!(headline("fix\n AUTH_SECRET=abcdef0123456789 please", 24), "fix AUTH_SECRET=*** plea…");
@@ -1532,6 +1788,24 @@ mod tests {
         assert!(wrong.is_empty(), "{} change twice\n{}", wrong.len(), wrong[..wrong.len().min(12)].join("\n"));
     }
 
+    #[test]
+    fn a_long_list_of_accounts() {
+        let list: String = (0..500).map(|i| format!("me{i}@example.com/Ab{i}!cdef,")).collect();
+        let m = mask(&list);
+        assert!(!m.contains("!cdef"), "{m}");
+        // Also where the first value takes the name of the next account with it.
+        for (between, after) in [(" / ", ","), (" ", ";"), ("|", ","), (",", ","), ("/", ";"), ("|", " | "), (" / ", "\n")] {
+            for name in ["me@example.com", "login: me", "账号：me@example.com"] {
+                let pw = |i: usize| format!("Ab{i}!cdef");
+                for n in [2, 3, 40] {
+                    let m = mask(&(0..n).map(|i| format!("{name}{between}{}", pw(i))).collect::<Vec<_>>().join(after));
+                    assert!((0..n).all(|i| !m.contains(&pw(i))), "{name:?} {between:?} {after:?} {n}: {m}");
+                }
+            }
+        }
+        assert!(mask("账号 me@example.com 密码 Ab1!cdef,然后点登录").ends_with(",然后点登录"));
+    }
+
     /// Time grows with the size, also for text made to be slow.
     #[test]
     fn long_text_is_quick() {
@@ -1545,7 +1819,7 @@ mod tests {
         assert!(!m.contains("hunter2") && !m.contains("abcdef0123"));
         let limit = std::time::Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 5 });
         assert!(took < limit, "{took:?}");
-        for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "token:a:b:", "cookie:a;", "cookie: a=b; ", "authorization:", "authorization: x ", "key: “a", "key:\n a", "\"KEY\",\"a\""] {
+        for bad in ["token", "token=\"", "xsk-", "-----BEGIN PRIVATE KEY-----", "://a:", "password: '", "key[", "curl -u ", "secret=a,", "\\", "a@b.cc ", "me@example.com/Ab1!cdef,", "me@example.com,Ab1!cdef,", "login a/Ab1!cdef,", "login a/", "password a1 ", "\"token=\"", "token:a:b:", "cookie:a;", "cookie: a=b; ", "authorization:", "authorization: x ", "key: “a", "key:\n a", "\"KEY\",\"a\""] {
             let t0 = std::time::Instant::now();
             mask(&bad.repeat(mb / bad.len()));
             assert!(t0.elapsed() < limit, "{bad:?} took {:?}", t0.elapsed());

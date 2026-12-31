@@ -90,7 +90,8 @@ fn kick_scan(app: &Shared) {
 fn kick_scan_after(app: &Shared, age_ms: i64) {
     {
         let mut s = app.scan.lock().unwrap();
-        if s.running || now_ms() - s.last < age_ms {
+        // One in the future: the clock was set back.
+        if s.running || (0..age_ms).contains(&(now_ms() - s.last)) {
             return;
         }
         *s = ScanState { running: true, ..Default::default() };
@@ -185,7 +186,7 @@ fn kick_memory(app: &Shared, batch: usize) {
             }
             crate::memory::catch_up(&e, std::time::Duration::MAX, || !crate::memory::paused(&e).unwrap_or(true))?;
             let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
-            if !busy && !crate::memory::paused(&e)? && e.memory_status()?.unembedded_sessions > 0 {
+            if !busy && !crate::memory::paused(&e)? && lacks_vectors(&e)? {
                 e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
             }
             Ok(())
@@ -196,6 +197,16 @@ fn kick_memory(app: &Shared, batch: usize) {
         app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
     });
+}
+
+/// Asked twice a minute, so not by `memory_status`, which reads far more.
+fn lacks_vectors(e: &Engine) -> Result<bool> {
+    let model = crate::memory::model_in_use(&e.paths);
+    if model.is_empty() {
+        return Ok(false);
+    }
+    let c = crate::memory::coverage(&e.index, &model)?;
+    Ok(c.embedded_sessions < c.discovered_sessions)
 }
 
 fn token_file(paths: &Paths) -> std::path::PathBuf {
@@ -953,8 +964,9 @@ async fn picture(AxState(app): AxState<Shared>, AxPath((key, message, n)): AxPat
 
 async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> Response {
     let r = read_any(&app, move |e| {
-        let (row, turns) = e.transcript(&key, None)?;
-        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        let (row, parsed) = e.conversation(&key, None)?;
+        let md = crate::transcript::to_markdown(&row.meta.title, &parsed.turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        let md = crate::transcript::with_note(md, parsed.missing(false));
         let md = crate::transcript::with_note(md, e.continues_text(&row, true));
         Ok((agents::short_id(&row.session_id).to_string(), md))
     })
@@ -1510,9 +1522,10 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         let mut v = serde_json::to_value(&res)?;
         v["took_ms"] = json!(res.elapsed_ms);
         v["total"] = json!(res.hits.len());
+        let ids = e.short_ids()?;
         if let Some(arr) = v.get_mut("hits").and_then(Value::as_array_mut) {
             for (item, hit) in arr.iter_mut().zip(res.hits.iter()) {
-                item["short_id"] = json!(agents::short_id(&hit.session_id));
+                item["short_id"] = json!(ids.of(&hit.session_id));
                 item["agent_name"] = json!(hit.agent.name());
             }
         }
@@ -1625,11 +1638,11 @@ fn scheduler_loop(app: Shared) {
             hb.beat(&paths);
             continue;
         }
-        if now_ms() - last_backup < cfg.backup_interval_min.max(1) as i64 * 60_000 {
+        if (0..cfg.backup_interval_min.max(1) as i64 * 60_000).contains(&(now_ms() - last_backup)) {
             hb.beat(&paths);
             continue;
         }
-        let do_prune = now_ms() - last_prune > 86_400_000;
+        let do_prune = !(0..=86_400_000).contains(&(now_ms() - last_prune));
         let job_kind = if has_backup_work { "backup" } else { "archive" };
         let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
         // Its own way to get the result: once it's done, `app.job` may soon
@@ -1674,10 +1687,21 @@ fn scheduler_loop(app: Shared) {
                 }
             }
         };
+        // It has just looked at every session: the page needn't do the same again.
+        if looked_at_all(&result) {
+            let mut s = app.scan.lock().unwrap();
+            s.last = s.last.max(last_backup);
+        }
         hb.finished(&result, &error);
         hb.beat(&paths);
         eprintln!("[{}] {}", chrono::Local::now().format("%F %T"), scheduled_summary(&result, &error));
     }
+}
+
+/// Whether a round of `Engine::run_scheduled` came to look at every session.
+fn looked_at_all(result: &Value) -> bool {
+    let failed = |step: &str| result["errors"].as_array().is_some_and(|all| all.iter().any(|e| e["step"] == step));
+    result.is_object() && result["paused"].is_null() && !failed("scan") && !failed("backup")
 }
 
 /// The daemon's log line about a finished round.
@@ -1952,6 +1976,40 @@ mod tests {
     use super::*;
     use crate::config::PutAwayMode;
     use std::io::{Read, Write};
+
+    /// What is asked twice a minute: the text of all sessions isn't read for it.
+    #[test]
+    fn vectors_are_missed_without_reading_the_text() {
+        let (tmp, app) = test_app(0);
+        let memory = crate::memory::ScopedTestMemory::new(tmp.path(), false, tmp.path().join("no-models"));
+        let file = tmp.path().join("claude/projects/-w-app/5b0c2d11-1111-4222-8333-944455556666.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, json!({"type":"user","cwd":"/w/app","message":{"role":"user","content":"Where does the lantern hang?"}}).to_string() + "\n").unwrap();
+        let mut e = app.reader.lock().unwrap();
+        e.scan(&crate::engine::no_progress).unwrap();
+        assert!(!lacks_vectors(&e).unwrap(), "there is no model");
+        memory.set_test_embedder(true, tmp.path().join("no-models"));
+        assert!(lacks_vectors(&e).unwrap());
+        e.memory_backfill(None, &crate::engine::no_progress).unwrap();
+        assert!(!lacks_vectors(&e).unwrap());
+        e.index.conn.execute_batch("DROP TABLE memory_chunks").unwrap();
+        assert!(!lacks_vectors(&e).unwrap());
+    }
+
+    /// After such a round the page doesn't look at everything again.
+    #[test]
+    fn a_round_looked_at_every_session() {
+        for (result, looked) in [
+            (json!({}), true),
+            (json!({"backup": {}, "errors": [{"step": "sync", "error": "gone"}]}), true),
+            (json!({"errors": [{"step": "scan", "error": "busy"}]}), false),
+            (json!({"errors": [{"step": "sync", "error": "gone"}, {"step": "backup", "error": "full"}]}), false),
+            (json!({"paused": true}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(looked_at_all(&result), looked, "{result}");
+        }
+    }
 
     fn test_app(port: u16) -> (tempfile::TempDir, Shared) {
         let tmp = tempfile::tempdir().unwrap();

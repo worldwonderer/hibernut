@@ -3,10 +3,10 @@
 //! progress and messages for people go to stderr.
 
 use super::{agent_mark, confirm, confirm_recovery_key, en_sessions, en_sessions_u64, parse_agent, progress, resolve_version, state_tag};
-use crate::agents::{self, AgentKind};
+use crate::agents::AgentKind;
 use crate::archive::{self, sync_problems};
 use crate::crypto::KeyError;
-use crate::engine::{ArchiveItem, ArchiveMode, ArchiveReport, ArchiveSelect, Engine, PathGone, RestoreOpts, RestoreReport, SyncReport};
+use crate::engine::{ArchiveItem, ArchiveMode, ArchiveReport, ArchiveSelect, Engine, PathGone, RestoreOpts, RestoreReport, ShortIds, SyncReport};
 use crate::i18n::s;
 use crate::index::{Filter, SessionRow, State};
 use crate::t;
@@ -50,6 +50,11 @@ fn outcome(problems: &[String]) -> Result<()> {
 /// `error` of a report: null when all went well.
 fn problem_json(problems: &[String]) -> Value {
     if problems.is_empty() { Value::Null } else { json!(problems.join("\n")) }
+}
+
+/// How wide the column of ids has to be.
+fn id_width(ids: &ShortIds, rows: &[SessionRow]) -> usize {
+    rows.iter().map(|r| ids.of(&r.session_id).len()).max().unwrap_or(0).max(9)
 }
 
 fn legend(rows: &[SessionRow]) {
@@ -265,10 +270,12 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
     if rows.is_empty() {
         println!("{}", s("没有会话。", "No sessions."));
     }
+    let ids = e.short_ids()?;
+    let w = id_width(&ids, &rows);
     for r in &rows {
         println!(
-            "{:<9} {} {} {:>9}  {} {}",
-            agents::short_id(&r.session_id),
+            "{:<w$} {} {} {:>9}  {} {}",
+            ids.of(&r.session_id),
             agent_mark(r.agent),
             crate::util::fit(&r.meta.title, 40),
             human_bytes(r.size),
@@ -281,7 +288,7 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
         println!("{}", t!("显示 {} 个，共 {total} 个。加 --all 查看全部。", "Showing {} of {total}. Add --all to see every one.", rows.len()));
     }
     if let Some((in_use, grace, other)) = held {
-        print_skipped(in_use.iter().chain(&grace).chain(&other));
+        print_skipped(&ids, in_use.iter().chain(&grace).chain(&other));
     }
     Ok(())
 }
@@ -305,8 +312,9 @@ pub fn search(words: &[String], limit: usize, as_json: bool) -> Result<()> {
     }
     let total_noun = en_sessions(total);
     println!("{}", t!("找到 {total} 个会话", "Found {total} {total_noun}"));
+    let ids = e.short_ids()?;
     for r in &rows {
-        println!("{} {}  {}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
+        println!("{} {}  {}  {}", ids.of(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
         let snip = e.index.snippet(&r.key, &q)?;
         if !snip.is_empty() {
             println!("    …{snip}…");
@@ -329,9 +337,9 @@ pub struct ArchiveArgs {
     pub json: bool,
 }
 
-fn print_skipped<'a>(items: impl Iterator<Item = &'a ArchiveItem>) {
+fn print_skipped<'a>(ids: &ShortIds, items: impl Iterator<Item = &'a ArchiveItem>) {
     for i in items {
-        let name = format!("{} {}", agents::short_id(&i.id), crate::util::one_line(&i.title, 40));
+        let name = format!("{} {}", ids.of(&i.id), crate::util::one_line(&i.title, 40));
         let name = name.trim_end();
         match i.protected_until {
             Some(until) => {
@@ -367,6 +375,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     let n = plan.archived.len();
     // What the plan can't promise: moving needs every location to be there.
     let away = if mode == ArchiveMode::Move { e.not_connected()? } else { vec![] };
+    let ids = e.short_ids()?;
     if !a.json {
         let noun = en_sessions(n);
         if n == 0 {
@@ -377,15 +386,16 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
         } else {
             println!("{}", t!("将归档 {n} 个会话。", "Will archive {n} {noun}."));
         }
-        print_skipped(held.iter().chain(plan.not_archived()));
+        print_skipped(&ids, held.iter().chain(plan.not_archived()));
         if n > 0 && !away.is_empty() {
             let away = away.join(s("、", ", "));
             println!("{}", t!("  现在连不上 {away}，连接后才能归档到那里。", "  {away} can't be reached now. Connect it first, or nothing can be archived there."));
         }
         if a.dry_run {
             let rows: Vec<SessionRow> = plan.archived.iter().filter_map(|k| e.index.session(k).ok().flatten()).collect();
+            let w = id_width(&ids, &rows);
             for r in &rows {
-                println!("  {:<9} {} {} {:>9}  {}", agents::short_id(&r.session_id), agent_mark(r.agent), crate::util::fit(&r.meta.title, 40), human_bytes(r.size), ago(r.mtime));
+                println!("  {:<w$} {} {} {:>9}  {}", ids.of(&r.session_id), agent_mark(r.agent), crate::util::fit(&r.meta.title, 40), human_bytes(r.size), ago(r.mtime));
             }
             legend(&rows);
         }
@@ -413,7 +423,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
         e.archive_selected(&sel, mode, false, &progress)?
     };
     let (sync, bad) = sync_all(&mut e);
-    let mut problems: Vec<String> = rep.failed.iter().map(|f| t!("{} 没有归档：{}", "{} wasn't archived: {}", agents::short_id(&f.id), f.reason)).collect();
+    let mut problems: Vec<String> = rep.failed.iter().map(|f| t!("{} 没有归档：{}", "{} wasn't archived: {}", ids.of(&f.id), f.reason)).collect();
     problems.extend(bad.into_iter().filter(|b| !rep.failed.iter().any(|f| f.reason == *b)));
     if a.json {
         // The dry run lists these too.
@@ -438,10 +448,10 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
         println!("{}", s("  已安全存入备份位置，随时用 hibernut restore <id> 恢复", "  Stored in your backup location; restore anytime with hibernut restore <id>"));
     }
     for f in &rep.failed {
-        let name = format!("{} {}", agents::short_id(&f.id), crate::util::one_line(&f.title, 40));
+        let name = format!("{} {}", ids.of(&f.id), crate::util::one_line(&f.title, 40));
         println!("{}", t!("  ✗ {name}：{}", "  ✗ {name}: {}", f.reason));
     }
-    print_skipped(rep.skipped_in_use.iter().chain(&rep.skipped_grace).chain(&rep.skipped));
+    print_skipped(&ids, rep.skipped_in_use.iter().chain(&rep.skipped_grace).chain(&rep.skipped));
     print_sync(&sync);
     outcome(&problems)
 }
@@ -474,7 +484,7 @@ pub struct RestoreArgs {
 
 /// A folder as typed: `~` and relative paths are taken from here, not from
 /// where a restored session would look.
-fn folder_arg(p: &str) -> Result<String> {
+pub fn folder_arg(p: &str) -> Result<String> {
     let p = p.trim();
     let full = match p.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => dirs::home_dir().map(|h| h.join(rest.trim_start_matches(['/', '\\']))).unwrap_or_else(|| p.into()),
@@ -493,13 +503,7 @@ pub fn restore(a: RestoreArgs) -> Result<()> {
     };
     let project_dir = text(a.project_dir).map(|d| folder_arg(&d)).transpose()?;
     let mut e = Engine::open()?;
-    let row = match e.resolve(&a.id) {
-        Ok(r) => r,
-        Err(_) => {
-            e.scan(&progress)?;
-            e.resolve(&a.id)?
-        }
-    };
+    let row = e.resolve_new(&a.id, &progress)?;
     // Never backed up: there is nothing to restore from, and no need to.
     let only_here = row.state == State::Local && row.snapshot.is_empty();
     let plan = if only_here && a.dry_run && !a.as_new && map.is_none() { e.already_here(&row, project_dir.as_deref())? } else { None };

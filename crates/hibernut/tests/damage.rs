@@ -831,3 +831,99 @@ fn an_old_session_is_restored() {
     assert!(!pc.ok(&["restore", A]).contains("Continue it soon"));
     assert!(pc.ok(&["restore", B]).contains("unused for 45 days"));
 }
+
+/// Without `--deep` packs aren't read, but one that is gone, empty or cut short
+/// is noticed.
+#[test]
+fn a_quick_check_looks_for_the_packs() {
+    let pc = library();
+    let out = pc.ok(&["verify"]);
+    assert!(out.contains("The records of all 2 versions can be read") && out.contains("hibernut verify --deep"), "{out}");
+    let deep = pc.ok(&["verify", "--deep"]);
+    assert!(deep.contains("All 2 versions and") && deep.contains("every chunk decrypted and checked"), "{deep}");
+
+    let pack = walk(&pc.dir("home/data/store/packs")).remove(0);
+    let whole = std::fs::read(&pack).unwrap();
+    for (left, said) in [(Some(whole.len() / 3), "is incomplete"), (Some(0), "is incomplete"), (None, "is missing")] {
+        match left {
+            Some(n) => std::fs::write(&pack, &whole[..n]).unwrap(),
+            None => std::fs::remove_file(&pack).unwrap(),
+        }
+        for how in [&["verify"][..], &["verify", "--deep"]] {
+            let (out, _) = pc.run(how);
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(out.status.code() == Some(2) && text.contains(said) && text.contains("Found 1 issues"), "{left:?} {how:?}: {text}");
+        }
+    }
+    // Only its content is wrong: that takes the full check.
+    let mut bad = whole.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    std::fs::write(&pack, &bad).unwrap();
+    pc.ok(&["verify"]);
+    assert_eq!(pc.run(&["verify", "--deep"]).0.status.code(), Some(2));
+    std::fs::write(&pack, whole).unwrap();
+    pc.ok(&["verify", "--deep"]);
+}
+
+/// A backup location that isn't connected can't be checked, and that is said.
+#[test]
+fn a_check_without_the_drive_is_no_pass() {
+    let pc = Pc::new();
+    pc.claude(A, "one", 40);
+    let mut e = pc.engine();
+    let kind = DestinationKind::Folder { path: pc.dir("drive") };
+    e.add_destination(Destination { name: "drive".into(), kind }, Some("correct horse battery")).unwrap();
+    assert_eq!(e.archive(&[format!("claude:{A}")], ArchiveMode::Move, false, &no_progress).unwrap().archived.len(), 1);
+    drop(e);
+    pc.ok(&["verify"]);
+    // One pack there is cut short.
+    let pack = walk(&pc.dir("drive/hibernut-store/packs")).remove(0);
+    let whole = std::fs::read(&pack).unwrap();
+    std::fs::write(&pack, &whole[..10]).unwrap();
+    let (out, _) = pc.run(&["verify"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.code() == Some(2) && text.contains("drive: backup pack"), "{text}");
+    std::fs::write(&pack, whole).unwrap();
+    std::fs::rename(pc.dir("drive"), pc.dir("unplugged")).unwrap();
+    for how in [&["verify"][..], &["verify", "--deep"]] {
+        let (out, _) = pc.run(how);
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.code() == Some(2) && text.contains("Couldn't connect to drive") && text.contains("1 backup pack(s) aren't on this computer"), "{text}");
+    }
+}
+
+/// The record of a version is damaged or gone, but the index still has it: it's
+/// written again, before the index is lost too.
+#[test]
+fn a_check_writes_damaged_records_again() {
+    for deep in [false, true] {
+        let pc = library();
+        let lists = walk(&pc.dir("home/data/store/snapshots"));
+        std::fs::write(&lists[0], b"cut short").unwrap();
+        std::fs::remove_file(&lists[1]).unwrap();
+        let how = if deep { &["verify", "--deep"][..] } else { &["verify"] };
+        let out = pc.ok(how);
+        assert!(out.contains("The record of 2 version(s) was damaged or missing and has been written again."), "{out}");
+        assert!(!pc.ok(how).contains("written again"));
+        std::fs::remove_file(pc.db()).unwrap();
+        let (_, err) = pc.run(&["sessions"]);
+        assert!(err.contains("Your archived sessions are intact."), "{err}");
+        pc.ok(&["restore", A, "--project-dir", pc.tmp.path().to_str().unwrap()]);
+    }
+}
+
+/// Nobody has it any more: then a check says so, and the count of what was
+/// loaded doesn't include it.
+#[test]
+fn a_record_that_is_lost_is_counted_as_lost() {
+    let pc = library();
+    std::fs::write(walk(&pc.dir("home/data/store/snapshots")).remove(0), b"cut short").unwrap();
+    std::fs::remove_file(pc.db()).unwrap();
+    pc.run(&["sessions"]);
+    let (out, _) = pc.run(&["verify"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.code() == Some(2) && text.contains("1 saved version(s) can't be restored"), "{text}");
+    let out = pc.ok(&["reindex"]);
+    assert!(out.contains("Loaded 1 versions") && out.contains("1 more can't be read"), "{out}");
+}

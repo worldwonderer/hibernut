@@ -9,9 +9,11 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+pub mod names;
 
 use crate::config::Config;
 use anyhow::Result;
+use names::Names;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -89,7 +91,8 @@ pub fn roots(cfg: &Config) -> Vec<Root> {
         out.push(Root {
             label: "claude".into(),
             agent: AgentKind::Claude,
-            path: pick("HIBERNUT_CLAUDE_DIR", &cfg.agents.claude_dir, own("CLAUDE_CONFIG_DIR", ".claude").join("projects")),
+            // Always the inner folder: backups have the paths from there.
+            path: claude::projects_dir(&pick("HIBERNUT_CLAUDE_DIR", &cfg.agents.claude_dir, own("CLAUDE_CONFIG_DIR", ".claude").join("projects"))),
         });
     }
     if cfg.agents.codex {
@@ -139,6 +142,10 @@ pub struct FileStat {
     pub rel: String,
     pub size: u64,
     pub mtime: i64,
+    /// Where a link points. It's kept as a link, and not followed. The time of
+    /// one says nothing, so it's 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// A session found on disk.
@@ -160,14 +167,19 @@ impl Found {
     /// Changes whenever any file is added, removed, resized or touched.
     pub fn fingerprint(&self) -> String {
         let mut h = blake3::Hasher::new();
-        let mut files = self.files.clone();
+        let mut files: Vec<&FileStat> = self.files.iter().collect();
         files.sort_by(|a, b| a.rel.cmp(&b.rel));
         for f in files {
             h.update(f.rel.as_bytes());
             h.update(&f.size.to_le_bytes());
             h.update(&f.mtime.to_le_bytes());
+            h.update(f.link.as_deref().unwrap_or_default().as_bytes());
         }
         h.finalize().to_hex()[..32].to_string()
+    }
+    /// The names of its files, without links.
+    pub fn rels(&self) -> Vec<String> {
+        self.files.iter().filter(|f| f.link.is_none()).map(|f| f.rel.clone()).collect()
     }
 }
 
@@ -225,6 +237,11 @@ pub struct Listing {
 /// `discover` for the scan. A folder that isn't there is no problem: then the
 /// tool isn't installed, or doesn't use it.
 pub fn look(root: &Root) -> Listing {
+    look_with(root, &Names::default())
+}
+
+/// `look`, with what is remembered of the folders.
+pub fn look_with(root: &Root, names: &Names) -> Listing {
     let mut unread = vec![];
     let subs: &[&str] = match root.agent {
         AgentKind::Claude => &["projects"],
@@ -237,9 +254,9 @@ pub fn look(root: &Root) -> Listing {
     }
     let found = match root.agent {
         _ if !root.path.is_dir() => Ok(vec![]),
-        AgentKind::Claude => claude::discover_all(root, &mut unread),
+        AgentKind::Claude => claude::discover_all(root, names, &mut unread),
         AgentKind::Codex => codex::discover_all(root, &mut unread),
-        AgentKind::Agy => agy::discover(root),
+        AgentKind::Agy => agy::discover_all(root, names),
     };
     let found = found.unwrap_or_else(|e| {
         let e = e.downcast::<std::io::Error>().unwrap_or_else(|e| std::io::Error::other(format!("{e:#}")));
@@ -314,6 +331,35 @@ pub fn has_tool_title(root: &Root, id: &str, ctx: &DescribeCtx) -> bool {
     }
 }
 
+/// Whether the tool says anything about this session outside of its own files.
+/// If not, that may only mean that it couldn't be read just now.
+pub fn is_known_elsewhere(root: &Root, id: &str, ctx: &DescribeCtx) -> bool {
+    match root.agent {
+        AgentKind::Claude => false,
+        AgentKind::Codex => ctx.codex_names(root).contains_key(id),
+        AgentKind::Agy => ctx.agy_summaries(root).contains_key(id),
+    }
+}
+
+/// Changes whenever `describe` may come to something else: goes by the files it
+/// reads, not by everything the session has, and by what the tool says elsewhere.
+pub fn text_fingerprint(root: &Root, found: &Found, ctx: &DescribeCtx) -> String {
+    let own = format!("{}/", found.id);
+    let read = |f: &&FileStat| match root.agent {
+        // What its helpers write is in its folder.
+        AgentKind::Claude => !f.rel.contains(&own) || f.rel.ends_with("/custom-title.json"),
+        AgentKind::Codex => true,
+        AgentKind::Agy => f.rel.ends_with("transcript_full.jsonl") || f.rel.ends_with("transcript.jsonl"),
+    };
+    let files = Found { files: found.files.iter().filter(read).cloned().collect(), ..found.clone() }.fingerprint();
+    let said = match root.agent {
+        AgentKind::Claude => String::new(),
+        AgentKind::Codex => ctx.codex_names(root).get(&found.id).cloned().unwrap_or_default(),
+        AgentKind::Agy => ctx.agy_summaries(root).get(&found.id).map(|s| format!("{s:?}")).unwrap_or_default(),
+    };
+    blake3::hash(format!("{files} {said}").as_bytes()).to_hex()[..32].to_string()
+}
+
 /// Read a session's files from disk and work out its metadata and text.
 pub fn describe(root: &Root, found: &Found) -> (Meta, String) {
     describe_with(root, found, &DescribeCtx::default())
@@ -344,11 +390,11 @@ pub fn primary_file(agent: AgentKind, id: &str, files: &[String]) -> Option<Stri
     match agent {
         AgentKind::Claude => files.iter().find(|f| f.ends_with(&format!("{id}.jsonl"))).cloned(),
         AgentKind::Codex => codex::own_files(id, files).last().map(|f| f.to_string()),
-        AgentKind::Agy => files
-            .iter()
-            .find(|f| f.ends_with("transcript_full.jsonl"))
-            .or_else(|| files.iter().find(|f| f.ends_with("transcript.jsonl")))
-            .cloned(),
+        AgentKind::Agy => {
+            // Not that of a thread it started.
+            let own = |end: &str| files.iter().find(|f| f.starts_with(&format!("brain/{id}/")) && f.ends_with(end));
+            own("transcript_full.jsonl").or_else(|| own("transcript.jsonl")).cloned()
+        }
     }
 }
 
@@ -448,18 +494,134 @@ pub(crate) fn stat(root: &Path, path: &Path) -> Option<FileStat> {
         return None;
     }
     let rel = path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
-    Some(FileStat { rel, size: meta.len(), mtime: crate::util::mtime_ms(&meta) })
+    Some(FileStat { rel, size: meta.len(), mtime: crate::util::mtime_ms(&meta), link: None })
 }
 
-/// All regular files under `dir` (recursively), relative to `root`.
-pub(crate) fn walk_files(root: &Path, dir: &Path, out: &mut Vec<FileStat>) {
-    for entry in walkdir::WalkDir::new(dir).follow_links(true).into_iter().flatten() {
-        if entry.file_type().is_file() && !entry.file_name().to_string_lossy().starts_with(ASIDE) {
-            if let Some(s) = stat(root, entry.path()) {
-                out.push(s);
-            }
+/// All files and links in a session's folder `dir` (recursively), relative to
+/// `root`. Links to folders aren't followed: what is in there isn't the
+/// session's, or it's listed where it is.
+pub(crate) fn walk_files(root: &Path, dir: &Path, names: &Names, out: &mut Vec<FileStat>) {
+    let files = names.walk(dir);
+    // Most sessions have few, but one can have as many as all others together.
+    let threads = if files.len() < 2_000 { 1 } else { crate::util::io_threads() };
+    let found = crate::util::par_map(files, threads, |(path, link)| {
+        if path.file_name().unwrap_or_default().to_string_lossy().starts_with(ASIDE) {
+            return None;
+        }
+        if link { stat_link(root, dir, &path) } else { stat(root, &path) }
+    });
+    out.extend(found.into_iter().flatten());
+}
+
+/// A link in a session's folder `dir`. One to a file elsewhere counts as that
+/// file: its content belongs to what was said, and may be gone by the time
+/// somebody wants the session back.
+fn stat_link(root: &Path, dir: &Path, path: &Path) -> Option<FileStat> {
+    let real = path.canonicalize().ok();
+    let inside = real.and_then(|to| Some(to.strip_prefix(dir.canonicalize().ok()?).ok()?.to_path_buf()));
+    let text = match inside {
+        // Without the place of the folder, so that it also works where that is another.
+        Some(to) => way(path.strip_prefix(dir).ok()?.parent()?, &to),
+        None => match stat(root, path) {
+            Some(file) => return Some(file),
+            None => std::fs::read_link(path).ok()?.into_os_string().into_string().ok()?,
+        },
+    };
+    let rel = path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+    Some(FileStat { rel, size: 0, mtime: 0, link: Some(text) })
+}
+
+/// The way from one folder to a place, both in the same folder.
+fn way(from: &Path, to: &Path) -> String {
+    let (from, to): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let same = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let up = from[same..].iter().map(|_| "..".to_string());
+    let parts: Vec<String> = up.chain(to[same..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned())).collect();
+    if parts.is_empty() { ".".into() } else { parts.join("/") }
+}
+
+pub fn is_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// The folder that a session has for itself, if this is one of its files
+/// (which may lie beside it). Relative to the root, as `rel`.
+fn own_dir(agent: AgentKind, id: &str, rel: &str) -> Option<String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    match agent {
+        // <project>/<id>.jsonl and <project>/<id>/…
+        AgentKind::Claude => {
+            let at = parts.iter().position(|p| p.strip_suffix(".jsonl").unwrap_or(p) == id)?;
+            Some([&parts[..at], &[id]].concat().join("/"))
+        }
+        // conversations/<id>.db, brain/<id>/… and annotations/<id>…, also of the threads it started.
+        AgentKind::Agy => match parts[..] {
+            ["conversations", name] => Some(format!("brain/{}", name.split_once(".db").or(name.split_once(".pb")).map_or(name, |n| n.0))),
+            [top, name, _, ..] => Some(format!("{top}/{name}")),
+            _ => None,
+        },
+        AgentKind::Codex => None,
+    }
+}
+
+/// The folders on this computer that belong to this session alone.
+pub fn own_dirs(root: &Root, found: &Found) -> Vec<PathBuf> {
+    let dirs: std::collections::BTreeSet<String> = found.files.iter().filter_map(|f| own_dir(root.agent, &found.id, &f.rel)).collect();
+    dirs.into_iter().map(|d| root.path.join(d)).filter(|d| d.is_dir()).collect()
+}
+
+/// A link to a folder on the way from the session's own folder, this one
+/// included, to one of its files: that file is somewhere else.
+pub fn link_on_the_way(root: &Root, id: &str, rel: &str) -> Option<PathBuf> {
+    let top = root.path.join(own_dir(root.agent, id, rel)?);
+    let path = root.path.join(rel);
+    let on_the_way = path.ancestors().skip(1).take_while(|d| d.starts_with(&top)).find(|d| is_link(d));
+    on_the_way.map(Path::to_path_buf)
+}
+
+/// What can't be read in a session's folders. Without it the session isn't whole.
+pub fn unread_in(root: &Root, found: &Found) -> Option<(PathBuf, std::io::Error)> {
+    let failed = |path: &Path, e: std::io::Error| (e.kind() != std::io::ErrorKind::NotFound).then(|| (path.to_path_buf(), e));
+    own_dirs(root, found).iter().flat_map(|dir| walkdir::WalkDir::new(dir).into_iter().map(move |e| (dir, e))).find_map(|(dir, e)| match e {
+        Ok(e) if e.path_is_symlink() => match std::fs::read_link(e.path()) {
+            Ok(to) if to.to_str().is_none() => failed(e.path(), std::io::ErrorKind::InvalidData.into()),
+            Ok(_) => None,
+            Err(err) => failed(e.path(), err),
+        },
+        // One may list a folder and still not get at what is in it.
+        Ok(e) => e.path().symlink_metadata().err().and_then(|err| failed(e.path().parent().unwrap_or(dir), err)),
+        Err(e) => {
+            let path = e.path().unwrap_or(dir).to_path_buf();
+            failed(&path, e.into_io_error()?)
+        }
+    })
+}
+
+/// Make a link as `FileStat::link` has it. `dir`: it leads to a folder.
+pub fn make_link(to: &str, at: &Path, dir: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // It doesn't get past the other slash in a link.
+        let to = to.replace('/', "\\");
+        if dir { std::os::windows::fs::symlink_dir(to, at) } else { std::os::windows::fs::symlink_file(to, at) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        std::os::unix::fs::symlink(to, at)
+    }
+}
+
+/// Remove a file or a link, never what the link leads to.
+pub fn remove_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink_dir()) {
+            return std::fs::remove_dir(path);
         }
     }
+    std::fs::remove_file(path)
 }
 
 /// Files hibernut puts next to a session's own while it wakes or hibernates
@@ -514,6 +676,57 @@ mod tests {
         let mut found: Vec<(String, usize)> = discover(&a).unwrap().into_iter().map(|f| (f.id, f.files.len())).collect();
         found.sort();
         assert_eq!(found, [(id.to_string(), 3), (id2.to_string(), 2), ("old".into(), 1)]);
+    }
+
+    /// Threads belong to the conversation it all began with, by the notes beside
+    /// it or by the database. Looking for one session finds the same.
+    #[test]
+    fn threads_of_antigravity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root { label: "agy-ide".into(), agent: AgentKind::Agy, path: dir.path().into() };
+        // The number of each thread, and of the one that started it: 8 and 9 each other.
+        let (noted, in_db) = ([(1, 2), (2, 3)], [(1, 4), (0, 5), (5, 6), (8, 9), (9, 8)]);
+        let id = |n: u32| format!("5a5a5a5a-1111-4222-8333-{n:012}");
+        for n in [1, 2, 3, 4, 6, 7, 8, 9] {
+            write(&root.path.join(format!("conversations/{}.db", id(n))), "x");
+        }
+        for (by, thread) in noted {
+            write(&root.path.join(format!("brain/{}/.system_generated/subagents/{}.json", id(by), id(thread))), "{}");
+        }
+        let db = rusqlite::Connection::open(root.path.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, parent_conversation_id TEXT)").unwrap();
+        for (by, thread) in in_db {
+            db.execute("INSERT INTO conversation_summaries VALUES(?, ?)", [id(thread), id(by)]).unwrap();
+        }
+        let found = discover(&root).unwrap();
+        let mut own: Vec<(String, usize)> = found.iter().map(|f| (f.id.clone(), f.files.iter().filter(|s| s.rel.starts_with("conversations/")).count())).collect();
+        own.sort();
+        // 5 isn't here, nor who started it; 6 stands on its own then.
+        assert_eq!(own, [(id(1), 4), (id(6), 1), (id(7), 1), (id(8), 1), (id(9), 1)]);
+        for f in found {
+            same(discover_one(&root, &f.id), Some(f));
+        }
+        assert!(discover_one(&root, &id(4)).is_none());
+        // What a thread says doesn't pass for what the conversation says.
+        let log = |n| format!("brain/{}/.system_generated/logs/transcript.jsonl", id(n));
+        assert_eq!(primary_file(AgentKind::Agy, &id(1), &[log(2), log(1)]), Some(log(1)));
+        assert_eq!(primary_file(AgentKind::Agy, &id(1), &[log(2)]), None);
+
+        // 6 and 7 both have a note of 11, as after a folder was copied: it is
+        // nobody's. That 2 notes 3, too, changes nothing.
+        write(&root.path.join(format!("conversations/{}.db", id(11))), "x");
+        for (by, thread) in [(6, 11), (7, 11), (1, 3)] {
+            write(&root.path.join(format!("brain/{}/.system_generated/subagents/{}.json", id(by), id(thread))), "{}");
+        }
+        // Folders alone are no conversation: 5 still isn't here.
+        std::fs::create_dir_all(root.path.join(format!("brain/{}/.tempmediaStorage", id(5)))).unwrap();
+        let found = discover(&root).unwrap();
+        let own: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
+        assert_eq!(own, [1, 6, 7, 8, 9, 11].map(id));
+        for f in found {
+            assert!(f.id == id(11) || !f.files.iter().any(|s| s.rel == format!("conversations/{}.db", id(11))));
+            same(discover_one(&root, &f.id), Some(f));
+        }
     }
 
     #[test]

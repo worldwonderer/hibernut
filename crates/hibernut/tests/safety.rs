@@ -161,3 +161,350 @@ fn originals_go_after_the_backup_is_on_the_disk() {
         assert_eq!(e.restore(&key, &opts).unwrap().files, 1);
     }
 }
+
+/// Put a file there that wasn't touched for 45 days.
+fn old(p: PathBuf, text: &str) -> PathBuf {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, text).unwrap();
+    std::fs::File::options().write(true).open(&p).unwrap().set_modified(SystemTime::now() - Duration::from_secs(45 * 86_400)).unwrap();
+    p
+}
+
+/// A conversation of Antigravity, and the key it's listed under.
+fn conversation(base: &Path, id: &str) -> String {
+    old(base.join(format!("agy-ide/conversations/{id}.db")), &format!("steps of {id}"));
+    old(base.join(format!("agy-ide/brain/{id}/.system_generated/logs/transcript.jsonl")), &format!("{{\"type\":\"USER_INPUT\",\"content\":\"question of {id}\"}}\n"));
+    format!("agy-ide:{id}")
+}
+
+fn restore(e: &mut Engine, base: &Path, key: &str) -> hibernut::engine::RestoreReport {
+    let project_dir = key.starts_with("claude").then(|| base.to_string_lossy().into_owned());
+    e.restore(key, &RestoreOpts { project_dir, ..Default::default() }).unwrap()
+}
+
+/// What a link to a folder leads to isn't the session's: it's neither saved nor
+/// removed, only the link is.
+#[test]
+fn folders_behind_a_link_are_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    session(base);
+    let agy = conversation(base, ID);
+    let mut e = engine(base);
+    let outside = [old(base.join("work/docs/plan.md"), "the plan"), old(base.join("work/docs/sub/more.md"), "more of it")];
+    let links = [base.join(format!("claude/projects/-w-demo/{ID}/docs")), base.join(format!("agy-ide/brain/{ID}/docs"))];
+    old(links[0].with_file_name("notes.txt"), "notes");
+    for link in &links {
+        hibernut::agents::make_link(base.join("work/docs").to_str().unwrap(), link, true).unwrap();
+    }
+    for (key, link) in [format!("claude:{ID}"), agy].iter().zip(&links) {
+        let r = e.archive(std::slice::from_ref(key), ArchiveMode::Keep, false, &no_progress).unwrap();
+        assert_eq!(r.archived, std::slice::from_ref(key), "{:?}", r.failed);
+        assert!(!link.parent().unwrap().exists(), "nothing is left behind");
+        assert!(outside.iter().all(|f| f.exists()), "{key}");
+        let snap = e.index.session(key).unwrap().unwrap().snapshot;
+        assert!(e.manifest(&snap).unwrap().files.iter().all(|f| !f.stat.rel.contains("docs/")), "nor is any of it saved");
+
+        assert!(restore(&mut e, base, key).verified);
+        // Claude's folder is named after the project that was given.
+        let link = match key.starts_with("claude") {
+            true => PathBuf::from(e.already_here(&e.index.session(key).unwrap().unwrap(), None).unwrap().unwrap().path).with_extension("").join("docs"),
+            false => link.clone(),
+        };
+        assert!(hibernut::agents::is_link(&link) && std::fs::read_to_string(link.join("plan.md")).unwrap() == "the plan");
+        let r = e.delete(std::slice::from_ref(key), &no_progress).unwrap();
+        assert_eq!(r.deleted.len(), 1, "{:?}", r.skipped_other);
+        assert!(!hibernut::agents::is_link(&link) && outside.iter().all(|f| f.exists()), "{key}");
+    }
+}
+
+/// Every kind of link: a session with them goes, and comes back as it was.
+#[cfg(unix)]
+#[test]
+fn sessions_with_links_come_back_as_they_were() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    // Without a link on the way: the paths below are compared.
+    let base = &tmp.path().canonicalize().unwrap();
+    let key = conversation(base, ID);
+    let brain = base.join(format!("agy-ide/brain/{ID}"));
+    old(brain.join("scratch/node_modules/tool/index.js"), "the tool");
+    let elsewhere = old(base.join("elsewhere.txt"), "from elsewhere");
+    std::fs::create_dir_all(brain.join("scratch/node_modules/.bin")).unwrap();
+    let links = [
+        // To a file and to a folder in the session, also the long way round.
+        ("scratch/node_modules/.bin/tool", "../tool/index.js".to_string(), "../tool/index.js"),
+        ("a-tool", "scratch/node_modules/tool".into(), "scratch/node_modules/tool"),
+        ("from-the-top", brain.join("scratch/node_modules").to_string_lossy().into(), "scratch/node_modules"),
+        // To itself, in a circle, and to nothing.
+        ("scratch/itself", "..".into(), ".."),
+        ("one", "two".into(), "two"),
+        ("two", "one".into(), "one"),
+        ("nothing", "gone/for/good".into(), "gone/for/good"),
+    ];
+    for (at, to, _) in &links {
+        symlink(to, brain.join(at)).unwrap();
+    }
+    symlink(&elsewhere, brain.join("a-file")).unwrap();
+    let mut e = engine(base);
+    e.scan(&no_progress).unwrap();
+    let row = e.index.session(&key).unwrap().unwrap();
+    let files = [base.join(format!("agy-ide/conversations/{ID}.db")), brain.join(".system_generated/logs/transcript.jsonl"), brain.join("scratch/node_modules/tool/index.js"), elsewhere.clone()];
+    let size: u64 = files.iter().map(|f| f.metadata().unwrap().len()).sum();
+    assert_eq!((row.size, row.files as usize), (size, files.len() + links.len()), "each file counts once");
+
+    for round in 0..2 {
+        let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+        assert_eq!(r.archived, std::slice::from_ref(&key), "{round} {:?} {:?}", r.failed, r.skipped_in_use);
+        assert!(!brain.exists() && elsewhere.exists());
+        assert!(e.transcript(&key, None).unwrap().1.iter().any(|t| t.text.contains("question of")));
+        assert!(e.verify(true, &no_progress).unwrap().problems.is_empty());
+
+        assert!(restore(&mut e, base, &key).verified);
+        for (at, _, to) in &links {
+            assert_eq!(std::fs::read_link(brain.join(at)).unwrap(), Path::new(to), "{at}");
+        }
+        assert_eq!(std::fs::read_to_string(brain.join("scratch/node_modules/.bin/tool")).unwrap(), "the tool");
+        // Its content belongs to the session, so that one is a file now.
+        assert_eq!(std::fs::read_to_string(brain.join("a-file")).unwrap(), "from elsewhere");
+        assert!(!hibernut::agents::is_link(&brain.join("a-file")));
+        assert!(restore(&mut e, base, &key).already_local);
+        // It is still the same session to a backup.
+        assert_eq!(e.backup(Some(std::slice::from_ref(&key)), "auto", &no_progress).unwrap().unchanged, 1);
+    }
+    let r = e.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+    assert!(r.deleted.len() == 1 && !brain.exists() && elsewhere.exists(), "{:?}", r.skipped_other);
+}
+
+/// The session's own folder is somewhere else: it's read, but what is there
+/// isn't removed, and nothing is written there.
+#[cfg(unix)]
+#[test]
+fn a_session_whose_folder_is_a_link_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let key = conversation(base, ID);
+    let (brain, away) = (base.join(format!("agy-ide/brain/{ID}")), base.join("other-drive"));
+    let mut e = engine(base);
+    let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.failed);
+    restore(&mut e, base, &key);
+    std::fs::rename(&brain, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &brain).unwrap();
+    old(away.join("later.md"), "written later");
+    let log = away.join(".system_generated/logs/transcript.jsonl");
+
+    assert!(e.transcript(&key, None).unwrap().1.iter().any(|t| t.text.contains("question of")));
+    let stored = e.store.local.usage().unwrap();
+    let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert!(r.failed.len() == 1 && r.failed[0].reason.contains("is a link to a folder somewhere else"), "{r:?}");
+    // One more note of who this computer is, but no copy of the session.
+    assert!(e.store.local.usage().unwrap() < stored + 100, "no copy is left behind");
+    let r = e.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+    assert!(r.deleted.is_empty() && r.skipped_other[0].1.contains("is a link to a folder"), "{:?}", r.skipped_other);
+    assert!(log.exists() && away.join("later.md").exists());
+
+    std::fs::write(&log, "something else").unwrap();
+    let snapshot = Some(e.index.session(&key).unwrap().unwrap().snapshot);
+    let refused = e.restore(&key, &RestoreOpts { snapshot, force: true, ..Default::default() }).unwrap_err().to_string();
+    assert!(refused.contains("is a link to another folder now"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "something else");
+}
+
+/// A folder in a session that can't be read must not be left out quietly.
+#[cfg(unix)]
+#[test]
+fn a_session_with_an_unreadable_folder_stays_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let main = session(base);
+    let results = main.with_extension("").join("tool-results");
+    let result = old(results.join("a.txt"), "a result");
+    let mut e = engine(base);
+    let key = format!("claude:{ID}");
+    // The second one may be listed, but not looked into.
+    for mode in [0o000, 0o400] {
+        chmod(&results, mode);
+        let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+        assert!(r.archived.is_empty() && r.failed[0].reason.contains("folder can't be read (permission denied)") && r.failed[0].reason.contains("tool-results"), "{r:?}");
+        let r = e.delete(std::slice::from_ref(&key), &no_progress).unwrap();
+        assert!(r.deleted.is_empty() && r.skipped_other[0].1.contains("tool-results"), "{:?}", r.skipped_other);
+        chmod(&results, 0o700);
+        assert!(main.exists() && result.exists());
+    }
+    let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert!(r.archived.len() == 1 && !main.with_extension("").exists(), "{:?}", r.failed);
+}
+
+/// Two runs at once, as when the app archives while somebody uses the command
+/// line: the one that comes second finds the work done.
+#[test]
+fn archived_by_another_run_is_no_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    session(base);
+    let key = format!("claude:{ID}");
+    let (mut first, other) = (engine(base), engine(base));
+    let other = Mutex::new(other);
+    let r = first
+        .archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &|stage, done, total, _| {
+            // Right after it was picked and backed up.
+            if stage == "backup" && done == total {
+                other.lock().unwrap().archive(&[format!("claude:{ID}")], ArchiveMode::Keep, false, &no_progress).unwrap();
+            }
+        })
+        .unwrap();
+    assert!(r.archived.is_empty() && r.failed.is_empty(), "{:?}", r.failed);
+    assert_eq!((r.skipped[0].code, r.skipped[0].reason.as_str()), ("already_archived", "Already archived"));
+}
+
+/// Threads that a conversation of Antigravity started, and those that they
+/// started, go and come back with it.
+#[test]
+fn threads_go_with_the_conversation_that_started_them() {
+    // The threads come first by name.
+    let ids = [3, 1, 2, 4].map(|n| format!("5a5a5a5a-1111-4222-8333-00000000000{n}"));
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let mut keys = ids.iter().map(|id| conversation(base, id));
+    let (key, alone) = (keys.next().unwrap(), keys.nth(2).unwrap());
+    for (by, thread) in [(0, 1), (1, 2)] {
+        old(base.join(format!("agy-ide/brain/{}/.system_generated/subagents/{}.json", ids[by], ids[thread])), "{}");
+    }
+    // Started by one that isn't here any more.
+    let db = rusqlite::Connection::open(base.join("agy-ide/conversation_summaries.db")).unwrap();
+    db.execute_batch(&format!("CREATE TABLE conversation_summaries(conversation_id, parent_conversation_id); INSERT INTO conversation_summaries VALUES('{}', 'gone');", ids[3])).unwrap();
+    let files = |id: &str| [base.join(format!("agy-ide/conversations/{id}.db")), base.join(format!("agy-ide/brain/{id}"))];
+    let there = |id: &str| files(id).iter().all(|f| f.exists());
+
+    let mut e = engine(base);
+    e.scan(&no_progress).unwrap();
+    let listed = |e: &Engine| {
+        let mut keys: Vec<String> = e.index.list_sessions(&Default::default()).unwrap().0.into_iter().map(|r| r.key).collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(listed(&e), [key.clone(), alone.clone()]);
+    let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{:?}", r.failed);
+    assert!(ids[..3].iter().flat_map(|id| files(id)).all(|f| !f.exists()) && there(&ids[3]));
+    // What it says is what was said in it, not in a thread.
+    let said = |e: &Engine| e.transcript(&key, None).unwrap().1.into_iter().map(|t| t.text).collect::<String>();
+    assert!(said(&e).contains(&ids[0]), "{}", said(&e));
+
+    // What was left of a thread's log would be taken into its database.
+    let log = old(base.join(format!("agy-ide/conversations/{}.db-wal", ids[1])), "a newer log");
+    let refused = e.restore(&key, &RestoreOpts::default()).unwrap_err().to_string();
+    assert!(refused.contains(".db-wal") && log.exists(), "{refused}");
+    std::fs::remove_file(&log).unwrap();
+
+    assert!(restore(&mut e, base, &key).verified);
+    e.scan(&no_progress).unwrap();
+    assert!(ids.iter().all(|id| there(id)) && said(&e).contains(&ids[0]));
+    assert_eq!(listed(&e), [key.clone(), alone]);
+    e.delete(&[key], &no_progress).unwrap();
+    assert!(ids[..3].iter().flat_map(|id| files(id)).all(|f| !f.exists()) && there(&ids[3]));
+}
+
+/// It becomes known only later who started a thread: when that one is archived
+/// already, the thread stays what it is. Else it moves there, with what it used.
+#[test]
+fn a_thread_that_is_noted_late() {
+    let ids = [1, 2, 3, 4].map(|n| format!("5a5a5a5a-1111-4222-8333-00000000000{n}"));
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let keys = ids.clone().map(|id| conversation(base, &id));
+    let db = rusqlite::Connection::open(base.join("agy-ide/conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id, parent_conversation_id)").unwrap();
+    std::fs::create_dir_all(base.join(format!("agy-ide/brain/{}/.tempmediaStorage", ids[0]))).unwrap();
+    let step = json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon-high","input_tokens":700,"output_tokens":9});
+    let log = base.join(format!("agy-ide/brain/{}/.system_generated/logs/transcript_full.jsonl", ids[3]));
+    old(log, &format!("{step}\n"));
+
+    let mut e = engine(base);
+    e.scan(&no_progress).unwrap();
+    e.scan_usage(&no_progress).unwrap();
+    assert_eq!(e.archive(&keys[..1], ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    assert!(!base.join(format!("agy-ide/brain/{}", ids[0])).exists(), "no empty folders stay");
+    // As older versions left it.
+    std::fs::create_dir_all(base.join(format!("agy-ide/brain/{}/.tempmediaStorage", ids[0]))).unwrap();
+    for (by, thread) in [(0, 1), (2, 3)] {
+        db.execute("INSERT INTO conversation_summaries VALUES(?, ?)", [&ids[thread], &ids[by]]).unwrap();
+    }
+    e.scan(&no_progress).unwrap();
+    let states: Vec<_> = keys.iter().map(|k| e.index.session_state(k).unwrap()).collect();
+    use hibernut::index::State::{Archived, Local};
+    assert_eq!(states, [Some(Archived), Some(Local), Some(Local), None]);
+    assert_eq!(e.index.usage_times(&keys[2]).unwrap().iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["subagent"]);
+    assert!(e.index.usage_times(&keys[3]).unwrap().is_empty());
+
+    e.delete(&keys[..1], &no_progress).unwrap();
+    assert!(base.join(format!("agy-ide/conversations/{}.db", ids[1])).exists());
+}
+
+/// A record that `verify` writes again says that its version must stay, too.
+#[test]
+fn a_protected_version_stays_protected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    session(base);
+    let key = format!("claude:{ID}");
+    let mut e = engine(base);
+    e.backup(None, "manual", &no_progress).unwrap();
+    assert_eq!(e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    let version = e.index.all_snapshots().unwrap().remove(0);
+    assert!(version.pinned);
+    let record = base.join(format!("home/data/store/snapshots/{}/{}", version.device, version.id));
+    std::fs::write(&record, b"cut short").unwrap();
+    assert_eq!(e.verify(false, &no_progress).unwrap().mended, 1);
+    drop(e);
+    std::fs::remove_file(base.join("home/data/index.db")).unwrap();
+    let mut e = engine(base);
+    e.reindex(&no_progress).unwrap();
+    e.scan(&no_progress).unwrap();
+    assert!(e.index.all_snapshots().unwrap()[0].pinned);
+    assert_eq!(e.index.session_state(&key).unwrap(), Some(hibernut::index::State::Archived));
+}
+
+/// A conversation where nothing was said yet isn't one without a backup.
+#[test]
+fn an_empty_conversation_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    old(base.join(format!("agy-ide/conversations/{ID}.db")), "no steps");
+    let key = format!("agy-ide:{ID}");
+    let mut e = engine(base);
+    e.scan(&no_progress).unwrap();
+    let said = |e: &Engine| e.transcript(&key, None).unwrap_err().to_string();
+    assert_eq!(said(&e), "There are no messages in this session");
+    assert_eq!(e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+    assert_eq!(said(&e), "There are no messages in this session");
+}
+
+/// Whichever of Claude's two folders is set, now or when a session was
+/// archived, it goes where Claude looks for it.
+#[test]
+fn either_of_claudes_folders_may_be_set() {
+    for (then, now) in [("outer", "outer"), ("outer", "outer/projects"), ("outer/projects", "outer"), (".claude", ".claude")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let mut e = engine(base);
+        let top = base.join(then.trim_end_matches("/projects"));
+        old(top.join(format!("projects/-w-demo/{ID}.jsonl")), "{\"type\":\"user\",\"cwd\":\"/w/demo\",\"message\":{\"role\":\"user\",\"content\":\"why\"}}\n");
+        let key = format!("claude:{ID}");
+        e.cfg.agents.claude_dir = Some(base.join(then));
+        assert_eq!(e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 1);
+        e.cfg.agents.claude_dir = Some(base.join(now));
+        if then == ".claude" {
+            // As on a new computer.
+            std::fs::remove_dir_all(&top).unwrap();
+        }
+        let r = restore(&mut e, base, &key);
+        let dir = Path::new(&r.path).parent().unwrap().parent().unwrap();
+        assert_eq!(dir, top.join("projects"), "{then}, {now}");
+        e.scan(&no_progress).unwrap();
+        assert_eq!(e.index.session(&key).unwrap().unwrap().state, hibernut::index::State::Local);
+    }
+}

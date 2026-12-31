@@ -166,6 +166,7 @@ impl Ui {
                                 }
                                 for t in turns.into_iter().filter(|t| t.role != Role::Tool) {
                                     let (who, color) = match t.role {
+                                        Role::User if t.automatic() => (s("自动消息", "Automatic"), Color::DarkGray),
                                         Role::User => (s("你", "You"), Color::Rgb(217, 119, 87)),
                                         _ => ("AI", Color::Rgb(59, 111, 224)),
                                     };

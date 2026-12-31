@@ -36,7 +36,7 @@ In **hibernut**, every session is either **Active** or **Archived**:
 - **Archive** old sessions yourself, or let hibernut archive those not modified for 30 days. You choose on the first screen, and nothing is archived before that.
 - **Search** active and archived sessions together, offline, by keyword or by meaning.
 - **Restore** a session to its original folder and continue it with `claude --resume`, `codex resume`, or `agy --resume`.
-- **Usage** counts every request once, sub‑agents and `codex exec` runs included, and keeps the numbers after sessions are archived. You can export them as an image.
+- **Usage** counts each request the tools log once, sub‑agents and `codex exec` runs included, and keeps the numbers after sessions are archived. You can export them as an image.
 
 ## How it works
 
@@ -104,6 +104,10 @@ hibernut service install                     # background backup and auto-archiv
 
 `recall` finds passages, also those with only some of your words. `search` wants every word, in any order; for an exact phrase, put it in double quotes inside single ones: `hibernut search '"SameSite cookie"'`. `archive --query` picks sessions the same way.
 
+`search` looks in titles and in what you and the AI wrote. `recall` also looks in tool calls and their output: of a long output, the first 300 and the last 600 characters are kept, as errors mostly stand at the end.
+
+`show` prints only the beginning of messages over 2,000 characters and says so. `export` writes the whole conversation as Markdown.
+
 `export --brief` and **Copy for another tool** give the first request and the latest messages, at most 16,000 characters, without tool calls and with secrets masked.
 
 Automatic archiving needs hibernut running in the background (the desktop app, or `hibernut service install`) and starts once you have saved the recovery key. `hibernut init` lists your sessions and also counts as choosing auto‑archive after 30 days, unless you have set `auto-archive` before. `4b9e1c2a` stands for the start of a session id, as listed by `hibernut sessions`.
@@ -118,7 +122,7 @@ hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.s
 hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
 ```
 
-`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. The first `archive --yes` prints the recovery key to stderr and counts it as saved, so in CI run `hibernut key export <file>` before it to keep the key out of the log. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
+`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. `delete` exits with 1 if it left out a session you named. The first `archive --yes` prints the recovery key to stderr and counts it as saved, so in CI run `hibernut key export <file>` before it to keep the key out of the log. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
 
 </details>
 
@@ -130,7 +134,7 @@ Run `hibernut --help` for the rest, such as `export`, `versions`, `verify`, `pru
 
 hibernut indexes the conversations themselves, without an LLM summary, so error codes, flags, and reasons stay as they were written.
 
-- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese, code identifiers, and names like `C++` and `.env`, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
+- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese (Simplified and Traditional find each other), code identifiers, and names like `C++` and `.env`, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
 - **Where it came from**: tool, project, date, session id, and message numbers, with the passages before and after.
 - **Honest coverage**: while sessions are still being read, hibernut says how many of them are searchable.
 - **Local**: the model (`ibm-granite/granite-embedding-107m-multilingual`, 223 MB, Apache‑2.0) runs on your CPU in low‑priority background threads. You can pause indexing. Searching doesn't use the network.
@@ -159,11 +163,11 @@ This registers hibernut's local MCP server with Claude Code and Codex. For Antig
 | `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | Only read, answer directly |
 | `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it in hibernut |
 
-`recall_memory` and `read_session` return about 8,000 tokens at most per call. You can turn AI access off in Settings.
+`recall_memory` and `read_session` return about 8,000 tokens at most per call. `read_session` shortens messages over 4,000 characters and tells the AI how to read on in them. You can turn AI access off in Settings.
 
 ### 3 · Usage and share card
 
-**Usage** and `hibernut usage` show input, output, cache reads, hit rate, and requests by model, tool, day, or single request, for today, 7 days, 30 days, or all time. Costs use a built‑in table of API list prices. They are an equivalent, not your bill. Models without a public price are counted as "unpriced" instead of $0.
+**Usage** and `hibernut usage` show input, output, cache reads, hit rate, and requests by model, tool, day, or single request, for today, 7 days, 30 days, or all time. Costs use a built‑in table of API list prices. They are an equivalent, not your bill. Models without a public price are counted as "unpriced" instead of $0. Claude Code doesn't log some of its background requests, so its own totals can be a few percent higher.
 
 The **share card** is a 2400×1350 PNG of what you have filtered: period, tool, project, or session. It is drawn on your computer. It shows totals, tool names, and the model names you tick. A project or session name appears only if you filtered by it, and you can leave it off. Paths, host names, and e‑mail addresses in model names are cut.
 
@@ -192,15 +196,15 @@ If you lose both, the computer that made the backups can still open them, and yo
 
 ## Measured
 
-Release build of 0.3.0 on an Apple M1 Pro, with an invented library: 600 sessions, 1.1 GB with pasted screenshots, 7,826 passages in English and Chinese.
+Release build of 0.3.1 on an Apple M4, with an invented library: 600 sessions, 1.1 GB with pasted screenshots, 7,826 passages in English and Chinese.
 
 | | Full‑text | Full‑text + semantic |
 | :-- | :-- | :-- |
-| Search in the app, already open (median) | about 20 ms | about 39 ms |
-| `hibernut recall`, each time a new process (median) | about 44 ms | about 420 ms |
-| First MCP call after an AI tool starts hibernut (median) | about 54 ms | about 400 ms |
+| Search in the app, already open (median) | about 14 ms | about 24 ms |
+| `hibernut recall`, each time a new process (median) | about 23 ms | about 250 ms |
+| First MCP call after an AI tool starts hibernut (median) | about 24 ms | about 240 ms |
 
-A new process has to open the index, look for new sessions, and load the model if semantic search is on. The first full‑text index of this library took about 5 seconds. The command‑line program is 16 MB on Apple silicon; the semantic model is a separate 223 MB download.
+A new process has to open the index, look for new sessions, and load the model if semantic search is on. The first full‑text index of this library took about 3 seconds. The command‑line program is 16 MB on Apple silicon; the semantic model is a separate 223 MB download.
 
 ## Supported tools
 
@@ -217,12 +221,14 @@ Old Antigravity conversations (`.pb` files) can be archived and restored like th
 
 Only conversations of your own are listed as sessions. Sub‑agent threads are archived together with the session that started them. Headless `codex exec` runs stay where they are. Both count in **Usage**.
 
+Links inside a session are kept as links. A link to a file elsewhere is saved as a copy of that file. A folder elsewhere that a session links to is neither saved nor removed.
+
 ## Privacy and safety
 
 - **Scanning only reads.** Listing, searching, and counting usage never change session files. Archiving removes an original only after the stored copy was verified.
 - **Sign‑in files are not touched**: `~/.codex/auth.json`, `~/.claude.json`, and OAuth tokens are not read or backed up.
 - **What is encrypted**: archived sessions and the memory packs that are synced, on this computer and in backup locations.
-- **What is not**: the search index `index.db` on your computer. It holds the text of your sessions with secrets masked, and is readable only by your user account. Use FileVault, BitLocker, or LUKS if the disk itself should be protected.
+- **What is not**: the search index `index.db` on your computer. It holds the text of your sessions with secrets masked, and is readable only by your user account. So is `folders` next to it, which has the names of the files in your session folders. Use FileVault, BitLocker, or LUKS if the disk itself should be protected.
 - **Masking**: passwords, API keys, tokens, private keys, and credentials in URLs are replaced with `***` before text goes into the index, and again before it is shown or given to an AI. It goes by names and known formats, so it can miss some, for example a password in a plain sentence ("my password is correcthorsebattery"). The archived sessions themselves are not masked: you get back exactly what you had.
 - **Network**: hibernut talks to the backup locations you add, GitHub for a daily update check (can be turned off), and Hugging Face or its mirror when you enable semantic search. It uses the proxy in `HTTPS_PROXY`, or else the HTTPS proxy in the macOS or Windows settings; servers in your local network are reached directly. SOCKS proxies aren't supported. No telemetry. Updates are checked against the release's SHA‑256 checksums.
 
@@ -295,6 +301,7 @@ cargo test
 
 ## Acknowledgements
 
+- Simplified and Traditional Chinese are matched with the character table of [OpenCC](https://github.com/BYVoid/OpenCC) (Apache‑2.0).
 - Inspired by [huggingface/funes](https://github.com/huggingface/funes) (Apache‑2.0) for verbatim local agent memory recall.
 - [LINUX DO](https://linux.do)
 

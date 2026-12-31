@@ -87,6 +87,10 @@ impl Manifest {
     pub fn mtime(&self) -> i64 {
         self.files.iter().map(|f| f.stat.mtime).max().unwrap_or(self.created)
     }
+    /// The names of its files, without links.
+    pub fn rels(&self) -> Vec<String> {
+        self.files.iter().filter(|f| f.stat.link.is_none()).map(|f| f.stat.rel.clone()).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

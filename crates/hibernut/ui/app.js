@@ -2807,8 +2807,9 @@ function fmtDay(ms) {
   return d.toLocaleDateString(lang, { year: "numeric", month: "short", day: "numeric" });
 }
 
-const roleName = (role) => (role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
+const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
 const roleBadge = (role) => h("span", { class: "role " + role }, roleName(role));
+const segBadge = (seg) => roleBadge(seg.automatic ? "auto" : seg.role);
 
 /** Messages are counted from 0 in the API and from 1 on screen. Turns (轮) are something else: a question and all that follows it. */
 function messageText(first, last) {
@@ -2820,7 +2821,7 @@ function messageText(first, last) {
 // ---- Marking what matched
 // `match.exact` are words of the query the text has as such, `match.partial`
 // those it only has in another form or as part of a longer word, `match.forms`
-// how it writes them then (`shrank` for `shrink`).
+// how it writes them then (`shrank` for `shrink`, `備份` for `备份`).
 
 /** `image`, `images` and `imaging` come to the same (memory.rs knows more of them: see `match.forms`). */
 function wordStem(w) {
@@ -2843,7 +2844,9 @@ function matcher(match) {
   const spaced = (t) => /[\p{Lu}\p{Ll}\p{N}]/u.test(t);
   // Chinese has no word boundaries; elsewhere `web` isn't in `WebP`.
   const any = (list) => (list.length ? new RegExp(list.sort((x, y) => y.length - x.length).map(esc).join("|"), "giu") : null);
-  const strongRes = [...exact].sort((x, y) => y.length - x.length).map((t) => new RegExp(esc(t), "giu"));
+  // `备份` is written `備份` in some texts.
+  const other = [...forms].filter((t) => !spaced(t));
+  const strongRes = [...exact, ...other].sort((x, y) => y.length - x.length).map((t) => new RegExp(esc(t), "giu"));
   const wordChar = /[\p{Lu}\p{Ll}\p{N}_]/u;
   // Checked by hand: the system browser of macOS 11 and 12 can't look behind in a pattern.
   const whole = (text, a, b) => !spaced(text.slice(a, b)) || !((a > 0 && wordChar.test(text[a - 1])) || (b < text.length && wordChar.test(text[b])));
@@ -2996,7 +2999,7 @@ function segmentRows(segs, id, find, mainIndex) {
     if (seg.message_index !== mainIndex && mainIndex !== ALL) {
       out.push(h("div", { class: "msg" },
         foldLine(key, open,
-          roleBadge(seg.role),
+          segBadge(seg),
           h("span", { class: "msg-no" }, messageText(seg.message_index)),
           open ? h("span", { class: "msg-text" }) : oneLine(seg.text, find)),
         open ? segBody(seg, find) : null));
@@ -3005,7 +3008,7 @@ function segmentRows(segs, id, find, mainIndex) {
     const cut = excerpt(seg.text, find);
     const more = cut.before || cut.after;
     out.push(h("div", { class: "msg main" },
-      h("div", { class: "msg-head" }, roleBadge(seg.role), h("span", { class: "msg-no" }, messageText(seg.message_index))),
+      h("div", { class: "msg-head" }, segBadge(seg), h("span", { class: "msg-no" }, messageText(seg.message_index))),
       !open && cut.before ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
       segBody(seg, find, open ? seg.text : cut.text),
       !open && cut.after ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
@@ -3579,7 +3582,8 @@ function trNode(t, i) {
   const all = t.data.turns;
   const x = all[i];
   const target = x.index === t.at;
-  const starts = x.role === "user" || i === 0 || all[i - 1].turn !== x.turn;
+  const auto = x.role === "user" && notAsked(x.text);
+  const starts = (x.role === "user" && !auto) || i === 0 || all[i - 1].turn !== x.turn;
   // The pictures themselves take the place of what stands for them.
   const marks = x.pictures && x.role === "user" ? x.text.match(PICTURE_MARK) || [] : [];
   const text = marks.length && marks.length <= x.pictures ? x.text.replace(PICTURE_MARK, "").trim() : x.text;
@@ -3587,7 +3591,7 @@ function trNode(t, i) {
   if (target) markIn(body, t.find);
   if (x.pictures) body.append(h("div", { class: "pics" }, Array.from({ length: x.pictures }, (_, k) => trPicture(t, x.index, k))));
   const node = h("div", { class: "turn " + x.role + (target ? " at" : ""), "data-i": String(x.index) },
-    h("div", { class: "who" }, roleBadge(x.role),
+    h("div", { class: "who" }, roleBadge(auto ? "auto" : x.role),
       h("span", { class: "msg-no" }, messageText(x.index)),
       starts ? h("span", { class: "msg-no" }, L(`第 ${n(x.turn)} 轮`, `Turn ${n(x.turn)}`)) : null),
     body,
@@ -3928,8 +3932,8 @@ function trAskedClose() {
   if (b) b.setAttribute("aria-expanded", "false");
 }
 
-/** Messages in the user's place that a tool wrote. */
-const notAsked = (text) => /^\s*(?:<task-notification>|This session is being continued from a previous conversation)/.test(text);
+/** Messages in the user's place that a tool wrote. `is_automatic` in transcript.rs goes by the same. */
+const notAsked = (text) => /^\s*(?:<task-notification>|This session is being continued from a previous conversation|<codex_internal_context)/.test(text);
 
 function trAsked(t) {
   const box = $("drawer-asked");
