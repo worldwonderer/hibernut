@@ -130,7 +130,7 @@ Run `hibernut --help` for the rest, such as `export`, `versions`, `verify`, `pru
 
 hibernut indexes the conversations themselves, without an LLM summary, so error codes, flags, and reasons stay as they were written.
 
-- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese, code identifiers, and names like `C++` and `.env`, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
+- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese (Simplified and Traditional find each other), code identifiers, and names like `C++` and `.env`, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
 - **Where it came from**: tool, project, date, session id, and message numbers, with the passages before and after.
 - **Honest coverage**: while sessions are still being read, hibernut says how many of them are searchable.
 - **Local**: the model (`ibm-granite/granite-embedding-107m-multilingual`, 223 MB, Apache‑2.0) runs on your CPU in low‑priority background threads. You can pause indexing. Searching doesn't use the network.
@@ -295,6 +295,7 @@ cargo test
 
 ## Acknowledgements
 
+- Simplified and Traditional Chinese are matched with the character table of [OpenCC](https://github.com/BYVoid/OpenCC) (Apache‑2.0).
 - Inspired by [huggingface/funes](https://github.com/huggingface/funes) (Apache‑2.0) for verbatim local agent memory recall.
 - [LINUX DO](https://linux.do)
 

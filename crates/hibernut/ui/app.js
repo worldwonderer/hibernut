@@ -2820,7 +2820,7 @@ function messageText(first, last) {
 // ---- Marking what matched
 // `match.exact` are words of the query the text has as such, `match.partial`
 // those it only has in another form or as part of a longer word, `match.forms`
-// how it writes them then (`shrank` for `shrink`).
+// how it writes them then (`shrank` for `shrink`, `備份` for `备份`).
 
 /** `image`, `images` and `imaging` come to the same (memory.rs knows more of them: see `match.forms`). */
 function wordStem(w) {
@@ -2843,7 +2843,9 @@ function matcher(match) {
   const spaced = (t) => /[\p{Lu}\p{Ll}\p{N}]/u.test(t);
   // Chinese has no word boundaries; elsewhere `web` isn't in `WebP`.
   const any = (list) => (list.length ? new RegExp(list.sort((x, y) => y.length - x.length).map(esc).join("|"), "giu") : null);
-  const strongRes = [...exact].sort((x, y) => y.length - x.length).map((t) => new RegExp(esc(t), "giu"));
+  // `备份` is written `備份` in some texts.
+  const other = [...forms].filter((t) => !spaced(t));
+  const strongRes = [...exact, ...other].sort((x, y) => y.length - x.length).map((t) => new RegExp(esc(t), "giu"));
   const wordChar = /[\p{Lu}\p{Ll}\p{N}_]/u;
   // Checked by hand: the system browser of macOS 11 and 12 can't look behind in a pattern.
   const whole = (text, a, b) => !spaced(text.slice(a, b)) || !((a > 0 && wordChar.test(text[a - 1])) || (b < text.length && wordChar.test(text[b])));

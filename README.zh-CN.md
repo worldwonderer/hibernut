@@ -130,7 +130,7 @@ hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.f
 
 hibernut 直接索引对话原文，不用大模型写摘要，所以报错码、参数和当时的理由都是原样。
 
-- **全文和语义**：SQLite `FTS5` 全文索引，能处理中文、代码标识符，以及 `C++`、`.env` 这类带符号的名称；启用语义搜索后再加上多语言模型的 `int8` 向量。每条结果都会标明匹配了哪些词，或者是按意思找到的。
+- **全文和语义**：SQLite `FTS5` 全文索引，能处理中文（简体和繁体可以互相搜到）、代码标识符，以及 `C++`、`.env` 这类带符号的名称；启用语义搜索后再加上多语言模型的 `int8` 向量。每条结果都会标明匹配了哪些词，或者是按意思找到的。
 - **出处**：工具、项目、日期、会话 ID、消息编号，以及前后的片段。
 - **覆盖范围**：还没读完所有会话时，hibernut 会告诉你目前能搜到多少个。
 - **在本机运行**：模型（`ibm-granite/granite-embedding-107m-multilingual`，223 MB，Apache‑2.0）在你的 CPU 上运行，建索引用低优先级后台线程，可以暂停。搜索不需要联网。
@@ -295,6 +295,7 @@ cargo test
 
 ## 致谢
 
+- 简繁对应用的是 [OpenCC](https://github.com/BYVoid/OpenCC)（Apache‑2.0）的字表。
 - 本地会话记忆检索受 [huggingface/funes](https://github.com/huggingface/funes)（Apache‑2.0）启发。
 - [LINUX DO](https://linux.do)
 
