@@ -334,10 +334,14 @@ pub struct PruneReport {
 
 #[derive(Debug, Default, Serialize)]
 pub struct VerifyReport {
+    /// Whether everything was read, and not only looked for.
+    pub deep: bool,
     pub snapshots: usize,
     pub chunks_checked: usize,
     pub missing_chunks: usize,
     pub corrupt_chunks: usize,
+    /// Damaged lists of versions that were written again.
+    pub mended: usize,
     pub problems: Vec<String>,
 }
 
@@ -4504,7 +4508,8 @@ impl Engine {
     }
 
     /// Rebuild the local index from the local store (e.g. after deleting index.db).
-    pub fn reindex(&mut self, progress: Progress) -> Result<usize> {
+    /// Hands back how many versions were read, and how many can't be.
+    pub fn reindex(&mut self, progress: Progress) -> Result<(usize, usize)> {
         // Deleted ones may have files left here, if that was cut short.
         self.apply_records(20)?;
         // Whether index.db doesn't know any more what was synced. A new one still
@@ -4513,14 +4518,19 @@ impl Engine {
         lost |= !self.add_listed_packs()?;
         let snaps = self.store.local.list("snapshots")?;
         let total = snaps.len();
+        let (mut loaded, mut unreadable) = (0, 0);
         for (i, k) in snaps.iter().enumerate() {
             progress("reindex", i, total, k);
-            if self.index.is_deleted(id_of(k))? {
+            if hidden(k) || self.index.is_deleted(id_of(k))? {
                 continue;
             }
             // A damaged one comes back from a destination.
-            let Some(m) = self.store.local.get(k).ok().and_then(|sealed| self.read_version(&sealed)) else { continue };
+            let Some(m) = self.store.local.get(k).ok().and_then(|sealed| self.read_version(&sealed)) else {
+                unreadable += 1;
+                continue;
+            };
             self.import_manifest(&m)?;
+            loaded += 1;
         }
         self.scan_found(progress)?;
         if let Ok(mem_keys) = self.store.local.list("memory") {
@@ -4540,7 +4550,7 @@ impl Engine {
         if self.all_at_hand() {
             self.read_incomplete_again()?;
         }
-        Ok(total)
+        Ok((loaded, unreadable))
     }
 
     /// Take in the packs that have a list here and that index.db doesn't know.
@@ -4831,8 +4841,12 @@ impl Engine {
 
     // ---------------------------------------------------------------- verify
 
+    /// Look for damaged backups. Without `deep` that only takes a moment: the
+    /// lists of the versions are read, and packs looked for but not opened.
     pub fn verify(&self, deep: bool, progress: Progress) -> Result<VerifyReport> {
-        let mut rep = VerifyReport::default();
+        let mut rep = VerifyReport { deep, ..Default::default() };
+        self.check_own_versions(&mut rep)?;
+        let bad = self.check_packs(&mut rep)?;
         let snaps = self.index.all_snapshots()?;
         rep.snapshots = snaps.len();
         let mut checked: HashSet<String> = HashSet::new();
@@ -4851,6 +4865,8 @@ impl Engine {
                             rep.missing_chunks += 1;
                             rep.problems.push(crate::t!("{} / {} 缺少数据块", "{} / {} is missing data chunks", agents::short_id(&s.session_id), f.stat.rel));
                         }
+                        // Already said.
+                        Some((pack, ..)) if bad.contains(&pack) => rep.missing_chunks += 1,
                         Some((pack, off, len)) if deep => match self.store.read_pack(&pack) {
                             Ok(raw) => {
                                 let ok = raw
@@ -4887,6 +4903,99 @@ impl Engine {
             rep.problems.push(damaged_text(damaged));
         }
         Ok(rep)
+    }
+
+    /// The lists of this computer's versions: one that is damaged or gone is
+    /// written again if index.db has it, or a backup location.
+    fn check_own_versions(&self, rep: &mut VerifyReport) -> Result<()> {
+        let whole = |k: &str| self.store.local.get(k).is_ok_and(|sealed| self.read_version(&sealed).is_some());
+        let mut all: std::collections::BTreeSet<String> = self.store.local.list("snapshots")?.into_iter().filter(|k| !hidden(k)).collect();
+        all.extend(self.index.all_snapshots()?.iter().filter(|s| s.device == self.cfg.device_id).map(|s| format!("snapshots/{}/{}", s.device, s.id)));
+        all.retain(|k| !whole(k));
+        if all.is_empty() {
+            return Ok(());
+        }
+        // One may have been deleted or replaced just now.
+        let _lock = self.lock()?;
+        let mut lost = 0;
+        for k in all {
+            let id = id_of(&k);
+            if self.index.is_deleted(id)? || whole(&k) {
+                continue;
+            }
+            if self.index.has_snapshot(id)? {
+                self.store.write_manifest(&self.manifest(id)?)?;
+            } else if !self.store.local.exists(&k)? {
+                continue;
+            } else if let Ok(Some(m)) = self.version_from_destination(&k) {
+                self.index.kv_remove("chunks-found")?;
+                self.import_manifest(&m)?;
+            } else {
+                lost += 1;
+                continue;
+            }
+            rep.mended += 1;
+        }
+        if lost > 0 {
+            rep.problems.push(crate::t!(
+                "本机有 {lost} 个版本的记录已损坏，也没有找到完好的副本，所以恢复不了这些版本",
+                "{lost} saved version(s) can't be restored: their record on this computer is damaged, and no good copy of it was found"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether every pack that a version needs is there in full, by its size.
+    /// Hands back those that can't be read now. A backup location that isn't
+    /// connected is a problem as well: nobody can say that it's all there.
+    fn check_packs(&self, rep: &mut VerifyReport) -> Result<HashSet<String>> {
+        let away = self.not_connected()?;
+        for d in self.cfg.destinations.iter().filter(|d| away.contains(&d.name)) {
+            rep.problems.push(backend::unreachable_text(&d.name, d.kind.is_cloud()));
+        }
+        let mut places: Vec<(String, HashMap<String, Option<u64>>)> = vec![];
+        let remotes = self.store.remotes.iter().filter(|r| !away.contains(&r.label()));
+        for r in std::iter::once(&self.store.local).chain(remotes) {
+            match r.sizes("packs") {
+                Ok(packs) => places.push((r.label(), packs.into_iter().map(|(k, n)| (id_of(&k).to_string(), n)).collect())),
+                Err(e) => rep.problems.push(format!("{}: {e:#}", r.label())),
+            }
+        }
+        let mut needed = HashSet::new();
+        for h in self.needed_chunks(|_| true)? {
+            needed.extend(self.index.chunk(&h)?.map(|c| c.0));
+        }
+        let mut packs = self.index.packs()?;
+        packs.retain(|p| needed.contains(&p.0));
+        let mut bad = HashSet::new();
+        let mut unseen = 0;
+        for (id, stored, ..) in packs {
+            let (mut whole, mut cut) = (false, false);
+            for (place, packs) in &places {
+                match packs.get(&id) {
+                    None => {}
+                    // The size isn't known of one that another computer made.
+                    Some(Some(n)) if *n == 0 || stored > 0 && *n != stored => {
+                        cut = true;
+                        rep.problems.push(crate::t!("{place}：备份包 {id} 不完整", "{place}: backup pack {id} is incomplete"));
+                    }
+                    Some(_) => whole = true,
+                }
+            }
+            if whole {
+                continue;
+            }
+            if !cut && away.is_empty() {
+                rep.problems.push(crate::t!("找不到备份包 {id}", "Backup pack {id} is missing"));
+            }
+            unseen += (!cut && !away.is_empty()) as usize;
+            bad.insert(id);
+        }
+        if unseen > 0 {
+            let names = away.join(crate::i18n::s("、", ", "));
+            rep.problems.push(crate::t!("有 {unseen} 个备份包不在本机，要等「{names}」连上才能检查", "{unseen} backup pack(s) aren't on this computer and can only be checked once “{names}” is connected"));
+        }
+        Ok(bad)
     }
 
     // -------------------------------------------------------------- overview

@@ -1064,11 +1064,27 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Verify { deep } => {
             let e = Engine::open()?;
             let rep = e.verify(deep, &progress)?;
-            if rep.problems.is_empty() {
-                let how = if deep { s("（已逐块解密校验）", " (every chunk decrypted and checked)") } else { "" };
+            if rep.mended > 0 {
+                println!("{}", t!("{} 个版本的记录损坏或丢失，已重新写好。", "The record of {} version(s) was damaged or missing and has been written again.", rep.mended));
+            }
+            if rep.problems.is_empty() && deep {
                 println!(
                     "{}",
-                    t!("✓ {} 个版本、{} 个数据块全部完好{how}", "✓ All {} versions and {} chunks are intact{how}", rep.snapshots, rep.chunks_checked)
+                    t!(
+                        "✓ {} 个版本、{} 个数据块全部完好（已逐块解密校验）",
+                        "✓ All {} versions and {} chunks are intact (every chunk decrypted and checked)",
+                        rep.snapshots,
+                        rep.chunks_checked
+                    )
+                );
+            } else if rep.problems.is_empty() {
+                println!(
+                    "{}",
+                    t!(
+                        "✓ {} 个版本的记录都能读取，备份文件都在，大小也对。没有检查文件内容；要逐块校验，请运行 hibernut verify --deep",
+                        "✓ The records of all {} versions can be read, and every backup file is there with the right size. The content wasn't checked; hibernut verify --deep does that",
+                        rep.snapshots
+                    )
                 );
             } else {
                 println!("{}", t!("✗ 发现 {} 个问题：", "✗ Found {} issues:", rep.problems.len()));
@@ -1081,8 +1097,11 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Reindex => {
             let mut e = Engine::open()?;
-            let n = e.reindex(&progress)?;
+            let (n, unreadable) = e.reindex(&progress)?;
             println!("{}", t!("✓ 已从备份读取 {n} 个版本", "✓ Loaded {n} versions from backup"));
+            if unreadable > 0 {
+                println!("{}", t!("另有 {unreadable} 个版本读不出来。运行 hibernut verify 查看详情", "{unreadable} more can't be read. Run hibernut verify for details"));
+            }
             Ok(())
         }
         Cmd::Key { cmd } => {
