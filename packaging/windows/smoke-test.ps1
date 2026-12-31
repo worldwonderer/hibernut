@@ -44,9 +44,14 @@ for ($i = 0; $i -lt 60; $i++) {
   } catch {}
 }
 if (-not $ok) { Shot "no-service"; Fail "built-in service never answered on 127.0.0.1:7878" }
-Start-Sleep 6
+# On a busy runner the window can come well after the service.
+for ($i = 0; $i -lt 30; $i++) {
+  Start-Sleep 1
+  $proc = Get-Process hibernut-desktop -ErrorAction SilentlyContinue
+  if (-not $proc -or $proc.MainWindowTitle -eq "hibernut") { break }
+}
+Start-Sleep 3  # let it draw
 Shot "window"
-$proc = Get-Process hibernut-desktop -ErrorAction SilentlyContinue
 if (-not $proc) { Fail "app exited" }
 Write-Host "window title: '$($proc.MainWindowTitle)'"
 if ($proc.MainWindowTitle -ne "hibernut") { Fail "main window not shown" }

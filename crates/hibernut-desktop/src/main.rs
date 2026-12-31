@@ -32,6 +32,9 @@ enum UserEvent {
     Status(String),
     /// A newer version is out ("" = none).
     Update(String),
+    /// The window has lost its page.
+    #[cfg(target_os = "macos")]
+    PageGone,
 }
 
 /// Runs before the page loads, so the right platform CSS applies on the first frame.
@@ -442,10 +445,23 @@ fn main() -> anyhow::Result<()> {
     }
     let mut zh = hibernut::i18n::zh();
     let mut webview = Some(webview);
+    #[cfg(target_os = "macos")]
+    let (page_proxy, mut page_loaded) = (event_loop.create_proxy(), Instant::now());
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
         let mut new_status = None;
+        // macOS may end the page's process to get memory back, and the window
+        // would stay blank until the app is started again.
+        #[cfg(target_os = "macos")]
+        if let (Event::UserEvent(UserEvent::Status(_)) | Event::WindowEvent { event: WindowEvent::Focused(true), .. }, Some(w)) = (&event, webview.as_ref()) {
+            let (proxy, ours) = (page_proxy.clone(), format!("\"{origin}/"));
+            let _ = w.evaluate_script_with_callback("location.href", move |at| {
+                if !at.starts_with(&ours) {
+                    let _ = proxy.send_event(UserEvent::PageGone);
+                }
+            });
+        }
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let mut b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_icon(tray_icon()).with_tooltip("hibernut");
@@ -470,6 +486,14 @@ fn main() -> anyhow::Result<()> {
             }
             Event::UserEvent(UserEvent::Zoom) => window.set_maximized(!window.is_maximized()),
             Event::UserEvent(UserEvent::Status(text)) => new_status = Some(text),
+            // Not while it's still loading.
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(UserEvent::PageGone) if page_loaded.elapsed() > Duration::from_secs(10) => {
+                page_loaded = Instant::now();
+                if let Some(w) = webview.as_ref() {
+                    let _ = w.load_url(&url);
+                }
+            }
             Event::UserEvent(UserEvent::Update(latest)) if latest != update_latest => {
                 update_item.set_text(if latest.is_empty() { s("检查更新…", "Check for Updates…").to_string() } else { hibernut::t!("更新到 {latest}…", "Update to {latest}…") });
                 update_latest = latest;
