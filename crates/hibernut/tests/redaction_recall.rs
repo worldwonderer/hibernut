@@ -256,7 +256,7 @@ fn hex(name: &str) -> String {
 // ------------------------------------------------------------------ Secrets
 
 /// Everything written, cut or shown somewhere at some length.
-const CUTS: [usize; 13] = [40, 160, 200, 600, 1350, 2000, 2068, 2100, 4000, 6000, 20_000, 60_000, 200_000];
+const CUTS: [usize; 15] = [40, 160, 200, 300, 600, 900, 1350, 2000, 2068, 2100, 4000, 6000, 20_000, 60_000, 200_000];
 
 /// Three sessions full of secrets. Returns pieces of them that must be nowhere.
 fn seed_secrets(w: &World) -> Vec<String> {
@@ -818,6 +818,34 @@ fn messages_keep_their_place_whatever_is_shown() {
     assert!(read.contains("messages 10-10 of 10") && read.contains("#10\n\nThe flux") && !read.contains("tests pass"), "{read}");
     let read = &w.mcp(&[("read_session", json!({"id": "dddddddd", "limit": 3}))])[0];
     assert!(read.contains("messages 1-5 of 10") && read.contains("tests pass") && !read.contains("second"), "{read}");
+}
+
+/// The end of long messages and of long output, and what was typed while the
+/// tool was at work or after a slash command.
+#[test]
+fn everything_said_is_found_and_shown() {
+    let w = World::new(false);
+    let id = "dddddddd-1111-4222-8333-555555555555";
+    let words = "background noise about nothing much ".repeat(1500);
+    let failed = format!("{}\nerror: quokkafault in the cart", "   Compiling step\n".repeat(200));
+    let p = w.claude(id, "/w/all", &[user(format!("{words}wombatend")), tool("cargo test", failed.as_str()), ai("I see")]);
+    let line = |v: Value| format!("{v}\n");
+    let more = line(json!({"type": "attachment", "timestamp": "2026-12-01T01:00:00Z", "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"}, "source_uuid": "q1", "prompt": "echidnaword as well"}}))
+        + &line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Will do"}]}}))
+        + &line(json!({"type": "user", "message": {"content": "<command-name>/fix</command-name>\n<command-message>fix</command-message>\n<command-args>the numbatpage</command-args>"}}));
+    std::fs::write(&p, std::fs::read_to_string(&p).unwrap() + &more).unwrap();
+    for q in ["wombatend", "echidnaword", "numbatpage"] {
+        assert!(w.cli(&["search", q]).contains("dddddddd"), "{q}");
+    }
+    assert!(w.cli(&["recall", "quokkafault"]).contains("quokkafault"));
+    for args in [&["show", "dddddddd"][..], &["export", "dddddddd"][..]] {
+        let out = w.cli(args);
+        for said in ["wombatend\n", "**You** · #5\n\nechidnaword as well\n", "**You** · #7\n\n/fix the numbatpage\n"] {
+            assert!(out.contains(said), "{args:?} {said}: {}", &out[out.len().saturating_sub(600)..]);
+        }
+    }
+    let help = w.cli(&["search", "--help"]);
+    assert!(help.contains("not in tool calls"), "{help}");
 }
 
 #[test]

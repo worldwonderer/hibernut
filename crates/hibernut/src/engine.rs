@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize, &str) + Sync);
 
 /// Bump when session parsing changes, so cached titles get refreshed.
-const META_VERSION: &str = "5";
+const META_VERSION: &str = "6";
 
 /// Notes in the index's `kv` about sessions being put away or woken.
 const UNFINISHED: &str = "unfinished:";

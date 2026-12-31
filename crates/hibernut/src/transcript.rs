@@ -29,6 +29,25 @@ pub struct Turn {
     pub echo: bool,
 }
 
+impl Turn {
+    /// In the person's place, but written by their tool.
+    pub fn automatic(&self) -> bool {
+        self.role == Role::User && is_automatic(&self.text)
+    }
+
+    /// A message of the person's own. Each begins a turn.
+    fn asks(&self) -> bool {
+        self.role == Role::User && !self.automatic()
+    }
+}
+
+/// Task notifications, summaries of what no longer fit, and reminders of
+/// Codex. `notAsked` in app.js goes by the same.
+fn is_automatic(text: &str) -> bool {
+    let t = text.trim_start();
+    ["<task-notification>", "This session is being continued from a previous conversation", "<codex_internal_context"].iter().any(|s| t.starts_with(s))
+}
+
 #[derive(Debug, Default)]
 pub struct Parsed {
     pub turns: Vec<Turn>,
@@ -45,8 +64,16 @@ pub struct Parsed {
     picture: Option<String>,
     budget: usize,
     used: usize,
+    /// Characters of messages that no longer fit.
+    left_out: usize,
     user_turns: u32,
     last_reply: String,
+    /// The title Claude Code gave the session itself.
+    ai_title: String,
+    /// Prompts typed while Claude Code was at work: their ids, and whether the
+    /// last message is one.
+    queued: HashSet<String>,
+    after_queued: bool,
     /// Calls to hibernut whose result is still to come, by their id.
     asked: HashSet<String>,
     /// Antigravity gives results no id: for each call of the last reply, in
@@ -57,7 +84,11 @@ pub struct Parsed {
 /// How much text to keep: enough for previews and search, or a full read.
 pub const SUMMARY_BUDGET: usize = 2 << 20;
 pub const FULL_BUDGET: usize = 64 << 20;
-const TURN_CLIP: usize = 20_000;
+/// One message gets no more than this part of it, so that a pasted log doesn't
+/// take the room of all that follows.
+const MESSAGE_SHARE: usize = 8;
+/// How much of what was said `search` looks at, in bytes for each session.
+pub const SEARCH_CAP: usize = SUMMARY_BUDGET;
 
 impl Parsed {
     pub fn new(budget: usize) -> Parsed {
@@ -94,25 +125,36 @@ impl Parsed {
         if t.text.trim().is_empty() {
             return;
         }
-        let mut cut = t.role == Role::Tool && t.text.ends_with('…');
-        if t.role != Role::Tool && t.text.len() > TURN_CLIP {
-            cut = t.text.trim().chars().nth(TURN_CLIP).is_some();
-            t.text = redact::clip(&t.text, TURN_CLIP);
+        let mut cut = t.role == Role::Tool && (t.text.ends_with('…') || t.text.contains(TOOL_GAP));
+        let most = self.budget / MESSAGE_SHARE;
+        if t.role != Role::Tool && t.text.len() > most {
+            let whole = t.text.trim();
+            let kept = redact::cut_at(whole, most);
+            let left = whole[kept.len()..].chars().count();
+            if left > 0 {
+                cut = true;
+                t.text = crate::t!("{}\n\n[… 这条消息太长，后面还有 {left} 个字符没有读入]", "{}\n\n[… This message is too long. Its last {left} characters weren't read.]", fenced(kept));
+            }
         }
         if t.role == Role::Assistant {
             self.last_reply.clone_from(&t.text);
         }
-        let merges = self.turns.last().map(|l| l.role == t.role && t.role != Role::Tool).unwrap_or(false);
-        if t.role == Role::User && (!merges || self.truncated) {
+        let merges = self.turns.last().is_some_and(|l| l.role == t.role && t.role != Role::Tool && l.automatic() == t.automatic());
+        if t.asks() && (!merges || self.truncated) {
             self.user_turns += 1;
         }
+        // Previews and search leave tools out: they mustn't take the room of what was said.
+        if t.role == Role::Tool && self.budget == SUMMARY_BUDGET {
+            t.text.clear();
+        }
+        self.truncated |= self.used + t.text.len() > self.budget.max(1);
         if self.truncated {
+            if t.role != Role::Tool {
+                self.left_out += t.text.chars().count();
+            }
             return;
         }
-        if self.used + t.text.len() > self.budget.max(1) {
-            self.truncated = true;
-            return;
-        }
+        self.after_queued = false;
         self.used += t.text.len() + 2;
         if merges {
             let last = self.turns.last_mut().unwrap();
@@ -222,14 +264,21 @@ fn ordinal(line: &[u8]) -> Option<u64> {
 
 fn finish(p: &mut Parsed) {
     p.meta.turns = p.user_turns;
-    let users = || p.turns.iter().filter(|t| t.role == Role::User);
+    let users = || p.turns.iter().filter(|t| t.asks()).chain(p.turns.iter().filter(|t| t.automatic()));
     if let Some(u) = users().find(|t| !is_weak_title(t.text.trim())).or_else(|| users().next()) {
         p.meta.first_user = redact::headline(&u.text, 200);
     }
     p.meta.last_reply = redact::headline(&p.last_reply, 200);
     if p.meta.title.is_empty() {
+        p.meta.title = std::mem::take(&mut p.ai_title);
+    }
+    if p.meta.title.is_empty() {
         p.meta.title = title_from_turns(&p.turns);
         p.meta.title_derived = true;
+    }
+    if let Some(last) = p.turns.last_mut().filter(|_| p.left_out > 0) {
+        last.text = crate::t!("{}\n\n[… 对话太长，后面还有 {} 个字符没有读入]", "{}\n\n[… The conversation is too long. Its last {} characters weren't read.]", fenced(&last.text), p.left_out);
+        p.cut.insert(p.turns.len() - 1);
     }
 }
 
@@ -247,10 +296,33 @@ fn s(v: &Value, k: &str) -> String {
     v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
-const TOOL_CLIP: usize = 600;
+/// Of what a tool put out, this many characters are kept from its start and
+/// from its end, which is where errors stand.
+const TOOL_HEAD: usize = 300;
+const TOOL_TAIL: usize = 600;
+const TOOL_GAP: &str = "\n[…]\n";
 
 fn tool(text: String, ts: &str) -> Turn {
-    Turn { role: Role::Tool, text: redact::clip(&text, TOOL_CLIP), ts: ts.to_string(), echo: false }
+    Turn { role: Role::Tool, text: both_ends(&text), ts: ts.to_string(), echo: false }
+}
+
+/// What came back from a call.
+fn result(out: &str, ts: &str) -> Turn {
+    Turn { role: Role::Tool, text: arrow(out), ts: ts.to_string(), echo: false }
+}
+
+fn arrow(out: &str) -> String {
+    format!("→ {}", both_ends(out)).trim_end().to_string()
+}
+
+fn both_ends(text: &str) -> String {
+    let text = text.trim();
+    let at = |n: usize| text.char_indices().nth(n).map(|(i, _)| i);
+    if text.len() <= TOOL_HEAD + TOOL_TAIL || at(TOOL_HEAD + TOOL_TAIL).is_none() {
+        return text.to_string();
+    }
+    let from = text.char_indices().nth_back(TOOL_TAIL - 1).map_or(0, |(i, _)| i);
+    format!("{}{TOOL_GAP}{}", redact::cut_at(text, at(TOOL_HEAD).unwrap_or(0)).trim_end(), redact::cut_from(text, from).trim_start())
 }
 
 /// Is this call one to hibernut, over MCP or in a shell? `name` with the server
@@ -393,8 +465,7 @@ fn title_from_turns(turns: &[Turn]) -> String {
 
 /// User turns that are real but make poor titles.
 fn is_weak_title(t: &str) -> bool {
-    t.starts_with("<task-notification>")
-        || t.starts_with("This session is being continued from a previous conversation")
+    is_automatic(t)
         || t.starts_with("<")
         || t.starts_with("[external")
         || t.lines().all(|l| matches!(l, "" | "[图片]" | "[image]"))
@@ -437,6 +508,46 @@ fn is_noise(t: &str) -> bool {
         || t.starts_with("<user_shell_command>")
 }
 
+/// A slash command as it was typed, if anything was typed after it that says
+/// more than a setting: `/fix the login page`.
+fn slash_command(t: &str) -> Option<String> {
+    let between = |tag: &str| Some(t.split_once(&format!("<{tag}>"))?.1.rsplit_once(&format!("</{tag}>"))?.0.trim());
+    let (name, args) = (between("command-name")?.trim_start_matches('/'), between("command-args")?);
+    let setting = matches!(
+        name,
+        "model" | "effort" | "config" | "theme" | "color" | "fast" | "vim" | "permissions" | "add-dir" | "output-style" | "sandbox" | "plugin" | "mcp" | "rename" | "resume" | "export"
+    );
+    (t.trim_start().starts_with("<command-") && !setting && !args.is_empty()).then(|| format!("/{name} {args}"))
+}
+
+/// What a person typed into Claude Code, or `None` for what it wrote itself.
+fn typed(t: &str) -> Option<String> {
+    slash_command(t).or_else(|| (!is_noise(t)).then(|| t.to_string()))
+}
+
+/// A prompt typed while Claude Code was at work: its text and its id. Task
+/// notifications come the same way.
+fn queued_prompt(v: &Value) -> Option<(&Value, &str)> {
+    let a = &v["attachment"];
+    let ok = a["type"] == "queued_command" && a["commandMode"] == "prompt" && a["origin"]["kind"].as_str().is_none_or(|k| k == "human") && a["isMeta"] != true;
+    ok.then(|| (&a["prompt"], a["source_uuid"].as_str().unwrap_or("")))
+}
+
+/// Has this prompt been read already? One typed while Claude Code was at work
+/// may also come as an ordinary line.
+fn is_doubled(p: &mut Parsed, content: &Value, id: &str, queued: bool) -> bool {
+    if !id.is_empty() && if queued { !p.queued.insert(id.to_string()) } else { p.queued.contains(id) } {
+        return true;
+    }
+    let texts: Vec<&str> = match content {
+        Value::String(t) => vec![t],
+        c => c.as_array().into_iter().flatten().filter_map(|x| if x["type"] == "image" { Some(picture_mark()) } else { x["text"].as_str() }).collect(),
+    };
+    let text = texts.join("\n\n");
+    let last = p.turns.last().filter(|t| t.asks() && !text.trim().is_empty());
+    p.after_queued != queued && last.and_then(|t| t.text.trim_end().strip_suffix(text.trim())).is_some_and(|before| before.is_empty() || before.ends_with("\n\n"))
+}
+
 fn claude_line(p: &mut Parsed, v: &Value) {
     let ty = s(v, "type");
     let ts = s(v, "timestamp");
@@ -454,6 +565,7 @@ fn claude_line(p: &mut Parsed, v: &Value) {
     }
     match ty.as_str() {
         "custom-title" => p.meta.title = s(v, "customTitle"),
+        "ai-title" => p.ai_title = s(v, "aiTitle"),
         "api-request" => {
             let a = s(v, "account");
             if !a.is_empty() {
@@ -469,22 +581,29 @@ fn claude_line(p: &mut Parsed, v: &Value) {
                 p.meta.provider = cred;
             }
         }
-        "user" => {
+        "user" | "attachment" => {
             if v.get("isMeta").and_then(|x| x.as_bool()).unwrap_or(false) {
                 return;
             }
-            let content = &v["message"]["content"];
+            let queued = ty == "attachment";
+            let (content, id) = match queued_prompt(v) {
+                Some(q) => q,
+                None if queued => return,
+                None => (&v["message"]["content"], v["uuid"].as_str().unwrap_or("")),
+            };
+            if is_doubled(p, content, id, queued) {
+                return;
+            }
             if let Some(t) = content.as_str() {
-                if !is_noise(t) {
-                    p.push(Turn { role: Role::User, text: t.to_string(), ts, echo: false });
+                if let Some(text) = typed(t) {
+                    p.push(Turn { role: Role::User, text, ts, echo: false });
                 }
             } else if let Some(items) = content.as_array() {
                 for it in items {
                     match it["type"].as_str().unwrap_or("") {
                         "text" => {
-                            let t = it["text"].as_str().unwrap_or("");
-                            if !is_noise(t) {
-                                p.push(Turn { role: Role::User, text: t.to_string(), ts: ts.clone(), echo: false });
+                            if let Some(text) = typed(it["text"].as_str().unwrap_or("")) {
+                                p.push(Turn { role: Role::User, text, ts: ts.clone(), echo: false });
                             }
                         }
                         "image" => {
@@ -504,13 +623,14 @@ fn claude_line(p: &mut Parsed, v: &Value) {
                                 _ => String::new(),
                             };
                             let echo = p.asked.remove(it["tool_use_id"].as_str().unwrap_or(""));
-                            p.push(Turn { echo, ..tool(format!("→ {}", body), &ts) });
+                            p.push(Turn { echo, ..result(&body, &ts) });
                             p.add_pictures(it["content"].as_array().into_iter().flatten().filter_map(claude_picture));
                         }
                         _ => {}
                     }
                 }
             }
+            p.after_queued |= queued;
         }
         "assistant" => {
             let m = s(&v["message"], "model");
@@ -585,7 +705,7 @@ fn codex_head(line: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
     Some((ty, quoted(rest, b",\"payload\":{\"type\":\"").map(|(pt, _)| pt)))
 }
 
-/// A tool's output, kept only as its first few hundred characters, read
+/// A tool's output, of which only the start and the end are kept, read
 /// without copying the whole (sometimes tens of MB) of it. Same result as
 /// `codex_line`; returns false to leave anything unusual to it.
 fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
@@ -608,7 +728,7 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
     struct Output(String, usize);
     impl Default for Output {
         fn default() -> Self {
-            Output(clip_arrow_json(&Value::Null), 0)
+            Output(arrow(&codex_output(&Value::Null)), 0)
         }
     }
     impl<'de> serde::Deserialize<'de> for Output {
@@ -620,19 +740,19 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
                     f.write_str("any JSON value")
                 }
                 fn visit_str<E>(self, s: &str) -> Result<Output, E> {
-                    Ok(Output(clip_arrow(s), 0))
+                    Ok(Output(arrow(s), 0))
                 }
                 fn visit_bool<E>(self, b: bool) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&Value::Bool(b)), 0))
+                    Ok(Output(arrow(&b.to_string()), 0))
                 }
                 fn visit_i64<E>(self, n: i64) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&Value::from(n)), 0))
+                    Ok(Output(arrow(&n.to_string()), 0))
                 }
                 fn visit_u64<E>(self, n: u64) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&Value::from(n)), 0))
+                    Ok(Output(arrow(&n.to_string()), 0))
                 }
                 fn visit_f64<E>(self, n: f64) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)), 0))
+                    Ok(Output(arrow(&Value::from(n).to_string()), 0))
                 }
                 fn visit_unit<E>(self) -> Result<Output, E> {
                     Ok(Output::default())
@@ -643,11 +763,11 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(self, a: A) -> Result<Output, A::Error> {
                     let v = ShortStrings.visit_seq(a)?;
                     let pictures = v.as_array().into_iter().flatten().filter(|x| codex_picture(x).is_some()).count();
-                    Ok(Output(clip_arrow_json(&v), pictures))
+                    Ok(Output(arrow(&codex_output(&v)), pictures))
                 }
                 fn visit_map<A: serde::de::MapAccess<'de>>(self, a: A) -> Result<Output, A::Error> {
                     let v = ShortStrings.visit_map(a)?;
-                    Ok(Output(clip_arrow_json(&v), 0))
+                    Ok(Output(arrow(&codex_output(&v)), 0))
                 }
             }
             d.deserialize_any(V)
@@ -665,7 +785,6 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
     if p.meta.started == 0 && !l.timestamp.is_empty() {
         p.meta.started = parse_ts(&l.timestamp);
     }
-    // Already clipped, so `tool` would leave it as is.
     let echo = p.asked.remove(&l.payload.call_id);
     p.push(Turn { role: Role::Tool, text: l.payload.output.0, ts: l.timestamp.into_owned(), echo });
     // Only counted: the pictures themselves weren't kept.
@@ -673,15 +792,14 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
     true
 }
 
-/// Builds a `Value` like serde_json does, but keeps only the start of each
-/// string: enough that serializing it starts with the same bytes as the
-/// full value for as far as `clip_arrow_json` reads.
+/// Builds a `Value` like serde_json does, but leaves out the middle of long
+/// strings (screenshots are MBs of base64): `both_ends` cuts there anyway, and
+/// also looks a bit further than what it keeps, so as not to cut a secret in
+/// two. A char is at most 4 bytes.
 struct ShortStrings;
 
-/// How much of a tool output decides what is kept: the clip looks a bit
-/// further, so as not to cut a secret in two. A char is at most 4 bytes.
-const TOOL_HEAD: usize = (TOOL_CLIP + redact::LOOKAHEAD + 1) * 4;
-const SHORT_STRING_CHARS: usize = TOOL_HEAD + 16;
+const SHORT_HEAD: usize = (TOOL_HEAD + redact::LOOKAHEAD + 1) * 4;
+const SHORT_TAIL: usize = TOOL_TAIL * 4 + redact::LOOKBACK + 4;
 
 impl<'de> serde::de::DeserializeSeed<'de> for ShortStrings {
     type Value = Value;
@@ -696,8 +814,17 @@ impl<'de> serde::de::Visitor<'de> for ShortStrings {
         f.write_str("any JSON value")
     }
     fn visit_str<E>(self, s: &str) -> Result<Value, E> {
-        let end = s.char_indices().nth(SHORT_STRING_CHARS).map(|(i, _)| i).unwrap_or(s.len());
-        Ok(Value::String(s[..end].to_string()))
+        if s.len() <= SHORT_HEAD + SHORT_TAIL {
+            return Ok(Value::String(s.to_string()));
+        }
+        let (mut head, mut tail) = (SHORT_HEAD, s.len() - SHORT_TAIL);
+        while !s.is_char_boundary(head) {
+            head += 1;
+        }
+        while !s.is_char_boundary(tail) {
+            tail -= 1;
+        }
+        Ok(Value::String(format!("{}{}", &s[..head], &s[tail..])))
     }
     fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
         Ok(Value::Bool(b))
@@ -734,57 +861,15 @@ impl<'de> serde::de::Visitor<'de> for ShortStrings {
     }
 }
 
-/// `clip_arrow(&v.to_string())`, serializing only as much of `v` as is kept
-/// (outputs with screenshots are tens of MB of base64).
-fn clip_arrow_json(v: &Value) -> String {
-    struct Head {
-        buf: Vec<u8>,
-        cap: usize,
-        more: bool,
+/// The text of a tool's output in Codex, with a mark for each picture. JSON if
+/// it is anything else.
+fn codex_output(v: &Value) -> String {
+    let text = |x: &Value| if x["type"] == "input_image" { Some(picture_mark().to_string()) } else { x["text"].as_str().map(str::to_string) };
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(text).collect::<Option<Vec<_>>>().filter(|t| !t.is_empty()).map_or_else(|| v.to_string(), |t| t.join("\n")),
+        o => o.to_string(),
     }
-    impl std::io::Write for Head {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            let room = self.cap - self.buf.len();
-            if b.len() > room {
-                self.buf.extend_from_slice(&b[..room]);
-                self.more = true;
-                return Err(std::io::Error::other("enough"));
-            }
-            self.buf.extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut h = Head { buf: vec![], cap: TOOL_HEAD, more: false };
-    let _ = serde_json::to_writer(&mut h, v);
-    if !h.more {
-        return clip_arrow(&String::from_utf8_lossy(&h.buf));
-    }
-    // Cut short: more chars arrived than the clip reads, and the whole value
-    // (compact JSON) ends in `]` or `}`, so the plain way's trim changes
-    // nothing. Don't trim this prefix: it may end inside a run of spaces the
-    // whole value goes on past.
-    let text = match std::str::from_utf8(&h.buf) {
-        Ok(t) => t,
-        Err(e) => std::str::from_utf8(&h.buf[..e.valid_up_to()]).unwrap_or(""),
-    };
-    redact::clip_long(&format!("→ {text}"), TOOL_CLIP)
-}
-
-/// `tool(format!("→ {out}"), …).text` without building the whole string.
-fn clip_arrow(out: &str) -> String {
-    let body = out.trim_end();
-    if body.is_empty() {
-        return "→".into();
-    }
-    let mut s = String::from("→ ");
-    s.extend(body.chars().take(TOOL_CLIP + redact::LOOKAHEAD));
-    if s.chars().nth(TOOL_CLIP).is_some() {
-        return redact::clip_long(&s, TOOL_CLIP);
-    }
-    s
 }
 
 fn codex_line(p: &mut Parsed, v: &Value) {
@@ -852,12 +937,8 @@ fn codex_line(p: &mut Parsed, v: &Value) {
                 p.push(Turn { echo, ..tool(crate::t!("调用 {name} {}", "call {name} {}", summarize_input(&args)), &ts) });
             }
             "function_call_output" | "custom_tool_call_output" => {
-                let out = match &pl["output"] {
-                    Value::String(s) => s.clone(),
-                    o => o.to_string(),
-                };
                 let echo = p.asked.remove(pl["call_id"].as_str().unwrap_or(""));
-                p.push(Turn { echo, ..tool(format!("→ {out}"), &ts) });
+                p.push(Turn { echo, ..result(&codex_output(&pl["output"]), &ts) });
                 p.add_pictures(pl["output"].as_array().into_iter().flatten().filter_map(codex_picture));
             }
             _ => {}
@@ -886,13 +967,27 @@ fn agy_line(p: &mut Parsed, v: &Value) {
             if !m.is_empty() {
                 p.meta.model = m;
             }
-            p.steps = v["tool_calls"].as_array().into_iter().flatten().map(agy_asks).collect();
-            p.push(Turn { role: Role::Assistant, text: content, ts, echo: false });
+            let calls = v["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+            p.steps = calls.iter().map(agy_asks).collect();
+            p.push(Turn { role: Role::Assistant, text: content, ts: ts.clone(), echo: false });
+            for call in calls {
+                let name = call["name"].as_str().unwrap_or("tool");
+                let args = agy_args(call);
+                // Some answer with a call instead of a message.
+                match args.get("result").filter(|_| name == "finish") {
+                    Some(answer) => p.push(Turn { role: Role::Assistant, text: agy_answer(answer), ts: ts.clone(), echo: false }),
+                    None => {
+                        let input = summarize_input(&args);
+                        p.push(Turn { echo: agy_asks(call), ..tool(crate::t!("调用 {name} {input}", "call {name} {input}"), &ts) });
+                    }
+                }
+            }
         }
         // Notes to the model come in between.
+        _ if s(v, "source") == "SYSTEM" => p.push(tool(content, &ts)),
         _ => {
-            let echo = s(v, "source") != "SYSTEM" && p.steps.pop_front().unwrap_or(false);
-            p.push(Turn { echo, ..tool(content, &ts) });
+            let echo = p.steps.pop_front().unwrap_or(false);
+            p.push(Turn { echo, ..result(&content, &ts) });
         }
     }
 }
@@ -904,21 +999,34 @@ fn agy_request(content: &str) -> &str {
     typed.map_or(content, |(t, _)| t.trim())
 }
 
-/// Antigravity writes each argument as JSON once more: `"\"hibernut\""`.
+/// The arguments of a call. Some versions of Antigravity write each as JSON
+/// once more: `"\"hibernut\""`.
+fn agy_args(call: &Value) -> Value {
+    let plain = |v: &Value| v.as_str().filter(|t| t.starts_with('"')).and_then(|t| serde_json::from_str(t).ok()).unwrap_or_else(|| v.clone());
+    call["args"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), plain(v))).collect()
+}
+
 fn agy_asks(call: &Value) -> bool {
-    let arg = |k: &str| {
-        let raw = s(&call["args"], k);
-        serde_json::from_str::<String>(&raw).unwrap_or(raw)
-    };
-    asks_hibernut(&format!("{} {}", arg("ServerName"), s(call, "name")), &serde_json::json!({"CommandLine": arg("CommandLine")}))
+    let args = agy_args(call);
+    asks_hibernut(&format!("{} {}", s(&args, "ServerName"), s(call, "name")), &args)
+}
+
+/// An answer may be text or data.
+fn agy_answer(v: &Value) -> String {
+    match v {
+        Value::String(t) => t.clone(),
+        Value::Null => String::new(),
+        v => format!("```json\n{v:#}\n```"),
+    }
 }
 
 /// Compact one-line view of a tool call's input.
 fn summarize_input(v: &Value) -> String {
-    let pick = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "description", "prompt"];
+    // Antigravity writes them with capitals.
+    let pick = ["command", "cmd", "commandline", "file_path", "path", "absolutepath", "targetfile", "pattern", "query", "url", "description", "prompt", "directorypath", "searchpath"];
     if let Value::Object(map) = v {
         for k in pick {
-            if let Some(x) = map.get(k) {
+            if let Some((_, x)) = map.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)) {
                 let s = match x {
                     Value::String(s) => s.clone(),
                     Value::Array(a) => a.iter().filter_map(|y| y.as_str()).collect::<Vec<_>>().join(" "),
@@ -957,14 +1065,14 @@ pub fn search_text(turns: &[Turn], cap: usize) -> String {
 }
 
 /// Which turn each message belongs to, counted from 1. A turn is one message
-/// from the person and everything up to their next one; what comes before the
-/// first one counts as turn 1.
+/// from the person and everything up to their next one, automatic messages
+/// included; what comes before the first one counts as turn 1.
 pub fn turn_numbers(messages: &[Turn]) -> Vec<usize> {
     let mut n = 0;
     messages
         .iter()
         .map(|m| {
-            n += (m.role == Role::User) as usize;
+            n += m.asks() as usize;
             n.max(1)
         })
         .collect()
@@ -991,18 +1099,81 @@ pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
         if t.role == Role::Tool && !opts.tools {
             continue;
         }
-        let who = match t.role {
-            Role::User => crate::i18n::s("**你**", "**You**"),
-            Role::Assistant => "**AI**",
-            Role::Tool => crate::i18n::s("`工具`", "`Tool`"),
-        };
-        let mut body = redact::for_output(&t.text, opts.hide);
+        let body = redact::for_output(&t.text, opts.hide);
+        let mut body = body.trim();
+        let mut left = 0;
         if opts.clip > 0 {
-            body = redact::clip(&body, opts.clip);
+            if let Some((at, _)) = body.char_indices().nth(opts.clip) {
+                let kept = redact::cut_at(body, at);
+                left = body[kept.len()..].chars().count();
+                body = kept;
+            }
         }
-        out.push_str(&format!("{who} · #{}\n\n{}\n\n", opts.first + i + 1, body.trim()));
+        // Output with code or HTML in it, cut anywhere, goes into a block of its own.
+        let fence = longest_fence(body);
+        let mut body = if t.role == Role::Tool && (fence >= 3 || body.lines().any(|l| l.trim_start().starts_with('<'))) {
+            format!("{0}\n{body}\n{0}", "`".repeat(fence.max(2) + 1))
+        } else {
+            fenced(body)
+        };
+        if left > 0 {
+            body += &crate::t!("\n\n[… 后面还有 {left} 个字符没有显示]", "\n\n[… {left} more characters not shown]");
+        }
+        out.push_str(&format!("{} · #{}\n\n{body}\n\n", who(t), opts.first + i + 1));
     }
     out
+}
+
+/// Whose message it is, as a heading.
+fn who(t: &Turn) -> &'static str {
+    match t.role {
+        Role::User if t.automatic() => crate::i18n::s("**自动消息**", "**Automatic**"),
+        Role::User => crate::i18n::s("**你**", "**You**"),
+        Role::Assistant => "**AI**",
+        Role::Tool => crate::i18n::s("`工具`", "`Tool`"),
+    }
+}
+
+/// How long the longest row of backticks or tildes is that starts a line.
+fn longest_fence(text: &str) -> usize {
+    let row = |l: &str| l.bytes().take_while(|c| *c == b'`').count().max(l.bytes().take_while(|c| *c == b'~').count());
+    text.lines().map(|l| row(l.trim_start())).max().unwrap_or(0)
+}
+
+/// With the block of code closed that `text` ends in, if it ends in one: else
+/// all that follows would be code too.
+fn fenced(text: &str) -> String {
+    match open_fence(text) {
+        Some(fence) => format!("{}\n{fence}", text.trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// The line that closes the block of code `text` ends in.
+fn open_fence(text: &str) -> Option<String> {
+    let mut open: Option<(char, usize, usize)> = None;
+    // Where the text of the list item starts we are in. A block in it ends with it.
+    let mut item = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut rest = line.trim_start();
+        let mut at: usize = line[..line.len() - rest.len()].chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+        if at < item {
+            (item, open) = (0, None);
+        }
+        while let Some(text) = rest.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(['-', '*', '+', '.', ')']).filter(|t| open.is_none() && t.starts_with([' ', '\t'])) {
+            let text = text.trim_start();
+            at += rest.len() - text.len();
+            (item, rest) = (at, text);
+        }
+        let Some(c) = rest.chars().next().filter(|c| matches!(c, '`' | '~')) else { continue };
+        let n = rest.chars().take_while(|x| *x == c).count();
+        match open {
+            Some((o, len, from)) if o == c && n >= len && rest[n..].trim().is_empty() && at <= from + 3 => open = None,
+            None if n >= 3 && at < item + 4 && !(c == '`' && rest[n..].contains('`')) => open = Some((c, n, at)),
+            _ => {}
+        }
+    }
+    open.map(|(c, n, at)| " ".repeat(at) + &c.to_string().repeat(n))
 }
 
 /// `to_markdown` with a line about the conversation below its title.
@@ -1086,8 +1257,8 @@ pub struct Brief {
 pub fn brief(head: &BriefHead, turns: &[Turn]) -> Brief {
     // Masked before anything is cut, or part of a secret could be left.
     let said: Vec<usize> = (0..turns.len()).filter(|&i| turns[i].role != Role::Tool).collect();
-    let text = |i: usize| redact::for_output(&turns[i].text, true).trim().to_string();
-    let label = |i: usize| format!("{} · #{}\n\n", if turns[i].role == Role::User { crate::i18n::s("**你**", "**You**") } else { "**AI**" }, i + 1);
+    let text = |i: usize| fenced(redact::for_output(&turns[i].text, true).trim());
+    let label = |i: usize| format!("{} · #{}\n\n", who(&turns[i]), i + 1);
     let line = |t: &str, max| redact::one_line(&redact::for_output(t, true), max);
     let total = said.len();
     let around = |included: usize, shortened: usize| {
@@ -1127,7 +1298,7 @@ pub fn brief(head: &BriefHead, turns: &[Turn]) -> Brief {
 
     // The first request, then the latest messages, for as long as they fit.
     let mut picked: Vec<(usize, String, usize)> = vec![];
-    let first = said.iter().copied().find(|&i| turns[i].role == Role::User);
+    let first = said.iter().copied().find(|&i| turns[i].asks()).or_else(|| said.iter().copied().find(|&i| turns[i].role == Role::User));
     for i in first.into_iter().chain(said.iter().rev().copied().filter(|&i| Some(i) != first)) {
         let t = text(i);
         let len = chars(&t);
@@ -1171,35 +1342,69 @@ pub fn brief(head: &BriefHead, turns: &[Turn]) -> Brief {
 }
 
 /// The start and the end of a text (already masked), at most `max` characters
-/// with the note between them.
+/// with the note between them. A block of code cut in two is closed and opened again.
 fn middle_out(text: &str, max: usize) -> String {
     let note = crate::i18n::s("\n\n[… 中间部分已省略 …]\n\n", "\n\n[… middle left out …]\n\n");
-    let room = max.saturating_sub(note.chars().count());
     let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
-    let (start, end) = (room * 3 / 5, room - room * 3 / 5);
-    let from = at(text.chars().count().saturating_sub(end));
-    format!("{}{note}{}", redact::cut_at(text, at(start)).trim_end(), text[from..].trim_start())
+    let total = text.chars().count();
+    let mut room = max.saturating_sub(note.chars().count());
+    loop {
+        let (start, end) = (room * 3 / 5, room - room * 3 / 5);
+        let from = at(total.saturating_sub(end));
+        let reopened = open_fence(&text[..from]).map(|f| f + "\n").unwrap_or_default();
+        let short = format!("{}{note}{}", fenced(redact::cut_at(text, at(start)).trim_end()), fenced(&(reopened + text[from..].trim_start())));
+        let over = short.chars().count().saturating_sub(max);
+        if over == 0 || room == 0 {
+            return short;
+        }
+        room = room.saturating_sub(over);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// The start and the end of an output are kept, and reading it without a
+    /// copy of all of it gives the same as the plain way.
     #[test]
-    fn arrow_clips_match_the_plain_way() {
-        let plain = |out: &str| tool(format!("→ {out}"), "").text;
-        for out in ["", "  \n", "short", &"x".repeat(598), &"x".repeat(599), &"é".repeat(2000), &format!("{}   ", "y".repeat(700))] {
-            assert_eq!(clip_arrow(out), plain(out), "{out:?}");
+    fn long_output_keeps_both_ends() {
+        let long = format!("Compiling{}\nerror: could not compile `shop`", " step".repeat(4000));
+        let kept = arrow(&long);
+        assert!(kept.starts_with("→ Compiling step") && kept.ends_with("error: could not compile `shop`"), "{kept}");
+        assert_eq!((kept.matches(TOOL_GAP).count(), kept.chars().count() <= 2 + TOOL_HEAD + TOOL_GAP.len() + TOOL_TAIL), (1, true));
+        for whole in ["short", &"x".repeat(900), &"é".repeat(900)] {
+            assert_eq!(arrow(whole), format!("→ {whole}"));
         }
-        let big = serde_json::json!([{"type": "input_text", "text": "hi"}, {"type": "input_image", "image_url": format!("data:image/png;base64,{}", "Q".repeat(100_000))}]);
-        let small = serde_json::json!({"b": 1, "a": [true, null, "é"]});
-        let cjk = serde_json::json!(["中".repeat(3000)]);
-        let spaces = serde_json::json!([{"type": "input_text", "text": format!("hello{}world", " ".repeat(3000))}]);
-        for v in [big, small, cjk, spaces, Value::Null, serde_json::json!(12.5)] {
-            assert_eq!(clip_arrow_json(&v), plain(&v.to_string()));
+        assert_eq!((arrow(""), arrow("  \n")), ("→".into(), "→".into()));
+        // A secret on either cut is dropped, not cut in two.
+        for at in 0..700 {
+            let kept = arrow(&format!("{} AUTH_SECRET=0123456789abcdef0123456789abcdef {}", "a ".repeat(at), "b ".repeat(700 - at)));
+            let masked = redact::mask(&kept);
+            assert!(!masked.contains("abcdef") && !masked.contains("012345"), "{at}: {masked}");
+        }
+
+        let text = |t: &str| serde_json::json!({"type": "input_text", "text": t});
+        let picture = serde_json::json!({"type": "input_image", "image_url": format!("data:image/png;base64,{}", "Q".repeat(100_000))});
+        assert_eq!(codex_output(&serde_json::json!([text("hi"), picture, text("a \"b\"\nc")])), "hi\n[图片]\na \"b\"\nc");
+        let secret = format!("{}DB_PASSWORD=hunter2horse{}", "é ".repeat(8000), "ü".repeat(590));
+        for v in [
+            serde_json::json!([text("hi"), picture]),
+            serde_json::json!([text("Script failed"), text(&long), text(&long)]),
+            serde_json::json!([text(&secret)]),
+            serde_json::json!({"b": 1, "a": [true, null, "é"], "z": long}),
+            serde_json::json!(["中".repeat(9000)]),
+            serde_json::json!([text(&format!("hello{}world", " ".repeat(30_000)))]),
+            serde_json::json!(secret),
+            Value::Null,
+            serde_json::json!(12.5),
+        ] {
             // Through the line parser, which shortens strings while reading.
             let line = format!(r#"{{"timestamp":"2026-01-01T00:00:00Z","ordinal":7,"type":"response_item","payload":{{"type":"function_call_output","output":{v}}}}}"#);
             let mut p = Parsed { budget: usize::MAX, ..Default::default() };
             assert!(codex_tool_output(&mut p, line.as_bytes()));
-            assert_eq!(p.turns[0].text, plain(&v.to_string()));
+            let mut slow = Parsed { budget: usize::MAX, ..Default::default() };
+            codex_line(&mut slow, &serde_json::from_str(&line).unwrap());
+            assert_eq!(p.turns[0].text, slow.turns[0].text);
+            assert!(!p.turns[0].text.contains("horse"));
         }
     }
 
@@ -1248,6 +1453,205 @@ mod tests {
         assert_eq!(p.meta.turns, 1);
         assert_eq!(p.turns.len(), 4);
         assert!(p.turns[2].text.contains("Bash ls"));
+    }
+
+    #[test]
+    fn claude_names_a_session_itself() {
+        let title = |more: &[Value]| {
+            let mut l = vec![serde_json::json!({"type": "user", "message": {"content": "https://example.com/a look"}})];
+            l.extend_from_slice(more);
+            let p = parse(AgentKind::Claude, lines(&l).as_bytes());
+            (p.meta.title, p.meta.title_derived)
+        };
+        let ai = |t: &str| serde_json::json!({"type": "ai-title", "aiTitle": t});
+        assert_eq!(title(&[ai("Page"), ai("Look at a page")]), ("Look at a page".into(), false));
+        assert_eq!(title(&[serde_json::json!({"type": "custom-title", "customTitle": "Mine"}), ai("Page")]), ("Mine".into(), false));
+        assert_eq!(title(&[ai("")]), ("https://example.com/a look".into(), true));
+    }
+
+    /// One line of Claude Code for a prompt typed while it was at work.
+    fn queued(prompt: Value, id: &str, mode: &str, kind: Option<&str>) -> Value {
+        let mut a = serde_json::json!({"type": "queued_command", "prompt": prompt, "commandMode": mode, "source_uuid": id});
+        if let Some(kind) = kind {
+            a["origin"] = serde_json::json!({"kind": kind});
+        }
+        serde_json::json!({"type": "attachment", "timestamp": "2026-12-01T10:00:00Z", "attachment": a})
+    }
+
+    #[test]
+    fn prompts_typed_while_claude_works_are_messages() {
+        let picture = |data: &str| serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let says = |t: &str| serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}});
+        let user = |t: &str, id: &str| serde_json::json!({"type": "user", "uuid": id, "message": {"content": t}});
+        let data = lines(&[
+            user("build it", "u1"),
+            says("building"),
+            queued("use the old colors".into(), "q1", "prompt", Some("human")),
+            queued("<task-notification>done</task-notification>".into(), "q2", "task-notification", Some("task-notification")),
+            // The same again as an ordinary line, at once or later.
+            user("use the old colors", "u2"),
+            says("sure"),
+            user("use the old colors", "q1"),
+            queued(serde_json::json!([{"type": "text", "text": "like here"}, picture("AAAA")]), "q3", "prompt", None),
+            says("I see"),
+            // Typed again on purpose.
+            user("use the old colors", "u3"),
+            serde_json::json!({"type": "attachment", "attachment": {"type": "file", "prompt": "no"}}),
+        ]);
+        let p = parse(AgentKind::Claude, data.as_bytes());
+        let said: Vec<&str> = p.turns.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(said, ["build it", "building", "use the old colors", "sure", "like here\n\n[图片]", "I see", "use the old colors"]);
+        assert_eq!((p.meta.turns, p.turns[2].role, p.turns[2].ts.as_str()), (4, Role::User, "2026-12-01T10:00:00Z"));
+        assert_eq!(p.pictures, BTreeMap::from([(4, 1)]));
+        assert_eq!(find_picture(AgentKind::Claude, &[data.as_bytes()], 4, 0).as_deref(), Some("AAAA"));
+        assert!(search_text(&p.turns, SEARCH_CAP).contains("like here"));
+    }
+
+    #[test]
+    fn what_was_typed_after_a_slash_command_stays() {
+        let command = |name: &str, args: &str| format!("<command-name>/{name}</command-name>\n            <command-message>{name}</command-message>\n            <command-args>{args}</command-args>");
+        let said = |t: String| parse(AgentKind::Claude, serde_json::json!({"type": "user", "message": {"content": t}}).to_string().as_bytes()).turns.iter().map(|t| t.text.clone()).collect::<Vec<_>>();
+        assert_eq!(said(command("fix", "the login page\nand its <b>")), ["/fix the login page\nand its <b>"]);
+        assert_eq!(said("<command-message>shop:fix</command-message>\n<command-name>/shop:fix</command-name>\n<command-args>it</command-args>".into()), ["/shop:fix it"]);
+        for (name, args) in [("model", "opus"), ("effort", "high"), ("fix", ""), ("compact", " ")] {
+            assert!(said(command(name, args)).is_empty(), "{name}");
+        }
+        assert!(said("<command-message>fix</command-message>".into()).is_empty());
+        assert_eq!(said("What does <command-args>x</command-args> after <command-name>y</command-name> do?".into()).len(), 1);
+    }
+
+    #[test]
+    fn automatic_messages_are_marked_and_no_turns() {
+        let user = |t: &str| serde_json::json!({"type": "user", "message": {"content": t}});
+        let says = |t: &str| serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": t}]}});
+        let data = lines(&[
+            user("This session is being continued from a previous conversation that ran out of context."),
+            user("fix the cart"),
+            says("on it"),
+            user("<task-notification>\n<status>completed</status>\n</task-notification>"),
+            says("tests pass"),
+            user("<task-notification>two</task-notification>"),
+            user("and the total"),
+        ]);
+        let p = parse(AgentKind::Claude, data.as_bytes());
+        assert_eq!(p.turns.iter().map(Turn::automatic).collect::<Vec<_>>(), [true, false, false, true, false, true, false]);
+        assert_eq!((p.meta.turns, p.meta.first_user.as_str(), p.meta.title.as_str()), (2, "fix the cart", "fix the cart"));
+        assert_eq!(turn_numbers(&p.turns), [1, 1, 1, 1, 1, 1, 2]);
+        let md = to_markdown("t", &p.turns, RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        assert!(md.contains("**自动消息** · #4\n\n<task-notification>") && md.contains("**你** · #7\n\nand the total") && md.matches("**你**").count() == 2, "{md}");
+        let b = brief(&HEAD, &p.turns);
+        assert!(b.text.contains("**自动消息** · #1\n\n") && b.text.contains("**你** · #2\n\nfix the cart"), "{}", b.text);
+
+        let codex = lines(&[codex_says("user", serde_json::json!([{"type": "input_text", "text": "<codex_internal_context source=\"goal\">go on</codex_internal_context>"}])), codex_says("user", serde_json::json!([{"type": "input_text", "text": "sort the list"}]))]);
+        let p = parse(AgentKind::Codex, codex.as_bytes());
+        assert_eq!((p.turns.len(), p.turns[0].automatic(), p.meta.turns, p.meta.title.as_str()), (2, true, 1, "sort the list"));
+        // The app leaves out the same ones from its list of questions.
+        let js = include_str!("../ui/app.js");
+        assert!(js.contains(r"/^\s*(?:<task-notification>|This session is being continued from a previous conversation|<codex_internal_context)/"));
+    }
+
+    #[test]
+    fn long_messages_are_whole_or_say_what_is_missing() {
+        let says = |t: String| serde_json::json!({"type": "USER_INPUT", "content": t});
+        let long = format!("{}the last word", "word ".repeat(10_000));
+        let p = parse(AgentKind::Agy, lines(&[says(long.clone())]).as_bytes());
+        assert_eq!((p.turns[0].text.as_str(), p.cut.len()), (long.as_str(), 0));
+        assert!(to_markdown("t", &p.turns, RenderOpts { tools: false, clip: 0, hide: true, first: 0 }).trim_end().ends_with("the last word"));
+
+        // Over an eighth of what is kept in all: it says so, and what follows is still read.
+        let answer = serde_json::json!({"type": "PLANNER_RESPONSE", "content": "noted"});
+        let p = parse_reader(AgentKind::Agy, lines(&[says(format!("```\n{long}")), answer.clone()]).as_bytes(), 80_000);
+        let kept = p.turns[0].text.split("\n```\n\n[… 这条消息太长，后面还有 ").collect::<Vec<_>>();
+        let left: usize = kept[1].split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(kept[0].chars().count() + left, long.len() + 4, "{}", p.turns[0].text);
+        assert_eq!((p.cut.iter().copied().collect::<Vec<_>>(), p.turns[1].text.as_str()), (vec![0], "noted"));
+
+        // More than there is room for in all.
+        let many: Vec<Value> = (0..20).flat_map(|_| [says("b ".repeat(500)), answer.clone()]).collect();
+        let p = parse_reader(AgentKind::Agy, lines(&many).as_bytes(), 9_000);
+        assert!(p.turns.last().unwrap().text.ends_with("个字符没有读入]") && p.truncated && p.cut.contains(&(p.turns.len() - 1)));
+        assert_eq!(p.meta.turns, 20);
+
+        // A long day's work of tools leaves the search all that was said.
+        let work = (0..4000).flat_map(|i| [answer.clone(), serde_json::json!({"source": "MODEL", "type": "GENERIC", "content": format!("{i} {}", "x ".repeat(500))})]);
+        let p = parse_reader(AgentKind::Agy, lines(&work.chain([says("the last question".into())]).collect::<Vec<_>>()).as_bytes(), SUMMARY_BUDGET);
+        assert!(!p.truncated && search_text(&p.turns, SEARCH_CAP).ends_with("the last question\n"));
+
+        // Shortened only for showing.
+        let md = to_markdown("t", &[turn(Role::User, "ab ".repeat(100))], RenderOpts { tools: false, clip: 30, hide: true, first: 0 });
+        assert!(md.ends_with("[… 后面还有 269 个字符没有显示]\n\n"), "{md}");
+    }
+
+    #[test]
+    fn antigravity_calls_have_a_name_and_answers_are_answers() {
+        use serde_json::json;
+        let plan = |content: &str, calls: Value| json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": content, "tool_calls": calls});
+        let step = |text: &str| json!({"source": "MODEL", "type": "GENERIC", "content": text});
+        let data = lines(&[
+            json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "count them"}),
+            plan("Looking", json!([
+                {"name": "run_command", "args": {"CommandLine": "wc -l a.txt", "WaitMsBeforeAsync": 500, "toolSummary": "Counts"}},
+                {"name": "read_file", "args": {"Path": "\"/w/b.txt\"", "StartLine": 1}},
+                {"name": "update_focus", "args": {"focus": "counting"}}])),
+            step("Command exited with code 0"),
+            step("two lines"),
+            step("ok"),
+            plan("", json!([{"name": "finish", "args": {"result": "There are 12."}}])),
+            step("Task is complete."),
+            plan("", json!([{"name": "finish", "args": {"result": {"count": 12}}}])),
+        ]);
+        let p = parse(AgentKind::Agy, data.as_bytes());
+        let said: Vec<&str> = p.turns.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "count them",
+                "Looking",
+                "调用 run_command wc -l a.txt",
+                "调用 read_file /w/b.txt",
+                "调用 update_focus {\"focus\":\"counting\"}",
+                "→ Command exited with code 0",
+                "→ two lines",
+                "→ ok",
+                "There are 12.",
+                "→ Task is complete.",
+                "```json\n{\n  \"count\": 12\n}\n```"
+            ]
+        );
+        assert_eq!((p.turns[8].role, p.meta.last_reply.contains("12")), (Role::Assistant, true));
+    }
+
+    /// Whatever is cut where: the next message isn't part of a block of code.
+    #[test]
+    fn a_cut_block_of_code_ends_with_its_message() {
+        for (text, end) in [
+            ("a\n```rust\nlet x;", Some("```")),
+            ("a\n~~~~\n```\n~~~\nx", Some("~~~~")),
+            ("```\na\n```\nb", None),
+            ("```\na\n``` b\nc", Some("```")),
+            ("Use ``` for code", None),
+            ("```a``` b", None),
+            ("    ```\nindented", None),
+            ("- a\n  ```sh\n  ls", Some("  ```")),
+            ("- ```sh\n  ls\n  ```\nb", None),
+            ("1. a\n   - b\n     ```\n     x\n     ```\n   - c", None),
+            // The list ends, and its block with it.
+            ("- ```sh\n  ls\nback", None),
+        ] {
+            assert_eq!(open_fence(text).as_deref(), end, "{text:?}");
+        }
+        let opts = RenderOpts { tools: true, clip: 0, hide: true, first: 0 };
+        let md = to_markdown("t", &[turn(Role::Assistant, "a\n```\nx"), turn(Role::Tool, "→ # Notes\n```sh\nls\n[…]\nend"), turn(Role::User, "next")], opts);
+        assert!(md.contains("a\n```\nx\n```\n\n`工具`") && md.contains("#2\n\n````\n→ # Notes\n```sh\nls\n[…]\nend\n````\n\n**你**"), "{md}");
+        assert!(to_markdown("t", &[turn(Role::Tool, "→ page\n<script src=\"a.js\">")], opts).ends_with("#1\n\n```\n→ page\n<script src=\"a.js\">\n```\n\n"));
+        assert!(to_markdown("t", &[turn(Role::Tool, "→ a.txt")], opts).ends_with("#1\n\n→ a.txt\n\n"));
+
+        let code = format!("Look:\n```rust\n{}```\nand that is all.", "let a = 1;\n".repeat(900));
+        let short = middle_out(&code, 1000);
+        assert!(short.contains("\n```\n\n[… 中间部分已省略 …]\n\n```\n") && short.ends_with("```\nand that is all."), "{short}");
+        assert!(short.chars().count() <= 1000 && open_fence(&short).is_none());
+        let b = brief(&HEAD, &[turn(Role::User, "look"), turn(Role::Assistant, "```\nx"), turn(Role::User, "next")]);
+        assert!(b.text.contains("```\nx\n```\n\n**你** · #3"), "{}", b.text);
     }
 
     #[test]
@@ -1312,7 +1716,7 @@ mod tests {
                 assert!(!t.text.is_empty());
                 assert_eq!(t.echo, t.text.contains("old news") || t.text.contains("hibernut"), "{t:?}");
             }
-            assert_eq!(p.turns.iter().filter(|t| t.echo).count(), if agent == AgentKind::Agy { 2 } else { 4 });
+            assert_eq!(p.turns.iter().filter(|t| t.echo).count(), 4);
             p.turns.len()
         };
         use serde_json::json;
@@ -1368,7 +1772,7 @@ mod tests {
             step("RUN_COMMAND", "old news"),
             step("VIEW_FILE", "something else"),
         ];
-        assert_eq!(marked(AgentKind::Agy, agy), 7);
+        assert_eq!(marked(AgentKind::Agy, agy), 10);
     }
 
     #[test]

@@ -104,6 +104,8 @@ hibernut service install                     # 在后台自动备份和归档，
 
 `recall` 找的是对话片段，只对上一部分词也会列出来。`search` 要求每个词都出现，先后不限；要按原文找一整句，就在单引号里再加一层双引号：`hibernut search '"跨域带不上 Cookie"'`。`archive --query` 也按这个规则挑选会话。
 
+`search` 搜的是标题，以及你和 AI 说过的话。`recall` 还会搜工具调用和工具输出：输出太长时只留开头 300 个和结尾 600 个字符，因为报错多半在结尾。`search` 只看每个对话的前 2 MB，其中每条消息只看前 256 KB。
+
 `export --brief` 和 **复制给其他工具** 给出的内容一样：最早的提问加上最近的消息，最多 16,000 个字符，不含工具调用，密钥已遮盖。
 
 自动归档需要 hibernut 在后台运行（打开桌面版，或者运行 `hibernut service install`），并且在你保存恢复密钥之后才会开始。`hibernut init` 会列出你的会话，同时也等于选择了 30 天自动归档，除非你之前设置过 `auto-archive`。`4b9e1c2a` 代表会话 ID 的开头几位，用 `hibernut sessions` 可以查到。

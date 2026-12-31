@@ -107,7 +107,10 @@ enum Cmd {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Search all sessions (including archived ones and other computers')
+    /// Search what was said in all sessions (including archived ones and other computers')
+    ///
+    /// Looks in titles and in what you and the AI wrote, not in tool calls and
+    /// their output. `recall` also looks there, in shortened form.
     Search {
         /// Words to look for, all of them. An exact phrase: '"like this"'
         query: Vec<String>,
@@ -913,7 +916,7 @@ fn run(cli: Cli) -> Result<()> {
             let hide = |t: &str| crate::redact::for_output(t, e.cfg.ai.mask_secrets);
             println!("{} · {} · {}", hide(&row.meta.title), row.agent.name(), hide(&row.meta.project));
             println!("{}", "─".repeat(60));
-            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000, hide: e.cfg.ai.mask_secrets, first: 0 });
+            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0, hide: e.cfg.ai.mask_secrets, first: 0 });
             let md = crate::transcript::with_note(md, e.continues_text(&row, e.cfg.ai.mask_secrets));
             println!("{md}");
             Ok(())

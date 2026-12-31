@@ -104,6 +104,8 @@ hibernut service install                     # background backup and auto-archiv
 
 `recall` finds passages, also those with only some of your words. `search` wants every word, in any order; for an exact phrase, put it in double quotes inside single ones: `hibernut search '"SameSite cookie"'`. `archive --query` picks sessions the same way.
 
+`search` looks in titles and in what you and the AI wrote. `recall` also looks in tool calls and their output: of a long output, the first 300 and the last 600 characters are kept, as errors mostly stand at the end. `search` covers the first 2 MB of a conversation and the first 256 KB of each message.
+
 `export --brief` and **Copy for another tool** give the first request and the latest messages, at most 16,000 characters, without tool calls and with secrets masked.
 
 Automatic archiving needs hibernut running in the background (the desktop app, or `hibernut service install`) and starts once you have saved the recovery key. `hibernut init` lists your sessions and also counts as choosing auto‑archive after 30 days, unless you have set `auto-archive` before. `4b9e1c2a` stands for the start of a session id, as listed by `hibernut sessions`.
