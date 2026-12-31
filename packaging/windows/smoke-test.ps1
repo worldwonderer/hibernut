@@ -44,7 +44,15 @@ for ($i = 0; $i -lt 60; $i++) {
   } catch {}
 }
 if (-not $ok) { Shot "no-service"; Fail "built-in service never answered on 127.0.0.1:7878" }
-Start-Sleep 6
+# WebView2's first start took over 30 seconds on a slow runner.
+$t = Get-Date
+for ($i = 0; $i -lt 90; $i++) {
+  Start-Sleep 1
+  $proc = Get-Process hibernut-desktop -ErrorAction SilentlyContinue
+  if (-not $proc -or $proc.MainWindowTitle -eq "hibernut") { break }
+}
+Write-Host "waited $([int]((Get-Date) - $t).TotalSeconds) s for the window"
+Start-Sleep 5  # let it draw
 Shot "window"
 $proc = Get-Process hibernut-desktop -ErrorAction SilentlyContinue
 if (-not $proc) { Fail "app exited" }
