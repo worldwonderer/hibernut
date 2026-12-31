@@ -1622,7 +1622,7 @@ pub fn coverage(index: &Index, model: &str) -> Result<Coverage> {
 }
 
 /// The model whose vectors are in use, "" without one.
-fn model_in_use(paths: &Paths) -> String {
+pub(crate) fn model_in_use(paths: &Paths) -> String {
     let spec = active_model_spec_for(paths);
     let ready = is_test_embedder_enabled_for(paths) || is_model_downloaded(&model_dir_for(paths, &spec.id));
     if ready { spec.id } else { String::new() }

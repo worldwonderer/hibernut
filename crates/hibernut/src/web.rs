@@ -185,7 +185,7 @@ fn kick_memory(app: &Shared, batch: usize) {
             }
             crate::memory::catch_up(&e, std::time::Duration::MAX, || !crate::memory::paused(&e).unwrap_or(true))?;
             let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
-            if !busy && !crate::memory::paused(&e)? && e.memory_status()?.unembedded_sessions > 0 {
+            if !busy && !crate::memory::paused(&e)? && lacks_vectors(&e)? {
                 e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
             }
             Ok(())
@@ -196,6 +196,16 @@ fn kick_memory(app: &Shared, batch: usize) {
         app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
     });
+}
+
+/// Asked twice a minute, so not by `memory_status`, which reads far more.
+fn lacks_vectors(e: &Engine) -> Result<bool> {
+    let model = crate::memory::model_in_use(&e.paths);
+    if model.is_empty() {
+        return Ok(false);
+    }
+    let c = crate::memory::coverage(&e.index, &model)?;
+    Ok(c.embedded_sessions < c.discovered_sessions)
 }
 
 fn token_file(paths: &Paths) -> std::path::PathBuf {
@@ -1963,6 +1973,25 @@ mod tests {
     use super::*;
     use crate::config::PutAwayMode;
     use std::io::{Read, Write};
+
+    /// What is asked twice a minute: the text of all sessions isn't read for it.
+    #[test]
+    fn vectors_are_missed_without_reading_the_text() {
+        let (tmp, app) = test_app(0);
+        let memory = crate::memory::ScopedTestMemory::new(tmp.path(), false, tmp.path().join("no-models"));
+        let file = tmp.path().join("claude/projects/-w-app/5b0c2d11-1111-4222-8333-944455556666.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, json!({"type":"user","cwd":"/w/app","message":{"role":"user","content":"Where does the lantern hang?"}}).to_string() + "\n").unwrap();
+        let mut e = app.reader.lock().unwrap();
+        e.scan(&crate::engine::no_progress).unwrap();
+        assert!(!lacks_vectors(&e).unwrap(), "there is no model");
+        memory.set_test_embedder(true, tmp.path().join("no-models"));
+        assert!(lacks_vectors(&e).unwrap());
+        e.memory_backfill(None, &crate::engine::no_progress).unwrap();
+        assert!(!lacks_vectors(&e).unwrap());
+        e.index.conn.execute_batch("DROP TABLE memory_chunks").unwrap();
+        assert!(!lacks_vectors(&e).unwrap());
+    }
 
     /// After such a round the page doesn't look at everything again.
     #[test]
