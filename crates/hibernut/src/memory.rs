@@ -1668,7 +1668,7 @@ fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
     if row.state != State::Local {
         // `scan` doesn't read these. After the index was lost there is only
         // the first and last message, from the list of backups.
-        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&messages, 200_000))?;
+        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&messages, crate::transcript::SEARCH_CAP))?;
     }
     Ok(chunks.len())
 }
@@ -1817,7 +1817,7 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
     if row.state != State::Local {
         // As in `index_text`: it won't be read here again.
         let said: Vec<Turn> = chunks.iter().flat_map(|c| segments(&c.body, &c.segs)).map(|(s, t)| Turn { role: s.0, text: t.to_string(), ts: String::new(), echo: false }).collect();
-        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&said, 200_000))?;
+        engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&said, crate::transcript::SEARCH_CAP))?;
     }
     if !pack.model_id.is_empty() && vecs.iter().all(|v| v.1.len() == pack.dims) {
         let ids: Vec<i64> = engine.index.conn.prepare_cached("SELECT id FROM memory_chunks WHERE key=? ORDER BY id")?.query_map([&row.key], |r| r.get(0))?.collect::<Result<_, _>>()?;

@@ -226,7 +226,9 @@ fn find_in_a_conversation_covers_all_of_it() {
     let at = |m: &Value| m["at"].as_array().unwrap().len();
     let m = r["matches"].as_array().unwrap();
     assert_eq!(m.iter().map(|m| (m["index"].as_u64().unwrap(), at(m))).collect::<Vec<_>>(), [(0, 2), (1, 1)]);
-    assert_eq!((&r["total"], &r["hidden"], &r["cut"]), (&json!(3), &json!(1), &json!(1)));
+    assert_eq!((&r["total"], &r["hidden"], &r["cut"]), (&json!(3), &json!(1), &json!(0)));
+    // A long message to its end.
+    assert_eq!(find("way%20too%20long")["total"], 3000);
     // Markdown isn't in the way.
     assert_eq!(find("then%20zebrawood%20hinge")["total"], 1);
     let r = find("zebrawood&tools=true");

@@ -138,7 +138,7 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
         .or_else(|| found.files.iter().find(|f| f.rel.ends_with("transcript.jsonl")))
     {
         let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t.rel), crate::transcript::SUMMARY_BUDGET)?;
-        text = crate::transcript::search_text(&parsed.turns, 200_000);
+        text = crate::transcript::search_text(&parsed.turns, crate::transcript::SEARCH_CAP);
         meta = parsed.meta;
     }
     if let Some(s) = summaries.get(&found.id) {

@@ -143,7 +143,7 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
             }
         }
     }
-    let text = crate::transcript::search_text(&parsed.turns, 200_000);
+    let text = crate::transcript::search_text(&parsed.turns, crate::transcript::SEARCH_CAP);
     Ok((parsed.meta, text))
 }
 
