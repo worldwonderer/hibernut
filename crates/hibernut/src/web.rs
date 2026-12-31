@@ -963,8 +963,9 @@ async fn picture(AxState(app): AxState<Shared>, AxPath((key, message, n)): AxPat
 
 async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> Response {
     let r = read_any(&app, move |e| {
-        let (row, turns) = e.transcript(&key, None)?;
-        let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        let (row, parsed) = e.conversation(&key, None)?;
+        let md = crate::transcript::to_markdown(&row.meta.title, &parsed.turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        let md = crate::transcript::with_note(md, parsed.missing(false));
         let md = crate::transcript::with_note(md, e.continues_text(&row, true));
         Ok((agents::short_id(&row.session_id).to_string(), md))
     })
@@ -1520,9 +1521,10 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         let mut v = serde_json::to_value(&res)?;
         v["took_ms"] = json!(res.elapsed_ms);
         v["total"] = json!(res.hits.len());
+        let ids = e.short_ids()?;
         if let Some(arr) = v.get_mut("hits").and_then(Value::as_array_mut) {
             for (item, hit) in arr.iter_mut().zip(res.hits.iter()) {
-                item["short_id"] = json!(agents::short_id(&hit.session_id));
+                item["short_id"] = json!(ids.of(&hit.session_id));
                 item["agent_name"] = json!(hit.agent.name());
             }
         }

@@ -36,7 +36,7 @@ In **hibernut**, every session is either **Active** or **Archived**:
 - **Archive** old sessions yourself, or let hibernut archive those not modified for 30 days. You choose on the first screen, and nothing is archived before that.
 - **Search** active and archived sessions together, offline, by keyword or by meaning.
 - **Restore** a session to its original folder and continue it with `claude --resume`, `codex resume`, or `agy --resume`.
-- **Usage** counts every request once, sub‑agents and `codex exec` runs included, and keeps the numbers after sessions are archived. You can export them as an image.
+- **Usage** counts each request the tools log once, sub‑agents and `codex exec` runs included, and keeps the numbers after sessions are archived. You can export them as an image.
 
 ## How it works
 
@@ -104,7 +104,9 @@ hibernut service install                     # background backup and auto-archiv
 
 `recall` finds passages, also those with only some of your words. `search` wants every word, in any order; for an exact phrase, put it in double quotes inside single ones: `hibernut search '"SameSite cookie"'`. `archive --query` picks sessions the same way.
 
-`search` looks in titles and in what you and the AI wrote. `recall` also looks in tool calls and their output: of a long output, the first 300 and the last 600 characters are kept, as errors mostly stand at the end. `search` covers the first 2 MB of a conversation and the first 256 KB of each message.
+`search` looks in titles and in what you and the AI wrote. `recall` also looks in tool calls and their output: of a long output, the first 300 and the last 600 characters are kept, as errors mostly stand at the end.
+
+`show` prints only the beginning of messages over 2,000 characters and says so. `export` writes the whole conversation as Markdown.
 
 `export --brief` and **Copy for another tool** give the first request and the latest messages, at most 16,000 characters, without tool calls and with secrets masked.
 
@@ -120,7 +122,7 @@ hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.s
 hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
 ```
 
-`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. The first `archive --yes` prints the recovery key to stderr and counts it as saved, so in CI run `hibernut key export <file>` before it to keep the key out of the log. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
+`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. `delete` exits with 1 if it left out a session you named. The first `archive --yes` prints the recovery key to stderr and counts it as saved, so in CI run `hibernut key export <file>` before it to keep the key out of the log. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
 
 </details>
 
@@ -161,11 +163,11 @@ This registers hibernut's local MCP server with Claude Code and Codex. For Antig
 | `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | Only read, answer directly |
 | `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it in hibernut |
 
-`recall_memory` and `read_session` return about 8,000 tokens at most per call. You can turn AI access off in Settings.
+`recall_memory` and `read_session` return about 8,000 tokens at most per call. `read_session` shortens messages over 4,000 characters and tells the AI how to read on in them. You can turn AI access off in Settings.
 
 ### 3 · Usage and share card
 
-**Usage** and `hibernut usage` show input, output, cache reads, hit rate, and requests by model, tool, day, or single request, for today, 7 days, 30 days, or all time. Costs use a built‑in table of API list prices. They are an equivalent, not your bill. Models without a public price are counted as "unpriced" instead of $0.
+**Usage** and `hibernut usage` show input, output, cache reads, hit rate, and requests by model, tool, day, or single request, for today, 7 days, 30 days, or all time. Costs use a built‑in table of API list prices. They are an equivalent, not your bill. Models without a public price are counted as "unpriced" instead of $0. Claude Code doesn't log some of its background requests, so its own totals can be a few percent higher.
 
 The **share card** is a 2400×1350 PNG of what you have filtered: period, tool, project, or session. It is drawn on your computer. It shows totals, tool names, and the model names you tick. A project or session name appears only if you filtered by it, and you can leave it off. Paths, host names, and e‑mail addresses in model names are cut.
 

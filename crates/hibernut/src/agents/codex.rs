@@ -497,7 +497,7 @@ pub fn describe(root: &Root, found: &Found, names: &HashMap<String, String>) -> 
         parsed.meta.title = name.clone();
         parsed.meta.title_derived = false;
     }
-    let text = crate::transcript::search_text(&parsed.turns, usize::MAX);
+    let text = crate::transcript::search_text(&parsed.turns);
     Ok((parsed.meta, text))
 }
 

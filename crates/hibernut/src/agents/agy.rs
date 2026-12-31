@@ -238,7 +238,7 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
     let mut text = String::new();
     if let Some(t) = super::primary_file(root.agent, &found.id, &found.rels()) {
         let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t), crate::transcript::FULL_BUDGET)?;
-        text = crate::transcript::search_text(&parsed.turns, usize::MAX);
+        text = crate::transcript::search_text(&parsed.turns);
         meta = parsed.meta;
     }
     if let Some(s) = summaries.get(&found.id) {

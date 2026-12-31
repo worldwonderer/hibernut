@@ -280,6 +280,21 @@ pub struct MonthUsage {
     pub ready: bool,
 }
 
+/// All session ids, sorted.
+pub struct ShortIds(Vec<String>);
+
+impl ShortIds {
+    /// The first 8 characters of an id, or more if another one starts the same:
+    /// Codex ids do when they were made within about a minute.
+    pub fn of<'a>(&self, id: &'a str) -> &'a str {
+        let at = self.0.partition_point(|o| o.as_str() < id);
+        // In this order, the most similar ones are next to it.
+        let near = self.0[at.saturating_sub(1)..].iter().take(3).filter(|o| *o != id);
+        let same = near.map(|o| o.bytes().zip(id.bytes()).take_while(|(a, b)| a == b).count()).max().unwrap_or(0);
+        &id[..id.ceil_char_boundary((same + 1).max(8))]
+    }
+}
+
 /// Restore refused because the project folder is gone; the UI asks for a new one.
 #[derive(Debug)]
 pub struct PathGone {
@@ -678,7 +693,7 @@ impl Engine {
     /// computer switches to their key so that they open here: true then.
     /// If it fails, nothing has changed, here or there. See `KeyError`.
     pub fn add_destination(&mut self, d: crate::config::Destination, passphrase: Option<&str>) -> Result<bool> {
-        self.ensure_new_name(&d.name)?;
+        self.ensure_new_place(&d)?;
         let remote = backend::open_destination(&d)?;
         let remote = remote.as_ref();
         // Only looks. A wrong passphrase is found out before anything is written.
@@ -749,8 +764,13 @@ impl Engine {
         Ok((None, wrapped))
     }
 
-    fn ensure_new_name(&self, name: &str) -> Result<()> {
-        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == name), "{}", crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name."));
+    fn ensure_new_place(&self, d: &crate::config::Destination) -> Result<()> {
+        let name = &d.name;
+        anyhow::ensure!(!self.cfg.destinations.iter().any(|o| o.name == *name), "{}", crate::t!("已有叫 {name} 的备份位置，请换个名字", "Backup location {name} already exists. Pick another name."));
+        // The same place under two names would look like two copies.
+        if let Some(o) = self.cfg.destinations.iter().find(|o| same_place(&o.kind, &d.kind)) {
+            bail!("{}", crate::t!("这里已经是备份位置「{}」了，不用重复添加", "This place is already in use as backup location “{}”", o.name));
+        }
         Ok(())
     }
 
@@ -762,7 +782,7 @@ impl Engine {
         // meanwhile mustn't be undone by saving the settings below.
         self.ensure_current_key()?;
         self.cfg = Config::load_or_init(&self.paths)?;
-        self.ensure_new_name(&d.name)?;
+        self.ensure_new_place(&d)?;
         if joined {
             // Another process may have backed up since `key_for`.
             self.check_no_backups(remote)?;
@@ -774,7 +794,7 @@ impl Engine {
             // Again: a slow location may have taken a while too.
             self.ensure_current_key()?;
             self.cfg = Config::load_or_init(&self.paths)?;
-            self.ensure_new_name(&d.name)?;
+            self.ensure_new_place(&d)?;
         }
         self.forget_destination(&d.name)?;
         let (old_cfg, old_wrapped) = (self.cfg.clone(), std::fs::read(self.paths.wrapped_key_file()).ok());
@@ -1833,20 +1853,44 @@ impl Engine {
 
     /// Resolve user input (id prefix or key) to exactly one session.
     pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
-        let found = self.index.find_sessions(needle.trim())?;
+        let needle = needle.trim();
+        let found = self.index.find_sessions(needle)?;
         match found.len() {
-            0 if needle.trim().is_empty() => bail!("{}", crate::t!("缺少会话 ID", "Missing session ID")),
+            0 if needle.is_empty() => bail!("{}", crate::t!("缺少会话 ID", "Missing session ID")),
             0 => bail!("{}", crate::t!("找不到匹配的会话：{needle}，请检查 ID 或关键词", "No session matches {needle}. Check the ID or search term.")),
             1 => Ok(found.into_iter().next().unwrap()),
             _ => {
                 if let Some(exact) = found.iter().find(|r| r.session_id == needle || r.key == needle) {
                     return Ok(exact.clone());
                 }
-                let list: Vec<String> = found.iter().take(5).map(|r| format!("{} {}", agents::short_id(&r.session_id), r.meta.title)).collect();
+                let ids = self.short_ids()?;
+                let line = |r: &SessionRow| {
+                    let when = chrono::DateTime::from_timestamp_millis(r.mtime).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+                    format!("{}  {}  {}", ids.of(&r.session_id), when.unwrap_or_default(), crate::redact::one_line(&crate::redact::mask(&r.meta.title), 60))
+                };
+                let mut list: Vec<String> = found.iter().take(10).map(line).collect();
+                if found.len() > list.len() {
+                    list.push("…".into());
+                }
                 let list = list.join("\n  ");
-                bail!("{}", crate::t!("有多个会话匹配 {needle}，请多输几位：\n  {list}", "Multiple sessions match {needle}. Enter a few more characters:\n  {list}"))
+                bail!("{}", crate::t!("有多个会话匹配 {needle}，请用下面的某个 ID：\n  {list}", "Multiple sessions match {needle}. Use one of these IDs:\n  {list}"))
             }
         }
+    }
+
+    /// `resolve`, looking for new sessions first if none that is known matches.
+    pub fn resolve_new(&mut self, needle: &str, progress: Progress) -> Result<SessionRow> {
+        if !needle.trim().is_empty() && self.index.find_sessions(needle.trim())?.is_empty() {
+            self.scan(progress)?;
+        }
+        self.resolve(needle)
+    }
+
+    /// To show session ids so that they can be typed in again as shown.
+    pub fn short_ids(&self) -> Result<ShortIds> {
+        let mut st = self.index.conn.prepare("SELECT DISTINCT session_id FROM sessions ORDER BY session_id")?;
+        let ids = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ShortIds(ids))
     }
 
     /// The conversation of a session, from disk if it's here, else from its backup.
@@ -2803,6 +2847,7 @@ impl Engine {
         let mut holds = None;
         let mut present = None;
         let mut only_here = vec![];
+        let ids = self.short_ids()?;
         let f = Filter { states: vec![State::Moved, State::Archived, State::Gone], device: Some(self.cfg.device_id.clone()), ..Default::default() };
         for row in self.index.list_sessions(&f)?.0 {
             // Those a tool deleted don't stand in the way of removing the only
@@ -2833,7 +2878,7 @@ impl Engine {
             }
             let there = present.as_deref().unwrap_or_default();
             if !all_open || there.is_empty() || !whole || self.check_present(&packs, there).is_err() {
-                only_here.push(short_name(&row));
+                only_here.push(short_name(&ids, &row));
             }
         }
         let n = only_here.len();
@@ -3650,6 +3695,7 @@ impl Engine {
         // Up to 0.1.5 the note was a hash of hibernut.json, which an unplugged
         // drive's folder may have too. The drive has most of the packs.
         let mut not_there = vec![];
+        let ids = self.short_ids()?;
         let noted = format!("synced:{}", rep.destination);
         let last = self.index.kv_get(&noted)?.filter(|_| !known_place);
         if last.is_some() && last == Some(blake3::hash(&remote.get("hibernut.json")?).to_hex().to_string()) {
@@ -3665,7 +3711,7 @@ impl Engine {
             for row in self.index.list_sessions(&f)?.0 {
                 let Some(s) = self.put_away_snapshot(&row)? else { continue };
                 if self.packs_of(&self.manifest(&s.id)?)?.iter().any(|p| !there.contains(&pack_key(p))) {
-                    not_there.push(short_name(&row));
+                    not_there.push(short_name(&ids, &row));
                 }
             }
             if most && not_there.is_empty() {
@@ -4927,6 +4973,7 @@ impl Engine {
         let bad = self.check_packs(&mut rep)?;
         let snaps = self.index.all_snapshots()?;
         rep.snapshots = snaps.len();
+        let ids = self.short_ids()?;
         let mut checked: HashSet<String> = HashSet::new();
         let total = snaps.len();
         for (i, s) in snaps.iter().enumerate() {
@@ -4941,7 +4988,7 @@ impl Engine {
                     match self.index.chunk(h)? {
                         None => {
                             rep.missing_chunks += 1;
-                            rep.problems.push(crate::t!("{} / {} 缺少数据块", "{} / {} is missing data chunks", agents::short_id(&s.session_id), f.stat.rel));
+                            rep.problems.push(crate::t!("{} / {} 缺少数据块", "{} / {} is missing data chunks", ids.of(&s.session_id), f.stat.rel));
                         }
                         // Already said.
                         Some((pack, ..)) if bad.contains(&pack) => rep.missing_chunks += 1,
@@ -5379,8 +5426,8 @@ pub fn damaged_text(n: usize) -> String {
 }
 
 /// A session as messages list it.
-fn short_name(r: &SessionRow) -> String {
-    format!("{} {}", agents::short_id(&r.session_id), crate::util::one_line(&r.meta.title, 30))
+fn short_name(ids: &ShortIds, r: &SessionRow) -> String {
+    format!("{} {}", ids.of(&r.session_id), crate::util::one_line(&r.meta.title, 30))
 }
 
 /// The first few of them.
@@ -5628,6 +5675,21 @@ fn main_file(agent: AgentKind, id: &str, rels: &[String]) -> String {
 
 fn folder_of(p: &Path) -> String {
     p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Do two backup locations write to the same place?
+fn same_place(a: &crate::config::DestinationKind, b: &crate::config::DestinationKind) -> bool {
+    use crate::config::DestinationKind::{Folder, Webdav, S3};
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.components().collect());
+    let url = |e: &str| e.trim().trim_end_matches('/').to_lowercase();
+    let root = |r: &str| Some(r.trim_matches('/')).filter(|r| !r.is_empty()).unwrap_or("hibernut-store").to_string();
+    match (a, b) {
+        (Folder { path: a }, Folder { path: b }) => real(a) == real(b),
+        (Webdav { endpoint: a, username: ua, root: ra, .. }, Webdav { endpoint: b, username: ub, root: rb, .. }) => (url(a), ua, root(ra)) == (url(b), ub, root(rb)),
+        (S3 { endpoint: a, bucket: ba, root: ra, .. }, S3 { endpoint: b, bucket: bb, root: rb, .. }) => (url(a), ba, root(ra)) == (url(b), bb, root(rb)),
+        // Two accounts of Google Drive can't be told apart from here.
+        _ => false,
+    }
 }
 
 /// A folder a session is pointed to: it must be there. Handed back the way a

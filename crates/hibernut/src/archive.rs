@@ -422,13 +422,14 @@ impl Engine {
     /// The sessions of a plan, as the web preview and `--json` list them.
     pub fn archive_rows(&self, keys: &[String], mode: ArchiveMode) -> Result<Vec<serde_json::Value>> {
         let place = self.archive_place(mode);
+        let ids = self.short_ids()?;
         let mut out = vec![];
         for k in keys {
             let Some(r) = self.index.session(k)? else { continue };
             out.push(serde_json::json!({
                 "key": r.key,
                 "id": r.session_id,
-                "short_id": crate::agents::short_id(&r.session_id),
+                "short_id": ids.of(&r.session_id),
                 "title": r.meta.title,
                 "project": r.meta.project,
                 "project_name": r.meta.project_name(),

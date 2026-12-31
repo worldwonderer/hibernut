@@ -81,14 +81,11 @@ pub struct Parsed {
     steps: VecDeque<bool>,
 }
 
-/// How much text to keep: enough for previews and search, or a full read.
-pub const SUMMARY_BUDGET: usize = 2 << 20;
+/// How much text to keep of a conversation.
 pub const FULL_BUDGET: usize = 64 << 20;
 /// One message gets no more than this part of it, so that a pasted log doesn't
 /// take the room of all that follows.
 const MESSAGE_SHARE: usize = 8;
-/// How much of what was said `search` looks at, in bytes for each session.
-pub const SEARCH_CAP: usize = SUMMARY_BUDGET;
 
 impl Parsed {
     pub fn new(budget: usize) -> Parsed {
@@ -142,10 +139,6 @@ impl Parsed {
         let merges = self.turns.last().is_some_and(|l| l.role == t.role && t.role != Role::Tool && l.automatic() == t.automatic());
         if t.asks() && (!merges || self.truncated) {
             self.user_turns += 1;
-        }
-        // Previews and search leave tools out: they mustn't take the room of what was said.
-        if t.role == Role::Tool && self.budget == SUMMARY_BUDGET {
-            t.text.clear();
         }
         self.truncated |= self.used + t.text.len() > self.budget.max(1);
         if self.truncated {
@@ -1049,19 +1042,9 @@ pub fn parse_ts(ts: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(ts).map(|d| d.timestamp_millis()).unwrap_or(0)
 }
 
-/// Text used for full-text search: the human-visible conversation, capped.
-pub fn search_text(turns: &[Turn], cap: usize) -> String {
-    let mut out = String::new();
-    for t in turns.iter().filter(|t| t.role != Role::Tool) {
-        if out.len() >= cap {
-            break;
-        }
-        out.push_str(&t.text);
-        out.push('\n');
-    }
-    let end = redact::cut_at(&out, cap).len();
-    out.truncate(end);
-    out
+/// Text used for full-text search: all that the person and the AI said.
+pub fn search_text(turns: &[Turn]) -> String {
+    turns.iter().filter(|t| t.role != Role::Tool).flat_map(|t| [t.text.as_str(), "\n"]).collect()
 }
 
 /// Which turn each message belongs to, counted from 1. A turn is one message
@@ -1174,6 +1157,25 @@ fn open_fence(text: &str) -> Option<String> {
         }
     }
     open.map(|(c, n, at)| " ".repeat(at) + &c.to_string().repeat(n))
+}
+
+impl Parsed {
+    /// What an export of it doesn't have. `tools`: with the tool calls.
+    pub fn missing(&self, tools: bool) -> Option<String> {
+        let (calls, long): (Vec<usize>, Vec<usize>) = self.cut.iter().partition(|i| self.turns.get(**i).is_some_and(|t| t.role == Role::Tool));
+        let mut says = vec![];
+        if !long.is_empty() {
+            let which = long.iter().map(|i| format!("#{}", i + 1)).collect::<Vec<_>>().join(crate::i18n::s("、", ", "));
+            says.push(crate::t!("以下消息太长，只保留了开头：{which}。", "Too long, so only the beginning is here: {which}."));
+        }
+        if tools && !calls.is_empty() {
+            says.push(crate::i18n::s("较长的工具调用和输出有删节。", "Long tool calls and outputs are shortened.").into());
+        }
+        if self.truncated {
+            says.push(crate::i18n::s("会话太长，结尾部分没有包含在内。", "The conversation is too long; its end is not included.").into());
+        }
+        Some(says.join(crate::i18n::s("", " "))).filter(|s| !s.is_empty())
+    }
 }
 
 /// `to_markdown` with a line about the conversation below its title.
@@ -1504,7 +1506,7 @@ mod tests {
         assert_eq!((p.meta.turns, p.turns[2].role, p.turns[2].ts.as_str()), (4, Role::User, "2026-12-01T10:00:00Z"));
         assert_eq!(p.pictures, BTreeMap::from([(4, 1)]));
         assert_eq!(find_picture(AgentKind::Claude, &[data.as_bytes()], 4, 0).as_deref(), Some("AAAA"));
-        assert!(search_text(&p.turns, SEARCH_CAP).contains("like here"));
+        assert!(search_text(&p.turns).contains("like here"));
     }
 
     #[test]
@@ -1574,8 +1576,8 @@ mod tests {
 
         // A long day's work of tools leaves the search all that was said.
         let work = (0..4000).flat_map(|i| [answer.clone(), serde_json::json!({"source": "MODEL", "type": "GENERIC", "content": format!("{i} {}", "x ".repeat(500))})]);
-        let p = parse_reader(AgentKind::Agy, lines(&work.chain([says("the last question".into())]).collect::<Vec<_>>()).as_bytes(), SUMMARY_BUDGET);
-        assert!(!p.truncated && search_text(&p.turns, SEARCH_CAP).ends_with("the last question\n"));
+        let p = parse_reader(AgentKind::Agy, lines(&work.chain([says("the last question".into())]).collect::<Vec<_>>()).as_bytes(), FULL_BUDGET);
+        assert!(!p.truncated && search_text(&p.turns).ends_with("the last question\n"));
 
         // Shortened only for showing.
         let md = to_markdown("t", &[turn(Role::User, "ab ".repeat(100))], RenderOpts { tools: false, clip: 30, hide: true, first: 0 });

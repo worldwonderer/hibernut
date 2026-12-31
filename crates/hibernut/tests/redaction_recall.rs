@@ -1155,7 +1155,14 @@ fn suggestions_work_when_typed() {
 
 /// As `mcp.rs` counts them.
 fn tokens(text: &str) -> usize {
-    text.chars().map(|c| if memory::is_cjk(c) || "，。：（）「」、".contains(c) { 4 } else { 1 }).sum::<usize>() / 4
+    let each = |c: char| match c {
+        c if memory::is_cjk(c) || "，。：（）「」、".contains(c) => 5,
+        c if c.is_ascii_uppercase() => 2,
+        c if c.is_ascii_digit() || !c.is_ascii() => 4,
+        c if c.is_ascii_punctuation() => 3,
+        _ => 1,
+    };
+    text.chars().map(each).sum::<usize>() / 4
 }
 
 /// The numbers of the messages an answer has, and what its first line says.
@@ -1215,6 +1222,39 @@ fn a_long_session_is_read_in_whole_messages() {
     }
     // Fewer than fit: the limit decides, and it goes on after them.
     assert_eq!(read_part(&read(json!({"limit": 2}))), (vec![1, 2], 1, 2, Some(2)));
+
+    // The long one says where it goes on, and following that gives all of it.
+    let all = format!("第 20 个回答：{}", "每个批次之后保存一次".repeat(1500));
+    let note = |at| read(json!({"offset": at, "limit": 1})).lines().find(|l| l.contains(" more characters in this message. To read on: ")).map(str::to_string);
+    let long = (41..50).find_map(note).unwrap();
+    let left = all.chars().count() - 4000;
+    let (count, on) = long.trim_matches(['[', ']']).split_once(" more characters in this message. To read on: ").unwrap();
+    let at = |on: &str| -> (usize, usize) {
+        let (offset, from) = on.strip_prefix("offset=").unwrap().split_once(", from=").unwrap();
+        (offset.parse().unwrap(), from.parse().unwrap())
+    };
+    let (offset, mut from) = at(on);
+    assert_eq!((count.parse::<usize>().unwrap(), from), (left, 4000));
+    let mut got: String = all.chars().take(4000).collect();
+    let mut parts = 0;
+    loop {
+        let text = read(json!({"offset": offset, "from": from, "limit": 1}));
+        let part = text.split("**AI** · #").nth(1).unwrap().split("\n\n").nth(1).unwrap();
+        got.push_str(part.trim_matches('…'));
+        parts += 1;
+        assert!(parts < 9);
+        match text.lines().find_map(|l| l.strip_prefix("next: ").filter(|n| n.contains("from"))).map(at) {
+            Some((o, f)) => {
+                assert!(o == offset && f > from + 4000, "as much as there is room for");
+                from = f;
+            }
+            None => break,
+        }
+    }
+    assert!(got == all && parts > 1);
+    assert!(read(json!({"offset": offset, "from": 99_999})).contains(&format!("it has {} characters", all.chars().count())));
+    // Past its end come the messages after it.
+    assert!(read(json!({"offset": offset, "from": all.chars().count() - 5})).contains("第 21 个问题"));
 
     // The end, without knowing how long it is.
     let end = read(json!({"last": 3}));
