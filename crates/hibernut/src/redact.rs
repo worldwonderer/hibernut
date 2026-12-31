@@ -515,28 +515,23 @@ fn accounts(text: &str, out: &mut Vec<(usize, usize)>) {
         }
         None
     };
-    // What is in a value already is no account.
+    // An account may be in the value before it, and its password after that.
     let mut done = 0;
     for m in p.captures_iter(text) {
         let whole = m.get(0).unwrap();
-        if whole.start() < done {
-            continue;
-        }
         // `user-guide/…` has no label.
         if b[whole.end() - 1].is_ascii_alphanumeric() {
             continue;
         }
         let user = b[whole.end()..].iter().take(65).take_while(|c| is_user(c)).count();
-        if (1..=64).contains(&user) {
+        if (1..=64).contains(&user) && whole.end() + user >= done {
             done = second(whole.end() + user, m.get(1).is_some()).unwrap_or(done);
         }
     }
     done = 0;
+    let mut seen = 0;
     for (at, _) in text.match_indices('@') {
-        if at < done {
-            continue;
-        }
-        let name = b[done..at].iter().rev().take(65).take_while(|c| is_user(c) && **c != b'@').count();
+        let name = b[seen..at].iter().rev().take(65).take_while(|c| is_user(c) && **c != b'@').count();
         let host = b[at + 1..].iter().take(254).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')).count();
         let host = text[at + 1..at + 1 + host].trim_end_matches(['.', '-']);
         let Some((site, top)) = host.rsplit_once('.') else { continue };
@@ -545,8 +540,10 @@ fn accounts(text: &str, out: &mut Vec<(usize, usize)>) {
         if !(1..=64).contains(&name) || site.is_empty() || top.len() < 2 || !top.bytes().all(|c| c.is_ascii_alphabetic()) || link {
             continue;
         }
-        done = at + 1 + host.len();
-        done = second(done, false).unwrap_or(done);
+        seen = at + 1 + host.len();
+        if seen >= done {
+            done = second(seen, false).unwrap_or(done);
+        }
     }
 }
 
@@ -1796,6 +1793,16 @@ mod tests {
         let list: String = (0..500).map(|i| format!("me{i}@example.com/Ab{i}!cdef,")).collect();
         let m = mask(&list);
         assert!(!m.contains("!cdef"), "{m}");
+        // Also where the first value takes the name of the next account with it.
+        for (between, after) in [(" / ", ","), (" ", ";"), ("|", ","), (",", ","), ("/", ";"), ("|", " | "), (" / ", "\n")] {
+            for name in ["me@example.com", "login: me", "账号：me@example.com"] {
+                let pw = |i: usize| format!("Ab{i}!cdef");
+                for n in [2, 3, 40] {
+                    let m = mask(&(0..n).map(|i| format!("{name}{between}{}", pw(i))).collect::<Vec<_>>().join(after));
+                    assert!((0..n).all(|i| !m.contains(&pw(i))), "{name:?} {between:?} {after:?} {n}: {m}");
+                }
+            }
+        }
         assert!(mask("账号 me@example.com 密码 Ab1!cdef,然后点登录").ends_with(",然后点登录"));
     }
 

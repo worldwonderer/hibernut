@@ -153,6 +153,9 @@ pub struct NeighborChunk {
 pub struct RecallSegment {
     pub role: Role,
     pub tool: bool,
+    /// In the person's place, but written by their tool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     pub message_index: u32,
     pub text: String,
 }
@@ -958,9 +961,11 @@ fn segments<'a>(body: &'a str, segs: &[Seg]) -> Vec<(Seg, &'a str)> {
         .collect()
 }
 
+const AUTOMATIC: &str = "**Automatic**";
+
 fn role_header(t: &Turn) -> &'static str {
     match t.role {
-        Role::User if t.automatic() => "**Automatic**",
+        Role::User if t.automatic() => AUTOMATIC,
         Role::User => "**User**",
         Role::Assistant => "**Assistant**",
         Role::Tool => "`Tool`",
@@ -2513,7 +2518,8 @@ fn clean_out(text: &str) -> String {
 fn segments_out(c: &ChunkRecord) -> Vec<RecallSegment> {
     segments(&c.body, &c.segs)
         .into_iter()
-        .map(|(s, t)| RecallSegment { role: s.0, tool: s.0 == Role::Tool, message_index: s.1, text: clean_out(t) })
+        // Only its header tells, also for the second part of a long one.
+        .map(|(s, t)| RecallSegment { role: s.0, tool: s.0 == Role::Tool, automatic: c.body[..s.2 as usize].lines().next_back().is_some_and(|l| l.starts_with(AUTOMATIC)), message_index: s.1, text: clean_out(t) })
         .collect()
 }
 

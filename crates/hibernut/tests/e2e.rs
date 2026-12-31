@@ -717,6 +717,12 @@ fn a_scan_reads_only_what_changed() {
     rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute("UPDATE conversation_summaries SET title='Notes for 2.0'", []).unwrap();
     assert_eq!(a.scan(&no_progress).unwrap().changed, 1);
     assert_eq!((a.index.session(&agy_key).unwrap().unwrap().meta.title.as_str(), a.scan(&no_progress).unwrap().changed), ("Notes for 2.0", 0));
+    // That it can't be read just now is no news.
+    let titles = std::fs::read(agy.join("conversation_summaries.db")).unwrap();
+    write(&agy.join("conversation_summaries.db"), &titles[..titles.len() / 2]);
+    assert_eq!(a.scan(&no_progress).unwrap().changed, 0);
+    write(&agy.join("conversation_summaries.db"), &titles);
+    assert_eq!(a.scan(&no_progress).unwrap().changed, 0);
 
     // Deleting a session leaves no names of its files behind.
     let names = write(&a.paths.folders_file(), b"names");

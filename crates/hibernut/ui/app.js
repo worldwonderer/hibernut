@@ -2809,7 +2809,7 @@ function fmtDay(ms) {
 
 const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
 const roleBadge = (role) => h("span", { class: "role " + role }, roleName(role));
-const segBadge = (seg) => roleBadge(seg.role === "user" && notAsked(seg.text) ? "auto" : seg.role);
+const segBadge = (seg) => roleBadge(seg.automatic ? "auto" : seg.role);
 
 /** Messages are counted from 0 in the API and from 1 on screen. Turns (轮) are something else: a question and all that follows it. */
 function messageText(first, last) {

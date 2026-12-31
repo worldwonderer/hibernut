@@ -1130,7 +1130,8 @@ impl Engine {
             let new_title = kept_titles.contains(&key) && agents::has_tool_title(root, &f.id, &ctx);
             let has_text = self.index.has_text(&key)?;
             // Mostly there is nothing new, and nothing to write.
-            if has_text && !new_title && known.get(&key) == Some(&fp) {
+            let same = known.get(&key).is_some_and(|k| k.0 == fp.0 && (k.1 == fp.1 || !agents::is_known_elsewhere(root, &f.id, &ctx)));
+            if has_text && !new_title && same {
                 seen.insert(key);
                 continue;
             }
@@ -1256,7 +1257,12 @@ impl Engine {
         if let Some(t) = tx.take() {
             t.commit()?;
         }
-        self.index.purge()?;
+        // If others are writing, the next scan does it.
+        if let Err(e) = self.index.purge() {
+            if crate::index::is_damaged(&e) {
+                return Err(e);
+            }
+        }
         names.save();
         progress("scan", total, total, "");
         Ok((rep, all_found))
@@ -2716,7 +2722,7 @@ impl Engine {
             }
         }
         // Those that were empty before, too: they'd look like a session.
-        dirs.extend(own_dirs.iter().flat_map(walkdir::WalkDir::new).flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()));
+        dirs.extend(own_dirs.iter().filter(|d| !agents::is_link(d)).flat_map(walkdir::WalkDir::new).flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()));
         // Remove now-empty session folders, deepest first; never the agent's top folders.
         let keep: HashSet<PathBuf> = ["conversations", "brain", "annotations", "sessions", "archived_sessions"]
             .iter()

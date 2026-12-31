@@ -854,7 +854,7 @@ fn everything_said_is_found_and_shown() {
 fn a_rebuild_keeps_what_was_said_since_the_backup() {
     let w = World::new(false);
     let id = "dddddddd-1111-4222-8333-555555555555";
-    let says = [user("where do the numbats sleep"), ai("in logs"), user("This session is being continued from a previous conversation about wombats"), ai("right")];
+    let says = [user("where do the numbats sleep"), ai("in logs"), user(format!("This session is being continued from a previous conversation about wombats\n{}and quolls", "one more line of it\n".repeat(400))), ai("right")];
     let p = w.claude(id, "/w/zoo", &says[..2]);
     let mut e = w.engine(|_| ());
     let drive = w.base().join("drive");
@@ -875,6 +875,11 @@ fn a_rebuild_keeps_what_was_said_since_the_backup() {
     }
     let out = &w.mcp(&[("recall_memory", json!({"query": "wombats"}))])[0];
     assert!(out.contains("**Automatic** · #3") && out.contains("**User** · #1"), "{out}");
+    for (q, automatic) in [("wombats", true), ("quolls", true), ("numbats", false)] {
+        let v: Value = serde_json::from_str(&w.cli(&["recall", q, "--json"])).unwrap();
+        let of = |s: &Value| s["text"].as_str().unwrap().contains(q).then(|| s["automatic"] == true);
+        assert_eq!(v["hits"][0]["segments"].as_array().unwrap().iter().find_map(of), Some(automatic), "{v}");
+    }
 }
 
 /// Nothing was said in it, so there is nothing to read on.

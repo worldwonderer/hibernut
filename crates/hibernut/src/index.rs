@@ -335,8 +335,9 @@ DROP TABLE IF EXISTS memory_vectors;
 
 /// Both full-text tables only have the words, not the text: it's in `texts` and
 /// `memory_chunks` already. To take something out they have to be told again
-/// what it was. The words stay in the file until `purge`: with `secure-delete`
-/// they'd be gone at once, but a long session would block all others for a minute.
+/// what it was. The words stay in the file until `purge`, or if a text only changed
+/// until SQLite merges its lists. With `secure-delete` they'd be gone at once, but
+/// a long session would block all others for a minute.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_pack ON chunks(pack);

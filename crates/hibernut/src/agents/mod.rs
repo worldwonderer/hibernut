@@ -331,6 +331,16 @@ pub fn has_tool_title(root: &Root, id: &str, ctx: &DescribeCtx) -> bool {
     }
 }
 
+/// Whether the tool says anything about this session outside of its own files.
+/// If not, that may only mean that it couldn't be read just now.
+pub fn is_known_elsewhere(root: &Root, id: &str, ctx: &DescribeCtx) -> bool {
+    match root.agent {
+        AgentKind::Claude => false,
+        AgentKind::Codex => ctx.codex_names(root).contains_key(id),
+        AgentKind::Agy => ctx.agy_summaries(root).contains_key(id),
+    }
+}
+
 /// Changes whenever `describe` may come to something else: goes by the files it
 /// reads, not by everything the session has, and by what the tool says elsewhere.
 pub fn text_fingerprint(root: &Root, found: &Found, ctx: &DescribeCtx) -> String {
