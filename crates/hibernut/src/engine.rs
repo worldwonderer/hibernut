@@ -2724,6 +2724,8 @@ impl Engine {
             self.forget_forks(&rep.deleted)?;
         }
         if !rep.deleted.is_empty() {
+            // It has the names of their files. The next scan makes it again.
+            let _ = std::fs::remove_file(self.paths.folders_file());
             // Reclaim the backup space now; sync then removes it from destinations.
             self.reclaim(freed, false, progress)?;
             if !self.store.remotes.is_empty() {

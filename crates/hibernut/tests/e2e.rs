@@ -713,6 +713,11 @@ fn a_scan_reads_only_what_changed() {
         1,
     );
     assert_eq!(meta.title, "Release notes");
+
+    // Deleting a session leaves no names of its files behind.
+    let names = write(&a.paths.folders_file(), b"names");
+    assert_eq!(a.delete(&[format!("codex:{CODEX_ID}")], &no_progress).unwrap().deleted.len(), 1);
+    assert!(!names.exists());
 }
 
 /// A scan that listed the files just before they were hibernated must not call
