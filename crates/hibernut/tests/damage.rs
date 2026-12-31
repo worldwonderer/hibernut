@@ -305,11 +305,12 @@ fn a_damaged_pack_list_costs_only_its_pack() {
         std::fs::write(&lists[0], b"not a list").unwrap();
         // One of the versions that can't even be opened doesn't stop it either.
         let version = walk(&pc.dir("home/data/store/snapshots")).remove(0);
+        let whole = std::fs::read(&version).unwrap();
         if gone {
             #[cfg(unix)]
             chmod(&version, 0o000);
             #[cfg(not(unix))]
-            std::fs::remove_file(&version).unwrap();
+            std::fs::write(&version, b"not a version").unwrap();
         }
         std::fs::remove_file(pc.db()).unwrap();
         let (out, err) = pc.run(&["sessions"]);
@@ -322,9 +323,10 @@ fn a_damaged_pack_list_costs_only_its_pack() {
         assert!(err.contains("saved version(s) can't be read"), "{err}");
         assert!(if gone { archived >= 1 } else { archived == 2 && err.contains("But 1 ") }, "{archived} {err}");
         // Nor does it get in the way of a backup later on.
-        #[cfg(unix)]
         if gone {
+            #[cfg(unix)]
             chmod(&version, 0o600);
+            std::fs::write(&version, whole).unwrap();
         }
         let mut e = pc.engine();
         e.add_destination(Destination { name: "nas".into(), kind: kind("nas") }, Some("correct horse battery")).unwrap();

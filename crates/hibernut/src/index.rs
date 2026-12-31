@@ -128,14 +128,39 @@ pub fn drop_aside(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Move a damaged index out of the way, in the place of an earlier one. Its
-/// log goes first: left behind, it would be taken for that of the next index.
+/// Move a damaged index out of the way, in the place of an earlier one.
+/// Windows can't while another program has it open. Mostly that one has just
+/// found the damage as well and is about to close it.
 pub fn put_aside(path: &Path) -> std::io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let start = std::time::Instant::now();
+    loop {
+        match try_put_aside(path) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) && start.elapsed().as_secs() < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The log goes first: left behind, it would be taken for that of the next
+/// index. All of it or nothing, as the others go on once the gate is open.
+fn try_put_aside(path: &Path) -> std::io::Result<()> {
     let _gate = gate(path, true);
     drop_aside(path)?;
+    let mut moved = vec![];
     for end in ["-shm", "-wal", ""] {
-        match std::fs::rename(beside(path, end), beside(&aside(path), end)) {
-            Err(e) if end.is_empty() || e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        let (from, to) = (beside(path, end), beside(&aside(path), end));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => moved.push((from, to)),
+            Err(e) if end.is_empty() || e.kind() != std::io::ErrorKind::NotFound => {
+                for (from, to) in moved {
+                    let _ = std::fs::rename(to, from);
+                }
+                return Err(e);
+            }
             _ => {}
         }
     }
@@ -1528,6 +1553,29 @@ mod tests {
             assert_eq!(ix.session_meta_fp("claude:a").unwrap().as_deref(), Some(""));
             assert_eq!(ix.conn.query_row("SELECT COUNT(msg_start) FROM memory_chunks", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
+    }
+
+    /// Windows can't move a file that another program has open.
+    #[cfg(windows)]
+    #[test]
+    fn put_aside_waits_until_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        std::fs::write(&path, "damaged").unwrap();
+        std::fs::write(beside(&path, "-wal"), "log").unwrap();
+        // To be read and written by others, but not moved.
+        let open = std::fs::File::options().read(true).share_mode(3).open(&path).unwrap();
+        assert!(try_put_aside(&path).is_err());
+        assert!(path.exists() && beside(&path, "-wal").exists() && !beside(&aside(&path), "-wal").exists());
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(open);
+        });
+        put_aside(&path).unwrap();
+        closes.join().unwrap();
+        assert!(!path.exists() && !beside(&path, "-wal").exists());
+        assert_eq!(std::fs::read_to_string(beside(&aside(&path), "-wal")).unwrap(), "log");
     }
 
     /// Programs that open the index while it's put aside get the old or the
