@@ -4,91 +4,96 @@
 
 use crate::agents::{self, AgentKind};
 use crate::crypto::KeyError;
-use crate::engine::{no_progress, ArchiveSelect, Engine, RestoreOpts};
+use crate::engine::{no_progress, ArchiveSelect, Engine, PathGone, RestoreOpts};
 use crate::i18n::{self, s};
-use crate::index::{Filter, State};
+use crate::index::{Filter, SessionRow, State};
 use crate::memory::RecallHit;
-use crate::transcript::{to_markdown, RenderOpts, Role};
+use crate::transcript::{to_markdown, RenderOpts, Role, Turn};
 use crate::util::{days_ms, human_bytes, now_ms};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
 
-const PROTOCOL: &str = "2025-06-18";
+/// The versions whose rules this server follows, the newest first.
+const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub fn serve() -> Result<()> {
     let mut engine = Engine::open()?;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    let mut scanned_at = 0i64;
+    let mut next_scan = Instant::now();
+    let invalid = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}});
     for line in stdin.lock().split(b'\n') {
         // Bytes, not text: a line that isn't UTF-8 gets an error, it doesn't end the server.
         let line = line?;
         if line.trim_ascii().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_slice(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                write_msg(&mut out, &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}}))?;
-                continue;
+        let reply = match serde_json::from_slice(&line) {
+            // 2025-03-26 allows several requests in one line.
+            Ok(Value::Array(all)) if !all.is_empty() => {
+                let replies: Vec<Value> = all.iter().filter_map(|m| if m.is_object() { answer(&mut engine, &mut next_scan, m) } else { Some(invalid.clone()) }).collect();
+                Some(replies).filter(|r| !r.is_empty()).map(Value::from)
             }
+            Ok(msg @ Value::Object(_)) => answer(&mut engine, &mut next_scan, &msg),
+            Ok(_) => Some(invalid.clone()),
+            Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}})),
         };
-        if !msg.is_object() {
-            write_msg(&mut out, &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}))?;
-            continue;
+        if let Some(reply) = reply {
+            write_msg(&mut out, &reply)?;
         }
-        let id = msg.get("id").cloned();
-        let method = msg["method"].as_str().unwrap_or("");
-        let params = msg.get("params").cloned().unwrap_or(json!({}));
-        let Some(id) = id else { continue }; // notification
-        // Follow changes made in hibernut while we're running.
-        let _ = engine.reload();
-        i18n::set(&engine.cfg.language);
-        let result: Result<Value> = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL),
+    }
+    Ok(())
+}
+
+/// The answer to one message, none to a notification.
+fn answer(engine: &mut Engine, next_scan: &mut Instant, msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?;
+    let method = msg["method"].as_str().unwrap_or("");
+    let params = &msg["params"];
+    // Follow changes made in hibernut while we're running.
+    let _ = engine.reload();
+    i18n::set(&engine.cfg.language);
+    let result = match method {
+        "initialize" => {
+            let asked = params["protocolVersion"].as_str();
+            json!({
+                "protocolVersion": PROTOCOLS.iter().find(|v| asked == Some(v)).unwrap_or(&PROTOCOLS[0]),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "hibernut", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": s(
                     "hibernut 保存并索引了用户过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括活跃与已归档会话）。\
-                     优先使用 recall_memory 搜索历史对话中的技术决策、报错修复和代码改动背景（支持中英文与代码混合检索，返回脱敏对话片段、相邻上下文与完整出处）；\
-                     需要阅读完整对话上下文时，再用返回的 session_id 与消息编号（messages）调用 read_session，或用 search_sessions 浏览会话列表。\
+                     想知道以前为什么这样决定、某个报错当时怎么解决的，先用 recall_memory：它返回原话片段（密码和密钥已隐藏）、前后片段和出处，中英文和代码都能搜。\
+                     要看更多上下文，用返回的 session_id 和消息编号（messages）调用 read_session；只想列出会话用 search_sessions。\
                      restore_session 和 archive_sessions 只会发起请求，需要用户在 hibernut 里确认。",
-                    "hibernut backs up and indexes the user's past AI coding sessions (Claude Code, Codex, Antigravity, including archived sessions). \
-                     Use recall_memory first as the primary way to recall why past architectural decisions were made or how past errors/bugs were fixed — it returns secret-masked verbatim passages, neighbor context, and full provenance across Chinese, English, and code. \
-                     Follow up with read_session using the returned session_id and message numbers for fuller context, or search_sessions to list sessions. \
+                    "hibernut keeps and indexes the user's past AI coding sessions (Claude Code, Codex, Antigravity, including archived sessions). \
+                     To find out why something was decided or how an error was fixed, start with recall_memory: it returns verbatim passages (passwords and keys masked), what was said around them, and where they are from. Chinese, English, and code all work. \
+                     For more context, pass the returned session_id and message numbers to read_session. To list sessions, use search_sessions. \
                      restore_session and archive_sessions only create requests that the user must approve in hibernut."
                 )
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => {
-                if !engine.cfg.ai.enabled {
-                    Ok(tool_text(s("AI 访问已在 hibernut 设置里关闭，开启后再试。", "AI access is off in hibernut settings. Turn it on to use this."), true))
-                } else {
-                    if now_ms() - scanned_at > 5 * 60_000 {
-                        let _ = engine.scan(&no_progress);
-                        scanned_at = now_ms();
-                    }
-                    let name = params["name"].as_str().unwrap_or("");
-                    let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                    match engine.with_whole_index(|e| call(e, name, &args)) {
-                        Ok(text) => Ok(tool_text(&text, false)),
-                        Err(e) => Ok(tool_text(&format!("{e:#}"), true)),
-                    }
-                }
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => {
+            let fresh = engine.cfg.ai.enabled && Instant::now() >= *next_scan;
+            if fresh {
+                let began = Instant::now();
+                let _ = engine.scan(&no_progress);
+                // A large library takes longer, so it's looked at less often.
+                *next_scan = Instant::now() + (began.elapsed() * 30).clamp(Duration::from_secs(10), Duration::from_secs(300));
             }
-            _ => Err(anyhow::anyhow!("method not found: {method}")),
-        };
-        let reply = match result {
-            Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
-            Err(e) => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":e.to_string()}}),
-        };
-        write_msg(&mut out, &reply)?;
-    }
-    Ok(())
+            let name = params["name"].as_str().unwrap_or("");
+            match engine.with_whole_index(|e| run(e, name, &params["arguments"], fresh)) {
+                Ok(text) => tool_text(&text, false),
+                Err(e) => tool_text(&format!("{e:#}"), true),
+            }
+        }
+        _ => return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("method not found: {method}")}})),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
 fn write_msg(out: &mut impl Write, v: &Value) -> Result<()> {
@@ -104,79 +109,82 @@ fn tool_text(text: &str, is_error: bool) -> Value {
 /// The tool list, in the current language (built per request, after the
 /// language setting has been applied).
 fn tools() -> Value {
-    json!([
+    let agent = json!({"type": "string", "enum": ["claude", "codex", "agy"], "description": s("只看一个工具：claude（Claude Code）、codex 或 agy（Antigravity）。", "Only sessions of one tool: claude (Claude Code), codex, or agy (Antigravity).")});
+    let project = json!({"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Only sessions whose project path contains this text.")});
+    let mut tools = json!([
         {
             "name": "recall_memory",
             "description": s(
-                "跨工具语义+全文搜索历史 AI 编程会话（Claude Code、Codex、Antigravity，含活跃与已归档会话）。优先用于查找过去的技术与代码决策原因、报错修复与配置记录。只读无需确认，返回双重脱敏的对话片段、前后相邻片段和完整出处（session_id、agent、title、project、date、turns、messages），之后可用 read_session 从对应的消息继续查看。最多返回约 8000 token：先放匹配的片段，再放相邻片段，并说明省略了多少。",
-                "Recall verbatim passages from past AI coding sessions (Claude Code, Codex, Antigravity, including archived sessions) via hybrid semantic + BM25 search. Primary way to verify why past decisions were made or how past errors/bugs were fixed. Read-only (no approval needed); returns double-masked verbatim passages, neighboring context blocks, and full provenance (session_id, agent, title, project, date, turns, messages) for follow-up with read_session. Stops at about 8,000 tokens: matches come first, then context, and it says how much was left out."
+                "按意思或关键词，从过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已归档的）里找出原话片段。想知道以前为什么这样决定、报错怎么解决的、当时怎么配置的，先用它。只需要匹配部分词；按意思搜索要用户启用语义检索（结果里的 mode: hybrid），否则只按词匹配（bm25）。每个片段附带前后片段和出处：session_id、agent、title、project、date、messages（消息编号），可以接着用 read_session 读原文。密码和密钥显示为 ***。最多返回约 8000 token：先放匹配的片段，再放相邻片段，并说明省略了多少。",
+                "Find verbatim passages in past AI coding sessions (Claude Code, Codex, Antigravity, including archived ones), by meaning or by keyword. Start here to learn why something was decided, how an error was fixed, or how something was set up. Passages with only some of the words match too. Searching by meaning needs semantic search, which the user can enable (`mode: hybrid` in the result); otherwise it goes by words (`bm25`). Each passage comes with its neighbors and where it is from: session_id, agent, title, project, date, and messages (message numbers), to read on with read_session. Passwords and keys show as ***. Returns about 8,000 tokens at most: matches first, then neighbors, and it says how much was left out."
             ),
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
-                "query": {"type": "string", "description": s("要搜索的自然语言问题、决策背景、报错信息或代码标识符（支持中英双语与代码）。", "Natural-language question, architectural rationale, exact error string, or code identifier (supports Chinese, English, and code).")},
-                "agent": {"type": "string", "enum": ["claude", "codex", "agy"], "description": s("只看指定工具：claude、codex 或 agy。", "Filter to one tool: claude, codex, or agy.")},
-                "project": {"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Filter to sessions whose project path contains this text.")},
-                "since_days": {"type": "integer", "description": s("只看最近 N 天内的记忆。", "Only recall passages from the last N days.")},
-                "limit": {"type": "integer", "default": 8, "description": s("最多返回多少段匹配对话（1-30）。", "Max passages to return (1-30).")},
-                "neighbors": {"type": "integer", "default": 1, "description": s("每条命中附带前后相邻片段数（0-3）。", "Neighboring context chunks (±N) around each hit (0-3).")}
+                "query": {"type": "string", "description": s("要找的问题、决策、报错信息或代码标识符，中英文都可以。", "A question, decision, error message, or code identifier, in Chinese or English.")},
+                "agent": agent,
+                "project": project,
+                "since_days": {"type": "integer", "description": s("只看最近 N 天说过的内容，至少为 1。", "Only passages from the last N days, 1 or more.")},
+                "limit": {"type": "integer", "default": 8, "description": s("最多返回多少个匹配片段（1-30）。", "Max matching passages to return (1-30).")},
+                "neighbors": {"type": "integer", "default": 1, "description": s("每个匹配片段前后各带几个相邻片段（0-3）。", "How many passages to add before and after each match (0-3).")}
             }}
         },
         {
             "name": "search_sessions",
             "description": s(
-                "按关键词搜索过去的 AI 编程会话（Claude Code、Codex、Antigravity），包括已归档的和其他电脑上的。返回 id、标题、项目、日期和匹配片段。",
-                "Search past AI coding sessions (Claude Code, Codex, Antigravity) by keyword, including archived sessions and those from other computers. Returns id, title, project, date, and a matching snippet."
+                "列出过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已归档的和其他电脑上的），最近用过的在前。可以按关键词和项目筛选，不带参数则列出最近的会话。返回 id、标题、工具、最后活动日期、轮数、状态、项目、所在电脑，搜索时还有一段匹配的文字。想找具体内容，用 recall_memory。",
+                "List past AI coding sessions (Claude Code, Codex, Antigravity, including archived ones and those from other computers), the most recently active first. Filter them by keywords or project, or pass nothing for the latest ones. Returns id, title, tool, date of last activity, turns, state, project, and computer, plus a matching snippet for a search. To find what was said, use recall_memory."
             ),
             "inputSchema": {"type": "object", "properties": {
-                "query": {"type": "string", "description": s("要在标题和对话中搜索的关键词，每个词都要出现；用英文双引号括起来的内容按原文匹配。留空则列出最近的会话。", "Keywords to search in titles and conversations. Every word must be there; put an exact phrase in double quotes. Leave empty to list recent sessions.")},
-                "agent": {"type": "string", "enum": ["claude", "codex", "agy"]},
-                "project": {"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Filter to sessions whose project path contains this text.")},
-                "since_days": {"type": "integer", "description": s("只看最近 N 天内有活动的会话。", "Only sessions active in the last N days.")},
-                "limit": {"type": "integer", "default": 10}
+                "query": {"type": "string", "description": s("要在标题、项目路径和对话中搜索的关键词，每个词都要出现；用英文双引号括起来的内容按原文匹配。留空则列出最近的会话。", "Keywords to look for in titles, project paths, and conversations. Every word must be there; put an exact phrase in double quotes. Leave empty to list recent sessions.")},
+                "agent": agent,
+                "project": project,
+                "since_days": {"type": "integer", "description": s("只看最近 N 天内有活动的会话，至少为 1。", "Only sessions active in the last N days, 1 or more.")},
+                "limit": {"type": "integer", "default": 10, "description": s("最多列出多少个会话（1-50）。", "Max sessions to list (1-50).")}
             }}
         },
         {
             "name": "read_session",
             "description": s(
-                "以 Markdown 读取会话对话（敏感信息已隐藏），已归档的也能读。每次最多返回约 8000 token，不会从消息中间断开（单条超过 4000 字符的会缩短）；没读完时会写明 next: offset=N，用它继续。last 可直接读结尾。",
-                "Read a session's conversation as Markdown (secrets masked), including archived sessions. Returns about 8,000 tokens at most and never stops inside a message (one over 4,000 characters is shortened); if there are more it says `next: offset=N`, which reads on from there. Use `last` to read the end."
+                "以 Markdown 读取一个会话的对话，已归档的也能读，密码和密钥显示为 ***。每次最多返回约 8000 token，从开头或 offset 之后读起。后面还有消息时，开头会写 next: offset=N，把它传回来继续读。单条消息超过 4000 字符时只显示开头，并在末尾写明还有多少字符，以及用哪个 offset 和 from 接着读。last 可直接读结尾。",
+                "Read one session's conversation as Markdown, also if it is archived; passwords and keys show as ***. Returns about 8,000 tokens at most, from the beginning or from `offset`. If more messages follow, the top says `next: offset=N`: pass that to go on. Of a message over 4,000 characters only the beginning is shown. It ends with how many characters are left and which `offset` and `from` to pass to read on in it. Use `last` to read the end of the session."
             ),
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
-                "id": {"type": "string", "description": s("完整会话 id，或至少前 8 位。", "Full session ID, or at least its first 8 characters.")},
-                "include_tools": {"type": "boolean", "default": false, "description": s("包含工具调用和输出。", "Include tool calls and outputs.")},
+                "id": {"type": "string", "description": s("recall_memory 或 search_sessions 返回的会话 id。只写开头也可以，只要能确定是哪个会话。", "Session id from recall_memory or search_sessions. Its beginning is enough if no other session starts the same.")},
+                "include_tools": {"type": "boolean", "default": false, "description": s("包含工具调用和输出（较长的有删节）。", "Include tool calls and outputs (long ones are shortened).")},
                 "offset": {"type": "integer", "default": 0, "description": s("跳过前面这么多条消息（工具调用也计数，不论是否显示）。消息编号从 1 开始，与 recall_memory 返回的 messages 一致：从第 N 条读起用 N-1。", "Skip this many messages (tool calls count, shown or not). Messages are numbered from 1, the same as `messages` in recall_memory: to start at number N, pass N-1.")},
-                "limit": {"type": "integer", "default": 60, "description": s("最多返回多少条消息。", "Max messages to return.")},
-                "last": {"type": "integer", "description": s("只读最后 N 条消息，代替 offset 和 limit。", "Read only the last N messages, instead of offset and limit.")}
+                "from": {"type": "integer", "description": s("在 offset 之后的第一条消息里，从第几个字符接着读（从 0 数起）。这样每次能读到一条长消息的更多内容；传 0 就从它的开头读。不能和 last 一起用。", "Read on in the first message after `offset`, from this character (counted from 0). This also shows more of a long message at a time; pass 0 to read it from its beginning. Not together with `last`.")},
+                "limit": {"type": "integer", "default": 60, "description": s("最多返回多少条消息（1-400）。", "Max messages to return (1-400).")},
+                "last": {"type": "integer", "description": s("只读最后 N 条消息（1-400），代替 offset 和 limit。", "Read only the last N messages (1-400), instead of offset and limit.")}
             }}
         },
         {
             "name": "session_stats",
             "description": s(
-                "使用统计：按工具、月份、模型和项目查看会话数、磁盘占用和备份情况。",
-                "Usage stats: session counts by tool, month, model, and project, plus disk usage and backups."
+                "会话统计：按工具、月份（最近 12 个有会话的月份）、模型和项目统计会话数，以及磁盘占用和备份大小。不含 token 用量和费用，那些请用户在 hibernut 的「用量」页查看。",
+                "How many sessions there are, by tool, month (the latest 12 that have any), model, and project, plus disk space and backup size. Doesn't cover tokens or cost: the user can see those under Usage in hibernut."
             ),
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "restore_session",
             "description": s(
-                "请求恢复已归档或其他电脑上的会话，以便继续对话。需要用户在 hibernut 里确认，可用返回的请求 id 调用 check_request 查看结果。",
-                "Request to restore an archived session (or one from another computer) so it can be resumed. Creates a request to approve in hibernut and returns an id for check_request."
+                "请求把已归档或其他电脑上的会话恢复到原来的工具里，以便继续对话。只想看内容不用恢复，read_session 能直接读。需要用户在 hibernut 里确认；用返回的请求 id 调用 check_request，可以查看结果和继续对话的命令。",
+                "Request to put an archived session (or one from another computer) back into its tool, so that it can be continued. Not needed just to read it: read_session does that. Creates a request to approve in hibernut and returns its id. check_request then gives the result and the command to continue."
             ),
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
-                "id": {"type": "string"},
-                "as_new": {"type": "boolean", "default": false, "description": s("另存为新会话，不复用原来的 id。", "Save as a new session instead of reusing the original ID.")},
-                "project_dir": {"type": "string", "description": s("项目在这台电脑上的路径（如果路径不一样）。", "Where the project lives on this computer, if different.")}
+                "id": {"type": "string", "description": s("recall_memory 或 search_sessions 返回的会话 id。", "Session id from recall_memory or search_sessions.")},
+                "as_new": {"type": "boolean", "default": false, "description": s("另存为新会话，不复用原来的 id。Antigravity 的会话不支持。", "Save as a new session instead of reusing the original id. Not possible for Antigravity.")},
+                "project_dir": {"type": "string", "description": s("项目文件夹现在在这台电脑上的完整路径。只有位置变了才需要，文件夹必须存在。", "Full path of the project folder on this computer. Only needed if it moved. The folder has to exist.")}
             }}
         },
         {
             "name": "archive_sessions",
             "description": s(
-                "请求归档旧会话（压缩后留在本机，随时可以恢复）。需要用户在 hibernut 里确认。",
-                "Request to archive old sessions (compressed on this computer, restorable anytime). Creates a request the user must approve in hibernut."
+                "请求归档旧会话：压缩加密后移出原来的工具，存到用户的备份位置，没有备份位置就留在本机。之后仍然可以搜索、阅读和恢复。需要用户在 hibernut 里确认，用返回的请求 id 调用 check_request 查看结果。",
+                "Request to archive old sessions: they are compressed, encrypted, and moved out of their tool, to the user's backup location or, without one, to a folder on this computer. They can still be searched, read, and restored. Creates a request the user must approve in hibernut, and returns its id for check_request."
             ),
             "inputSchema": {"type": "object", "properties": {
-                "older_than_days": {"type": "integer", "description": s("多少天没修改才算旧，默认按 hibernut 的设置。", "How many days without changes count as old. Default: hibernut's setting.")},
-                "ids": {"type": "array", "items": {"type": "string"}, "description": s("指定要归档的会话，而不是所有旧会话。", "Specific sessions instead of all old sessions.")}
+                "older_than_days": {"type": "integer", "description": s("多少天没修改才算旧，至少为 1。默认按 hibernut 的设置。给了 ids 时不起作用。", "How many days without changes count as old, 1 or more. Default: hibernut's setting. Has no effect with ids.")},
+                "ids": {"type": "array", "items": {"type": "string"}, "description": s("只归档这些会话（search_sessions 返回的 id），而不是所有旧会话。", "Only these sessions (ids from search_sessions) instead of all old ones.")}
             }}
         },
         {
@@ -185,43 +193,75 @@ fn tools() -> Value {
                 "查看用户是否同意了恢复或归档请求，以及结果。",
                 "Check whether the user approved a restore or archive request, and view the result."
             ),
-            "inputSchema": {"type": "object", "required": ["request_id"], "properties": {"request_id": {"type": "string"}}}
+            "inputSchema": {"type": "object", "required": ["request_id"], "properties": {"request_id": {"type": "string", "description": s("restore_session 或 archive_sessions 返回的请求 id。", "The request id that restore_session or archive_sessions returned.")}}}
         }
-    ])
+    ]);
+    for t in tools.as_array_mut().into_iter().flatten() {
+        let asks = asks_first(t);
+        t["annotations"] = json!({"readOnlyHint": !asks, "destructiveHint": false, "openWorldHint": false});
+        t["inputSchema"]["additionalProperties"] = json!(false);
+    }
+    tools
 }
 
 pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
+    run(engine, name, a, false)
+}
+
+/// `fresh`: the sessions were looked at just now. If not, and nothing matches,
+/// they are before saying so.
+fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String> {
     anyhow::ensure!(
         engine.cfg.ai.enabled,
         "{}",
         s("AI 访问已在 hibernut 设置里关闭，开启后再试。", "AI access is off in hibernut settings. Turn it on to use this.")
     );
+    check_names(name, a)?;
     match name {
-        "recall_memory" => recall_memory(engine, a),
-        "search_sessions" => search(engine, a),
-        "read_session" => read(engine, a),
+        "recall_memory" => recall_memory(engine, a, fresh),
+        "search_sessions" => search(engine, a, fresh),
+        "read_session" => read(engine, a, fresh),
         "session_stats" => stats(engine),
         "restore_session" => {
-            let row = engine.resolve(a["id"].as_str().context(s("缺少 id", "Missing id"))?)?;
-            if row.state == State::Local && !a["as_new"].as_bool().unwrap_or(false) {
+            let row = session(engine, a, fresh)?;
+            let as_new = yes(a, "as_new")?;
+            if row.state == State::Local && !as_new {
                 return Ok(crate::t!("会话 {} 已经在这台电脑上，不需要恢复。", "Session {} is already on this computer, so there is nothing to restore.", row.session_id));
             }
-            let payload = json!({"key": row.key, "as_new": a["as_new"], "project_dir": a["project_dir"]});
+            let project_dir = text(a, "project_dir")?.map(|d| if d.starts_with('~') { crate::cli::folder_arg(&d) } else { Ok(d) }).transpose()?;
+            // The user should only be asked for what can work.
+            let opts = RestoreOpts { as_new, project_dir: project_dir.clone(), dry_run: true, ..Default::default() };
+            engine.restore(&row.key, &opts).map_err(|e| anyhow::anyhow!(for_ai(&e)))?;
+            let payload = json!({"key": row.key, "as_new": as_new, "project_dir": project_dir});
             let summary = crate::t!("恢复会话「{}」（{}）", "Restore session \"{}\" ({})", crate::redact::mask(&row.meta.title), row.agent.name());
             new_request(engine, "restore", &payload, &summary)
         }
         "archive_sessions" => {
             let given = strings(a, "ids")?;
+            let older = at_least(a, "older_than_days", 1)?;
             let ids = Some(&given).filter(|ids| !ids.is_empty());
-            let keys: Vec<String> = match ids {
-                Some(ids) => ids.iter().map(|i| engine.resolve(i).map(|r| r.key)).collect::<Result<_>>()?,
-                _ => {
-                    let idle = whole(a, "older_than_days")?.map_or(engine.default_idle_ms(), |d| days_ms(d.max(1)));
-                    engine.select_archive(&ArchiveSelect { idle_ms: Some(idle), ..Default::default() })?.keys()
+            let mut keys: Vec<String> = vec![];
+            match ids {
+                Some(ids) => {
+                    for id in ids {
+                        let key = find(engine, id, fresh)?.key;
+                        if !keys.contains(&key) {
+                            keys.push(key);
+                        }
+                    }
                 }
-            };
+                None => {
+                    let idle = older.map_or(engine.default_idle_ms(), days_ms);
+                    keys = engine.select_archive(&ArchiveSelect { idle_ms: Some(idle), ..Default::default() })?.keys();
+                }
+            }
+            // The user should only be asked for what can work.
+            let plan = engine.archive_scanned(&keys, engine.effective_put_away_mode(), true, &no_progress)?;
+            let left: Vec<_> = plan.not_archived().filter(|_| ids.is_some()).map(|i| format!("\n- {} {}: {}", i.id, crate::redact::mask(&i.title), i.reason)).collect();
+            let left = if left.is_empty() { String::new() } else { crate::t!("\n不能归档：{}", "\nCan't be archived: {}", left.concat()) };
+            let keys = plan.archived;
             if keys.is_empty() {
-                return Ok(s("没有可以归档的会话。", "No sessions to archive.").into());
+                return Ok(s("没有可以归档的会话。", "No sessions to archive.").to_string() + &left);
             }
             let rows: Vec<_> = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).collect();
             let bytes: u64 = rows.iter().map(|r| r.size).sum();
@@ -231,16 +271,16 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
                 names.push(crate::t!("另外 {} 个", "and {} more", rows.len() - names.len()));
             }
             let summary = crate::t!("归档 {} 个会话，共 {}：{}", "Archive {} session(s), {} in total: {}", keys.len(), human_bytes(bytes), names.join(s("、", ", ")));
-            new_request(engine, "archive", &json!({"keys": keys, "named": ids.is_some()}), &summary)
+            Ok(new_request(engine, "archive", &json!({"keys": keys, "named": ids.is_some()}), &summary)? + &left)
         }
         "check_request" => {
-            let id = a["request_id"].as_str().context(s("缺少 request_id", "Missing request_id"))?;
-            let r = engine.index.request(id)?.context(s("找不到这个请求", "No such request"))?;
+            let id = text(a, "request_id")?.context(s("缺少 request_id", "Missing request_id"))?;
+            let r = engine.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
             Ok(match r.status.as_str() {
                 "pending" => crate::t!("请求 {} 还在等用户确认：{}", "Request {} is waiting for user approval: {}", r.id, r.summary),
                 "approved" => crate::t!("用户已同意并完成。{}", "Approved and done. {}", r.result),
                 "denied" => s("用户拒绝了这个请求。", "The user declined this request.").to_string(),
-                "failed" => crate::t!("执行失败：{}", "It failed: {}", r.result),
+                "failed" => crate::t!("用户已同意，但执行失败：{}\n要再试一次，请重新发起请求。", "Approved, but it failed: {}\nTo try again, make a new request.", r.result),
                 s => s.to_string(),
             })
         }
@@ -266,6 +306,56 @@ fn strings(a: &Value, name: &str) -> Result<Vec<String>> {
     }
 }
 
+/// Arguments nobody knows are refused: a filter that is only misspelled would
+/// otherwise be no filter at all.
+fn check_names(tool: &str, a: &Value) -> Result<()> {
+    let tools = tools();
+    let Some(t) = tools.as_array().into_iter().flatten().find(|t| t["name"] == tool) else { return Ok(()) };
+    anyhow::ensure!(a.is_object() || a.is_null(), "{}", s("arguments 应该是 JSON 对象", "arguments must be a JSON object"));
+    let known = t["inputSchema"]["properties"].as_object().context("schema")?;
+    if let Some(name) = a.as_object().into_iter().flat_map(|a| a.keys()).find(|k| !known.contains_key(*k)) {
+        let known = known.keys().cloned().collect::<Vec<_>>().join(", ");
+        let known = if known.is_empty() { s("没有参数", "none").to_string() } else { known };
+        anyhow::bail!("{}", crate::t!("{tool} 没有参数 {name}（可用：{known}）", "{tool} has no argument {name} (it takes: {known})"));
+    }
+    Ok(())
+}
+
+/// A text, None if it is left out or empty.
+fn text(a: &Value, name: &str) -> Result<Option<String>> {
+    match &a[name] {
+        Value::Null => Ok(None),
+        Value::String(t) => Ok(Some(t.trim().to_string()).filter(|t| !t.is_empty())),
+        _ => anyhow::bail!("{}", crate::t!("{name} 应该是一个字符串", "{name} must be a single string")),
+    }
+}
+
+/// Yes or no, also if it was sent as text. No if left out.
+fn yes(a: &Value, name: &str) -> Result<bool> {
+    match &a[name] {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        Value::String(t) if t == "true" || t == "false" => Ok(t == "true"),
+        _ => anyhow::bail!("{}", crate::t!("{name} 应该是 true 或 false", "{name} must be true or false")),
+    }
+}
+
+/// The session an id stands for.
+fn find(engine: &mut Engine, id: &str, fresh: bool) -> Result<SessionRow> {
+    if fresh { engine.resolve(id) } else { engine.resolve_new(id, &no_progress) }
+}
+
+fn session(engine: &mut Engine, a: &Value, fresh: bool) -> Result<SessionRow> {
+    find(engine, &text(a, "id")?.context(s("缺少 id", "Missing id"))?, fresh)
+}
+
+/// `whole`, refusing less than `min`.
+fn at_least(a: &Value, name: &str, min: i64) -> Result<Option<i64>> {
+    let n = whole(a, name)?;
+    anyhow::ensure!(n.is_none_or(|n| n >= min), "{}", crate::t!("{name} 至少为 {min}", "{name} must be {min} or more"));
+    Ok(n)
+}
+
 /// A whole number, also if it was sent as text. None if left out.
 fn whole(a: &Value, name: &str) -> Result<Option<i64>> {
     let v = &a[name];
@@ -275,8 +365,19 @@ fn whole(a: &Value, name: &str) -> Result<Option<i64>> {
 }
 
 fn agent_arg(a: &Value) -> Result<Option<AgentKind>> {
-    let raw = a["agent"].as_str().map(str::trim).filter(|s| !s.is_empty());
-    raw.map(|raw| AgentKind::parse(raw).with_context(|| crate::t!("不认识的工具 {raw}（可选 claude / codex / agy）", "Unknown tool {raw} (choose claude / codex / agy)"))).transpose()
+    text(a, "agent")?.map(|raw| AgentKind::parse(&raw).with_context(|| crate::t!("不认识的工具 {raw}（可选 claude / codex / agy）", "Unknown tool {raw} (choose claude / codex / agy)"))).transpose()
+}
+
+/// An error in the terms of the tools: options of the command line are no use here.
+fn for_ai(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<PathGone>() {
+        Some(g) => crate::t!(
+            "这个会话的项目文件夹已经不在 {} 了。请问用户它现在在哪里，再把完整路径作为 project_dir 传给 restore_session。",
+            "The project folder of this session isn't at {} any more. Ask the user where it is now, and pass its full path to restore_session as project_dir.",
+            g.project
+        ),
+        None => format!("{e:#}"),
+    }
 }
 
 /// Turn down a request that still waits; one that was carried out stays as it is.
@@ -330,7 +431,7 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
             // Approved maybe days later: unless they were asked for by name, one
             // that was just restored stays.
             let sel = ArchiveSelect { batch: p["named"].as_bool() != Some(true), ids: Some(keys), ..Default::default() };
-            engine.archive_selected(&sel, crate::engine::ArchiveMode::Keep, false, &no_progress).and_then(|rep| {
+            engine.archive_selected(&sel, engine.effective_put_away_mode(), false, &no_progress).and_then(|rep| {
                 // Not one worked: that is a failure, not "archived 0".
                 if let (true, Some(f)) = (rep.archived.is_empty(), rep.failed.first()) {
                     anyhow::bail!("{}", crate::t!("没有归档任何会话：{}", "Nothing was archived: {}", f.reason));
@@ -356,7 +457,7 @@ pub fn execute_request(engine: &mut Engine, id: &str) -> Result<String> {
         // Nothing was tried. It can be approved again once the key is saved.
         Err(e) if KeyError::of(&e) == Some(KeyError::RecoveryKeyUnconfirmed) => Err(e),
         Err(e) => {
-            engine.index.set_request(&r.id, "failed", &format!("{e:#}"))?;
+            engine.index.set_request(&r.id, "failed", &for_ai(&e))?;
             Err(e)
         }
     }
@@ -376,11 +477,27 @@ struct Pack {
 }
 
 impl Pack {
-    /// A rough count that fits every model: a token for a Chinese character, a
-    /// quarter for any other.
+    /// What a character takes, on the safe side for every model. Ids, paths and
+    /// JSON take far more than prose, because of their digits and signs.
+    fn each(c: char) -> usize {
+        match c {
+            'a'..='z' | ' ' | '\t' | '\n' | '\r' => 1,
+            'A'..='Z' => 2,
+            '0'..='9' => 4,
+            '\0'..='\x7f' => 3,
+            c if crate::memory::is_cjk(c) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF) => 5,
+            _ => 4,
+        }
+    }
+
     fn cost(text: &str) -> usize {
-        let wide = |c: char| crate::memory::is_cjk(c) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF);
-        text.chars().map(|c| if wide(c) { 4 } else { 1 }).sum()
+        text.chars().map(Self::each).sum()
+    }
+
+    /// How many characters of a text there is room for, with a heading and a note.
+    fn holds(&self, text: &str) -> usize {
+        let mut room = (MAX_TOKENS * 4).saturating_sub(self.used + 1000);
+        text.chars().take_while(|c| Self::each(*c) <= room && { room -= Self::each(*c); true }).count()
     }
 
     /// What is in the answer in any case.
@@ -401,21 +518,28 @@ impl Pack {
     }
 }
 
-fn recall_memory(engine: &mut Engine, a: &Value) -> Result<String> {
-    let q = a["query"].as_str().context(s("缺少 query", "Missing query"))?.trim();
-    anyhow::ensure!(!q.is_empty(), "{}", s("query 不能为空", "query must not be empty"));
+fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<String> {
+    let q = text(a, "query")?.context(s("query 不能为空", "query must not be empty"))?;
     let agent = agent_arg(a)?;
-    let project = a.get("project").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let since_ms = whole(a, "since_days")?.filter(|&d| d > 0).map(|d| now_ms() - days_ms(d));
-    let limit = whole(a, "limit")?.unwrap_or(8).clamp(1, 30) as usize;
-    let neighbors = whole(a, "neighbors")?.unwrap_or(1).clamp(0, 3) as usize;
+    let project = text(a, "project")?;
+    let since_ms = at_least(a, "since_days", 1)?.map(|d| now_ms() - days_ms(d));
+    let limit = at_least(a, "limit", 1)?.unwrap_or(8).min(30) as usize;
+    let neighbors = at_least(a, "neighbors", 0)?.unwrap_or(1).min(3) as usize;
 
-    let rq = crate::memory::RecallQuery { query: q.to_string(), agent, project, since_ms, limit, neighbors, ..Default::default() };
-    if !crate::memory::paused(engine)? {
-        crate::memory::catch_up(engine, crate::memory::CATCH_UP, || true)?;
-    }
-    let res = engine.recall(&rq)?;
+    let rq = crate::memory::RecallQuery { query: q.clone(), agent, project, since_ms, limit, neighbors, ..Default::default() };
+    let res = loop {
+        if !crate::memory::paused(engine)? {
+            crate::memory::catch_up(engine, crate::memory::CATCH_UP, || true)?;
+        }
+        let res = engine.recall(&rq)?;
+        if fresh || !res.hits.is_empty() {
+            break res;
+        }
+        engine.scan(&no_progress)?;
+        fresh = true;
+    };
     if res.hits.is_empty() {
+        let q = crate::redact::one_line(&q, 200);
         return Ok(crate::t!(
             "没有找到与「{q}」匹配的记忆片段（模式：{}，已索引 {}/{} 个会话）。",
             "No verbatim memory passages matched \"{q}\" (mode: {}, {}/{} sessions indexed).",
@@ -450,8 +574,8 @@ fn recall_memory(engine: &mut Engine, a: &Value) -> Result<String> {
         )
     };
     let tip = s(
-        "\n提示：如需阅读某条记忆前后的完整对话，请用对应的 session_id 调用 read_session，offset 取 messages 起始编号减 1（或更小）。",
-        "\nTip: To read more around a passage, call read_session with its session_id and an offset of the first message number minus 1 (or less).",
+        "\n提示：要读某个片段前后的完整对话，用它的 session_id 调用 read_session，offset 取 messages 起始编号减 1（或更小）。长消息只显示开头，加上 from=0 可以一次读到更多。",
+        "\nTip: To read more around a passage, call read_session with its session_id and an offset of the first message number minus 1 (or less). A long message only shows its beginning; add from=0 to get more of it at once.",
     );
     let mut pack = Pack::default();
     for text in [&intro(limit), &note, &left_out(999, 999), tip] {
@@ -528,23 +652,28 @@ fn range(first: u32, last: u32) -> String {
     format!("{}..{}", first + 1, last + 1)
 }
 
-fn search(engine: &Engine, a: &Value) -> Result<String> {
-    let q = a["query"].as_str().unwrap_or("").to_string();
-    let limit = whole(a, "limit")?.unwrap_or(10).clamp(1, 50) as usize;
+fn search(engine: &mut Engine, a: &Value, fresh: bool) -> Result<String> {
+    let q = text(a, "query")?.unwrap_or_default();
+    let limit = at_least(a, "limit", 1)?.unwrap_or(10).min(50) as usize;
     let f = Filter {
         agent: agent_arg(a)?,
-        query: if q.trim().is_empty() { None } else { Some(q.clone()) },
+        query: Some(q.clone()).filter(|q| !q.is_empty()),
+        since_ms: at_least(a, "since_days", 1)?.map(|d| now_ms() - days_ms(d)),
         ..Default::default()
     };
-    let (rows, _) = engine.index.list_sessions(&f)?;
-    let since = whole(a, "since_days")?.filter(|&d| d > 0).map(|d| now_ms() - days_ms(d));
-    let project = a["project"].as_str().map(|s| s.to_lowercase());
+    let project = text(a, "project")?.map(|s| s.to_lowercase());
+    let list = |e: &Engine| -> Result<Vec<SessionRow>> {
+        let mut rows = e.index.list_sessions(&f)?.0;
+        rows.retain(|r| project.as_ref().is_none_or(|p| r.meta.project.to_lowercase().contains(p)));
+        Ok(rows)
+    };
+    let mut rows = list(engine)?;
+    if rows.is_empty() && !fresh {
+        engine.scan(&no_progress)?;
+        rows = list(engine)?;
+    }
     let mut out = String::new();
     let clean = |t: &str| crate::redact::for_output(t, true);
-    let rows: Vec<_> = rows
-        .into_iter()
-        .filter(|r| since.is_none_or(|s| r.mtime >= s) && project.as_ref().is_none_or(|p| r.meta.project.to_lowercase().contains(p)))
-        .collect();
     let total = rows.len();
     let n = total.min(limit);
     for r in rows.into_iter().take(limit) {
@@ -574,19 +703,24 @@ fn search(engine: &Engine, a: &Value) -> Result<String> {
     Ok(crate::t!("找到 {total} 个会话，显示前 {}：\n{out}", "Found {total} sessions, showing the first {}:\n{out}", n))
 }
 
-fn read(engine: &Engine, a: &Value) -> Result<String> {
-    let row = engine.resolve(a["id"].as_str().context(s("缺少 id", "Missing id"))?)?;
-    let (row, messages) = engine.transcript(&row.key, None)?;
-    let include_tools = a["include_tools"].as_bool().unwrap_or(false);
-    let offset = whole(a, "offset")?.unwrap_or(0).max(0) as usize;
-    let limit = whole(a, "limit")?.unwrap_or(60).clamp(1, 400) as usize;
+fn read(engine: &mut Engine, a: &Value, fresh: bool) -> Result<String> {
+    let include_tools = yes(a, "include_tools")?;
+    let offset = at_least(a, "offset", 0)?.unwrap_or(0) as usize;
+    let from = at_least(a, "from", 0)?.map(|n| n as usize);
+    let limit = at_least(a, "limit", 1)?.unwrap_or(60).min(400) as usize;
+    let last = at_least(a, "last", 1)?.map(|n| n.min(400) as usize);
+    anyhow::ensure!(from.is_none() || last.is_none(), "{}", s("from 要和 offset 一起用，不能和 last 一起用", "from goes with offset, not with last"));
+    let row = session(engine, a, fresh)?;
+    let (row, parsed) = engine.conversation(&row.key, None)?;
+    let messages = &parsed.turns;
     let total = messages.len();
-    if offset > 0 && offset >= total {
+    if offset > 0 && offset >= total && last.is_none() {
         return Ok(crate::t!("没有更多消息了：这个会话共 {total} 条（含工具调用）。", "No more messages: this session has {total} (counting tool calls)."));
     }
     let hide = engine.cfg.ai.mask_secrets;
-    let opts = |first| RenderOpts { tools: include_tools, clip: CLIP, hide, first };
+    let opts = |first| RenderOpts { tools: true, clip: 0, hide, first };
     let title = to_markdown(&crate::redact::one_line(&crate::redact::for_output(&row.meta.title, hide), 200), &[], opts(0));
+    let title = crate::transcript::with_note(title, parsed.missing(include_tools));
     let title = crate::transcript::with_note(title, engine.continues_text(&row, hide));
     let header = |from: usize, to: usize, more: &str| {
         crate::t!(
@@ -607,28 +741,83 @@ fn read(engine: &Engine, a: &Value) -> Result<String> {
         pack.reserve(text);
     }
     // Only the messages that are shown count, each with its number.
-    let shown: Vec<usize> = (0..total).filter(|&i| include_tools || messages[i].role != Role::Tool).collect();
-    let mut fits = |i: usize| {
-        let md = to_markdown("", &messages[i..i + 1], opts(i));
-        // Without the line for the title.
-        let md = md.split_once("\n\n").map(|(_, md)| md.to_string()).unwrap_or_default();
-        pack.add(&md).then_some(md)
+    let shown: Vec<usize> = (0..total).filter(|&i| include_tools || messages[i].role != Role::Tool || from.is_some() && i == offset).collect();
+    // A message if there is room for it, or the part of it from character
+    // `start` on, and where that ends if more follows.
+    let mut fits = |i: usize, start: Option<usize>| -> Option<(String, Option<usize>)> {
+        let (head, body) = message(&messages[i], opts(i));
+        let at = start.unwrap_or(0);
+        let rest = after(&body, at);
+        let part = beginning(rest, if start.is_some() { pack.holds(rest) } else { CLIP });
+        let mut md = format!("{head}\n\n{}{part}", if at > 0 { "…" } else { "" });
+        let more = part.len() < rest.len();
+        let end = at + part.chars().count();
+        if more {
+            md.push_str(&crate::t!(
+                "…\n\n[这条消息还有 {} 个字符。接着读：offset={i}, from={end}]",
+                "…\n\n[{} more characters in this message. To read on: offset={i}, from={end}]",
+                rest[part.len()..].chars().count()
+            ));
+        }
+        md.push_str("\n\n");
+        pack.add(&md).then_some((md, more.then_some(end)))
     };
-    if let Some(last) = whole(a, "last")?.filter(|&n| n > 0) {
+    if let Some(last) = last {
         // From the end backwards, as the end is what was asked for.
-        let asked = &shown[shown.len().saturating_sub(last.min(400) as usize)..];
-        let mut texts: Vec<String> = asked.iter().rev().map_while(|&i| fits(i)).collect();
+        let asked = &shown[shown.len().saturating_sub(last)..];
+        let mut texts: Vec<String> = asked.iter().rev().map_while(|&i| Some(fits(i, None)?.0)).collect();
         texts.reverse();
         let from = asked.get(asked.len() - texts.len()).map_or(total, |i| i + 1);
         let more = if texts.len() < asked.len() { earlier(asked[0]) } else { String::new() };
         return Ok(header(from, total, &more) + &title + &texts.concat());
     }
+    if let Some(at) = from.filter(|&at| at > 0) {
+        let long = message(&messages[offset], opts(offset)).1.chars().count();
+        if at >= long {
+            return Ok(crate::t!("消息 #{} 没有更多内容了：它共 {long} 个字符。", "Nothing more in message #{}: it has {long} characters.", offset + 1));
+        }
+    }
     let here = &shown[shown.partition_point(|&i| i < offset)..];
-    let texts: Vec<String> = here.iter().take(limit).map_while(|&i| fits(i)).collect();
     // Up to and including the last one shown, or all there is if none follows.
-    let end = if texts.len() < here.len() { here[texts.len() - 1] + 1 } else { total };
-    let more = if end < total { format!("next: offset={end}\n") } else { String::new() };
-    Ok(header((offset + 1).min(total), end, &more) + &title + &texts.concat())
+    let (mut out, mut end, mut more) = (String::new(), total, String::new());
+    for (n, &i) in here.iter().enumerate() {
+        let start = from.filter(|_| i == offset);
+        match if n < limit { fits(i, start) } else { None } {
+            // As much of a long message as there is room for: it comes first.
+            Some((md, Some(at))) if start.is_some() => {
+                out.push_str(&md);
+                (end, more) = (i + 1, format!("next: offset={i}, from={at}\n"));
+                break;
+            }
+            Some((md, _)) => out.push_str(&md),
+            None => {
+                end = here[n - 1] + 1;
+                more = format!("next: offset={end}\n");
+                break;
+            }
+        }
+    }
+    Ok(header((offset + 1).min(total), end, &more) + &title + &out)
+}
+
+/// One message as Markdown: its heading, and its text.
+pub(crate) fn message(turn: &Turn, opts: RenderOpts) -> (String, String) {
+    let md = to_markdown("", std::slice::from_ref(turn), opts);
+    // First comes the line for the title.
+    let mut parts = md.splitn(3, "\n\n").skip(1).map(|p| p.trim_end().to_string());
+    (parts.next().unwrap_or_default(), parts.next().unwrap_or_default())
+}
+
+/// A text without its first `n` characters.
+fn after(text: &str, n: usize) -> &str {
+    &text[text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)..]
+}
+
+/// The first `n` characters of a text. None of a secret at the end, unless
+/// that would leave nothing: then reading on would never get past it.
+pub(crate) fn beginning(text: &str, n: usize) -> &str {
+    let whole = &text[..text.len() - after(text, n).len()];
+    Some(crate::redact::cut_at(text, whole.len())).filter(|t| !t.is_empty()).unwrap_or(whole)
 }
 
 fn stats(engine: &Engine) -> Result<String> {
@@ -640,12 +829,12 @@ fn stats(engine: &Engine) -> Result<String> {
     for r in &rows {
         let t = if r.meta.started > 0 { r.meta.started } else { r.mtime };
         if let Some(d) = chrono::DateTime::from_timestamp_millis(t) {
-            *by_month.entry(d.format("%Y-%m").to_string()).or_default() += 1;
+            *by_month.entry(d.with_timezone(&chrono::Local).format("%Y-%m").to_string()).or_default() += 1;
         }
         if !r.meta.model.is_empty() {
-            *by_model.entry(r.meta.model.clone()).or_default() += 1;
+            *by_model.entry(crate::usage::model_name(r.agent, &r.meta.model)).or_default() += 1;
         }
-        let p = by_project.entry(r.meta.project_name()).or_default();
+        let p = by_project.entry(crate::redact::mask(&r.meta.project_name())).or_default();
         p.0 += 1;
         p.1 += r.size;
     }
@@ -700,6 +889,10 @@ fn cli_exe(exe: std::path::PathBuf) -> std::path::PathBuf {
 /// approve in hibernut. All the others just read.
 const ASKS_FIRST: [&str; 2] = ["restore_session", "archive_sessions"];
 
+fn asks_first(tool: &Value) -> bool {
+    ASKS_FIRST.iter().any(|n| tool["name"] == *n)
+}
+
 /// Where Antigravity (app and command line alike) looks for MCP servers.
 /// https://antigravity.google/docs/mcp
 fn agy_config() -> std::path::PathBuf {
@@ -716,7 +909,7 @@ fn agy_snippet(exe: &str) -> String {
 pub fn info() -> Result<Value> {
     let exe = cli_exe(std::env::current_exe()?).to_string_lossy().to_string();
     let tools = tools();
-    let tools: Vec<Value> = tools.as_array().into_iter().flatten().map(|t| json!({"name": t["name"], "asks_first": ASKS_FIRST.iter().any(|n| t["name"] == *n)})).collect();
+    let tools: Vec<Value> = tools.as_array().into_iter().flatten().map(|t| json!({"name": t["name"], "asks_first": asks_first(t)})).collect();
     Ok(json!({
         "command": exe,
         "antigravity": {"file": agy_config(), "json": agy_snippet(&exe)},
@@ -813,19 +1006,42 @@ mod pack_tests {
     use super::*;
 
     #[test]
-    fn counts_chinese_in_full_and_the_rest_by_quarters() {
-        assert_eq!(Pack::cost("检查点，"), 16);
-        assert_eq!(Pack::cost("checkpoint 😀"), 12);
+    fn counts_what_a_tokenizer_would_or_more() {
+        // In quarters of a token. The real numbers are those of o200k_base.
+        for (text, real) in [
+            ("检查点，", 3),
+            ("The quick brown fox jumps over the lazy dog", 9),
+            ("aaaaaaaa-1111-4222-8333-000000000001", 15),
+            (r#"{"id":1,"path":"/w/a.rs"}"#, 12),
+        ] {
+            assert!(Pack::cost(text) >= real * 4, "{text}: {}", Pack::cost(text));
+        }
         let mut p = Pack::default();
-        assert!(p.add(&"中".repeat(MAX_TOKENS - 1)));
+        assert!(p.add(&"中".repeat(6399)));
         assert!(!p.add("two words"), "no part of it");
-        assert!(p.add("four"));
+        assert!(p.add("fives"));
         assert!(!p.add("x"));
         // Too long by itself: still in, or asking again would give the same.
         let mut p = Pack::default();
         p.reserve("title");
-        assert!(p.add(&"中".repeat(MAX_TOKENS + 1)));
+        assert!(p.add(&"中".repeat(6401)));
         assert!(!p.add("x"));
+        // What it says it holds goes in, with a heading and a note.
+        let mut p = Pack::default();
+        p.reserve(&"x".repeat(1000));
+        let n = p.holds(&"中".repeat(9000));
+        assert_eq!(n, 6000);
+        assert!(p.add("**AI** · #7") && p.add(&"中".repeat(n)) && p.add("[2 more characters in this message. To read on: offset=6, from=6000]"));
+    }
+
+    #[test]
+    fn a_long_text_is_taken_in_parts() {
+        let text = "日志 one 二 three";
+        assert_eq!((after(text, 3), after(text, 99), beginning(text, 5), beginning(text, 99)), ("one 二 three", "", "日志 on", text));
+        // A secret isn't cut in two, but one longer than a part doesn't stop the reading.
+        let text = format!("key: sk-ant-api03-{}", "aB3dE6gH9".repeat(9));
+        assert_eq!(beginning(&text, 20), "key: ");
+        assert_eq!(beginning(after(&text, 5), 20).len(), 20);
     }
 }
 
@@ -856,7 +1072,8 @@ mod cli_exe_tests {
         for t in arr {
             let asks = t["description"].as_str().unwrap().contains("request to approve") || t["description"].as_str().unwrap().contains("request the user must approve");
             let zh = t["description"].as_str().unwrap().contains("需要用户在 hibernut 里确认");
-            assert_eq!(super::ASKS_FIRST.iter().any(|n| t["name"] == *n), asks || zh, "{}", t["name"]);
+            assert_eq!(super::asks_first(t), asks || zh, "{}", t["name"]);
+            assert_eq!(t["annotations"]["readOnlyHint"], !(asks || zh), "{}", t["name"]);
         }
         let rm = arr.iter().find(|t| t["name"] == "recall_memory").expect("recall_memory tool registered");
         assert_eq!(rm["inputSchema"]["required"], json!(["query"]));

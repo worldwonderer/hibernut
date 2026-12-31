@@ -17,6 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod sessions;
+pub(crate) use sessions::folder_arg;
 
 #[derive(Parser)]
 #[command(name = "hibernut", version, about = "Archive old AI coding sessions, recall verbatim passages, and track token usage.")]

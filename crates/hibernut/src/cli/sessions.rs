@@ -474,7 +474,7 @@ pub struct RestoreArgs {
 
 /// A folder as typed: `~` and relative paths are taken from here, not from
 /// where a restored session would look.
-fn folder_arg(p: &str) -> Result<String> {
+pub fn folder_arg(p: &str) -> Result<String> {
     let p = p.trim();
     let full = match p.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => dirs::home_dir().map(|h| h.join(rest.trim_start_matches(['/', '\\']))).unwrap_or_else(|| p.into()),
