@@ -302,7 +302,7 @@ fn an_edited_thread_reads_as_one() {
     assert_eq!(e.archive(&[key(A)], ArchiveMode::Keep, false, &no_progress).unwrap().archived, [key(A)]);
     assert!(!zst.exists() && !newest.exists());
     assert_eq!(texts(&e, A), whole);
-    assert_eq!(e.restore(&key(A), &RestoreOpts::default()).unwrap().path, newest.to_string_lossy());
+    assert_eq!(Path::new(&e.restore(&key(A), &RestoreOpts::default()).unwrap().path), newest);
 }
 
 /// Two edits from the same place, and a file that is missing.
