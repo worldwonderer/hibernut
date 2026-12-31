@@ -283,6 +283,54 @@ fn every_way_to_archive_picks_the_same_sessions() {
     assert_eq!(text(&j["result"]["skipped"][0]["code"]), "already_archived", "{j}");
 }
 
+/// Claude Code would go on in a new file without the earlier messages.
+#[test]
+fn a_session_still_open_in_claude_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let (_, old) = four(&pc);
+    // Next to the folder of the sessions, as in ~/.claude.
+    let record = pc.dir("sessions").join("1.json");
+    let now = hibernut::util::now_ms();
+    put(&record, &json!({"pid": std::process::id(), "sessionId": A, "startedAt": now, "status": "idle"}).to_string(), 0);
+
+    let left = &old[1..];
+    assert_eq!(keys(&pc.json(&["sessions", "--can-archive"]).1["items"]), left);
+    let (ok, v) = pc.json(&["archive", "--dry-run"]);
+    assert!(ok && keys(&v["archived"]) == left, "{v}");
+    let it = &v["skipped_in_use"][0];
+    assert!(text(&it["key"]) == old[0] && text(&it["reason"]).contains("open in its tool"), "{v}");
+    let e = pc.engine();
+    let o = e.overview().unwrap();
+    assert_eq!((o.archivable, o.archivable_held), (2, 1));
+    drop(e);
+
+    // Not by name either, and not through the page or the library.
+    let (_, v) = pc.json(&["archive", A, "--yes"]);
+    assert_eq!((keys(&v["archived"]), keys(&v["skipped_in_use"])), (vec![], vec![old[0].clone()]), "{v}");
+    let web = Server::start(&pc, &["web", "--no-open"]);
+    let j = web.job("/api/archive", json!({"keys": [old[0]]}));
+    assert_eq!((keys(&j["result"]["archived"]), keys(&j["result"]["skipped_in_use"])), (vec![], vec![old[0].clone()]), "{j}");
+    drop(web);
+    let mut e = pc.engine();
+    let r = e.archive(&old[..1], ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert!(r.archived.is_empty() && r.skipped_in_use.len() == 1, "{r:?}");
+
+    // Opened after it was picked, while the archiving was running.
+    std::fs::remove_file(&record).unwrap();
+    let open = |stage: &str, _: usize, _: usize, _: &str| {
+        if stage == "verify" {
+            put(&record, &json!({"pid": std::process::id(), "sessionId": A, "startedAt": now}).to_string(), 0);
+        }
+    };
+    let r = e.archive(&old[..1], ArchiveMode::Keep, false, &open).unwrap();
+    assert!(r.archived.is_empty() && r.skipped_in_use.len() == 1, "{r:?}");
+
+    std::fs::remove_file(&record).unwrap();
+    let r = e.archive(&old[..1], ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{r:?}");
+}
+
 /// `--query` decides what is taken away, so it takes only sessions that have
 /// every word, wherever in them.
 #[test]

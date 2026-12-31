@@ -1312,8 +1312,8 @@ function overviewMetrics(o) {
 
 /** Old sessions there are, but none to archive now. */
 const heldText = (m) => L(
-  `${n(m.held)} 个会话超过 ${m.oldDays} 天未修改，但暂时不会归档：刚刚恢复过，或有较新的分叉会话还要用到。`,
-  `${sessionsN(m.held)} not modified for ${m.oldDays}+ days, but left alone for now: just restored, or still needed by a newer fork. `);
+  `${n(m.held)} 个会话超过 ${m.oldDays} 天未修改，但暂时不会归档：刚刚恢复过、还在工具里打开着，或有较新的分叉会话还要用到。`,
+  `${sessionsN(m.held)} not modified for ${m.oldDays}+ days, but left alone for now: just restored, still open in its tool, or needed by a newer fork. `);
 
 function butlerReportCard(o) {
   const m = overviewMetrics(o);

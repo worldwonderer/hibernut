@@ -56,6 +56,11 @@ pub fn in_use_error() -> std::io::Error {
     std::io::Error::other(Why { code: IN_USE, msg: crate::t!("正在使用中，先跳过", "In use; skipped") })
 }
 
+/// Of a session that isn't being used but is open in a terminal or an app.
+pub fn open_text() -> String {
+    crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first")
+}
+
 /// Which code an error is, from what caused it.
 pub fn code_of(e: &anyhow::Error) -> &'static str {
     for c in e.chain() {
@@ -284,9 +289,12 @@ impl Engine {
             };
             let mut rows = self.index.list_sessions(&f)?.0;
             self.mark_protected(&mut rows)?;
+            let open = self.open_in_tool();
             for r in rows.into_iter().filter(in_project) {
                 if r.mtime >= in_use {
                     out.skip(&r, IN_USE, crate::t!("正在使用", "In use"));
+                } else if open.contains(&r.key) {
+                    out.skip(&r, IN_USE, open_text());
                 } else if r.protected_until.is_some() {
                     out.skip(&r, GRACE, grace_text());
                 } else {
@@ -360,6 +368,7 @@ impl Engine {
             }
         }
         self.mark_protected(&mut rows)?;
+        let open = self.open_in_tool();
         for r in rows {
             let local = r.state == State::Local && r.device == self.cfg.device_id;
             if !local && sel.batch {
@@ -369,6 +378,8 @@ impl Engine {
                 out.skip(&r, code, reason);
             } else if local && r.mtime >= in_use {
                 out.skip(&r, IN_USE, crate::t!("正在使用", "In use"));
+            } else if local && open.contains(&r.key) {
+                out.skip(&r, IN_USE, open_text());
             } else if sel.batch && r.protected_until.is_some() {
                 out.skip(&r, GRACE, grace_text());
             } else {

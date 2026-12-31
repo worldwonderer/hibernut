@@ -1990,6 +1990,14 @@ impl Engine {
         Ok(self.unread().into_iter().find(|u| u.label == row.root))
     }
 
+    /// The sessions a running tool has open, also if nothing was written for
+    /// long. Without its file the tool would start a new one at the next
+    /// message, with only what comes after. Only Claude Code tells.
+    pub(crate) fn open_in_tool(&self) -> HashSet<String> {
+        let Some(root) = self.root("claude") else { return HashSet::new() };
+        agents::claude::open_sessions(&root.path).iter().map(|id| session_key(&root.label, id)).collect()
+    }
+
     /// Which of `keys` have to stay if the rest of them go: a session that isn't
     /// among them goes on from it, or one of them that has to stay itself does.
     pub(crate) fn still_needed(&self, keys: &[String]) -> Result<HashSet<String>> {
@@ -2131,6 +2139,7 @@ impl Engine {
         let mut ok: Vec<(String, u64)> = vec![];
         // Already put away: only where the compressed copy lives changes.
         let mut shift: Vec<(String, u64)> = vec![];
+        let open = self.open_in_tool();
         for key in keys {
             let Some(row) = self.index.session(key)? else {
                 rep.add(self.archive_item(key, archive::NOT_FOUND, crate::t!("找不到", "Not found")));
@@ -2145,6 +2154,8 @@ impl Engine {
                 rep.add(self.archive_item(key, archive::NOT_HERE, crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
                 rep.add(self.archive_item(key, archive::IN_USE, crate::t!("正在使用", "In use")));
+            } else if open.contains(key) {
+                rep.add(self.archive_item(key, archive::IN_USE, archive::open_text()));
             } else {
                 ok.push((key.clone(), row.size));
             }
@@ -2464,7 +2475,10 @@ impl Engine {
                 }
             }
         }
-        // It may have been forked while this was running.
+        // It may have been opened or forked while this was running.
+        if self.open_in_tool().contains(key) {
+            return Err(why(archive::IN_USE, archive::open_text()));
+        }
         if self.needed_on_disk(&root, &found)? {
             return Err(why(archive::NEEDED, archive::needed_text()));
         }
@@ -4957,8 +4971,10 @@ impl Engine {
             ..Default::default()
         };
         let protected = self.protected()?;
+        let open = self.open_in_tool();
+        let left_alone = |key: &str| protected.contains_key(key) || open.contains(key);
         let is_old = |r: &crate::index::SessionStat| r.state == State::Local && r.device == self.cfg.device_id && r.mtime < cutoff && r.mtime < in_use;
-        let old: Vec<String> = rows.iter().filter(|r| is_old(r) && !protected.contains_key(&r.key)).map(|r| r.key.clone()).collect();
+        let old: Vec<String> = rows.iter().filter(|r| is_old(r) && !left_alone(&r.key)).map(|r| r.key.clone()).collect();
         let held = self.still_needed(&old)?;
         let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
         for r in &rows {
@@ -4972,7 +4988,7 @@ impl Engine {
                     o.here += 1;
                     a.here += 1;
                     a.here_bytes += r.size;
-                    if is_old(r) && (held.contains(&r.key) || protected.contains_key(&r.key)) {
+                    if is_old(r) && (held.contains(&r.key) || left_alone(&r.key)) {
                         o.archivable_held += 1;
                     } else if is_old(r) {
                         a.archivable += 1;

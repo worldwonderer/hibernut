@@ -140,18 +140,33 @@ fn autolauncher() -> Option<auto_launch::AutoLaunch> {
     b.build().ok()
 }
 
-/// Turn on "start at login" the first time an installed copy runs.
+/// Whether macOS runs this copy from a disk image or from a temporary place, as
+/// it does with a download that wasn't moved. Neither is there at the next login.
+fn is_passing(exe: &str) -> bool {
+    cfg!(target_os = "macos") && !exe.contains("/Applications/") && (exe.starts_with("/Volumes/") || exe.contains("/AppTranslocation/"))
+}
+
+/// Whether this copy is where it will stay.
+fn is_installed(exe: &str) -> bool {
+    if cfg!(target_os = "macos") { exe.contains("/Applications/") && !exe.contains("/AppTranslocation/") } else { !exe.contains("target") }
+}
+
+fn this_exe() -> String {
+    std::env::current_exe().unwrap_or_default().to_string_lossy().to_string()
+}
+
+/// Turn on "start at login" the first time an installed copy runs. One that
+/// isn't installed, such as in the disk image, leaves that to the one that is.
 fn first_run_autostart(paths: &Paths) {
     let marker = paths.data_dir.join("desktop-first-run");
     if marker.exists() || std::env::var_os("HIBERNUT_HOME").is_some() {
         return;
     }
-    let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().to_string();
-    let installed = if cfg!(target_os = "macos") { exe.contains("/Applications/") } else { !exe.contains("target") };
-    if installed {
-        if let Some(a) = autolauncher() {
-            let _ = a.enable();
-        }
+    if !is_installed(&this_exe()) {
+        return;
+    }
+    if let Some(a) = autolauncher() {
+        let _ = a.enable();
     }
     let _ = hibernut::util::write_atomic(&marker, b"1");
 }
@@ -391,7 +406,7 @@ fn main() -> anyhow::Result<()> {
     let pause = MenuItem::new(pause_text(cfg.paused), true, None);
     let update_item = MenuItem::new(s("检查更新…", "Check for Updates…"), true, None);
     let mut update_latest = String::new();
-    let login = CheckMenuItem::new(s("开机时启动", "Start at Login"), true, autolauncher().and_then(|a| a.is_enabled().ok()).unwrap_or(false), None);
+    let login = CheckMenuItem::new(s("开机时启动", "Start at Login"), !is_passing(&this_exe()), autolauncher().and_then(|a| a.is_enabled().ok()).unwrap_or(false), None);
     let quit = MenuItem::new(s("退出 hibernut", "Quit hibernut"), true, None);
     let menu = Menu::new();
     menu.append_items(&[&status, &PredefinedMenuItem::separator(), &open_item, &backup, &pause, &login, &update_item, &PredefinedMenuItem::separator(), &quit])?;
@@ -608,4 +623,25 @@ fn hibernut_hash(s: &str) -> String {
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_installed_copy_starts_at_login() {
+        let bin = "hibernut.app/Contents/MacOS/hibernut-desktop";
+        for (at, installed, passing) in [
+            ("/Applications/", true, false),
+            ("/Users/me/Applications/", true, false),
+            ("/Volumes/Work/Applications/", true, false),
+            ("/Volumes/hibernut/", false, true),
+            ("/private/var/folders/ab/T/AppTranslocation/0A1B/d/", false, true),
+            ("/Users/me/Downloads/", false, false),
+        ] {
+            let exe = format!("{at}{bin}");
+            assert_eq!((is_installed(&exe), is_passing(&exe)), (installed, passing), "{exe}");
+        }
+    }
 }

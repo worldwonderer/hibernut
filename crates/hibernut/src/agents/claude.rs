@@ -25,6 +25,34 @@ pub fn cleanup(root: &Path) -> (u32, PathBuf) {
     (days.map_or(30, |d| d as u32), file)
 }
 
+/// The sessions Claude Code has open right now. Every running one keeps a
+/// record, `sessions/<pid>.json`. That isn't documented, so whatever is missing
+/// or looks different there only means that nothing is known to be open.
+pub fn open_sessions(root: &Path) -> Vec<String> {
+    let dir = projects_base(root).parent().unwrap_or(root).join("sessions");
+    let mut open: Vec<(u32, i64, String)> = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(v) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+        let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0);
+        if let (Some(pid), Some(id)) = (pid, v["sessionId"].as_str()) {
+            open.push((pid, v["startedAt"].as_i64().unwrap_or(i64::MAX), id.to_string()));
+        }
+    }
+    if open.is_empty() {
+        return vec![];
+    }
+    let running = crate::util::running_since(&open.iter().map(|o| o.0).collect::<Vec<_>>());
+    // After a crash the record stays, and its number may be another program's by
+    // now: one that started later. The clock may have been set in between.
+    const SLACK: i64 = 10 * 60_000;
+    open.retain(|(pid, started, _)| running.get(pid).is_some_and(|since| *since <= started.saturating_add(SLACK)));
+    open.into_iter().map(|o| o.2).collect()
+}
+
 /// What CLAUDE_CONFIG_DIR has to be for Claude to use `root`. None if its
 /// sessions aren't in a folder `projects`: Claude can't be told of that one.
 pub fn config_dir(root: &Path) -> Option<&Path> {
@@ -133,6 +161,31 @@ mod tests {
             project_dir_name("/Users/me/code/muses/.claude/worktrees/a1"),
             "-Users-me-code-muses--claude-worktrees-a1"
         );
+    }
+
+    #[test]
+    fn only_a_running_claude_has_a_session_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(open_sessions(&root).is_empty(), "no records");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me, now) = (std::process::id(), crate::util::now_ms());
+        let put = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+        put("1.json", format!(r#"{{"pid":{me},"sessionId":"open","startedAt":{now}}}"#));
+        put("2.json", format!(r#"{{"pid":{me},"sessionId":"no-time"}}"#));
+        put("3.json", format!(r#"{{"pid":{me},"sessionId":"number-used-again","startedAt":{}}}"#, now - 86_400_000));
+        put("4.json", format!(r#"{{"pid":999999999,"sessionId":"gone","startedAt":{now}}}"#));
+        put("5.json", format!(r#"{{"pid":0,"sessionId":"zero","startedAt":{now}}}"#));
+        put("6.json", "{\"pid\":".into());
+        put("7.json", r#"["another format"]"#.into());
+        put("8.key", format!(r#"{{"pid":{me},"sessionId":"no-record","startedAt":{now}}}"#));
+        for r in [&root, &tmp.path().to_path_buf()] {
+            let mut open = open_sessions(r);
+            open.sort();
+            assert_eq!(open, ["no-time", "open"]);
+        }
     }
 
     #[test]
