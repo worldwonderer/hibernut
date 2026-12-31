@@ -217,6 +217,8 @@ Old Antigravity conversations (`.pb` files) can be archived and restored like th
 
 Only conversations of your own are listed as sessions. Sub‑agent threads are archived together with the session that started them. Headless `codex exec` runs stay where they are. Both count in **Usage**.
 
+Links inside a session are kept as links. A link to a file elsewhere is saved as a copy of that file. A folder elsewhere that a session links to is neither saved nor removed.
+
 ## Privacy and safety
 
 - **Scanning only reads.** Listing, searching, and counting usage never change session files. Archiving removes an original only after the stored copy was verified.

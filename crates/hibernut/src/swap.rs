@@ -11,7 +11,7 @@
 //! the log that belongs to it, or none: a second name for the log first, then
 //! the database away, the logs changed, and the new database at last.
 
-use crate::agents::ASIDE;
+use crate::agents::{is_link, ASIDE};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
@@ -102,8 +102,21 @@ fn file_digest(f: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
     Ok(u64::from_le_bytes(out.as_bytes()[..8].try_into().unwrap()))
 }
 
+/// Whether there is something with this name, also a link to nothing.
+fn there(p: &Path) -> bool {
+    p.symlink_metadata().is_ok()
+}
+
 /// Content-and-metadata stamp invariant under `rename` / `hard_link` (never depends on path name).
+/// Of a link, not of what it leads to: only the link is moved, and that may
+/// lead nowhere while the rest is.
 pub fn size_and_time(p: &Path) -> Option<Stamp> {
+    if is_link(p) {
+        let to = std::fs::read_link(p).ok()?;
+        let to = to.as_os_str().as_encoded_bytes();
+        let digest = blake3::hash(to).as_bytes()[..8].try_into().unwrap();
+        return Some(Stamp(to.len() as u64, 0, Some(u64::from_le_bytes(digest))));
+    }
     match std::fs::File::open(p) {
         Ok(mut f) => {
             let m = f.metadata().ok()?;
@@ -157,7 +170,7 @@ pub struct Step {
 
 impl Step {
     fn aside(&self) -> bool {
-        self.old.as_ref().is_some_and(|old| old.exists()) && !self.two_names()
+        self.old.as_ref().is_some_and(|old| there(old)) && !self.two_names()
     }
 
     /// What is there has its second name already, and still the first.
@@ -166,7 +179,7 @@ impl Step {
     }
 
     fn placed(&self) -> bool {
-        self.put.is_some() && self.new.as_ref().is_some_and(|new| !new.exists())
+        self.put.is_some() && self.new.as_ref().is_some_and(|new| !there(new))
     }
 
     /// Where new databases go that a tool made in this one's place. The same
@@ -182,11 +195,11 @@ impl Step {
     }
 
     fn free_beside(&self) -> PathBuf {
-        self.names_beside().find(|p| !p.exists()).unwrap_or_else(|| beside(&self.path))
+        self.names_beside().find(|p| !there(p)).unwrap_or_else(|| beside(&self.path))
     }
 
     fn last_beside(&self) -> Option<PathBuf> {
-        self.names_beside().take_while(|p| p.exists()).last()
+        self.names_beside().take_while(|p| there(p)).last()
     }
 
     /// SQLite takes an empty log for none, and uses it for a new database.
@@ -236,7 +249,7 @@ fn link(from: &Path, to: &Path) -> std::io::Result<()> {
 fn rm(path: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     tests::about_to();
-    std::fs::remove_file(path)
+    crate::agents::remove_file(path)
 }
 
 /// Windows doesn't let go of a file that a tool has open, nor of any other name
@@ -280,7 +293,7 @@ fn can_move(path: &Path) -> bool {
     #[cfg(test)]
     return !tests::HELD.with_borrow(|h| h.iter().any(|f| same_file::is_same_file(f, path).unwrap_or(false)));
     #[cfg(not(test))]
-    return path.exists();
+    return there(path);
 }
 
 fn in_use() -> std::io::Error {
@@ -356,7 +369,7 @@ impl Swap {
     /// empty one too: a tool that has only opened it writes there later.
     fn new_log(&self, db: &Path) -> bool {
         let log = with_end(db, "-wal");
-        db.extension().is_some_and(|e| e == "db") && log.exists() && self.steps.iter().all(|s| s.path != log)
+        db.extension().is_some_and(|e| e == "db") && there(&log) && self.steps.iter().all(|s| s.path != log)
     }
 
     /// The databases that are changed here, or only their logs.
@@ -405,7 +418,7 @@ impl Swap {
         let Some(old) = &s.old else { return Ok(()) };
         if s.two_names() {
             rm(&s.path)?;
-        } else if strict || s.path.exists() {
+        } else if strict || there(&s.path) {
             mv(&s.path, old)?;
         }
         if strict && (s.changed(old) || self.new_log(&s.path)) {
@@ -420,13 +433,13 @@ impl Swap {
         if strict && is_open(db) {
             return Err(crate::archive::why(crate::archive::IN_USE, crate::archive::open_text()));
         }
-        for s in it.iter().chain(&logs).filter(|s| s.path.exists()) {
+        for s in it.iter().chain(&logs).filter(|s| there(&s.path)) {
             if !can_move(&s.path) {
                 return Err(s.failed(in_use()));
             }
         }
         for l in &logs {
-            if let Some(old) = l.old.as_ref().filter(|old| !l.is_shm() && !l.is_empty_log() && !old.exists() && l.path.exists()) {
+            if let Some(old) = l.old.as_ref().filter(|old| !l.is_shm() && !l.is_empty_log() && !there(old) && there(&l.path)) {
                 // Where files can't have two names, it's moved a moment later. A
                 // tool that starts right then may remove it; it's in the backup.
                 let _ = link(&l.path, old);
@@ -440,7 +453,7 @@ impl Swap {
         }
         if let Some((s, new)) = it.and_then(|s| Some((s, s.new.as_ref().filter(|_| !s.placed())?))) {
             // Someone else's; it isn't in a backup.
-            let put = if s.path.exists() { Err(std::io::ErrorKind::AlreadyExists.into()) } else { mv(new, &s.path) };
+            let put = if there(&s.path) { Err(std::io::ErrorKind::AlreadyExists.into()) } else { mv(new, &s.path) };
             put.map_err(|e| s.failed(e))?;
         }
         Ok(())
@@ -468,11 +481,11 @@ impl Swap {
 
     /// What was there, back in its place.
     fn put_back(&self, s: &Step) -> Result<()> {
-        let Some(old) = s.old.as_ref().filter(|old| old.exists()) else { return Ok(()) };
+        let Some(old) = s.old.as_ref().filter(|old| there(old)) else { return Ok(()) };
         if s.two_names() {
             return Ok(rm(old)?);
         }
-        if s.path.exists() && database(&s.path).is_none_or(|db| db == s.path) {
+        if there(&s.path) && database(&s.path).is_none_or(|db| db == s.path) {
             self.set_beside(s)?;
         }
         Ok(mv(old, &s.path)?)
@@ -491,7 +504,7 @@ impl Swap {
         for end in ["-wal", "-shm"] {
             let log = with_end(&s.path, end);
             let was_there = end == "-wal" && self.steps.iter().any(|l| l.path == log && !l.is_empty_log() && (l.two_names() || !l.aside() && size_and_time(&log) == l.was));
-            if log.exists() && !was_there {
+            if there(&log) && !was_there {
                 let to = with_end(&to, end);
                 let linked = link(&log, &to).is_ok() || same_file::is_same_file(&log, &to).unwrap_or(false);
                 logs.push((log, to, linked));
@@ -516,14 +529,14 @@ impl Swap {
     /// `set_beside` was stopped after the database: its logs go there too.
     fn rest_beside(&self, db: &Path) -> Result<()> {
         let (it, logs) = self.steps_of(db);
-        let Some(to) = it.filter(|s| s.aside() && !db.exists()).and_then(Step::last_beside) else { return Ok(()) };
+        let Some(to) = it.filter(|s| s.aside() && !there(db)).and_then(Step::last_beside) else { return Ok(()) };
         for end in ["-wal", "-shm"] {
             let (log, to) = (with_end(db, end), with_end(&to, end));
             let now = size_and_time(&log);
             let known = |l: &&Step| l.path == log && (l.two_names() || l.is_shm() || l.is_empty_log() || if l.placed() { now == l.put } else { !l.aside() && now == l.was });
             if same_file::is_same_file(&log, &to).unwrap_or(false) {
                 rm(&log)?;
-            } else if now.is_some() && !to.exists() && !logs.iter().any(known) {
+            } else if now.is_some() && !there(&to) && !logs.iter().any(known) {
                 // Only where files can't have two names.
                 mv(&log, &to)?;
             }
@@ -550,14 +563,14 @@ impl Swap {
         for s in self.others() {
             let put = self.take(s, true).and_then(|()| match &s.new {
                 // Someone else's; it isn't in a backup.
-                Some(_) if s.path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
+                Some(_) if there(&s.path) => Err(std::io::ErrorKind::AlreadyExists.into()),
                 Some(new) => mv(new, &s.path),
                 None => Ok(()),
             });
             put.map_err(|e| s.failed(e))?;
         }
         // The tool may have gone on with one that was taken away first.
-        if self.steps.iter().any(|s| s.new.is_none() && s.old.as_ref().is_some_and(|old| s.path.exists() || s.changed(old) || self.new_log(&s.path))) {
+        if self.steps.iter().any(|s| s.new.is_none() && s.old.as_ref().is_some_and(|old| there(&s.path) || s.changed(old) || self.new_log(&s.path))) {
             return Err(in_use().into());
         }
         Ok(())
@@ -586,14 +599,14 @@ impl Swap {
         }
         let (it, logs) = self.steps_of(db);
         let aside = it.is_some_and(Step::aside);
-        if let Some(s) = it.filter(|_| aside && db.exists()) {
+        if let Some(s) = it.filter(|_| aside && there(db)) {
             self.set_beside(s)?;
         }
         if aside {
             return self.bring_back(db);
         }
         // Not to a database that the tool has gone on with.
-        let keep_out = went_on && db.exists();
+        let keep_out = went_on && there(db);
         logs.into_iter().filter(|l| !keep_out || l.two_names()).try_for_each(|l| self.put_back(l))
     }
 
@@ -607,7 +620,7 @@ impl Swap {
         }
         for l in logs.iter().rev().filter(|l| l.aside()) {
             let Some(old) = &l.old else { continue };
-            if l.path.exists() {
+            if there(&l.path) {
                 rm(&l.path)?;
             }
             // An empty one would be used for a new database, under both names.
@@ -615,7 +628,7 @@ impl Swap {
                 mv(old, &l.path)?;
             }
         }
-        if db.exists() {
+        if there(db) {
             // Once more, later.
             return Err(in_use().into());
         }
@@ -625,7 +638,7 @@ impl Swap {
     /// Take a new database and its logs out again.
     fn take_out(&self, db: &Path) -> Result<()> {
         let (it, logs) = self.steps_of(db);
-        for s in it.into_iter().chain(logs).filter(|s| s.placed() && s.path.exists()) {
+        for s in it.into_iter().chain(logs).filter(|s| s.placed() && there(&s.path)) {
             mv(&s.path, s.new.as_ref().unwrap_or(&s.path))?;
         }
         Ok(())
@@ -634,7 +647,7 @@ impl Swap {
     /// Remove the new files that didn't get to their place.
     pub fn drop_new(&self) {
         for p in self.steps.iter().filter_map(|s| s.new.as_ref()) {
-            let _ = std::fs::remove_file(p);
+            let _ = crate::agents::remove_file(p);
         }
     }
 
@@ -642,7 +655,7 @@ impl Swap {
     /// look at it: that isn't in a backup.
     fn keep_changed(&self) -> Result<()> {
         let old = |s: &Step| s.old.clone().filter(|_| s.keep.is_none() && s.aside()).map(|p| (p, s.was));
-        let new = |s: &Step| s.new.clone().filter(|new| s.put.is_some() && new.exists()).map(|p| (p, s.put));
+        let new = |s: &Step| s.new.clone().filter(|new| s.put.is_some() && there(new)).map(|p| (p, s.put));
         let changed = |(p, then): &(PathBuf, Option<Stamp>)| written(p) && size_and_time(p) != *then;
         for side in [&old as &dyn Fn(&Step) -> Option<(PathBuf, Option<Stamp>)>, &new] {
             for db in self.databases() {
@@ -655,7 +668,7 @@ impl Swap {
                 let log = logs.into_iter().filter(|l| !l.is_shm()).find_map(side);
                 let to = it.map_or_else(|| beside(&db), Step::free_beside);
                 // Stopped here after the log?
-                let half = content.is_some() && with_end(&to, "-wal").exists();
+                let half = content.is_some() && there(&with_end(&to, "-wal"));
                 if !half && !content.iter().chain(&log).any(changed) {
                     continue;
                 }
@@ -679,7 +692,7 @@ impl Swap {
     pub fn clean(&self) -> Result<()> {
         self.keep_changed()?;
         for s in &self.steps {
-            if let (Some(old), Some(keep)) = (s.old.as_ref().filter(|old| old.exists()), &s.keep) {
+            if let (Some(old), Some(keep)) = (s.old.as_ref().filter(|old| there(old)), &s.keep) {
                 mv(old, keep)?;
             }
         }
@@ -716,8 +729,8 @@ impl Swap {
             self.finish_database(&db)?;
         }
         for s in self.others() {
-            let placed = s.new.as_ref().is_some_and(|new| !new.exists());
-            if let Some(old) = s.old.as_ref().filter(|old| !placed && !old.exists()) {
+            let placed = s.new.as_ref().is_some_and(|new| !there(new));
+            if let Some(old) = s.old.as_ref().filter(|old| !placed && !there(old)) {
                 if size_and_time(&s.path) == s.was {
                     mv(&s.path, old)?;
                 }
@@ -725,13 +738,13 @@ impl Swap {
             let Some(new) = &s.new else { continue };
             if placed {
                 // Unless it got lost.
-                if !s.path.exists() {
+                if !there(&s.path) {
                     self.put_back(s)?;
                 }
                 continue;
             }
             // If the tool wrote one there since, that one is newer.
-            if !s.path.exists() {
+            if !there(&s.path) {
                 mv(new, &s.path)?;
             }
         }
@@ -742,17 +755,17 @@ impl Swap {
         self.rest_beside(db)?;
         // Or will, if it has it open.
         let went_on = self.went_on(db) || is_open(db);
-        if went_on && db.exists() {
+        if went_on && there(db) {
             // Both stay as they are now.
             return Ok(());
         }
         let (it, logs) = self.steps_of(db);
         let placed = it.is_some_and(Step::placed);
-        if placed && db.exists() {
+        if placed && there(db) {
             return Ok(());
         }
         // The new one can't be completed any more. The old one can.
-        let lost = placed || it.is_some() && logs.iter().any(|l| l.placed() && !l.is_shm() && !l.path.exists());
+        let lost = placed || it.is_some() && logs.iter().any(|l| l.placed() && !l.is_shm() && !there(&l.path));
         if !went_on && !lost {
             return self.swap_database(db, false);
         }
@@ -891,6 +904,51 @@ mod tests {
         put.undo().unwrap();
         put.drop_new();
         assert_eq!(files(dir.path()), some(&[("a", "new"), ("b", "2, longer"), ("c", "new")]));
+    }
+
+    /// Links go and come back as links, also once what they lead to is gone, and
+    /// what is at the other end stays.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_moved_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |f: &str| dir.path().join(f);
+        std::fs::create_dir(at("folder")).unwrap();
+        std::fs::write(at("folder/x"), "x").unwrap();
+        std::fs::write(at("file"), "1").unwrap();
+        let links = ["file", "folder", "nothing"].map(|to| {
+            let l = at(&format!("to-{to}"));
+            std::os::unix::fs::symlink(to, &l).unwrap();
+            l
+        });
+        let all: Vec<PathBuf> = std::iter::once(at("file")).chain(links.clone()).collect();
+        let away = || Swap::new(all.iter().map(|p| (p.clone(), false, size_and_time(p))));
+        let whole = || links.iter().all(|l| crate::agents::is_link(l)) && std::fs::read_to_string(at("to-file")).is_ok_and(|t| t == "1");
+        // Stopped after any of them, and undone.
+        for n in 0..=all.len() {
+            let mut swap = away();
+            swap.stage = Stage::Renaming;
+            for (from, to) in &renames(&swap)[..n] {
+                std::fs::rename(from, to).unwrap();
+            }
+            swap.recover().unwrap();
+            assert!(whole(), "stopped after {n}");
+        }
+        let mut swap = away();
+        swap.run().unwrap();
+        swap.undo().unwrap();
+        assert!(whole());
+        let mut swap = away();
+        swap.run().unwrap();
+        swap.clean().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the folder is left");
+        assert_eq!(std::fs::read_to_string(at("folder/x")).unwrap(), "x");
+        // One that was made to lead elsewhere meanwhile is someone's.
+        std::os::unix::fs::symlink("folder", &links[0]).unwrap();
+        let mut swap = Swap::new([(links[0].clone(), false, size_and_time(&links[0]))]);
+        std::fs::remove_file(&links[0]).unwrap();
+        std::os::unix::fs::symlink("file", &links[0]).unwrap();
+        assert!(swap.run().is_err() && crate::agents::is_link(&links[0]));
     }
 
     /// The tool opens a file again after it was set aside.

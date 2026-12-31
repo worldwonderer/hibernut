@@ -9,7 +9,7 @@
 //! Rows hold counts only (no text) and outlive the files they came from, so
 //! the numbers don't drop when a session is moved out or its tool cleans up.
 
-use crate::agents::{codex, stat, AgentKind, FileStat, Root};
+use crate::agents::{agy, codex, stat, AgentKind, FileStat, Root};
 use crate::index::Index;
 use crate::transcript::{parse_ts, Role, Turn};
 use anyhow::Result;
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 
 /// Bump when reading changes, so every file is read again. Known requests only
 /// ever grow (see `Index::add_usage`): to correct them, also clear those.
@@ -86,10 +87,20 @@ pub fn is_source(agent: AgentKind, rel: &str) -> bool {
 pub fn sources(root: &Root) -> Vec<Source> {
     let mut stats: Vec<FileStat> = vec![];
     match root.agent {
-        AgentKind::Claude => crate::agents::walk_files(&root.path, &root.path, &mut stats),
+        // Folders of projects may be links, those in a session aren't followed.
+        AgentKind::Claude => {
+            let list = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+            for path in list(&root.path).flat_map(|project| list(&project)) {
+                match path.is_dir() {
+                    true => crate::agents::walk_files(&root.path, &path, &mut stats),
+                    false => stats.extend(stat(&root.path, &path)),
+                }
+            }
+        }
         AgentKind::Codex => {
             for sub in ["sessions", "archived_sessions"] {
-                crate::agents::walk_files(&root.path, &root.path.join(sub), &mut stats);
+                let files = walkdir::WalkDir::new(root.path.join(sub)).follow_links(true).into_iter().flatten();
+                stats.extend(files.filter(|e| e.file_type().is_file()).filter_map(|e| stat(&root.path, e.path())));
             }
         }
         // The brain folders hold plenty of other files; go straight to the logs.
@@ -99,7 +110,7 @@ pub fn sources(root: &Root) -> Vec<Source> {
             }
         }
     }
-    stats.retain(|f| is_source(root.agent, &f.rel));
+    stats.retain(|f| f.link.is_none() && is_source(root.agent, &f.rel));
     let mut out: Vec<Source> = stats
         .into_iter()
         .map(|stat| {
@@ -123,6 +134,14 @@ pub fn sources(root: &Root) -> Vec<Source> {
                     Some(p) => s.session = p.clone(),
                     None => break,
                 }
+            }
+        }
+    }
+    if root.agent == AgentKind::Agy {
+        let started_by = agy::all_started_by(root);
+        for s in &mut out {
+            if let Some(by) = started_by.get(&s.session) {
+                s.session = by.clone();
             }
         }
     }
@@ -156,7 +175,17 @@ pub fn read(agent: AgentKind, r: &mut dyn Read, mtime: i64) -> std::io::Result<V
 }
 
 pub fn read_source(s: &Source) -> std::io::Result<Vec<Event>> {
-    read(s.agent, &mut std::fs::File::open(&s.path)?, s.stat.mtime)
+    read_file(s.agent, &s.session, &s.stat.rel, &mut std::fs::File::open(&s.path)?, s.stat.mtime)
+}
+
+/// `read` for a file of this session. Only its place tells that a thread of
+/// Antigravity was started by another one.
+pub fn read_file(agent: AgentKind, session: &str, rel: &str, r: &mut dyn Read, mtime: i64) -> std::io::Result<Vec<Event>> {
+    let mut events = read(agent, r, mtime)?;
+    if agent == AgentKind::Agy && !rel.starts_with(&format!("brain/{session}/")) {
+        events.iter_mut().filter(|e| e.kind.is_empty()).for_each(|e| e.kind = "subagent".into());
+    }
+    Ok(events)
 }
 
 fn read_lines(agent: AgentKind, r: &mut dyn BufRead, mtime: i64) -> std::io::Result<Vec<Event>> {
@@ -1329,6 +1358,42 @@ mod tests {
         assert_eq!(ev.len(), 2);
         assert_eq!((ev[0].input, ev[0].cache_read, ev[0].output), (700, 300, 9));
         assert_eq!((ev[1].model.as_str(), ev[1].input, ev[1].output), ("gemini-4-neon-high", 900, 40));
+    }
+
+    /// What a thread of Antigravity used counts for the conversation that started
+    /// it. A project's folder may be a link; what else a session links to isn't its own.
+    #[test]
+    fn whose_tokens_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |rel: &str, text: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let ids = [1, 2, 3].map(|n| format!("5a5a5a5a-1111-4222-8333-00000000000{n}"));
+        for (n, id) in ids.iter().enumerate() {
+            let step = json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":format!("2026-12-01T10:00:0{n}Z"),"model":"gemini-4-neon-high","input_tokens":700,"output_tokens":9});
+            put(&format!("agy/brain/{id}{AGY_LOG}"), &format!("{step}\n"));
+        }
+        put(&format!("agy/brain/{}/.system_generated/subagents/{}.json", ids[0], ids[1]), "{}");
+        let root = |label: &str, agent, path: &str| Root { label: label.into(), agent, path: dir.path().join(path) };
+        let mut got: Vec<_> = sources(&root("agy-ide", AgentKind::Agy, "agy")).iter().map(|s| (s.session.clone(), read_source(s).unwrap()[0].kind.clone())).collect();
+        got.sort();
+        assert_eq!(got, [(ids[0].clone(), String::new()), (ids[0].clone(), "subagent".into()), (ids[2].clone(), String::new())]);
+
+        put("claude/-w-app/s1.jsonl", "");
+        put("claude/-w-app/s1/subagents/x.jsonl", "");
+        put("other/s9.jsonl", "");
+        let mut want = vec![("s1".to_string(), "-w-app/s1.jsonl".to_string()), ("s1".into(), "-w-app/s1/subagents/x.jsonl".into())];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join("claude/-w-app/s1/other")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("other"), dir.path().join("claude/-w-link")).unwrap();
+            want.push(("s9".into(), "-w-link/s9.jsonl".into()));
+        }
+        let mut got: Vec<_> = sources(&root("claude", AgentKind::Claude, "claude")).into_iter().map(|s| (s.session, s.stat.rel)).collect();
+        got.sort();
+        assert_eq!(got, want);
     }
 
     #[test]

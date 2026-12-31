@@ -16,6 +16,18 @@ fn projects_base(root: &Path) -> Cow<'_, Path> {
     }
 }
 
+/// The folder with the projects in it, for whichever of the two is set.
+pub fn projects_dir(set: &Path) -> PathBuf {
+    // A new computer may only have the outer one, or not even that.
+    if set.ends_with(".claude") {
+        set.join("projects")
+    } else if set.ends_with("projects") {
+        set.to_path_buf()
+    } else {
+        projects_base(set).into_owned()
+    }
+}
+
 /// Claude Code deletes sessions whose file wasn't changed for a while: after
 /// how many days, and the file where that is set. 30 if nothing (valid) is.
 pub fn cleanup(root: &Path) -> (u32, PathBuf) {
@@ -129,7 +141,7 @@ pub fn describe(root: &Root, found: &Found) -> Result<(Meta, String)> {
     let main = found
         .files
         .iter()
-        .find(|f| f.rel.ends_with(".jsonl") && !f.rel.contains(&format!("{}/", found.id)))
+        .find(|f| f.link.is_none() && f.rel.ends_with(".jsonl") && !f.rel.contains(&format!("{}/", found.id)))
         .ok_or_else(|| anyhow::anyhow!("no transcript"))?;
     let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&main.rel), crate::transcript::SUMMARY_BUDGET)?;
     // The desktop app keeps the title it shows in <session>/custom-title.json.

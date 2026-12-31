@@ -213,6 +213,14 @@ pub(crate) fn grace_text() -> String {
     crate::t!("刚刚恢复，暂不归档", "Just restored, so left alone for now")
 }
 
+/// `state`: how it is put away.
+pub(crate) fn already_text(state: State) -> String {
+    match state {
+        State::Moved => crate::t!("已经移走了", "Already moved out"),
+        _ => crate::t!("已经归档了", "Already archived"),
+    }
+}
+
 pub(crate) fn needed_text() -> String {
     crate::t!("有较新的分叉会话还要用到它", "A newer fork still needs this conversation")
 }

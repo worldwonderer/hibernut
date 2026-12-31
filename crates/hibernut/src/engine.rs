@@ -633,7 +633,7 @@ impl Engine {
     fn out_of_sight(&self, m: &Manifest) -> bool {
         use std::io::ErrorKind::{NotADirectory, NotFound};
         let Some(root) = self.root(&m.root) else { return false };
-        m.files.iter().any(|f| std::fs::metadata(root.path.join(&f.stat.rel)).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory)))
+        m.files.iter().any(|f| std::fs::symlink_metadata(root.path.join(&f.stat.rel)).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory)))
     }
 
     /// Nothing may be changed going by an index that isn't used any more.
@@ -1341,8 +1341,8 @@ impl Engine {
     /// Whether its copy could be read.
     fn add_usage_archived(&self, row: &SessionRow) -> Result<bool> {
         let Ok(m) = self.manifest(&row.snapshot) else { return Ok(false) };
-        let files = m.files.iter().filter(|e| usage::is_source(row.agent, &e.stat.rel));
-        let read: std::io::Result<Vec<_>> = files.map(|e| usage::read(row.agent, &mut self.file_reader(e), e.stat.mtime)).collect();
+        let files = m.files.iter().filter(|e| e.stat.link.is_none() && usage::is_source(row.agent, &e.stat.rel));
+        let read: std::io::Result<Vec<_>> = files.map(|e| usage::read_file(row.agent, &row.session_id, &e.stat.rel, &mut self.file_reader(e), e.stat.mtime)).collect();
         let Ok(events) = read else { return Ok(false) };
         let tx = self.index.begin()?;
         self.index.add_usage(row.agent, &row.key, &events.concat())?;
@@ -1433,7 +1433,17 @@ impl Engine {
             (Some(f), _) => self.may_lack_files(root, f)?,
         };
         anyhow::ensure!(!part, "{}", unread.map(|u| u.text()).unwrap_or_default());
+        if let Some(f) = &found {
+            self.ensure_readable(root, f)?;
+        }
         Ok(found)
+    }
+
+    /// A folder in a session that can't be read must not be left out quietly.
+    fn ensure_readable(&self, root: &Root, f: &Found) -> Result<()> {
+        let unread = agents::unread_in(root, f).and_then(|u| first_unread(root, vec![u]));
+        anyhow::ensure!(unread.is_none(), "{}", unread.map(|u| u.text()).unwrap_or_default());
+        Ok(())
     }
 
     /// Whether a session that was found has files that weren't. Only for one of
@@ -1651,6 +1661,11 @@ impl Engine {
             Some(p) => self.index.snapshot_manifest(&p.id)?.and_then(|j| serde_json::from_str(&j).ok()),
             None => None,
         };
+        self.ensure_readable(root, f)?;
+        if matches!(reason, "archive" | "move") {
+            // Else it would be saved here each time, and never go.
+            ensure_all_own(root, f)?;
+        }
         let mut entries = vec![];
         for stat in &f.files {
             let path = root.path.join(&stat.rel);
@@ -1660,7 +1675,7 @@ impl Engine {
         // Nothing actually changed (only touched)?
         if let Some(pm) = &prev_manifest {
             let same = pm.files.len() == entries.len()
-                && entries.iter().all(|e| pm.files.iter().any(|p| p.stat.rel == e.stat.rel && p.hash == e.hash));
+                && entries.iter().all(|e| pm.files.iter().any(|p| p.stat.rel == e.stat.rel && p.stat.link == e.stat.link && p.hash == e.hash));
             if same {
                 // Only touched, or read again.
                 unchanged.extend(prev.map(|s| (key, SnapshotRow { fingerprint: f.fingerprint(), ..s })));
@@ -1707,6 +1722,9 @@ impl Engine {
     }
 
     fn read_into_packer(&self, path: &Path, stat: &FileStat, packer: &mut Packer, rep: &mut BackupReport) -> Result<FileEntry> {
+        if let Some(to) = &stat.link {
+            return Ok(FileEntry { stat: stat.clone(), hash: blake3::hash(to.as_bytes()).to_hex().to_string(), chunks: vec![], mode: 0 });
+        }
         let is_db = path.extension().map(|e| e == "db" || e == "db-wal").unwrap_or(false);
         if !is_db {
             // Stream: new chunks go straight into packs, so memory stays flat for huge files.
@@ -1727,7 +1745,7 @@ impl Engine {
             })?;
             let after = std::fs::metadata(path)?;
             return Ok(FileEntry {
-                stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after) },
+                stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after), link: None },
                 hash,
                 chunks,
                 mode: file_mode(&after),
@@ -1760,7 +1778,7 @@ impl Engine {
                     }
                 }
                 return Ok(FileEntry {
-                    stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after) },
+                    stat: FileStat { rel: stat.rel.clone(), size, mtime: crate::util::mtime_ms(&after), link: None },
                     hash,
                     chunks,
                     mode: file_mode(&after),
@@ -1874,6 +1892,8 @@ impl Engine {
     /// Read the conversation into `parsed`, from disk if it's here, else from its backup.
     fn read_conversation(&self, key: &str, snapshot: Option<&str>, mut parsed: Parsed) -> Result<(SessionRow, Parsed)> {
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+        let empty = || crate::t!("这个会话里没有任何对话内容", "There are no messages in this session");
+        let mut here = false;
         if row.state == State::Local && snapshot.is_none() {
             if let Some(root) = self.root(&row.root) {
                 let found = match self.find_on_disk(&root, &row.session_id) {
@@ -1885,12 +1905,13 @@ impl Engine {
                     if row.agent == AgentKind::Codex {
                         return Ok((row, agents::codex::read(&root, &found, parsed)?));
                     }
-                    let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
+                    let rels = found.rels();
                     if let Some(p) = agents::primary_file(row.agent, &row.session_id, &rels) {
                         parsed.read(row.agent, std::fs::File::open(root.path.join(&p))?, None);
                         return Ok((row, parsed.finish()));
                     }
-                    readable_format(row.agent, &rels)?;
+                    readable_format(row.agent, &row.session_id, &rels)?;
+                    here = true;
                 }
             }
         }
@@ -1899,6 +1920,7 @@ impl Engine {
             None if !row.snapshot.is_empty() => row.snapshot.clone(),
             None => match self.index.latest_snapshot(&row.root, &row.session_id)? {
                 Some(s) => s.id,
+                None if here => bail!("{}", empty()),
                 None => {
                     let root = self.root(&row.root).filter(|_| row.state == State::Local);
                     let unread = root.and_then(|r| first_unread(&r, agents::look(&r).unread));
@@ -1908,9 +1930,9 @@ impl Engine {
         };
         let m = self.manifest(&snap)?;
         self.find_packs_of(&m)?;
-        let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
-        readable_format(row.agent, &rels)?;
-        let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(|| crate::t!("备份里没有对话内容", "The backup has no conversation in it"))?;
+        let rels = m.rels();
+        readable_format(row.agent, &row.session_id, &rels)?;
+        let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(empty)?;
         // The parser takes an error for the end. A copy that can't be read
         // mustn't pass for a conversation without messages.
         let open = |rel: &String| Watched { inner: self.file_reader(m.files.iter().find(|f| f.stat.rel == *rel).unwrap()), error: None };
@@ -2153,7 +2175,7 @@ impl Engine {
             if mine && ((row.state == State::Archived && mode == ArchiveMode::Move) || (row.state == State::Moved && mode == ArchiveMode::Keep)) {
                 shift.push((key.clone(), row.size));
             } else if mine && row.state == if mode == ArchiveMode::Keep { State::Archived } else { State::Moved } {
-                rep.add(self.archive_item(key, archive::ALREADY, if mode == ArchiveMode::Keep { crate::t!("已经归档了", "Already archived") } else { crate::t!("已经移走了", "Already moved out") }));
+                rep.add(self.archive_item(key, archive::ALREADY, archive::already_text(row.state)));
             } else if row.state != State::Local || !mine {
                 rep.add(self.archive_item(key, archive::NOT_HERE, crate::t!("不在本机", "Not on this computer")));
             } else if row.mtime >= in_use_cutoff {
@@ -2421,6 +2443,10 @@ impl Engine {
             return Err(why(archive::GRACE, archive::grace_text()));
         }
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
+        if matches!(row.state, State::Archived | State::Moved) {
+            // By another process, since this one looked.
+            return Err(why(archive::ALREADY, archive::already_text(row.state)));
+        }
         let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
         let found = self.find_whole(&root, &row.session_id)?.ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
         if let Some(u) = self.forks_unknown(&row)? {
@@ -2452,6 +2478,12 @@ impl Engine {
         // Every file on disk must be in the snapshot, byte for byte, and restorable.
         for stat in &found.files {
             let e = m.files.iter().find(|e| e.stat.rel == stat.rel).ok_or_else(|| why(archive::CHANGED, crate::t!("备份缺少 {}", "The backup is missing {}", stat.rel)))?;
+            if stat.link != e.stat.link {
+                return Err(why(archive::CHANGED, crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel)));
+            }
+            if stat.link.is_some() {
+                continue;
+            }
             let disk = hash_file(&root.path.join(&stat.rel))?;
             if disk != e.hash {
                 return Err(why(archive::CHANGED, crate::t!("{} 和备份不一致", "{} doesn't match the backup", stat.rel)));
@@ -2567,10 +2599,15 @@ impl Engine {
     /// with `commit`, or none.
     fn remove_originals(&self, root: &Root, row: &SessionRow, found: &Found, commit: impl FnOnce() -> Result<()>) -> Result<u64> {
         self.check_finished(&row.key)?;
+        ensure_all_own(root, found)?;
+        let own_dirs = agents::own_dirs(root, found);
+        let freed = found.files.iter().filter(|s| !agents::is_link(&root.path.join(&s.rel))).map(|s| s.size).sum();
         let files = found.files.iter().map(|s| {
             let p = root.path.join(&s.rel);
             let was = match size_and_time(&p) {
-                Some(st) if stamp_matches_stat(st, s.size, s.mtime) => Some(st),
+                // Only the link goes, whatever became of the file it leads to.
+                Some(st) if agents::is_link(&p) => Some(st),
+                Some(st) if s.link.is_none() && stamp_matches_stat(st, s.size, s.mtime) => Some(st),
                 _ => Some(Stamp::stale(s.size)),
             };
             (p, false, was)
@@ -2594,11 +2631,9 @@ impl Engine {
         if swap.clean().is_ok() {
             self.note_finished(&row.key)?;
         }
-        let mut freed = 0;
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         for stat in &found.files {
             let p = root.path.join(&stat.rel);
-            freed += stat.size;
             let mut d = p.parent().map(Path::to_path_buf);
             while let Some(dir) = d {
                 if dir == root.path || !dir.starts_with(&root.path) {
@@ -2616,7 +2651,7 @@ impl Engine {
         let mut dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !keep.contains(d)).collect();
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for d in dirs {
-            if is_session_dir(root, &d, &row.session_id) {
+            if own_dirs.iter().any(|own| d.starts_with(own)) {
                 let _ = std::fs::remove_dir(&d);
             }
         }
@@ -3018,7 +3053,7 @@ impl Engine {
     pub fn already_here(&self, row: &SessionRow, project_dir: Option<&str>) -> Result<Option<RestoreReport>> {
         let here = Some(row).filter(|r| r.state == State::Local && r.device == self.cfg.device_id).and_then(|r| self.root(&r.root));
         let here = here.and_then(|rt| self.find_on_disk(&rt, &row.session_id).map(|f| (rt, f)));
-        if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).exists())) {
+        if let Some((root, found)) = here.filter(|(rt, f)| !f.files.is_empty() && f.files.iter().all(|s| rt.path.join(&s.rel).symlink_metadata().is_ok())) {
             let project = project_dir.map(project_folder).transpose()?.unwrap_or_else(|| row.meta.project.clone());
             let resume_proj = if row.agent == AgentKind::Claude && !project.is_empty() && !Path::new(&project).exists() {
                 ""
@@ -3026,8 +3061,7 @@ impl Engine {
                 project.as_str()
             };
             let resume = self.resume_command(&row.root, &row.session_id, resume_proj);
-            let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
-            let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &rels)).components().collect();
+            let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &found.rels())).components().collect();
             let hash = hash_file(&main).ok();
             // Nothing was written; it's as good as its backup if that has the same.
             let snap = self.current_snapshot(&row.root, &row.session_id)?.filter(|s| s.fingerprint == found.fingerprint());
@@ -3248,7 +3282,9 @@ impl Engine {
         // Where each file goes, and what it has there once that was checked.
         let mut rels: Vec<String> = vec![];
         let mut hashes: HashMap<PathBuf, String> = HashMap::new();
-        for e in &m.files {
+        let plain = m.files.iter().any(|e| e.stat.link.is_some()) && !opts.dry_run && !links_work(&root.path);
+        let files = if plain { without_links(&m.files) } else { m.files.clone() };
+        for e in &files {
             let mut rel = e.stat.rel.clone();
             if opts.as_new {
                 rel = renamed(&rel);
@@ -3259,7 +3295,7 @@ impl Engine {
                     rel = format!("{}{}", agents::claude::project_dir_name(&project), &rel[pos..]);
                 }
             }
-            let text_like = rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst");
+            let text_like = e.stat.link.is_none() && (rel.ends_with(".jsonl") || rel.ends_with(".json") || rel.ends_with(".jsonl.zst"));
             let transform = text_like && (opts.as_new || map.is_some());
             rels.push(rel.clone());
             let target = root.path.join(&rel);
@@ -3272,7 +3308,13 @@ impl Engine {
                 } else {
                     e.hash.clone()
                 };
-                if hash_file(&target)? == want {
+                let same = match &e.stat.link {
+                    Some(to) => same_link(&target, to),
+                    // One that leads to a folder, or nowhere, has no content.
+                    None if agents::is_link(&target) => hash_file(&target).is_ok_and(|h| h == want),
+                    None => hash_file(&target)? == want,
+                };
+                if same {
                     rep.skipped_same += 1;
                     hashes.insert(target.clone(), want);
                     if rel.ends_with(".db-wal") || rel.ends_with(".db-shm") {
@@ -3283,6 +3325,16 @@ impl Engine {
                 if !opts.force {
                     return Err(differs(&rel));
                 }
+            }
+            if let Some(link) = agents::link_on_the_way(&root, &new_id, &rel) {
+                bail!(
+                    "{}",
+                    crate::t!(
+                        "{} 现在是一个指向别处的文件夹链接，恢复会写到那个文件夹里，所以没有恢复。请先把这个链接移走或改名，再试一次。",
+                        "{} is a link to another folder now, and restoring would write into that one, so nothing was restored. Move or rename the link, then try again.",
+                        link.display()
+                    )
+                );
             }
             rep.bytes += e.stat.size;
             writes.push((target, e, transform, was));
@@ -3317,19 +3369,19 @@ impl Engine {
         }
         // Its database would take in a newer log that is still lying there.
         let mut logs: Vec<(PathBuf, Option<Stamp>)> = vec![];
-        let db = format!("conversations/{}.db", m.session_id);
-        if agent == AgentKind::Agy && m.files.iter().any(|e| e.stat.rel == db) {
-            let comes = writes.iter().any(|w| w.0 == root.path.join(&db));
+        for db in m.files.iter().map(|e| &e.stat.rel).filter(|r| agent == AgentKind::Agy && r.starts_with("conversations/") && r.ends_with(".db")) {
+            let mut goes = writes.iter().any(|w| w.0 == root.path.join(db));
             for end in ["-wal", "-shm"] {
-                let rel = format!("conversations/{}.db{end}", m.session_id);
+                let rel = format!("{db}{end}");
                 let path = root.path.join(&rel);
                 let was = size_and_time(&path);
                 // An empty one says nothing.
                 let log = end == "-wal" && was.is_some_and(|w| w.0 > 0);
-                if was.is_some() && (log || comes || !logs.is_empty()) && m.files.iter().all(|e| e.stat.rel != rel) {
+                if was.is_some() && (log || goes) && m.files.iter().all(|e| e.stat.rel != rel) {
                     if log && !opts.force {
                         return Err(differs(&rel));
                     }
+                    goes = true;
                     logs.push((path, was));
                 }
             }
@@ -3340,7 +3392,8 @@ impl Engine {
         // Nothing to write: it is all here as it should be.
         rep.already_local = rep.files == 0;
         rep.woken = !rep.already_local && !opts.dry_run;
-        let main: PathBuf = root.path.join(main_file(agent, &new_id, &rels)).components().collect();
+        let texts: Vec<String> = files.iter().zip(&rels).filter(|(e, _)| e.stat.link.is_none()).map(|(_, r)| r.clone()).collect();
+        let main: PathBuf = root.path.join(main_file(agent, &new_id, &texts)).components().collect();
         rep.path = main.to_string_lossy().into();
         rep.dir = folder_of(&main);
         if opts.dry_run {
@@ -3356,14 +3409,16 @@ impl Engine {
             }
             // It only looks at tools that are switched on.
             let own = self.current_snapshot(&m.root, &m.session_id)?.filter(|s| s.device == self.cfg.device_id);
-            let kept: HashSet<String> = match own {
-                Some(s) => self.manifest(&s.id)?.files.into_iter().map(|e| e.hash).collect(),
-                None => HashSet::new(),
-            };
+            let own = own.map(|s| self.manifest(&s.id)).transpose()?.map(|m| m.files).unwrap_or_default();
+            let kept: HashSet<&String> = own.iter().map(|e| &e.hash).collect();
             // Backups don't see what is left of a session without its main file.
             let rest = self.find_on_disk(&root, &m.session_id).is_none();
             for p in replaced.into_iter().filter(|p| !p.to_string_lossy().ends_with(".db-shm")) {
-                if kept.contains(&hash_file(p)?) || size_and_time(p).is_some_and(|s| s.0 == 0) {
+                let saved = match agents::is_link(p) {
+                    true => own.iter().any(|e| root.path.join(&e.stat.rel) == *p),
+                    false => kept.contains(&hash_file(p)?),
+                };
+                if saved || size_and_time(p).is_some_and(|s| s.0 == 0) {
                     continue;
                 }
                 if !rest {
@@ -3394,6 +3449,10 @@ impl Engine {
                 let write = || -> Result<String> {
                     if let Some(p) = target.parent() {
                         std::fs::create_dir_all(p)?;
+                    }
+                    if let Some(to) = &e.stat.link {
+                        agents::make_link(to, new, leads_to_folder(&files, e, target))?;
+                        return Ok(e.hash.clone());
                     }
                     // Private until it gets its own mode below, not the other way round.
                     let file = crate::util::private_file().write(true).create(true).truncate(true).open(new)?;
@@ -5337,10 +5396,76 @@ fn snapshot_row(m: &Manifest) -> SnapshotRow {
     }
 }
 
-/// Is `dir` a folder that belongs only to this session (safe to remove if empty)?
-fn is_session_dir(root: &Root, dir: &Path, id: &str) -> bool {
-    let Ok(rel) = dir.strip_prefix(&root.path) else { return false };
-    rel.components().any(|c| c.as_os_str().to_string_lossy().contains(id))
+/// Fails for a session that is in another place through a link to a folder. What
+/// is there may be more than the session, or needed by something else.
+fn ensure_all_own(root: &Root, found: &Found) -> Result<()> {
+    let link = found.files.iter().find_map(|f| agents::link_on_the_way(root, &found.id, &f.rel));
+    anyhow::ensure!(
+        link.is_none(),
+        "{}",
+        crate::t!(
+            "{} 是一个指向别处的文件夹链接。hibernut 不会移除链接另一头的文件，所以这个会话只能留在原处。如果要归档或删除它，请先用文件夹本身换下这个链接。",
+            "{} is a link to a folder somewhere else. hibernut doesn't remove files at the other end of a link, so this session stays. To archive or delete it, put the folder itself in place of the link first.",
+            link.unwrap_or_default().display()
+        )
+    );
+    Ok(())
+}
+
+/// Where in its session a link leads to, as `rel`. None if that is elsewhere.
+fn link_target(e: &FileEntry) -> Option<String> {
+    let to = e.stat.link.as_ref().filter(|to| !to.starts_with('/'))?;
+    let mut parts: Vec<&str> = e.stat.rel.split('/').collect();
+    parts.pop();
+    for part in to.split('/') {
+        match part {
+            "." => {}
+            ".." => _ = parts.pop()?,
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Windows has two kinds of links. `at`: where this one goes.
+fn leads_to_folder(files: &[FileEntry], e: &FileEntry, at: &Path) -> bool {
+    let inside = link_target(e).map(|to| to + "/");
+    inside.is_some_and(|dir| files.iter().any(|f| f.stat.rel.starts_with(&dir)))
+        || at.parent().zip(e.stat.link.as_ref()).is_some_and(|(p, to)| p.join(to).is_dir())
+}
+
+/// Whether what is there is the link that was saved.
+fn same_link(at: &Path, to: &str) -> bool {
+    let there = || at.parent().is_some_and(|p| same_file::is_same_file(at, p.join(to)).unwrap_or(false));
+    agents::is_link(at) && (std::fs::read_link(at).is_ok_and(|l| l == Path::new(to)) || there())
+}
+
+/// Whether links can be made where a session goes. Some drives have none, and
+/// Windows only lets those make one who may.
+fn links_work(dir: &Path) -> bool {
+    let Some(dir) = dir.ancestors().find(|d| d.is_dir()) else { return false };
+    let probe = dir.join(format!("{}{}", agents::ASIDE, uuid::Uuid::new_v4().simple()));
+    let works = agents::make_link(".", &probe, true).is_ok();
+    let _ = agents::remove_file(&probe);
+    works
+}
+
+/// The files of a session with those its links lead to in their place. One that
+/// leads out of it, or to a folder it is in, is left out.
+fn without_links(files: &[FileEntry]) -> Vec<FileEntry> {
+    let (links, mut out): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|e| e.stat.link.is_some());
+    let real = out.len();
+    for l in &links {
+        let Some(to) = link_target(l).filter(|to| !l.stat.rel.starts_with(&format!("{to}/"))) else { continue };
+        for i in 0..real {
+            if let Some(rest) = out[i].stat.rel.strip_prefix(&to).filter(|r| r.is_empty() || r.starts_with('/')) {
+                let mut copy = out[i].clone();
+                copy.stat.rel = format!("{}{rest}", l.stat.rel);
+                out.push(copy);
+            }
+        }
+    }
+    out
 }
 
 /// The id in `packs/<xx>/<id>`, `index/<id>` or `snapshots/<device>/<id>`.
@@ -5464,8 +5589,8 @@ fn forks_first(forks: &HashMap<String, Vec<String>>) -> HashMap<String, usize> {
 }
 
 /// Fails for a conversation that is all there but can't be shown.
-fn readable_format(agent: AgentKind, rels: &[String]) -> Result<()> {
-    if agent == AgentKind::Agy && agents::agy::only_old_format(rels) {
+fn readable_format(agent: AgentKind, id: &str, rels: &[String]) -> Result<()> {
+    if agent == AgentKind::Agy && agents::agy::only_old_format(id, rels) {
         return Err(why(
             archive::OLD_FORMAT,
             crate::t!(
@@ -5665,5 +5790,41 @@ mod tests {
             e.note_forks(&found, true).unwrap();
             assert_eq!(e.forks().unwrap().contains_key(&key), noted);
         }
+    }
+
+    /// Where links can't be made, a session has the files they lead to instead.
+    #[test]
+    fn files_in_place_of_links() {
+        let file = |rel: &str, link: Option<&str>| FileEntry {
+            stat: FileStat { rel: rel.into(), link: link.map(str::to_string), ..Default::default() },
+            hash: rel.into(),
+            chunks: vec![],
+            mode: 0,
+        };
+        let files = [
+            file("brain/i/tool/index.js", None),
+            file("brain/i/tool/lib/a.js", None),
+            file("brain/i/toolbox", None),
+            file("brain/i/.bin/tool", Some("../tool/index.js")),
+            file("brain/i/copy", Some("tool")),
+            file("brain/i/tool/itself", Some("..")),
+            file("brain/i/away", Some("/work/tool")),
+            file("brain/i/up", Some("../../../../work")),
+            file("brain/i/nothing", Some("gone")),
+        ];
+        let got: Vec<(String, String)> = without_links(&files).into_iter().map(|e| (e.stat.rel, e.hash)).collect();
+        let same = |rel: &str| (rel.to_string(), rel.to_string());
+        let copy = |rel: &str, of: &str| (rel.to_string(), of.to_string());
+        assert_eq!(got, [
+            same("brain/i/tool/index.js"),
+            same("brain/i/tool/lib/a.js"),
+            same("brain/i/toolbox"),
+            copy("brain/i/.bin/tool", "brain/i/tool/index.js"),
+            copy("brain/i/copy/index.js", "brain/i/tool/index.js"),
+            copy("brain/i/copy/lib/a.js", "brain/i/tool/lib/a.js"),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(cfg!(windows) || links_work(&dir.path().join("not/there/yet")));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

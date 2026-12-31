@@ -17,7 +17,7 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
 /// Also hands back the folders that are there but can't be read.
 pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
     let mut out: Vec<Found> = vec![];
-    let mut children: Vec<(String, super::FileStat)> = vec![];
+    let mut children: Vec<(String, String, super::FileStat)> = vec![];
 
     let mut scan_dirs: Vec<(PathBuf, usize)> = vec![];
     for sub in ["sessions", "archived_sessions"] {
@@ -46,8 +46,11 @@ pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) ->
 
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut rollouts: Vec<(Option<String>, bool, PathBuf)> = vec![];
+    // A link to something in there would show the same rollout under two names.
+    let walked: Vec<PathBuf> = scan_dirs.iter().filter(|d| d.1 > 1).filter_map(|d| d.0.canonicalize().ok()).collect();
+    let once = |e: &walkdir::DirEntry| e.depth() == 0 || !e.path_is_symlink() || !e.path().canonicalize().is_ok_and(|to| walked.iter().any(|d| to.starts_with(d)));
     for (dir, depth) in scan_dirs {
-        for entry in walkdir::WalkDir::new(&dir).follow_links(true).max_depth(depth) {
+        for entry in walkdir::WalkDir::new(&dir).follow_links(true).max_depth(depth).into_iter().filter_entry(once) {
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
@@ -95,16 +98,27 @@ pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) ->
                     out.push(Found { agent: root.agent, root: root.label.clone(), id, files: vec![s] });
                 }
             }
-            Kind::Child(parent) => children.push((parent, s)),
+            Kind::Child(parent) => children.push((id, parent, s)),
             Kind::Background => {}
         }
     }
     // Threads a session spawned travel with it (backed up, hibernated and
-    // woken together), the way Codex shows them under their parent.
+    // woken together), the way Codex shows them under their parent. So do those
+    // that such a thread spawned.
     let at: HashMap<String, usize> = out.iter().enumerate().map(|(i, f)| (f.id.clone(), i)).collect();
-    for (parent, s) in children {
-        if let Some(&i) = at.get(&parent) {
-            out[i].files.push(s);
+    let parents: HashMap<String, String> = children.iter().map(|(id, parent, _)| (id.clone(), parent.clone())).collect();
+    for (_, mut parent, s) in children {
+        // Not in circles.
+        for _ in 0..=parents.len() {
+            match (at.get(&parent), parents.get(&parent)) {
+                (Some(&i), _) => out[i].files.push(s.clone()),
+                (None, Some(p)) => {
+                    parent = p.clone();
+                    continue;
+                }
+                _ => {}
+            }
+            break;
         }
     }
     Ok(out)
@@ -501,6 +515,27 @@ mod tests {
         assert!(matches!(k(r#"{"subagent":"review"}"#), Kind::Background));
         assert!(matches!(k(r#"{"subagent":{"other":"guardian"}}"#), Kind::Background));
         assert!(matches!(k(r#"{"subagent":{"thread_spawn":{"parent_thread_id":"p1","depth":1}}}"#), Kind::Child(p) if p == "p1"));
+    }
+
+    /// A thread that was spawned may spawn others. All belong to the session.
+    #[test]
+    fn spawned_by_a_spawned_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("sessions/2026/12/01");
+        std::fs::create_dir_all(&day).unwrap();
+        let id = |n: u32| format!("01a26570-7a00-7bc2-8cec-{n:012}");
+        // 5 and 6 started each other, and nobody knows who started 8.
+        for (n, by) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(3)), (5, Some(6)), (6, Some(5)), (7, None), (8, Some(9))] {
+            let source = by.map_or("cli".into(), |by| serde_json::json!({"subagent": {"thread_spawn": {"parent_thread_id": id(by)}}}));
+            let line = serde_json::json!({"type": "session_meta", "payload": {"id": id(n), "source": source}});
+            std::fs::write(day.join(format!("rollout-2026-12-01T0{n}-00-00-{}.jsonl", id(n))), format!("{line}\n")).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&day, dir.path().join("sessions/again")).unwrap();
+        let root = Root { label: "codex".into(), agent: crate::agents::AgentKind::Codex, path: dir.path().into() };
+        let mut found: Vec<(String, usize)> = discover(&root).unwrap().into_iter().map(|f| (f.id, f.files.len())).collect();
+        found.sort();
+        assert_eq!(found, [(id(1), 4), (id(7), 1)]);
     }
 
     #[test]
