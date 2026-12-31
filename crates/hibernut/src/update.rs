@@ -144,8 +144,8 @@ fn latest_url() -> String {
 }
 
 #[cfg(feature = "remote")]
-fn client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
+fn client(url: &str) -> Result<reqwest::blocking::Client> {
+    Ok(crate::net::blocking(url)?
         .user_agent(concat!("hibernut/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30 * 60))
@@ -154,12 +154,13 @@ fn client() -> Result<reqwest::blocking::Client> {
 
 #[cfg(feature = "remote")]
 fn fetch_latest() -> Result<Release> {
-    let resp = client()?
-        .get(latest_url())
+    let url = latest_url();
+    let resp = client(&url)?
+        .get(&url)
         .header("accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(20))
         .send()
-        .context(crate::t!("连不上 GitHub，请检查网络", "Couldn't reach GitHub. Check your connection."))?;
+        .context(crate::t!("连不上 GitHub，请检查网络（{}）", "Couldn't reach GitHub. Check your connection ({}).", crate::net::proxy_hint()))?;
     anyhow::ensure!(resp.status().is_success(), "{}", crate::t!("GitHub 返回 {}", "GitHub answered {}", resp.status()));
     Ok(resp.json()?)
 }
@@ -173,7 +174,7 @@ fn fetch_latest() -> Result<Release> {
 #[cfg(feature = "remote")]
 fn download(url: &str, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
     use std::io::{Read, Write};
-    let mut resp = client()?.get(url).send().context(crate::t!("下载失败，请检查网络", "Download failed. Check your connection."))?;
+    let mut resp = client(url)?.get(url).send().context(crate::t!("下载失败，请检查网络（{}）", "Download failed. Check your connection ({}).", crate::net::proxy_hint()))?;
     anyhow::ensure!(resp.status().is_success(), "{}", crate::t!("下载失败：{}", "Download failed: {}", resp.status()));
     let total = resp.content_length().unwrap_or(0);
     let mut f = private_file().write(true).create(true).truncate(true).open(dest)?;

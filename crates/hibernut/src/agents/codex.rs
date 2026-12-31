@@ -1,5 +1,9 @@
 //! Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl[.zst]` and
 //! `~/.codex/archived_sessions/`. Thread names live in `session_index.jsonl`.
+//!
+//! A thread can have several rollouts: when an earlier prompt is edited, Codex
+//! goes on in a new file, `rollout-<time>-<id>_<rollout id>.jsonl`. Neither that
+//! nor a fork repeats what was said before; both point to it (see `Base`).
 
 use super::{stat, Found, Meta, Root};
 use anyhow::Result;
@@ -7,6 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    discover_all(root, &mut vec![])
+}
+
+/// Also hands back the folders that are there but can't be read.
+pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
     let mut out: Vec<Found> = vec![];
     let mut children: Vec<(String, super::FileStat)> = vec![];
 
@@ -38,7 +47,15 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
     let mut rollouts: Vec<(Option<String>, bool, PathBuf)> = vec![];
     for (dir, depth) in scan_dirs {
-        for entry in walkdir::WalkDir::new(&dir).follow_links(true).max_depth(depth).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&dir).follow_links(true).max_depth(depth) {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    let path = e.path().unwrap_or(&dir).to_path_buf();
+                    unread.extend(e.into_io_error().filter(|e| e.kind() != std::io::ErrorKind::NotFound).map(|e| (path, e)));
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -97,6 +114,18 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
 struct RolloutInfo {
     kind: Kind,
     meta_id: Option<String>,
+    base: Option<Base>,
+}
+
+/// Where the earlier turns of a rollout are: in another one, up to some line.
+#[derive(Debug, Clone)]
+pub(crate) struct Base {
+    /// The last id in that rollout's name.
+    rollout: String,
+    /// Its lines from this `ordinal` on don't belong to the conversation.
+    end: u64,
+    /// The thread itself is a fork, so that rollout may be another session's.
+    forked: bool,
 }
 
 /// A rollout's first line never changes (the file is only appended to), so
@@ -142,11 +171,17 @@ enum Kind {
 /// What a rollout is, from its first line (`session_meta`), and whether
 /// that line was complete (if not, the answer is only a guess for now).
 fn info_of(path: &Path) -> (RolloutInfo, bool) {
+    match std::fs::File::open(path) {
+        Ok(f) => read_info(f, path.extension().is_some_and(|e| e == "zst")),
+        Err(_) => (RolloutInfo { kind: Kind::Session, meta_id: None, base: None }, false),
+    }
+}
+
+fn read_info(f: impl std::io::Read, zst: bool) -> (RolloutInfo, bool) {
     use std::io::BufRead;
-    let default = || RolloutInfo { kind: Kind::Session, meta_id: None };
-    let Ok(f) = std::fs::File::open(path) else { return (default(), false) };
+    let default = || RolloutInfo { kind: Kind::Session, meta_id: None, base: None };
     let mut line = String::new();
-    let read = if path.extension().is_some_and(|e| e == "zst") {
+    let read = if zst {
         match zstd::stream::read::Decoder::new(f) {
             Ok(d) => std::io::BufReader::new(std::io::Read::take(d, 4 << 20)).read_line(&mut line),
             Err(e) => Err(e),
@@ -166,7 +201,19 @@ fn info_of(path: &Path) -> (RolloutInfo, bool) {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
         .map(str::to_string);
-    (RolloutInfo { kind: source_kind(&v["payload"]["source"]), meta_id }, true)
+    // Codex calls it `thread_id`, but it names a rollout.
+    let from = &v["payload"]["history_base"];
+    let base = from["thread_id"].as_str().filter(|r| !r.is_empty()).map(|r| Base {
+        rollout: r.to_string(),
+        end: from["end_ordinal_exclusive"].as_u64().unwrap_or(u64::MAX),
+        forked: v["payload"]["forked_from_id"].is_string(),
+    });
+    (RolloutInfo { kind: source_kind(&v["payload"]["source"]), meta_id, base }, true)
+}
+
+/// Where a rollout read from a backup goes on from.
+pub(crate) fn base_in(f: impl std::io::Read, rel: &str) -> Option<Base> {
+    read_info(f, rel.ends_with(".zst")).0.base
 }
 
 /// "subagent" or "background" for rollouts that aren't conversations of their own.
@@ -218,11 +265,22 @@ fn trailing_uuid(rest: &str) -> Option<&str> {
     None
 }
 
+/// The thread's id, and that of the rollout if it has one of its own:
+/// `<thread>` or `<thread>_<rollout>`.
+fn trailing_uuids(rest: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(id) = trailing_uuid(rest) {
+        return Some((id, None));
+    }
+    let b = rest.as_bytes();
+    let at = b.len().checked_sub(37).filter(|&i| b[i] == b'_' && is_ascii_uuid_36(&b[i + 1..]))?;
+    Some((trailing_uuid(&rest[..at])?, Some(&rest[at + 1..])))
+}
+
 fn has_uuid_in_name(name: &str) -> bool {
     let stem = name.strip_suffix(".zst").unwrap_or(name);
     let Some(stem) = stem.strip_suffix(".jsonl") else { return false };
     let Some(rest) = stem.strip_prefix("rollout-") else { return false };
-    trailing_uuid(rest).is_some()
+    trailing_uuids(rest).is_some()
 }
 
 fn strip_rollout_timestamp(rest: &str) -> &str {
@@ -273,13 +331,13 @@ fn strip_rollout_timestamp(rest: &str) -> &str {
     rest
 }
 
-/// Extract session ID from `rollout-<time>-<uuid>.jsonl[.zst]` or short/synthetic
+/// Extract session ID from `rollout-<time>-<uuid>[_<rollout>].jsonl[.zst]` or short/synthetic
 /// `rollout-[YYYY-MM-DD[THH-MM-SS]-]<id>.jsonl[.zst]` safely (never panicking on multibyte UTF-8).
 pub fn id_from_name(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".zst").unwrap_or(name);
     let stem = stem.strip_suffix(".jsonl")?;
     let rest = stem.strip_prefix("rollout-")?;
-    if let Some(uuid) = trailing_uuid(rest) {
+    if let Some((uuid, _)) = trailing_uuids(rest) {
         return Some(uuid.to_string());
     }
     let id = strip_rollout_timestamp(rest).trim();
@@ -287,6 +345,107 @@ pub fn id_from_name(name: &str) -> Option<String> {
         return None;
     }
     Some(id.to_string())
+}
+
+fn name_of(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+/// What other rollouts call this one: the id of the thread, or for a file
+/// started later, one of its own.
+pub fn rollout_id(rel: &str) -> Option<String> {
+    let name = name_of(rel);
+    let stem = name.strip_suffix(".zst").unwrap_or(name).strip_suffix(".jsonl")?;
+    match trailing_uuids(stem) {
+        Some((_, Some(own))) => Some(own.to_string()),
+        _ => id_from_name(name),
+    }
+}
+
+pub fn rollout_ids<'a>(rels: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    rels.into_iter().filter_map(rollout_id).collect()
+}
+
+/// Rollouts outside this session that it goes on from: without them Codex
+/// can't open it. What its newest file needs comes first.
+pub fn needs(root: &Root, found: &Found) -> Vec<String> {
+    let own = rollout_ids(found.files.iter().map(|f| f.rel.as_str()));
+    let mut rels: Vec<&str> = found.files.iter().map(|f| f.rel.as_str()).collect();
+    rels.sort_by_key(|r| std::cmp::Reverse(name_of(r)));
+    let mut out: Vec<String> = vec![];
+    for base in rels.iter().filter_map(|r| cached_info(&root.path.join(r)).base) {
+        if !own.contains(&base.rollout) && !out.contains(&base.rollout) {
+            out.push(base.rollout);
+        }
+    }
+    out
+}
+
+/// Whether one of a session's files goes on from another of its own that isn't
+/// among them.
+pub fn lacks_files(root: &Root, found: &Found) -> bool {
+    let own = rollout_ids(found.files.iter().map(|f| f.rel.as_str()));
+    let bases = found.files.iter().filter_map(|f| cached_info(&root.path.join(&f.rel)).base);
+    // The one a fork goes on from may be another session's.
+    bases.into_iter().any(|b| (!b.forked || b.rollout == found.id) && !own.contains(&b.rollout))
+}
+
+/// The files of the thread itself, without those of threads it started, in the
+/// order they were started. One that is there twice (compressed) counts once.
+pub fn own_files<'a>(id: &str, rels: &'a [String]) -> Vec<&'a String> {
+    let mut own: Vec<&String> = rels.iter().filter(|r| id_from_name(name_of(r)).as_deref() == Some(id)).collect();
+    own.sort_by_key(|r| name_of(r));
+    let mut seen = HashSet::new();
+    own.retain(|r| seen.insert(rollout_id(r)));
+    if own.is_empty() {
+        // Its name says nothing about the id.
+        own.extend(rels.first());
+    }
+    own
+}
+
+/// The files that make up a thread's conversation as it is now, oldest first,
+/// each with the `ordinal` to stop before. Which file is the current one is only
+/// in Codex's database; it's the newest that no other goes on from. If one in
+/// between is missing, all of them in the order they were started.
+pub(crate) fn pieces(id: &str, rels: &[String], base_of: impl FnMut(&String) -> Result<Option<Base>>) -> Result<Vec<(String, Option<u64>)>> {
+    let own = own_files(id, rels);
+    let all = || own.iter().map(|r| (r.to_string(), None)).collect();
+    if own.len() < 2 {
+        return Ok(all());
+    }
+    let bases: Vec<Option<Base>> = own.iter().copied().map(base_of).collect::<Result<_>>()?;
+    let ids: Vec<Option<String>> = own.iter().map(|r| rollout_id(r)).collect();
+    let used = |i: usize| bases.iter().flatten().any(|b| ids[i].as_ref() == Some(&b.rollout));
+    let Some(mut at) = (0..own.len()).rev().find(|&i| !used(i)) else { return Ok(all()) };
+    let mut out = vec![(own[at].clone(), None)];
+    let mut end = u64::MAX;
+    while let Some(b) = &bases[at] {
+        end = end.min(b.end);
+        match ids.iter().position(|i| i.as_ref() == Some(&b.rollout)) {
+            Some(i) if out.len() < own.len() => {
+                out.push((own[i].clone(), Some(end)));
+                at = i;
+            }
+            // The rest is in the session it was forked from.
+            None if b.forked && b.rollout != id => break,
+            _ => return Ok(all()),
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
+/// The whole conversation of a session on disk, read into `p`.
+pub fn read(root: &Root, found: &Found, mut p: crate::transcript::Parsed) -> Result<crate::transcript::Parsed> {
+    let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
+    for (rel, end) in pieces(&found.id, &rels, |r| Ok(cached_info(&root.path.join(r)).base))? {
+        p.read(root.agent, std::fs::File::open(root.path.join(rel))?, end);
+        if p.has_picture() {
+            break;
+        }
+    }
+    Ok(p.finish())
 }
 
 /// id → latest thread name.
@@ -319,8 +478,7 @@ pub fn thread_names(root: &Path) -> HashMap<String, String> {
 }
 
 pub fn describe(root: &Root, found: &Found, names: &HashMap<String, String>) -> Result<(Meta, String)> {
-    let f = found.files.first().ok_or_else(|| anyhow::anyhow!("empty"))?;
-    let mut parsed = crate::transcript::parse_file(root.agent, &root.path.join(&f.rel), crate::transcript::SUMMARY_BUDGET)?;
+    let mut parsed = read(root, found, crate::transcript::Parsed::new(crate::transcript::SUMMARY_BUDGET))?;
     if let Some(name) = names.get(&found.id) {
         parsed.meta.title = name.clone();
         parsed.meta.title_derived = false;
@@ -368,6 +526,11 @@ mod tests {
             id_from_name("rollout-2026-11-13T14-25-53-01a1d704-6ce0-70a1-9b5b-6a85ee986a04.jsonl.zst").as_deref(),
             Some("01a1d704-6ce0-70a1-9b5b-6a85ee986a04")
         );
+        // Started after an earlier prompt was edited: same thread, rollout of its own.
+        let (thread, own) = ("01a26570-7a00-7bc2-8cec-53bd8be7a328", "01a26571-0000-7bc2-8cec-53bd8be7a329");
+        let edited = format!("rollout-2026-12-11T06-09-59-{thread}_{own}.jsonl.zst");
+        assert_eq!((id_from_name(&edited).as_deref(), rollout_id(&format!("sessions/2026/{edited}")).as_deref()), (Some(thread), Some(own)));
+        assert_eq!(rollout_id(&format!("rollout-2026-12-11T06-09-59-{thread}.jsonl")).as_deref(), Some(thread));
         assert_eq!(id_from_name("rollout-2026-11-15-test1.jsonl").as_deref(), Some("test1"));
         assert_eq!(id_from_name("rollout-2026-11-15T09-30-00-demo-2.jsonl").as_deref(), Some("demo-2"));
         assert_eq!(id_from_name("rollout-x.jsonl.zst").as_deref(), Some("x"));
@@ -379,6 +542,38 @@ mod tests {
         assert!(id_from_name("rollout-.jsonl").is_none());
         assert!(id_from_name("rollout-2026-11-15-.jsonl").is_none());
         assert!(id_from_name("session_index.jsonl").is_none());
+    }
+
+    #[test]
+    fn the_files_of_a_thread_in_order() {
+        let id = |n: u32| format!("01a26570-7a00-7bc2-8cec-{n:012}");
+        // File n is a rollout of thread 1; thread 1 itself is its first.
+        let rel = |n: u32| match n {
+            1 => format!("sessions/rollout-2026-12-11T01-00-00-{}.jsonl", id(1)),
+            n => format!("sessions/rollout-2026-12-11T{n:02}-00-00-{}_{}.jsonl", id(1), id(n)),
+        };
+        // Each file, and the one it goes on from with where that one ends.
+        let order = |files: &[(u32, Option<(u32, u64)>)], forked: bool| {
+            let rels: Vec<String> = files.iter().map(|f| rel(f.0)).collect();
+            let base = |r: &String| {
+                let of = files.iter().find(|f| rel(f.0) == *r).unwrap().1;
+                Ok(of.map(|(n, end)| Base { rollout: id(n), end, forked }))
+            };
+            let got = pieces(&id(1), &rels, base).unwrap();
+            got.into_iter().map(|(r, end)| (files.iter().find(|f| rel(f.0) == r).unwrap().0, end)).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&[(3, Some((2, 9))), (1, None), (2, Some((1, 5)))], false), [(1, Some(5)), (2, Some(9)), (3, None)]);
+        // Taken back to before the second file even began.
+        assert_eq!(order(&[(1, None), (2, Some((1, 5))), (3, Some((2, 4)))], false), [(1, Some(4)), (2, Some(4)), (3, None)]);
+        // Two from the same place, and one that began anew.
+        assert_eq!(order(&[(1, None), (2, Some((1, 5))), (3, Some((1, 5)))], false), [(1, Some(5)), (3, None)]);
+        assert_eq!(order(&[(1, None), (2, None)], false), [(2, None)]);
+        // The first file of a fork goes on from another session.
+        assert_eq!(order(&[(1, Some((7, 3))), (2, Some((1, 5)))], true), [(1, Some(5)), (2, None)]);
+        // One is missing.
+        assert_eq!(order(&[(1, None), (3, Some((2, 9)))], false), [(1, None), (3, None)]);
+        // Pointing at each other never ends otherwise.
+        assert_eq!(order(&[(1, Some((2, 9))), (2, Some((1, 5)))], false), [(1, None), (2, None)]);
     }
 
     #[test]

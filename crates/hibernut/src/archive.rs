@@ -22,6 +22,8 @@ pub const NOT_HERE: &str = "not_here";
 pub const NOT_FOUND: &str = "not_found";
 /// Used again since it was picked, so it doesn't count as old any more.
 pub const NOT_OLD: &str = "not_old";
+/// A session that stays here goes on from it, see `Engine::still_needed`.
+pub const NEEDED: &str = "needed_by_fork";
 pub const DISK_FULL: &str = "disk_full";
 pub const UNREACHABLE: &str = "destination_unreachable";
 pub const VERIFY_FAILED: &str = "verify_failed";
@@ -29,6 +31,8 @@ pub const CHANGED: &str = "changed_meanwhile";
 pub const OTHER: &str = "other";
 /// Not of a session but of a request: a session named in it contradicts one of its filters.
 pub const FILTER_CONFLICT: &str = "filter_conflict";
+/// Not of archiving but of reading: the text is in a format only the tool knows.
+pub const OLD_FORMAT: &str = "old_format";
 
 /// An error that knows which of the codes above it is.
 #[derive(Debug)]
@@ -131,7 +135,7 @@ impl ArchiveReport {
         match item.code {
             IN_USE => &mut self.skipped_in_use,
             GRACE => &mut self.skipped_grace,
-            ALREADY | NOT_HERE | NOT_FOUND | NOT_OLD => &mut self.skipped,
+            ALREADY | NOT_HERE | NOT_FOUND | NOT_OLD | NEEDED => &mut self.skipped,
             _ => &mut self.failed,
         }
         .push(item);
@@ -202,6 +206,10 @@ impl ArchiveSelection {
 
 pub(crate) fn grace_text() -> String {
     crate::t!("刚刚恢复，暂不归档", "Just restored, so left alone for now")
+}
+
+pub(crate) fn needed_text() -> String {
+    crate::t!("有较新的分叉会话还要用到它", "A newer fork still needs this conversation")
 }
 
 fn day_text(ms: i64) -> String {
@@ -288,9 +296,22 @@ impl Engine {
         } else {
             self.select_named(sel, in_use, &in_project, &mut out)?;
         }
+        let held = self.still_needed(&out.keys())?;
+        let (held, free): (Vec<_>, Vec<_>) = std::mem::take(&mut out.candidates).into_iter().partition(|r| held.contains(&r.key));
+        out.candidates = free;
+        held.iter().for_each(|r| out.skip(r, NEEDED, needed_text()));
         out.total = out.candidates.len();
-        out.candidates.truncate(sel.limit.unwrap_or(usize::MAX));
-        Ok(out)
+        // One whose fork is past the limit waits like the fork does, and the
+        // next in line takes its place.
+        loop {
+            let n = sel.limit.unwrap_or(usize::MAX).min(out.candidates.len());
+            let held = self.still_needed(&out.keys()[..n])?;
+            if held.is_empty() {
+                out.candidates.truncate(n);
+                return Ok(out);
+            }
+            out.candidates.retain(|r| !held.contains(&r.key));
+        }
     }
 
     fn select_named(&self, sel: &ArchiveSelect, in_use: i64, in_project: &dyn Fn(&SessionRow) -> bool, out: &mut ArchiveSelection) -> Result<()> {

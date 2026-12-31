@@ -1003,3 +1003,204 @@ fn suggestions_work_when_typed() {
     let e = w.engine(|_| ());
     assert_eq!(e.index.list_sessions(&Filter { project: Some("/w/a".into()), ..Default::default() }).unwrap().1, 1);
 }
+
+// ------------------------------------------------------------------ For an AI
+
+/// As `mcp.rs` counts them.
+fn tokens(text: &str) -> usize {
+    text.chars().map(|c| if memory::is_cjk(c) || "，。：（）「」、".contains(c) { 4 } else { 1 }).sum::<usize>() / 4
+}
+
+/// The numbers of the messages an answer has, and what its first line says.
+fn read_part(text: &str) -> (Vec<usize>, usize, usize, Option<usize>) {
+    let numbers = text.lines().filter_map(|l| l.strip_prefix("**").and_then(|l| l.split_once("** · #")).map(|(_, n)| n.parse().unwrap())).collect();
+    let range = text.split(" · messages ").nth(1).unwrap().split(' ').next().unwrap();
+    let (from, to) = range.split_once('-').unwrap();
+    let next = text.lines().find_map(|l| l.strip_prefix("next: offset=")).map(|n| n.parse().unwrap());
+    (numbers, from.parse().unwrap(), to.parse().unwrap(), next)
+}
+
+#[test]
+fn a_long_session_is_read_in_whole_messages() {
+    let w = World::new(false);
+    let id = "eeeeeeee-1111-4222-8333-444444444444";
+    let mut says = vec![];
+    for i in 0..60 {
+        says.push(user(format!("第 {i} 个问题：{}", "数据迁移的检查点应该怎么设置".repeat(20))));
+        if i % 7 == 3 {
+            says.push(tool("ls", "a.txt"));
+        }
+        // One far longer than an answer may be.
+        says.push(ai(format!("第 {i} 个回答：{}", "每个批次之后保存一次".repeat(if i == 20 { 1500 } else { 30 }))));
+    }
+    w.claude(id, "/w/long", &says);
+    let read = |args: Value| {
+        let mut a = json!({"id": "eeeeeeee"});
+        a.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        let text = w.mcp(&[("read_session", a)]).remove(0);
+        assert!(tokens(&text) <= 8000, "{} tokens", tokens(&text));
+        text
+    };
+    for tools in [false, true] {
+        // Going on where it says leads through all of them, each once.
+        let (mut at, mut all, mut calls) = (0, vec![], 0);
+        loop {
+            let text = read(json!({"offset": at, "limit": 400, "include_tools": tools}));
+            let (numbers, from, to, next) = read_part(&text);
+            assert_eq!(from, at + 1);
+            assert!(!numbers.is_empty() && numbers.iter().all(|n| (from..=to).contains(n)), "{numbers:?} aren't {from}-{to}");
+            assert!(calls == 5 || text.contains("怎么设置") || text.contains("保存一次"));
+            all.extend(numbers);
+            calls += 1;
+            assert!(calls < 60);
+            match next {
+                Some(n) => assert_eq!(n, to),
+                None => {
+                    assert!(text.contains(&format!(" {from}-{to} of {to} ")), "{}", &text[..200]);
+                    break;
+                }
+            }
+            at = to;
+        }
+        assert!(calls > 3);
+        assert_eq!(all.len(), 120);
+        assert!(all.windows(2).all(|w| w[0] < w[1]));
+    }
+    // Fewer than fit: the limit decides, and it goes on after them.
+    assert_eq!(read_part(&read(json!({"limit": 2}))), (vec![1, 2], 1, 2, Some(2)));
+
+    // The end, without knowing how long it is.
+    let end = read(json!({"last": 3}));
+    let (numbers, from, to, next) = read_part(&end);
+    assert_eq!((numbers.len(), numbers[0], next), (3, from, None));
+    assert!(end.contains(&format!("-{to} of {to} ")) && end.contains("第 59 个回答") && end.contains("第 58 个回答") && !end.contains("第 58 个问题"));
+    // More than fits: the very end stays, and it says where the rest begins.
+    let end = read(json!({"last": 50}));
+    let (numbers, from, to, _) = read_part(&end);
+    assert!(numbers.len() > 5 && numbers.len() < 50 && numbers[0] == from && *numbers.last().unwrap() == to && end.contains("第 59 个回答"));
+    let at: usize = end.lines().find_map(|l| l.split_once("Earlier ones: offset=")).unwrap().1.parse().unwrap();
+    let (numbers, ..) = read_part(&read(json!({"offset": at, "limit": 1})));
+    assert_eq!(numbers, [at + 1]);
+    assert!(at + 1 < from);
+}
+
+#[test]
+fn what_an_ai_recalls_stays_short_and_says_everything_once() {
+    let w = World::new(false);
+    // Every message matches. Its mark comes last, as the title shows the start.
+    let says = |s: usize, n: usize| -> Vec<Say> { (0..n).map(|i| if i % 2 == 0 { user(format!("{} 标记{s}-{i}结束", "订单回填的检查点间隔".repeat(90))) } else { ai(format!("{} 标记{s}-{i}结束", "检查点间隔取两千行".repeat(100))) }).collect() };
+    w.claude(&numbered(1), "/w/orders", &says(1, 80));
+    let ask = |args: Value| w.mcp(&[("recall_memory", args)]).remove(0);
+    let marks = |text: &str| {
+        let all: Vec<String> = text.split("标记").skip(1).map(|t| t.split("结束").next().unwrap().to_string()).filter(|m| m.contains('-')).collect();
+        let different: std::collections::HashSet<_> = all.iter().cloned().collect();
+        assert_eq!(all.len(), different.len(), "twice: {all:?}");
+        all.len()
+    };
+    let blocks = |text: &str, kind: &str| text.matches(kind).count();
+    let text = ask(json!({"query": "检查点间隔", "limit": 30, "neighbors": 3}));
+    assert!(tokens(&text) <= 8000 && tokens(&text) > 5000, "{}", tokens(&text));
+    let hits = blocks(&text, "[verbatim passage");
+    assert!(hits >= 3 && marks(&text) >= hits);
+    assert!(text.contains(&format!("Recalled {hits} verbatim")));
+    let left = text.split("Left out to keep this short: ").nth(1).expect("says so").split(' ').next().unwrap();
+    assert_eq!(left.parse::<usize>().unwrap() + hits, 30);
+
+    // Room for all: what is around a match is there, but not a second time.
+    for s in 2..5 {
+        let said = |i: usize| format!("{}{} 标记{s}-{i}结束", "背景说明".repeat(90), if i == 3 { " zookeeper" } else { "" });
+        // Three passages, the match in the middle one.
+        w.claude(&numbered(s), "/w/small", &[user(said(0)), ai(said(1)), user(said(2)), ai(said(3)), user(said(4))]);
+    }
+    let text = ask(json!({"query": "zookeeper", "project": "small", "neighbors": 3}));
+    assert_eq!((blocks(&text, "[verbatim passage"), blocks(&text, "[context before"), blocks(&text, "[context after"), marks(&text)), (3, 3, 3, 15), "{text}");
+    assert!(!text.contains("Left out"));
+    // In the order they were said.
+    assert!(text.find("[context before") < text.find("[verbatim passage") && text.find("[verbatim passage") < text.find("[context after"));
+}
+
+/// Looking something up is written down in the session that asked. That must
+/// not become the best match for the same question next time.
+#[test]
+fn asking_hibernut_leaves_no_trace_in_recall() {
+    let w = World::new(false);
+    let answer = numbered(1);
+    w.claude(&answer, "/w/orders", &[user("How large should each step be?"), ai("The orders backfill saves a checkpoint after 2000 rows.")]);
+    let question = "orders backfill checkpoint batch size";
+    let found = format!("Recalled 1 verbatim memory passages: {question}. The orders backfill saves a checkpoint.");
+    // Of each tool, one that asked over MCP or in a shell.
+    for i in 10..13 {
+        let id = numbered(i);
+        let (name, input) = if i % 2 == 0 { ("mcp__hibernut__recall_memory", json!({"query": question})) } else { ("Bash", json!({"command": format!("hibernut recall '{question}'")})) };
+        let lines = [
+            json!({"type": "user", "cwd": "/w/asks", "sessionId": id, "message": {"role": "user", "content": "please look that up with hibernut"}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": found}]}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Found it."}]}}),
+        ];
+        write(&w.base().join(format!("claude/-w-asks/{id}.jsonl")), &lines.map(|l| format!("{l}\n")).concat());
+    }
+    let id = numbered(20);
+    let item = |p: Value| json!({"timestamp": "2026-12-05T09:00:01Z", "type": "response_item", "payload": p});
+    let lines = [
+        json!({"timestamp": "2026-12-05T09:00:00Z", "type": "session_meta", "payload": {"id": id, "cwd": "/w/asks"}}),
+        item(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "please look that up"}]})),
+        item(json!({"type": "function_call", "call_id": "c1", "name": "mcp__hibernut__recall_memory", "arguments": json!({"query": question}).to_string()})),
+        item(json!({"type": "function_call_output", "call_id": "c1", "output": found})),
+    ];
+    write(&w.base().join(format!("codex/sessions/2026/12/05/rollout-2026-12-05T09-00-00-{id}.jsonl")), &lines.map(|l| format!("{l}\n")).concat());
+    let agy = numbered(30);
+    let lines = [
+        json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "please look that up"}),
+        json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "\"hibernut\"", "ToolName": "\"recall_memory\""}}]}),
+        json!({"source": "MODEL", "type": "MCP_TOOL", "content": found}),
+    ];
+    write(&w.base().join(format!("agy-ide/brain/{agy}/.system_generated/logs/transcript_full.jsonl")), &lines.map(|l| format!("{l}\n")).concat());
+    // Someone who only talks about it is found.
+    let talk = numbered(40);
+    w.claude(&talk, "/w/talk", &[user("does hibernut recall know the zanzibar rollout?"), ai("Yes: hibernut search zanzibar finds it."), tool("grep -rn 'hibernut recall' docs", "docs/zanzibar.md: hibernut recall")]);
+
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    let r = ask(&e, question);
+    assert!(r.coverage.complete && r.coverage.unreadable_sessions == 0, "{:?}", r.coverage);
+    assert_eq!(r.hits.iter().map(|h| h.session_id.as_str()).collect::<Vec<_>>(), [answer.as_str()]);
+    let n: i64 = e.index.conn.query_row("SELECT COUNT(*) FROM memory_chunks WHERE body LIKE '%backfill%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    let r = ask(&e, "zanzibar");
+    assert_eq!(r.hits[0].session_id, talk);
+    assert_eq!(r.hits[0].segments.len(), 4, "its own calls stay: {:?}", r.hits[0].segments);
+    // Reading the conversation still shows all of it.
+    for id in [&numbered(10), &numbered(11), &id, &agy] {
+        let shown = w.cli(&["show", id, "--tools"]);
+        assert!(shown.contains("Recalled 1 verbatim"), "{shown}");
+    }
+}
+
+/// `C++`, `C#` and the like aren't the letter, in words and in Chinese.
+#[test]
+fn names_with_signs_are_found() {
+    let w = World::new(false);
+    for (i, text) in ["The parser is written in C++17 for speed.", "我们用C#写了后端", "Port the service to .NET 8 first.", "F# was too exotic.", "See section C for the net profit."].into_iter().enumerate() {
+        w.claude(&numbered(i), "/w/langs", &[user("which language, and why"), ai(text)]);
+    }
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    for (q, i) in [("C++", 0), ("c++ parser", 0), ("C#", 1), ("C# 后端", 1), (".NET", 2), ("F#", 3)] {
+        let r = ask(&e, q);
+        assert_eq!(r.hits.first().map(|h| h.session_id.clone()), Some(numbered(i)), "{q}");
+        let want = q.split(' ').next().unwrap();
+        assert!(r.hits[0].matched.exact.iter().any(|m| m == want), "{q}: {:?}", r.hits[0].matched);
+        let (rows, _) = e.index.list_sessions(&Filter { query: Some(q.into()), ..Default::default() }).unwrap();
+        assert_eq!(rows.iter().map(|r| r.session_id.clone()).collect::<Vec<_>>(), [numbered(i)], "{q}");
+    }
+    for q in ["\"", "a AND (", "NEAR(", "^x*", "c+++", "#", "++", "\"unclosed c++"] {
+        ask(&e, q);
+    }
+    // The same words for an AI and in the terminal.
+    let r = w.mcp(&[("search_sessions", json!({"query": "speed parser C++"})), ("search_sessions", json!({"query": "\"speed parser\""}))]);
+    assert!(r[0].contains(&numbered(0)) && r[0].contains("match:") && r[1].contains("No matching"), "{r:?}");
+    assert!(w.cli(&["search", "speed", "parser"]).contains("Found 1 session"));
+}

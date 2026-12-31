@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// 6-layer XLM-RoBERTa (384d, BF16 safetensors ~223 MB total), CLS pooling.
 pub const DEFAULT_MODEL_ID: &str = "ibm-granite/granite-embedding-107m-multilingual";
 pub const TEST_MODEL_ID: &str = "hibernut-test-v1";
-const MEMORY_PACK_FORMAT: u32 = 2;
-const CHUNK_VERSION: &str = "v2";
+const MEMORY_PACK_FORMAT: u32 = 3;
+const CHUNK_VERSION: &str = "v3";
 
 const TARGET_CHUNK_CHARS: usize = 1350;
 const MAX_CHUNK_CHARS: usize = 2100;
@@ -500,7 +500,7 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
             Some(ep) => vec![ep],
             None => vec!["https://huggingface.co".to_string(), "https://hf-mirror.com".to_string()],
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::net::blocking(&endpoints[0])?
             .timeout(std::time::Duration::from_secs(600))
             .connect_timeout(std::time::Duration::from_secs(15))
             .user_agent(format!("hibernut/{}", env!("CARGO_PKG_VERSION")))
@@ -546,9 +546,10 @@ pub fn download_model(paths: &Paths, progress: Progress) -> Result<ModelDownload
                     }
                     Err(e) => {
                         last_err = Some(anyhow::Error::new(e).context(crate::t!(
-                            "下载语义模型失败（{}）。可设置 HF_ENDPOINT 镜像后重试",
-                            "Failed to download embedding model ({}). Set HF_ENDPOINT if needed and retry",
-                            url
+                            "下载语义模型失败（{}）。请检查网络（{}），或设置 HF_ENDPOINT 镜像后重试",
+                            "Failed to download embedding model ({}). Check your connection ({}), or set HF_ENDPOINT, and retry",
+                            url,
+                            crate::net::proxy_hint()
                         )));
                     }
                 }
@@ -977,6 +978,10 @@ pub fn chunk_transcript(messages: &[Turn], fallback_ts: i64) -> Vec<ChunkRecord>
         if p > 0 {
             running_ts = p;
         }
+        // Or each question ever asked here would outrank its answer.
+        if t.echo {
+            continue;
+        }
         let clean = crate::redact::sanitize_memory(t.text.trim());
         if clean.is_empty() {
             continue;
@@ -1128,11 +1133,30 @@ fn is_code_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.')
 }
 
+/// `C++`, `C#`, `.NET`: a name that is a letter or another word without its
+/// signs. `text[start..end]` is a whole run of code characters.
+fn signed_name(text: &str, start: usize, end: usize) -> Option<&str> {
+    let run = &text[start..end];
+    let sign = ["++", "#"].into_iter().find(|s| text[end..].starts_with(s));
+    if let Some(sign) = sign {
+        let word = run.rsplit(['.', ':', '-', '_']).next().filter(|w| w.ends_with(|c: char| c.is_ascii_alphabetic()))?;
+        let to = end + sign.len();
+        // `C++17` is that too; `Class#method`, `issue#12` and `a++b` aren't.
+        let ends = text[to..].chars().next().is_none_or(|c| is_cjk(c) || !(c.is_alphabetic() || matches!(c, '_' | '+' | '#') || (sign == "#" && c.is_numeric())));
+        return ends.then(|| &text[end - word.len()..to]);
+    }
+    let word = run.strip_prefix('.')?.trim_end_matches(['.', ':', '-', '_']);
+    // Not a method after a call: `load().map`.
+    let called = text[..start].ends_with([')', ']', '}']);
+    (!word.is_empty() && !called && word.bytes().all(|b| b.is_ascii_alphabetic())).then(|| &text[start..start + 1 + word.len()])
+}
+
 /// Go through mixed Chinese, English and code, handing out each token and
 /// whether it is a whole word there or only part of an identifier:
 /// - CJK runs → overlapping bigrams (or the one character);
 /// - `engine::sync_one` → itself, and the words `engine` and `sync_one`, whose
-///   parts `sync` and `one` aren't whole words. Nor is the `web` of `WebP`.
+///   parts `sync` and `one` aren't whole words. Nor is the `web` of `WebP`;
+/// - `C++` and `.NET` → themselves, and what is left without the signs.
 fn each_token(text: &str, mut f: impl FnMut(&str, bool)) {
     let mut it = text.char_indices().peekable();
     while let Some((start, c)) = it.next() {
@@ -1152,6 +1176,9 @@ fn each_token(text: &str, mut f: impl FnMut(&str, bool)) {
             while let Some(&(i, c)) = it.peek().filter(|(_, c)| is_code_char(*c) && !is_cjk(*c)) {
                 it.next();
                 end = i + c.len_utf8();
+            }
+            if let Some(name) = signed_name(text, start, end) {
+                f(&name.to_lowercase(), true);
             }
             let raw = text[start..end].trim_matches(['.', ':', '-', '_']);
             // Lowercasing may change lengths, so find the boundaries first.
@@ -1329,6 +1356,7 @@ fn parse_query(raw: &str) -> Vec<Term> {
             rest = &rest[c.len_utf8()..];
             continue;
         }
+        let start = raw.len() - rest.len();
         let run = &rest[..rest.find(|x| !same(x)).unwrap_or(rest.len())];
         rest = &rest[run.len()..];
         if is_cjk(c) {
@@ -1343,25 +1371,37 @@ fn parse_query(raw: &str) -> Vec<Term> {
             });
             continue;
         }
+        let signed = signed_name(raw, start, start + run.len());
         let run = run.trim_matches(['.', ':', '-', '_']);
         // `docker-compose` is two words, `v0.1.6` is one.
         let pieces: Vec<&str> = run.split(['.', ':', '-']).filter(|p| !p.is_empty()).collect();
-        let words = if pieces.iter().all(|p| p.chars().count() >= 2 && p.chars().any(char::is_alphabetic)) { pieces } else { vec![run] };
+        let mut words = if pieces.iter().all(|p| p.chars().count() >= 2 && p.chars().any(char::is_alphabetic)) { pieces } else { vec![run] };
         // A file name or a path: as precise in a log as anywhere, unlike its words.
         let file = words.len() > 1 && run.contains(['.', ':']);
+        let bare = |w: &str| w.trim_matches(['.', '+', '#']).to_string();
+        if let Some(name) = signed {
+            match words.iter().rposition(|w| *w == bare(name)) {
+                Some(i) => words[i] = name,
+                None => words.push(name),
+            }
+        }
         for w in words {
             let text = w.to_lowercase();
+            let without = bare(&text);
             if text.is_empty() || (text.len() < 2 && !text.bytes().all(|b| b.is_ascii_digit())) {
                 continue;
             }
             let mut parts: Vec<String> = vec![];
+            if without != text && without.len() >= 2 {
+                parts.push(without.clone());
+            }
             each_token(w, |t, whole| {
                 if !whole && !parts.iter().any(|p| p == t) {
                     parts.push(t.into());
                 }
             });
             let upper = w.chars().filter(char::is_ascii_uppercase).count();
-            let ident = w.contains(['_', '.', ':', '-']) || (w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic)) || (w.len() >= 3 && w.chars().skip(1).any(|c| c.is_ascii_uppercase()) && upper < 12);
+            let ident = without != text || w.contains(['_', '.', ':', '-']) || (w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic)) || (w.len() >= 3 && w.chars().skip(1).any(|c| c.is_ascii_uppercase()) && upper < 12);
             let weight = if is_stopword(&text) { 0.0 } else if ident { 1.5 } else { 1.0 };
             // `log in` is mostly written `login` where it is a thing, `backed up` `backup`.
             let joined = matches!(text.as_str(), "in" | "out" | "up" | "down" | "back" | "off" | "over").then(|| out.last()).flatten().filter(|p| !p.cjk && !p.ident && p.weight > 0.0 && !is_stopword(&p.text));
@@ -1403,7 +1443,8 @@ fn fts_expr(terms: &[Term]) -> String {
     };
     for t in terms.iter().filter(|t| t.weight > 0.1) {
         add(&t.text);
-        t.parts.iter().filter(|p| p.len() >= 3).for_each(|p| add(p));
+        // `.rs` is mostly the end of a file's name.
+        t.parts.iter().filter(|p| p.len() >= 3 || t.text.starts_with('.')).for_each(|p| add(p));
     }
     any.join(" OR ")
 }
@@ -1608,6 +1649,8 @@ fn todo(index: &Index, model: &str) -> Result<Vec<(String, bool)>> {
 fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
     let messages = match engine.read_transcript(&row.key, None) {
         Ok((_, m)) => m,
+        // There is nothing to find in it, now or later.
+        Err(e) if crate::archive::code_of(&e) == crate::archive::OLD_FORMAT => vec![],
         Err(e) => {
             // Keep what an earlier version of it said, and don't try again at once.
             let n = engine.index.conn.execute(
@@ -1773,7 +1816,7 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
     store_chunks(&engine.index, &row, &chunks, false)?;
     if row.state != State::Local {
         // As in `index_text`: it won't be read here again.
-        let said: Vec<Turn> = chunks.iter().flat_map(|c| segments(&c.body, &c.segs)).map(|(s, t)| Turn { role: s.0, text: t.to_string(), ts: String::new() }).collect();
+        let said: Vec<Turn> = chunks.iter().flat_map(|c| segments(&c.body, &c.segs)).map(|(s, t)| Turn { role: s.0, text: t.to_string(), ts: String::new(), echo: false }).collect();
         engine.index.set_text(&row.key, &row.meta.title, &crate::transcript::search_text(&said, 200_000))?;
     }
     if !pack.model_id.is_empty() && vecs.iter().all(|v| v.1.len() == pack.dims) {
@@ -2365,7 +2408,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
         let (kind, message_index) = c.best.or_else(|| said(Role::Assistant)).or_else(|| said(Role::User)).unwrap_or((segs[0].0 .0, segs[0].0 .1));
         let text = clean_out(&c.chunk.body);
         let project = clean_out(&row.meta.project);
-        let resume = crate::agents::resume_command(row.agent, &row.session_id, &project);
+        let resume = engine.resume_command(&row.root, &row.session_id, &project);
         res.hits.push(RecallHit {
             segments: segments_out(&c.chunk),
             key: c.key,
@@ -2589,6 +2632,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn names_with_signs_are_words_of_their_own() {
+        for (text, name) in [
+            ("the C++ part", "c++"),
+            ("用C++写的", "c++"),
+            ("C++17", "c++"),
+            ("Visual-C++.", "c++"),
+            ("(C#)", "c#"),
+            ("C#/.NET", "c#"),
+            ("C#/.NET", ".net"),
+            ("F#, too", "f#"),
+            ("用.NET写", ".net"),
+            ("the .env file", ".env"),
+        ] {
+            assert!(tokenize_for_fts(text).iter().any(|t| t == name), "{name} in {text}: {:?}", tokenize_for_fts(text));
+        }
+        // Headings, issue numbers, anchors, method calls and dots.
+        for text in ["# C and #42", "issue#12", "Class#method", "a++b", "load().map", "...then", "main.rs"] {
+            assert!(!tokenize_for_fts(text).iter().any(|t| t.contains(['+', '#']) || t.starts_with('.')), "{text}: {:?}", tokenize_for_fts(text));
+        }
+        // The word without its signs is still there.
+        assert_eq!(tokenize_for_fts("count++"), ["count++", "count"]);
+        let terms = |q: &str| parse_query(q).into_iter().map(|t| t.text).collect::<Vec<_>>();
+        assert_eq!(terms("C++ or C# in .NET, F#?"), ["c++", "or", "c#", "in", ".net", "f#"]);
+        assert_eq!(terms("## heading"), ["heading"]);
+    }
+
+    #[test]
     fn forms_of_a_word_come_to_the_same() {
         for same in [
             &["shrink", "shrinks", "shrinking", "shrank", "shrunk"][..],
@@ -2623,11 +2693,13 @@ pub(crate) mod tests {
                 role: Role::User,
                 text: format!("帮我排查 token={secret} 的问题"),
                 ts: "2026-12-01T10:00:00Z".into(),
+                echo: false,
             },
             Turn {
                 role: Role::Assistant,
                 text: format!("看这段代码：\n```rust\n{code}\n```\n已经处理好了。"),
                 ts: "2026-12-01T10:00:05Z".into(),
+                echo: false,
             },
         ];
         let chunks = chunk_transcript(&turns, 1000);

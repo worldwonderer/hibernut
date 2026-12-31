@@ -55,9 +55,13 @@ pub struct Job {
 
 pub struct App {
     reader: Mutex<Engine>,
+    /// For what may take long, see `read_slowly`. Opened when it's needed.
+    slow_reader: Mutex<Option<Engine>>,
     job: Mutex<Job>,
     scan: Mutex<ScanState>,
     backfill_running: AtomicBool,
+    /// The index is damaged. `reader` has closed it, and a new one is on its way.
+    index_damaged: AtomicBool,
     token: String,
     port: u16,
 }
@@ -94,6 +98,7 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
     let app = app.clone();
     std::thread::spawn(move || {
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+        let mend = app.index_damaged.load(Ordering::SeqCst);
         let progress = |stage: &str, done: usize, total: usize, _: &str| {
             let mut s = app.scan.lock().unwrap();
             if s.stage != stage {
@@ -103,6 +108,10 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             s.total = total;
         };
         let res = no_panic(|| {
+            if mend {
+                Engine::replace_damaged(&paths)?;
+                app.index_damaged.store(false, Ordering::SeqCst);
+            }
             let mut e = Engine::open_at(paths)?;
             // The first scan is what the window is waiting for; later ones
             // just keep the list fresh and shouldn't make the machine feel slow.
@@ -116,16 +125,47 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             e.scan_usage(&progress)?;
             Ok(())
         });
-        if let Err(e) = res {
+        if let Err(e) = &res {
             eprintln!("[{}] scan failed: {e:#}", chrono::Local::now().format("%F %T"));
         }
         let mut s = app.scan.lock().unwrap();
         s.running = false;
-        s.last = now_ms();
+        // One that is still in the way of a new index is tried again soon.
+        s.last = if mend && app.index_damaged.load(Ordering::SeqCst) { 0 } else { now_ms() };
         drop(s);
+        // Not twice in a row: a new index didn't help then.
+        if !mend {
+            let _ = check_index(&app, res);
+            if app.index_damaged.load(Ordering::SeqCst) {
+                kick_scan_after(&app, 0);
+            }
+        }
         crate::util::release_memory();
         kick_memory(&app, 8);
     });
+}
+
+/// If SQLite found the index damaged, make a new one in the background. Until
+/// then the page shows none, like at the first scan.
+fn check_index<T>(app: &Shared, r: Result<T>) -> Result<T> {
+    match r {
+        Err(e) if crate::index::is_damaged(&e) => {
+            app.index_damaged.store(true, Ordering::SeqCst);
+            // Windows can't move a file that is open.
+            app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).index = crate::index::Index::open_memory()?;
+            // If it's at work, it does this itself.
+            if let Ok(mut slow) = app.slow_reader.try_lock() {
+                *slow = None;
+            }
+            kick_scan_after(app, 0);
+            Err(being_rebuilt())
+        }
+        r => r,
+    }
+}
+
+fn being_rebuilt() -> anyhow::Error {
+    anyhow::anyhow!("{}", s("搜索索引已损坏，正在重建，请稍后再试", "The search index is damaged and is being rebuilt. Try again in a moment"))
 }
 
 /// Make what is new searchable, unless paused: the text of every session right
@@ -150,7 +190,7 @@ fn kick_memory(app: &Shared, batch: usize) {
             }
             Ok(())
         });
-        if let Err(e) = res {
+        if let Err(e) = check_index(&app, res) {
             eprintln!("[{}] memory backfill skipped: {e:#}", chrono::Local::now().format("%F %T"));
         }
         app.backfill_running.store(false, Ordering::SeqCst);
@@ -219,12 +259,15 @@ pub fn run_daemon() -> Result<()> {
 }
 
 fn serve(paths: Paths, port: u16, token: String, scheduler: bool, open: Option<String>) -> Result<()> {
-    let engine = Engine::open_at(paths)?;
+    // If the index has to be made again, the first scan does that.
+    let engine = Engine::open_quick(paths)?;
     let app: Shared = Arc::new(App {
         reader: Mutex::new(engine),
+        slow_reader: Mutex::new(None),
         job: Mutex::new(Job::default()),
         scan: Mutex::new(ScanState::default()),
         backfill_running: AtomicBool::new(false),
+        index_damaged: AtomicBool::new(false),
         token,
         port,
     });
@@ -258,6 +301,9 @@ pub fn router(app: Shared) -> Router {
         .route("/api/session/:key/transcript", get(transcript))
         .route("/api/session/:key/locate", get(locate_request))
         .route("/api/session/:key/export", get(export_md))
+        .route("/api/session/:key/brief", get(brief))
+        .route("/api/session/:key/find", get(find_in_transcript))
+        .route("/api/session/:key/picture/:message/:n", get(picture))
         .route("/api/job", get(job_status))
         .route("/api/backup", post(start_backup))
         .route("/api/archive", post(start_archive))
@@ -384,7 +430,8 @@ impl From<anyhow::Error> for ApiError {
         if let Some(g) = e.downcast_ref::<PathGone>() {
             return ApiError(StatusCode::CONFLICT, json!({"path_gone": g.project}).to_string(), None);
         }
-        ApiError(StatusCode::BAD_REQUEST, crate::archive::plain(&e), KeyError::of(&e).map(KeyError::code))
+        let old_format = (crate::archive::code_of(&e) == crate::archive::OLD_FORMAT).then_some(crate::archive::OLD_FORMAT);
+        ApiError(StatusCode::BAD_REQUEST, crate::archive::plain(&e), KeyError::of(&e).map(KeyError::code).or(old_format))
     }
 }
 type ApiResult = std::result::Result<Json<Value>, ApiError>;
@@ -408,18 +455,73 @@ async fn read<F>(app: &Shared, f: F) -> ApiResult
 where
     F: FnOnce(&mut Engine) -> Result<Value> + Send + 'static,
 {
+    Ok(Json(read_any(app, f).await??))
+}
+
+/// `read` for an answer that isn't JSON.
+async fn read_any<T, F>(app: &Shared, f: F) -> std::result::Result<Result<T>, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+{
     let app = app.clone();
     let r = tokio::task::spawn_blocking(move || {
         // A panic in one request must not lock every later one out (poisoned mutex).
         let mut e = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Pick up config changes made by the CLI or a finished job.
-        let _ = e.reload();
-        crate::i18n::set(&e.cfg.language);
-        f(&mut e)
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))?;
-    Ok(Json(r?))
+        let r = read_with(&app, &mut e, f);
+        drop(e);
+        after_read(&app, r)
+    });
+    r.await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+}
+
+/// `read_any` for what may have to get a lot from a backup location first: on an
+/// engine of its own, so that the rest of the page goes on meanwhile.
+async fn read_slowly<T, F>(app: &Shared, f: F) -> std::result::Result<Result<T>, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+{
+    let app = app.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let damaged = || app.index_damaged.load(Ordering::SeqCst);
+        let paths = app_paths(&app);
+        let mut slow = app.slow_reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if damaged() {
+            return Err(being_rebuilt());
+        }
+        let e = match slow.take() {
+            Some(e) => e,
+            None => Engine::open_quick(paths)?,
+        };
+        let r = read_with(&app, slow.insert(e), f);
+        if damaged() || r.0.as_ref().is_err_and(crate::index::is_damaged) {
+            *slow = None;
+        }
+        drop(slow);
+        after_read(&app, r)
+    });
+    r.await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None))
+}
+
+/// The answer, and whether the index it comes from has yet to be filled.
+fn read_with<T>(app: &App, e: &mut Engine, f: impl FnOnce(&mut Engine) -> Result<T>) -> (Result<T>, bool) {
+    // Pick up config changes made by the CLI or a finished job.
+    if !app.index_damaged.load(Ordering::SeqCst) {
+        let _ = e.reload_quick();
+    }
+    crate::i18n::set(&e.cfg.language);
+    let r = f(e);
+    // Someone deleted it, or another process has just made a new one.
+    (r, e.index.is_new().unwrap_or(false))
+}
+
+fn after_read<T>(app: &Shared, (r, new): (Result<T>, bool)) -> Result<T> {
+    if new {
+        // Not at every request, if it can't be filled.
+        kick_scan_after(app, 5_000);
+    }
+    check_index(app, r)
 }
 
 /// Start a long-running job on its own engine; only one at a time.
@@ -447,7 +549,7 @@ where
             j.total = total;
             j.detail = detail.into();
         };
-        let res = no_panic(|| f(&mut Engine::open_at(paths)?, &progress));
+        let res = check_index(&app2, no_panic(|| f(&mut Engine::open_at(paths)?, &progress)));
         crate::util::release_memory();
         let mut j = app2.job.lock().unwrap();
         j.running = false;
@@ -512,6 +614,7 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         let mut v = serde_json::to_value(&o)?;
         v["scanning"] = json!(scanning);
         v["lang"] = json!(crate::i18n::code());
+        v["powershell"] = json!(agents::Shell::HERE == agents::Shell::PowerShell);
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
         v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
@@ -633,6 +736,7 @@ struct SessQ {
     offset: Option<usize>,
     sort: Option<String>,
     idle_days: Option<i64>,
+    since_days: Option<i64>,
     /// `can_archive=1`: just what archiving old sessions would take now.
     can_archive: Option<u8>,
 }
@@ -664,6 +768,7 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
             project: p.project.filter(|s| !s.is_empty()),
             query: p.q.clone().filter(|s| !s.trim().is_empty()),
             idle_ms: p.idle_days.map(crate::util::days_ms),
+            since_ms: p.since_days.filter(|&d| d > 0).map(|d| now_ms() - crate::util::days_ms(d)),
             limit: Some(p.limit.unwrap_or(100).min(500)),
             offset: p.offset.unwrap_or(0),
             sort_size: p.sort.as_deref() == Some("size"),
@@ -686,7 +791,7 @@ async fn sessions(AxState(app): AxState<Shared>, Query(p): Query<SessQ>) -> ApiR
                 v["device_label"] = json!(e.device_label(&r.device));
                 v["here"] = json!(r.device == e.cfg.device_id);
                 v["is_put_away"] = json!(r.state.is_put_away());
-                v["resume"] = json!(agents::resume_command(r.agent, &r.session_id, &r.meta.project));
+                v["resume"] = json!(e.resume_command(&r.root, &r.session_id, &r.meta.project));
                 if let Some(q) = &p.q {
                     if !q.trim().is_empty() {
                         v["snippet"] = json!(e.index.snippet(&r.key, q.trim()).unwrap_or_default());
@@ -712,7 +817,7 @@ async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<Strin
         v["versions"] = serde_json::to_value(versions)?;
         let used = usage::report(&e.index, Range::All, None, Some(&key), now_ms())?;
         v["usage"] = json!({"total": used.total, "models": used.models});
-        v["resume"] = json!(agents::resume_command(r.agent, &r.session_id, &r.meta.project));
+        v["resume"] = json!(e.resume_command(&r.root, &r.session_id, &r.meta.project));
         v["project_exists"] = json!(!r.meta.project.is_empty() && std::path::Path::new(&r.meta.project).exists());
         Ok(v)
     })
@@ -734,7 +839,9 @@ const ONE_MESSAGE_CLIP: usize = 2_000_000;
 
 async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<TrQ>) -> ApiResult {
     read(&app, move |e| {
-        let (_, messages) = e.transcript(&key, q.version.as_deref())?;
+        let (row, parsed) = e.conversation(&key, q.version.as_deref())?;
+        let from = e.continues_from(&row)?.map(|f| f.masked()).map(|f| json!({"key": f.key, "title": f.meta.title}));
+        let messages = parsed.turns;
         let tools = q.tools.unwrap_or(false);
         let hide = e.cfg.ai.mask_secrets;
         let numbers = crate::transcript::turn_numbers(&messages);
@@ -748,20 +855,107 @@ async fn transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, 
                 let all = crate::redact::for_output(&t.text, hide);
                 let clipped = all.trim().chars().nth(max).is_some();
                 let text = crate::redact::clip(&all, max);
-                json!({"index": i, "turn": numbers[i], "role": t.role, "text": text, "clipped": clipped, "ts": t.ts})
+                let mut v = json!({"index": i, "turn": numbers[i], "role": t.role, "text": text, "clipped": clipped, "ts": t.ts});
+                if let Some(n) = parsed.pictures.get(&i) {
+                    v["pictures"] = json!(n);
+                }
+                v
             })
             .collect();
-        Ok(json!({"turns": turns, "messages_total": messages.len(), "turns_total": numbers.last().copied().unwrap_or(0), "masked": hide}))
+        Ok(json!({"turns": turns, "messages_total": messages.len(), "turns_total": numbers.last().copied().unwrap_or(0), "masked": hide, "continues_from": from}))
     })
     .await
 }
 
+#[derive(Deserialize)]
+struct FindQ {
+    version: Option<String>,
+    tools: Option<bool>,
+    q: String,
+}
+
+/// More places than this aren't listed one by one.
+const FOUND_MAX: usize = 10_000;
+
+/// Every place a conversation has these words: all of it, also what the page
+/// doesn't hold, and masked like there, so that nobody can guess at a secret.
+async fn find_in_transcript(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>, Query(q): Query<FindQ>) -> ApiResult {
+    use crate::transcript::{find_all, plain, plain_words, Role};
+    let found = read_slowly(&app, move |e| {
+        let _ = e.bring_here(&key, q.version.as_deref());
+        let (_, parsed) = e.conversation(&key, q.version.as_deref())?;
+        let tools = q.tools.unwrap_or(false);
+        let needle = plain_words(&q.q);
+        let (mut matches, mut total, mut hidden, mut cut) = (vec![], 0, 0, 0);
+        for (i, t) in parsed.turns.iter().enumerate() {
+            let shown = tools || t.role != Role::Tool;
+            cut += (shown && parsed.cut.contains(&i)) as usize;
+            // Masking takes the longest, so only for messages that may have it.
+            if find_all(&plain(&t.text, t.role), &needle).is_empty() {
+                continue;
+            }
+            let text = crate::redact::for_output(&t.text, e.cfg.ai.mask_secrets);
+            let mut at = find_all(&plain(text.trim(), t.role), &needle);
+            if !shown {
+                hidden += at.len();
+                continue;
+            }
+            total += at.len();
+            at.truncate(FOUND_MAX.saturating_sub(total - at.len()));
+            if !at.is_empty() {
+                matches.push(json!({"index": i, "at": at}));
+            }
+        }
+        Ok(json!({"matches": matches, "total": total, "hidden": hidden, "cut": cut}))
+    });
+    Ok(Json(found.await??))
+}
+
+/// A short excerpt to paste into another tool.
+async fn brief(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> ApiResult {
+    read(&app, move |e| {
+        let b = e.brief(&key)?;
+        Ok(json!({"text": b.text, "included": b.included, "total": b.total, "shortened": b.shortened}))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PictureQ {
+    version: Option<String>,
+}
+
+/// One picture of a message, for the page only: nothing can mask what is on it,
+/// so neither an export nor an AI gets it.
+async fn picture(AxState(app): AxState<Shared>, AxPath((key, message, n)): AxPath<(String, usize, usize)>, Query(q): Query<PictureQ>) -> Response {
+    use crate::picture::Refused;
+    let r = read_slowly(&app, move |e| {
+        let _ = e.bring_here(&key, q.version.as_deref());
+        e.picture(&key, q.version.as_deref(), message, n)
+    })
+    .await;
+    let refuse = |status, code, text: &str| ApiError(status, text.into(), Some(code)).into_response();
+    let data = match r {
+        Ok(Ok(Some(data))) => data,
+        Ok(Ok(None)) => return refuse(StatusCode::NOT_FOUND, "not_found", s("会话里没有这张图片", "The session doesn't have this picture")),
+        Ok(Err(e)) => return refuse(StatusCode::BAD_REQUEST, crate::archive::code_of(&e), &crate::archive::plain(&e)),
+        Err(e) => return e.into_response(),
+    };
+    match crate::picture::decode(&data) {
+        Ok((media, bytes)) => {
+            let headers = [(header::CONTENT_TYPE, media), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::CONTENT_SECURITY_POLICY, "default-src 'none'")];
+            (headers, Body::from(bytes)).into_response()
+        }
+        Err(Refused::TooLarge) => refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", s("图片超过 10 MB", "The picture is larger than 10 MB")),
+        Err(Refused::Unsupported) => refuse(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported", s("不支持这种图片格式", "This kind of picture can't be shown")),
+    }
+}
+
 async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -> Response {
-    let app2 = app.clone();
-    let r = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
-        let e = app2.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let r = read_any(&app, move |e| {
         let (row, turns) = e.transcript(&key, None)?;
         let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools: false, clip: 0, hide: true, first: 0 });
+        let md = crate::transcript::with_note(md, e.continues_text(&row, true));
         Ok((agents::short_id(&row.session_id).to_string(), md))
     })
     .await;
@@ -775,7 +969,7 @@ async fn export_md(AxState(app): AxState<Shared>, AxPath(key): AxPath<String>) -
         )
             .into_response(),
         Ok(Err(e)) => ApiError::from(e).into_response(),
-        Err(e) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), None).into_response(),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -984,7 +1178,10 @@ async fn get_settings(AxState(app): AxState<Shared>) -> ApiResult {
             }
         }
         v["paths"] = json!({"config": e.paths.config_file, "data": e.paths.data_dir});
-        v["roots"] = json!(e.roots().iter().map(|r| json!({"label": r.label, "agent": r.agent, "path": r.path, "exists": r.path.exists()})).collect::<Vec<_>>());
+        let unread = e.unread();
+        v["unread"] = json!(unread);
+        v["claude_cleanup"] = json!(e.claude_cleanup());
+        v["roots"] = json!(e.roots().iter().map(|r| json!({"label": r.label, "agent": r.agent, "path": r.path, "exists": r.path.exists() || unread.iter().any(|u| u.label == r.label)})).collect::<Vec<_>>());
         v["effective_put_away_mode"] = json!(e.effective_put_away_mode());
         v["onboarding_needed"] = json!(e.cfg.onboarding_pending());
         v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
@@ -1548,9 +1745,10 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
     let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<p style='font:16px sans-serif;padding:40px'>{body}</p>");
     anyhow::ensure!(ok, "{}", s("授权被取消或无效", "Authorization was cancelled or invalid"));
     let code = &params["code"];
-    let client = reqwest::blocking::Client::new();
+    let token_url = "https://oauth2.googleapis.com/token";
+    let client = crate::net::blocking(token_url)?.build()?;
     let resp: Value = client
-        .post("https://oauth2.googleapis.com/token")
+        .post(token_url)
         .form(&[
             ("code", code.as_str()),
             ("client_id", client_id),
@@ -1559,7 +1757,8 @@ pub fn google_oauth(client_id: &str, client_secret: &str) -> Result<String> {
             ("grant_type", "authorization_code"),
             ("code_verifier", verifier.as_str()),
         ])
-        .send()?
+        .send()
+        .context(crate::t!("连不上 Google，请检查网络（{}）", "Couldn't reach Google. Check your connection ({}).", crate::net::proxy_hint()))?
         .json()?;
     resp["refresh_token"].as_str().map(str::to_string).with_context(|| crate::t!("Google 没有返回 refresh token，请重新授权再试：{}", "Google didn't return a refresh token. Re-authorize and retry: {}", resp["error_description"].as_str().unwrap_or("")))
 }
@@ -1769,9 +1968,11 @@ mod tests {
         engine.confirm_recovery_key().unwrap();
         let app = Arc::new(App {
             reader: Mutex::new(engine),
+            slow_reader: Default::default(),
             job: Default::default(),
             scan: Default::default(),
             backfill_running: AtomicBool::new(false),
+            index_damaged: AtomicBool::new(false),
             token: "test-token-123456789012345678901234".into(),
             port,
         });
@@ -1984,7 +2185,7 @@ mod tests {
         assert!(claude_hit["resume"].as_str().unwrap().contains(&format!("claude --resume {claude_id}")));
         assert_eq!(codex_hit["state"], "local");
         assert_eq!(codex_hit["is_put_away"], false);
-        assert_eq!(codex_hit["resume"], format!("codex resume {codex_id}"));
+        assert!(codex_hit["resume"].as_str().unwrap().contains(&format!("codex resume {codex_id}")));
 
         // 7. 1-step Wake: idempotent on already-local session; PathGone propagation & recovery on put-away Claude session.
         let (st, _, _) = call_api(port, &app, "POST", "/api/wake", Some(json!({"key": format!("codex:{codex_id}")}))).await;
@@ -1993,7 +2194,7 @@ mod tests {
         assert!(j_local.error.is_empty());
         assert_eq!(j_local.result["woken"], false);
         assert_eq!(j_local.result["already_local"], true);
-        assert_eq!(j_local.result["resume"], format!("codex resume {codex_id}"));
+        assert!(j_local.result["resume"].as_str().unwrap().contains(&format!("codex resume {codex_id}")));
 
         // Rename project dir to verify PathGone propagates cleanly, then wake with new project_dir!
         let moved_proj = tmp.path().join("work/butler-demo-moved");

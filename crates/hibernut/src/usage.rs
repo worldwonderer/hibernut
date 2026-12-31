@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Read};
 
 /// Bump when reading changes, so every file is read again. Known requests only
 /// ever grow (see `Index::add_usage`): to correct them, also clear those.
-pub const USAGE_VERSION: &str = "1";
+pub const USAGE_VERSION: &str = "2";
 
 /// One model request. Token kinds don't overlap: the whole prompt is
 /// `input + cache_read + cache_write`, and `output` includes `reasoning`.
@@ -366,6 +366,8 @@ struct CodexState {
     answering: Option<(i64, String)>,
     /// A tool's output came before the answer was counted (older versions).
     moved_on: bool,
+    /// Goes on from another file, and nothing was counted here yet.
+    continues: bool,
 }
 
 impl CodexState {
@@ -447,6 +449,7 @@ fn codex_line(out: &mut Events, st: &mut CodexState, line: &[u8]) {
             if let Some(o) = p["timestamp"].as_str().or(p["id"].as_str()) {
                 st.origin = o.to_string();
             }
+            st.continues = p["history_base"].is_object();
         }
         "turn_context" => {
             if let Some(m) = p["model"].as_str().filter(|m| !m.is_empty()) {
@@ -486,6 +489,10 @@ fn codex_line(out: &mut Events, st: &mut CodexState, line: &[u8]) {
             }
             let before = codex_counts(&st.total);
             st.total = total.clone();
+            // The other file's last count again, before anything was answered here.
+            if std::mem::take(&mut st.continues) && st.answering.is_none() && st.recent.is_empty() {
+                return;
+            }
             let now = codex_counts(total);
             let u = if info["last_token_usage"].is_object() {
                 codex_counts(&info["last_token_usage"])
@@ -1520,7 +1527,7 @@ mod tests {
         let day = parse_ts("2026-12-01T10:00:00Z");
         let turns = |v: &[(Role, &str, i64)]| -> Vec<Turn> {
             let ts = |s: i64| if s < 0 { String::new() } else { chrono::DateTime::from_timestamp_millis(day + s * 1000).unwrap().to_rfc3339() };
-            v.iter().map(|(role, text, s)| Turn { role: *role, text: text.to_string(), ts: ts(*s) }).collect()
+            v.iter().map(|(role, text, s)| Turn { role: *role, text: text.to_string(), ts: ts(*s), echo: false }).collect()
         };
         let times = |v: &[(i64, &str)]| -> Vec<(i64, String)> { v.iter().map(|(s, k)| (day + s * 1000, k.to_string())).collect() };
 

@@ -109,7 +109,7 @@ enum Cmd {
     },
     /// Search all sessions (including archived ones and other computers')
     Search {
-        /// Words to look for
+        /// Words to look for, all of them. An exact phrase: '"like this"'
         query: Vec<String>,
         /// Show at most this many
         #[arg(long, default_value_t = 20)]
@@ -259,6 +259,9 @@ enum Cmd {
         /// Don't hide secrets such as API keys and tokens
         #[arg(long)]
         no_mask: bool,
+        /// Only the first request and the latest messages, short enough to paste into another tool
+        #[arg(long, conflicts_with_all = ["tools", "no_mask"])]
+        brief: bool,
     },
     /// Backup locations (drive or NAS folder, WebDAV, S3/R2, Google Drive)
     Dest {
@@ -526,7 +529,7 @@ const CMD_ZH: HelpZh = &[
         "查看一个会话的对话内容",
         &[("id", "会话 id（前几位就够）"), ("tools", "显示工具调用"), ("version", "看某个历史版本（`hibernut versions` 里的序号或 id）")],
     ),
-    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词"), ("limit", "最多显示多少个"), JSON_ZH]),
+    ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词，每个都要出现；整句按原文找写成 '\"这样\"'"), ("limit", "最多显示多少个"), JSON_ZH]),
     (
         "recall",
         "会话记忆：搜索历史对话中的技术决策、报错修复与配置记录（含已归档会话）",
@@ -589,7 +592,7 @@ const CMD_ZH: HelpZh = &[
     (
         "export",
         "导出成 Markdown",
-        &[("id", "会话 id"), ("out", "写到这个文件，而不是显示在屏幕上"), ("tools", "包含工具调用"), ("no_mask", "不隐藏 API 密钥、token 等敏感信息")],
+        &[("id", "会话 id"), ("out", "写到这个文件，而不是显示在屏幕上"), ("tools", "包含工具调用"), ("no_mask", "不隐藏 API 密钥、token 等敏感信息"), ("brief", "只要最早的提问和最近的消息，长度适合贴到别的工具里")],
     ),
     ("dest", "备份位置（移动硬盘或 NAS 文件夹 / WebDAV / S3、R2 / Google Drive）", &[]),
     ("sync", "和所有备份位置同步", &[JSON_ZH]),
@@ -739,7 +742,16 @@ pub fn main() {
     let matches = cmd.get_matches_mut();
     let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd)).unwrap_or_else(|e| e.exit());
     let json = cli.cmd.as_ref().is_some_and(wants_json);
-    if let Err(e) = run(cli) {
+    let mut done = run(cli);
+    if let Err(e) = &done {
+        // Scanning already makes up for a damaged index; not every command scans.
+        match crate::config::Paths::resolve().and_then(|p| Engine::mended(&p, e)) {
+            Ok(true) => done = Cli::from_arg_matches(&matches).map_err(Into::into).and_then(run),
+            Ok(false) => {}
+            Err(e) => done = Err(e),
+        }
+    }
+    if let Err(e) = done {
         // Whoever reads JSON gets some also when it fails. A report that says
         // what failed was printed already.
         if json && !e.is::<Partly>() {
@@ -902,6 +914,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("{} · {} · {}", hide(&row.meta.title), row.agent.name(), hide(&row.meta.project));
             println!("{}", "─".repeat(60));
             let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 2000, hide: e.cfg.ai.mask_secrets, first: 0 });
+            let md = crate::transcript::with_note(md, e.continues_text(&row, e.cfg.ai.mask_secrets));
             println!("{md}");
             Ok(())
         }
@@ -1001,11 +1014,16 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Export { id, out, tools, no_mask } => {
+        Cmd::Export { id, out, tools, no_mask, brief } => {
             let e = Engine::open()?;
             let row = e.resolve(&id)?;
-            let (row, turns) = e.transcript(&row.key, None)?;
-            let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0, hide: !no_mask, first: 0 });
+            let md = if brief {
+                e.brief(&row.key)?.text
+            } else {
+                let (row, turns) = e.transcript(&row.key, None)?;
+                let md = crate::transcript::to_markdown(&row.meta.title, &turns, crate::transcript::RenderOpts { tools, clip: 0, hide: !no_mask, first: 0 });
+                crate::transcript::with_note(md, e.continues_text(&row, !no_mask))
+            };
             match out {
                 Some(p) => {
                     crate::util::private_file().write(true).create(true).truncate(true).open(&p)?.write_all(md.as_bytes())?;
@@ -1366,6 +1384,7 @@ fn init() -> Result<()> {
     for a in &o.agents {
         println!("{}", t!("  {} {}：{} 个，{}", "  {} {}: {}, {}", agent_mark(a.agent), a.name, a.sessions, human_bytes(a.raw)));
     }
+    print_unread(&e);
     println!("\n{}", s("下一步：", "Next:"));
     println!("{}", s("  hibernut dest add folder <路径>   添加备份位置（移动硬盘、NAS…）", "  hibernut dest add folder <path>   add a backup location (external drive, NAS…)"));
     println!("{}", s("  hibernut backup                  立刻备份一次", "  hibernut backup                   back up now"));
@@ -1385,6 +1404,13 @@ fn init() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Folders whose sessions are shown as they were before.
+fn print_unread(e: &Engine) {
+    for u in e.unread() {
+        println!("  ! {}", u.text());
+    }
 }
 
 fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limit: usize, json: bool) -> Result<()> {
@@ -1573,6 +1599,26 @@ fn status(json: bool) -> Result<()> {
             )
         );
     }
+    print_unread(&e);
+    if let Some(c) = o.claude_cleanup.filter(|c| c.gap) {
+        let (days, file) = (c.days, crate::util::tilde(&c.settings));
+        let sooner = c.archive_days.map(|d| t!("提早自动归档（hibernut settings auto-archive {d}）、", "archive sooner (hibernut settings auto-archive {d}), ")).unwrap_or_default();
+        let way_out = match c.held_by {
+            Some("paused") => t!("hibernut 已暂停，运行 hibernut settings paused off 继续", "hibernut is paused: run hibernut settings paused off to resume"),
+            Some(_) => t!(
+                "自动归档要等你保存恢复密钥后才会开始：运行 hibernut key export <文件>",
+                "Auto-archive starts once you have saved your recovery key: run hibernut key export <file>"
+            ),
+            None => t!("可以{sooner}添加备份位置，或在 {file} 里调大 cleanupPeriodDays", "You can {sooner}add a backup location, or raise cleanupPeriodDays in {file}"),
+        };
+        println!(
+            "{}",
+            t!(
+                "\n  ! Claude Code 会自己删除超过 {days} 天未修改的会话，而那时 hibernut 可能还没有副本。{way_out}",
+                "\n  ! Claude Code itself deletes sessions not modified for {days} days, maybe before hibernut has a copy. {way_out}"
+            )
+        );
+    }
     let up = crate::update::cached(&e.paths);
     if up.available && e.cfg.check_updates {
         let (cur, new) = (up.current, up.latest);
@@ -1640,6 +1686,9 @@ fn print_settings(e: &Engine, only: Option<&str>) -> Result<()> {
     lines.push(format!("agent.claude     {}", onoff(c.agents.claude)));
     lines.push(format!("agent.codex      {}", onoff(c.agents.codex)));
     lines.push(format!("agent.agy        {}", onoff(c.agents.agy)));
+    for (name, label) in [("claude-dir", "claude"), ("codex-dir", "codex")] {
+        lines.push(format!("{name:<16} {}", e.root(label).map(|r| r.path.display().to_string()).unwrap_or_default()));
+    }
     lines.push(format!("ai               {}", onoff(c.ai.enabled)));
     lines.push(format!("ai-mask          {}", onoff(c.ai.mask_secrets)));
     lines.push(format!("web-port         {}", c.web.port));

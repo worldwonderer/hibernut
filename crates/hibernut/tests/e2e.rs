@@ -352,6 +352,8 @@ fn full_lifecycle() {
 
     // ---- rebuild the index from the store
     let n_snaps = a.index.all_snapshots().unwrap().len();
+    let state = a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state;
+    assert_eq!(state, State::Archived);
     let paths = a.paths.clone();
     drop(a);
     for f in ["index.db", "index.db-wal", "index.db-shm"] {
@@ -360,7 +362,7 @@ fn full_lifecycle() {
     let mut a = w.engine("a");
     a.reindex(&no_progress).unwrap();
     assert_eq!(a.index.all_snapshots().unwrap().len(), n_snaps);
-    assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, State::Gone);
+    assert_eq!(a.index.session(&format!("codex:{CODEX_OLD}")).unwrap().unwrap().state, state);
     let v = a.verify(true, &no_progress).unwrap();
     assert!(v.problems.is_empty(), "{:?}", v.problems);
 }
@@ -904,9 +906,9 @@ fn syncing_after_the_index_was_lost() {
         let _ = std::fs::remove_file(w.paths("a").data_dir.join(f));
     }
     let mut a = w.engine("a");
-    assert!(a.index.session(&key).unwrap().is_none());
+    // Made again by itself, and it knows where the session is.
+    assert_eq!(a.index.session(&key).unwrap().unwrap().state, State::Moved);
     assert_eq!(a.sync(&no_progress).unwrap()[0].deleted, 0);
-    a.reindex(&no_progress).unwrap();
     assert_eq!(a.restore(&key, &RestoreOpts::default()).unwrap().files, 1);
 }
 

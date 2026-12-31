@@ -107,6 +107,28 @@ impl Web {
     fn get(&self, path: &str) -> Value {
         self.call("GET", path, "")
     }
+
+    /// Status, head and body of an answer that may be anything.
+    fn raw(&self, path: &str, token: &str) -> (u16, String, Vec<u8>) {
+        let req = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nx-hibernut-token: {token}\r\n\r\n", self.port);
+        for _ in 0..5 {
+            let mut resp = vec![];
+            let sent = std::net::TcpStream::connect(("127.0.0.1", self.port)).and_then(|mut s| {
+                s.write_all(req.as_bytes())?;
+                s.read_to_end(&mut resp)
+            });
+            if let (Ok(_), Some(at)) = (sent, resp.windows(4).position(|w| w == b"\r\n\r\n")) {
+                let head = String::from_utf8(resp[..at].to_vec()).unwrap().to_lowercase();
+                return (head[9..12].parse().unwrap(), head, resp[at + 4..].to_vec());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("no answer for {path}");
+    }
+
+    fn picture(&self, id: &str, message: usize, n: usize) -> (u16, String, Vec<u8>) {
+        self.raw(&format!("/api/session/claude:{id}/picture/{message}/{n}"), &self.token)
+    }
 }
 
 fn session(dir: &Path, id: &str, project: &str, says: &[(&str, &str)]) {
@@ -152,6 +174,199 @@ fn a_long_message_can_be_had_in_full() {
     let text = turns[0]["text"].as_str().unwrap();
     assert!(text.contains("zebrawood") && !text.contains(secret), "in full, still masked");
     assert_eq!((&one["messages_total"], &one["turns_total"]), (&json!(3), &json!(2)));
+}
+
+/// The page links a Codex fork to the conversation it goes on from.
+#[test]
+fn a_fork_leads_to_what_came_before() {
+    let (old, fork) = ("019a0000-0000-7000-8000-000000000001", "019a0000-0000-7000-8000-000000000002");
+    let web = Web::start(2, |d| {
+        for (id, base, says) in [(old, Value::Null, "Where it began"), (fork, json!({"thread_id": old, "end_ordinal_exclusive": 1}), "Where it went")] {
+            let lines = [
+                json!({"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":id,"cwd":"/w/shop","history_base":base,"forked_from_id":base["thread_id"]}}),
+                json!({"timestamp":"2026-12-01T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":says}]}}),
+            ];
+            let dir = d.parent().unwrap().join("codex/sessions/2026/12/01");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("rollout-2026-12-01T10-00-00-{id}.jsonl")), lines.map(|l| format!("{l}\n")).concat()).unwrap();
+        }
+    });
+    let from = |id: &str| web.get(&format!("/api/session/codex:{id}/transcript"))["continues_from"].clone();
+    assert_eq!(from(fork), json!({"key": format!("codex:{old}"), "title": "Where it began"}));
+    assert!(from(old).is_null());
+}
+
+/// Find in a conversation goes through all of it: what the page doesn't hold,
+/// and what is hidden, which is told apart.
+#[test]
+fn find_in_a_conversation_covers_all_of_it() {
+    let filler = "One more line of the plan, nothing special in it.\n".repeat(300);
+    let secret = "sk-ant-api03-SUPERSECRETKEY9876543210";
+    let web = Web::start(1, |d| {
+        session(
+            d,
+            LONG,
+            "/w/shop",
+            &[
+                ("user", "Plan the Zebrawood cabinet, ZEBRAWOOD only"),
+                ("assistant", &filler),
+                ("assistant", &filler),
+                ("assistant", &format!("Then `zebrawood` **hinge**. {secret}")),
+                ("user", &"way too long ".repeat(3000)),
+                ("assistant", "A call stack, then a call for another stack. 调用 链，然后是链。"),
+            ],
+        );
+        let file = d.join(hibernut::agents::claude::project_dir_name("/w/shop")).join(format!("{LONG}.jsonl"));
+        let mut f = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        let call = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "grep zebrawood plan.md"}}]}});
+        writeln!(f, "{call}").unwrap();
+    });
+    let find = |q: &str| web.get(&format!("/api/session/claude:{LONG}/find?q={q}"));
+    let r = find("zebraWOOD");
+    let at = |m: &Value| m["at"].as_array().unwrap().len();
+    let m = r["matches"].as_array().unwrap();
+    assert_eq!(m.iter().map(|m| (m["index"].as_u64().unwrap(), at(m))).collect::<Vec<_>>(), [(0, 2), (1, 1)]);
+    assert_eq!((&r["total"], &r["hidden"], &r["cut"]), (&json!(3), &json!(1), &json!(1)));
+    // Markdown isn't in the way.
+    assert_eq!(find("then%20zebrawood%20hinge")["total"], 1);
+    let r = find("zebrawood&tools=true");
+    assert_eq!((&r["total"], &r["hidden"]), (&json!(4), &json!(0)));
+    // All of what is typed counts, also if it starts like the line of a tool.
+    assert_eq!(["call%20stack", "call%20", "stack", "%E8%B0%83%E7%94%A8%20%E9%93%BE", "%E9%93%BE"].map(|q| find(q)["total"].as_u64().unwrap()), [1, 2, 2, 1, 2]);
+    // A masked secret can't be guessed at letter by letter.
+    assert_eq!((&find("SUPERSECRET")["total"], &find("SUPERSECRET")["hidden"]), (&json!(0), &json!(0)));
+    assert_eq!(find("%20")["total"], 0);
+}
+
+/// A tiny PNG, and what isn't a picture although it says so.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const SVG: &str = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxzY3JpcHQ+PC9zY3JpcHQ+PC9zdmc+";
+
+fn session_with_pictures(dir: &Path, id: &str, project: &str) {
+    let picture = |mime: &str, data: &str| json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}});
+    let line = json!({"type": "user", "cwd": project, "sessionId": id, "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": [
+        {"type": "text", "text": "The button is cut off"}, picture("text/html", PNG), picture("image/png", SVG), picture("image/png", &PNG.repeat(160_000).replace('=', "A"))
+    ]}});
+    let dir = dir.join(hibernut::agents::claude::project_dir_name(project));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{id}.jsonl"));
+    std::fs::write(&file, format!("{line}\n")).unwrap();
+    // Long unused, so it can be archived.
+    let f = std::fs::File::options().write(true).open(file).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 86_400)).unwrap();
+}
+
+/// Pictures are for the page alone, are what their bytes say, and come from
+/// the archive just as well; if that is away, the page is told so.
+#[test]
+fn pictures_of_active_and_archived_sessions() {
+    let web = Web::start(1, |d| session_with_pictures(d, LONG, "/w/shop"));
+    let t = web.get(&format!("/api/session/claude:{LONG}/transcript"));
+    assert_eq!(t["turns"][0]["pictures"], 3);
+    let check = || {
+        let (status, head, body) = web.picture(LONG, 0, 0);
+        assert_eq!(status, 200);
+        assert!(head.contains("content-type: image/png") && head.contains("x-content-type-options: nosniff") && head.contains("default-src 'none'"), "{head}");
+        assert!(body.starts_with(b"\x89PNG") && body.len() == 70, "{}", body.len());
+        for (n, status, code) in [(1, 415, "unsupported"), (2, 413, "too_large"), (3, 404, "not_found")] {
+            let (s, _, body) = web.picture(LONG, 0, n);
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!((s, v["code"].as_str()), (status, Some(code)));
+        }
+    };
+    check();
+    assert_eq!(web.raw(&format!("/api/session/claude:{LONG}/picture/0/0"), "wrong").0, 401);
+
+    // Everywhere else there is only a word for them.
+    for args in [&["export", LONG][..], &["export", LONG, "--brief"], &["export", LONG, "--tools", "--no-mask"]] {
+        let out = web.cmd(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success() && text.contains("[image]") && !text.contains(&PNG[..40]), "{text}");
+    }
+
+    assert!(web.cmd(&["settings", "ai", "true"]).output().unwrap().status.success());
+    let mut mcp = web.cmd(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_session", "arguments": {"id": LONG}}});
+    writeln!(mcp.stdin.take().unwrap(), "{ask}").unwrap();
+    let out = String::from_utf8(mcp.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.contains("The button is cut off") && !out.contains(&PNG[..40]), "{out}");
+
+    let drive = web.tmp.path().join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    let run = |args: &[&str]| {
+        let o = web.cmd(args).env("HIBERNUT_PASSPHRASE", "correct horse battery").output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    run(&["dest", "add", "folder", drive.to_str().unwrap()]);
+    run(&["archive", LONG, "--move", "--yes"]);
+    // While it is away nothing can be read, so first without any copy in memory.
+    std::fs::rename(&drive, web.tmp.path().join("unplugged")).unwrap();
+    let (status, _, body) = web.picture(LONG, 0, 0);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!((status, v["code"].as_str()), (400, Some("destination_unreachable")), "{v}");
+    std::fs::rename(web.tmp.path().join("unplugged"), &drive).unwrap();
+    check();
+    // The next one, and every search, doesn't get it all from there again. A
+    // sync lets go of it.
+    std::fs::rename(&drive, web.tmp.path().join("unplugged")).unwrap();
+    check();
+    assert_eq!(web.get(&format!("/api/session/claude:{LONG}/find?q=button"))["total"], 1);
+    let packs = web.tmp.path().join("home/data/store/packs");
+    let here = || walkdir::WalkDir::new(&packs).into_iter().flatten().filter(|f| f.file_type().is_file()).count();
+    assert!(here() > 0);
+    std::fs::rename(web.tmp.path().join("unplugged"), &drive).unwrap();
+    run(&["sync"]);
+    assert_eq!(here(), 0);
+    // A sync can't while another location is away, so nothing is kept here.
+    let usb = web.tmp.path().join("usb");
+    std::fs::create_dir_all(&usb).unwrap();
+    run(&["dest", "add", "folder", usb.to_str().unwrap()]);
+    std::fs::rename(&usb, web.tmp.path().join("drawer")).unwrap();
+    check();
+    assert_eq!(web.get(&format!("/api/session/claude:{LONG}/find?q=button"))["total"], 1);
+    assert_eq!(here(), 0);
+}
+
+/// `Copy for another tool` and `export --brief` give the same text, masked,
+/// and name the session only while an AI may read it.
+#[test]
+fn a_brief_to_paste_into_another_tool() {
+    let secret = "sk-ant-api03-SUPERSECRETKEY9876543210";
+    let web = Web::start(1, |d| session(d, LONG, "/w/shop", &[("user", &format!("Use {secret} for the shop")), ("assistant", "It works now.")]));
+    let r = web.get(&format!("/api/session/claude:{LONG}/brief"));
+    assert_eq!((&r["included"], &r["total"], &r["shortened"]), (&json!(2), &json!(2), &json!(0)));
+    let text = r["text"].as_str().unwrap();
+    assert!(text.contains("It works now.") && text.contains("/w/shop") && !text.contains("SUPERSECRET"), "{text}");
+    let export = || String::from_utf8(web.cmd(&["export", LONG, "--brief"]).output().unwrap().stdout).unwrap();
+    assert_eq!(export(), text);
+    assert!(web.cmd(&["settings", "ai", "true"]).output().unwrap().status.success());
+    assert!(export().contains(&format!("read_session tool, id: {LONG}")));
+    assert!(web.cmd(&["settings", "ai", "false"]).output().unwrap().status.success());
+    assert!(!export().contains("read_session"));
+    assert!(!web.cmd(&["export", LONG, "--brief", "--no-mask"]).output().unwrap().status.success());
+}
+
+/// "Last 30 days" on the Find page: the messages' time when searching, the
+/// session's last change in the list.
+#[test]
+fn find_can_be_limited_to_the_last_days() {
+    let web = Web::start(2, |d| {
+        session(d, LONG, "/w/shop", &[("user", "Where is the marmalade?")]);
+        session(d, SHORT, "/w/api", &[("user", "More marmalade please")]);
+        let old = d.join(hibernut::agents::claude::project_dir_name("/w/shop")).join(format!("{LONG}.jsonl"));
+        let text = std::fs::read_to_string(&old).unwrap().replace("2026-12-01T", "2020-12-01T");
+        std::fs::write(&old, text).unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 86_400)).unwrap();
+        // Written with the time of this test run.
+        let new = d.join(hibernut::agents::claude::project_dir_name("/w/api")).join(format!("{SHORT}.jsonl"));
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let text = std::fs::read_to_string(&new).unwrap().replace("2026-12-01T10:00:00Z", &now);
+        std::fs::write(&new, text).unwrap();
+    });
+    let list = |q: &str| web.get(&format!("/api/sessions?{q}"))["total"].clone();
+    assert_eq!((list("since_days=30"), list("since_days=90"), list("")), (json!(1), json!(2), json!(2)));
+    let recall = |q: &str| web.get(&format!("/api/memory/recall?query=marmalade{q}"))["total"].clone();
+    assert_eq!((recall("&since_days=30"), recall("")), (json!(1), json!(2)));
 }
 
 /// The computer chosen on the Find page counts for searching too.
@@ -212,6 +427,15 @@ fn settings_say_how_to_connect_an_ai_tool() {
 fn the_page_has_no_patterns_old_webkit_cannot_read() {
     let js = include_str!("../ui/app.js");
     assert!(!js.contains("(?<!") && !js.contains("(?<="));
+}
+
+/// Edit > Find in the Mac app calls the page by name.
+#[test]
+fn the_desktop_menu_finds_its_function() {
+    let desktop = include_str!("../../hibernut-desktop/src/main.rs");
+    let name = desktop.split("evaluate_script(\"").nth(1).unwrap().split("();").next().unwrap();
+    assert_eq!(name, "findCommand");
+    assert!(include_str!("../ui/app.js").contains(&format!("\nfunction {name}() {{")));
 }
 
 /// In a plain script the second function of a name silently replaces the first.

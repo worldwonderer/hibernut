@@ -71,7 +71,9 @@ pub fn agent_of_label(label: &str) -> Option<AgentKind> {
 }
 
 /// All roots enabled in settings, with env overrides
-/// (`HIBERNUT_CLAUDE_DIR`, `HIBERNUT_CODEX_DIR` / `CODEX_HOME`, `HIBERNUT_AGY_CLI_DIR`, `HIBERNUT_AGY_IDE_DIR`).
+/// (`HIBERNUT_CLAUDE_DIR`, `HIBERNUT_CODEX_DIR`, `HIBERNUT_AGY_CLI_DIR`, `HIBERNUT_AGY_IDE_DIR`).
+/// A folder that isn't in settings yet is where the tool's own variable says
+/// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), or the usual place; see `remember_folders`.
 pub fn roots(cfg: &Config) -> Vec<Root> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let pick = |env: &str, set: &Option<PathBuf>, default: PathBuf| -> PathBuf {
@@ -81,23 +83,20 @@ pub fn roots(cfg: &Config) -> Vec<Root> {
             .or_else(|| set.clone())
             .unwrap_or(default)
     };
+    let own = |env: &str, usual: &str| std::env::var_os(env).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(usual));
     let mut out = vec![];
     if cfg.agents.claude {
         out.push(Root {
             label: "claude".into(),
             agent: AgentKind::Claude,
-            path: pick("HIBERNUT_CLAUDE_DIR", &cfg.agents.claude_dir, home.join(".claude/projects")),
+            path: pick("HIBERNUT_CLAUDE_DIR", &cfg.agents.claude_dir, own("CLAUDE_CONFIG_DIR", ".claude").join("projects")),
         });
     }
     if cfg.agents.codex {
-        let codex_default = std::env::var_os("CODEX_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"));
         out.push(Root {
             label: "codex".into(),
             agent: AgentKind::Codex,
-            path: pick("HIBERNUT_CODEX_DIR", &cfg.agents.codex_dir, codex_default),
+            path: pick("HIBERNUT_CODEX_DIR", &cfg.agents.codex_dir, own("CODEX_HOME", ".codex")),
         });
     }
     if cfg.agents.agy {
@@ -113,6 +112,25 @@ pub fn roots(cfg: &Config) -> Vec<Root> {
         });
     }
     out
+}
+
+/// Keep the folders of tools that can be elsewhere in the settings, once they
+/// are there: a terminal may have a variable that the background service
+/// doesn't, and both must look at the same one. Says whether one was added.
+pub fn remember_folders(cfg: &mut Config) -> bool {
+    let mut added = false;
+    for r in roots(cfg) {
+        let (env, set) = match r.label.as_str() {
+            "claude" => ("HIBERNUT_CLAUDE_DIR", &mut cfg.agents.claude_dir),
+            "codex" => ("HIBERNUT_CODEX_DIR", &mut cfg.agents.codex_dir),
+            _ => continue,
+        };
+        if set.is_none() && std::env::var_os(env).is_none_or(|v| v.is_empty()) && r.path.exists() {
+            *set = Some(std::path::absolute(&r.path).unwrap_or(r.path));
+            added = true;
+        }
+    }
+    added
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -196,6 +214,64 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     }
 }
 
+/// What is in a root right now, and which folders in it can't be read. What
+/// was known about those must not be taken for gone.
+#[derive(Debug, Default)]
+pub struct Listing {
+    pub found: Vec<Found>,
+    pub unread: Vec<(PathBuf, std::io::Error)>,
+}
+
+/// `discover` for the scan. A folder that isn't there is no problem: then the
+/// tool isn't installed, or doesn't use it.
+pub fn look(root: &Root) -> Listing {
+    let mut unread = vec![];
+    let subs: &[&str] = match root.agent {
+        AgentKind::Claude => &["projects"],
+        AgentKind::Codex => &["sessions", "archived_sessions"],
+        AgentKind::Agy => &["conversations", "brain"],
+    };
+    // Codex and Claude also list what is below these.
+    for dir in std::iter::once(root.path.clone()).chain(subs.iter().map(|s| root.path.join(s))) {
+        list(&dir, &mut unread);
+    }
+    let found = match root.agent {
+        _ if !root.path.is_dir() => Ok(vec![]),
+        AgentKind::Claude => claude::discover_all(root, &mut unread),
+        AgentKind::Codex => codex::discover_all(root, &mut unread),
+        AgentKind::Agy => agy::discover(root),
+    };
+    let found = found.unwrap_or_else(|e| {
+        let e = e.downcast::<std::io::Error>().unwrap_or_else(|e| std::io::Error::other(format!("{e:#}")));
+        unread.push((root.path.clone(), e));
+        vec![]
+    });
+    Listing { found, unread }
+}
+
+/// For a path that can't be looked at: note if that is for want of permission.
+pub(crate) fn denied(path: &Path, unread: &mut Vec<(PathBuf, std::io::Error)>) {
+    if let Err(e) = std::fs::metadata(path) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            unread.push((path.parent().unwrap_or(path).to_path_buf(), e));
+        }
+    }
+}
+
+/// What is in a folder. One that is there but can't be read goes into `unread`.
+pub(crate) fn list(dir: &Path, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Vec<PathBuf> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::read_dir(dir).and_then(|d| d.map(|e| Ok(e?.path())).collect()) {
+        Ok(paths) => paths,
+        Err(e) => {
+            if !matches!(e.kind(), NotFound | NotADirectory) {
+                unread.push((dir.to_path_buf(), e));
+            }
+            vec![]
+        }
+    }
+}
+
 /// One session on disk right now, looking only where it can be when the
 /// layout allows (Codex threads can live anywhere, so it searches).
 pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
@@ -267,7 +343,7 @@ pub fn describe_with(root: &Root, found: &Found, ctx: &DescribeCtx) -> (Meta, St
 pub fn primary_file(agent: AgentKind, id: &str, files: &[String]) -> Option<String> {
     match agent {
         AgentKind::Claude => files.iter().find(|f| f.ends_with(&format!("{id}.jsonl"))).cloned(),
-        AgentKind::Codex => files.first().cloned(),
+        AgentKind::Codex => codex::own_files(id, files).last().map(|f| f.to_string()),
         AgentKind::Agy => files
             .iter()
             .find(|f| f.ends_with("transcript_full.jsonl"))
@@ -276,13 +352,80 @@ pub fn primary_file(agent: AgentKind, id: &str, files: &[String]) -> Option<Stri
     }
 }
 
-/// Command to continue a session in its own tool, if it has one.
-pub fn resume_command(agent: AgentKind, id: &str, project: &str) -> Option<String> {
-    match agent {
-        AgentKind::Claude if !project.is_empty() => Some(format!("cd {} && claude --resume {}", shell_quote(project), id)),
-        AgentKind::Claude => Some(format!("claude --resume {id}")),
-        AgentKind::Codex => Some(format!("codex resume {id}")),
+/// What a command to copy is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Posix,
+    /// Also the 5.1 that comes with Windows, which has no `&&`.
+    PowerShell,
+}
+
+impl Shell {
+    pub const HERE: Shell = if cfg!(windows) { Shell::PowerShell } else { Shell::Posix };
+
+    fn quote(self, s: &str) -> String {
+        match self {
+            Shell::Posix => shell_quote(s),
+            Shell::PowerShell if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => s.to_string(),
+            Shell::PowerShell => {
+                // It takes curly quotes for straight ones.
+                let doubled = |c: char| std::iter::repeat_n(c, if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') { 2 } else { 1 });
+                format!("'{}'", s.chars().flat_map(doubled).collect::<String>())
+            }
+        }
+    }
+
+    /// Run `cmd` in the folder `dir` (if not empty), with a variable set only for it.
+    fn command(self, dir: &str, var: Option<(&str, &str)>, cmd: &str) -> String {
+        let dir = (!dir.is_empty()).then(|| self.quote(dir));
+        match self {
+            Shell::Posix => {
+                let cd = dir.map(|d| format!("cd {d} && ")).unwrap_or_default();
+                let set = var.map(|(k, v)| format!("{k}={} ", self.quote(v))).unwrap_or_default();
+                format!("{cd}{set}{cmd}")
+            }
+            Shell::PowerShell => {
+                // Setting it to nothing, as it mostly was, removes it.
+                let run = match var {
+                    Some((k, v)) => format!("& {{ $was = $env:{k}; $env:{k} = {}; try {{ {cmd} }} finally {{ $env:{k} = $was }} }}", self.quote(v)),
+                    None => cmd.to_string(),
+                };
+                match dir {
+                    Some(d) => format!("Set-Location -LiteralPath {d} -ErrorAction Stop; if ($?) {{ {run} }}"),
+                    None => run,
+                }
+            }
+        }
+    }
+}
+
+/// Command to continue a session in its own tool, if it has one. For a folder
+/// other than the tool's usual one it says which, or the tool wouldn't find it.
+pub fn resume_command(shell: Shell, root: &Root, id: &str, project: &str) -> Option<String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let usual = |dir: &Path| root.path == dir || same_file::is_same_file(&root.path, dir).unwrap_or(false);
+    let id = shell.quote(id);
+    match root.agent {
+        AgentKind::Claude => {
+            let own = if usual(&home.join(".claude/projects")) || usual(&home.join(".claude")) { None } else { claude::config_dir(&root.path) };
+            let own = own.map(|d| d.to_string_lossy());
+            Some(shell.command(project, own.as_deref().map(|d| ("CLAUDE_CONFIG_DIR", d)), &format!("claude --resume {id}")))
+        }
+        AgentKind::Codex => {
+            let own = (!usual(&home.join(".codex"))).then(|| root.path.to_string_lossy());
+            Some(shell.command("", own.as_deref().map(|d| ("CODEX_HOME", d)), &format!("codex resume {id}")))
+        }
+        // The app has no command for it.
+        AgentKind::Agy if root.label == "agy-cli" => Some(shell.command(project, None, &format!("agy --resume {id}"))),
         AgentKind::Agy => None,
+    }
+}
+
+/// What to say before that command.
+pub fn resume_label() -> &'static str {
+    match Shell::HERE {
+        Shell::Posix => crate::i18n::s("继续对话", "Resume with"),
+        Shell::PowerShell => crate::i18n::s("继续对话（粘贴到 PowerShell）", "Resume with (paste into PowerShell)"),
     }
 }
 
@@ -356,6 +499,9 @@ mod tests {
         write(&a.path.join(format!("annotations/{id}.pb")), "x");
         let id2 = "fedcba9876543210fedcba9876543210";
         write(&a.path.join(format!("brain/{id2}/only.md")), "x");
+        // The old format, alone and together with other files.
+        write(&a.path.join("conversations/old.pb"), "x");
+        write(&a.path.join(format!("conversations/{id2}.pb")), "x");
         for root in [&c, &a] {
             let all = discover(root).unwrap();
             assert!(!all.is_empty());
@@ -365,5 +511,108 @@ mod tests {
             assert!(discover_one(root, "missing").is_none());
             assert!(discover_one(root, "../x").is_none());
         }
+        let mut found: Vec<(String, usize)> = discover(&a).unwrap().into_iter().map(|f| (f.id, f.files.len())).collect();
+        found.sort();
+        assert_eq!(found, [(id.to_string(), 3), (id2.to_string(), 2), ("old".into(), 1)]);
+    }
+
+    #[test]
+    fn resume_commands() {
+        const ID: &str = "aaaaaaaa-1111-4222-8333-000000000001";
+        let home = dirs::home_dir().unwrap();
+        let root = |label: &str, path: PathBuf| Root { label: label.into(), agent: agent_of_label(label).unwrap(), path };
+        let both = |root: &Root, project: &str| [Shell::Posix, Shell::PowerShell].map(|sh| resume_command(sh, root, ID, project).unwrap());
+
+        for dir in [".claude/projects", ".claude", ".claude/projects/"] {
+            let claude = root("claude", home.join(dir));
+            assert_eq!(both(&claude, "/w/app"), [
+                format!("cd /w/app && claude --resume {ID}"),
+                format!("Set-Location -LiteralPath '/w/app' -ErrorAction Stop; if ($?) {{ claude --resume {ID} }}"),
+            ]);
+        }
+        let claude = root("claude", home.join(".claude/projects"));
+        assert_eq!(both(&claude, "")[0], format!("claude --resume {ID}"));
+        assert_eq!(both(&claude, "")[1], format!("claude --resume {ID}"));
+        // Nothing in a folder's name is taken for anything else.
+        let [sh, ps] = both(&claude, "/w/it's $HOME `x` \"项目\" ’;");
+        assert_eq!(sh, format!("cd '/w/it'\\''s $HOME `x` \"项目\" ’;' && claude --resume {ID}"));
+        assert_eq!(ps, format!("Set-Location -LiteralPath '/w/it''s $HOME `x` \"项目\" ’’;' -ErrorAction Stop; if ($?) {{ claude --resume {ID} }}"));
+
+        // A folder of its own is named, and only for this one command.
+        let claude = root("claude", "/data/my claude/projects".into());
+        assert_eq!(both(&claude, "/w/app"), [
+            format!("cd /w/app && CLAUDE_CONFIG_DIR='/data/my claude' claude --resume {ID}"),
+            format!("Set-Location -LiteralPath '/w/app' -ErrorAction Stop; if ($?) {{ & {{ $was = $env:CLAUDE_CONFIG_DIR; $env:CLAUDE_CONFIG_DIR = '/data/my claude'; try {{ claude --resume {ID} }} finally {{ $env:CLAUDE_CONFIG_DIR = $was }} }} }}"),
+        ]);
+        let codex = root("codex", home.join(".codex"));
+        assert_eq!(both(&codex, "/w/app"), [format!("codex resume {ID}"), format!("codex resume {ID}")]);
+        let codex = root("codex", "/data/数据".into());
+        assert_eq!(both(&codex, "/w/app"), [
+            format!("CODEX_HOME='/data/数据' codex resume {ID}"),
+            format!("& {{ $was = $env:CODEX_HOME; $env:CODEX_HOME = '/data/数据'; try {{ codex resume {ID} }} finally {{ $env:CODEX_HOME = $was }} }}"),
+        ]);
+
+        let agy = root("agy-cli", home.join(".gemini/antigravity-cli"));
+        assert_eq!(both(&agy, "/w/app")[0], format!("cd /w/app && agy --resume {ID}"));
+        assert_eq!(both(&agy, "/w/app")[1], format!("Set-Location -LiteralPath '/w/app' -ErrorAction Stop; if ($?) {{ agy --resume {ID} }}"));
+        assert_eq!(resume_command(Shell::Posix, &root("agy-ide", home.join(".gemini/antigravity")), ID, "/w/app"), None);
+    }
+
+    /// The outer folder may be given too, and one that has another name can't be passed on.
+    #[test]
+    fn claude_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("outer/projects")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("sessions")).unwrap();
+        let outer = tmp.path().join("outer");
+        assert_eq!(claude::config_dir(&outer), Some(&*outer));
+        assert_eq!(claude::config_dir(&outer.join("projects")), Some(&*outer));
+        assert_eq!(claude::config_dir(&tmp.path().join("sessions")), None);
+    }
+
+    /// What a shell makes of it is what was meant.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_reads_it_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap().join("it's $HOME `id` \"项目\" & more");
+        let store = tmp.path().join("a $(id) store/projects");
+        let bin = tmp.path().join("bin/claude");
+        std::fs::create_dir_all(&project).unwrap();
+        write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CONFIG_DIR\" \"$@\"\n");
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let root = Root { label: "claude".into(), agent: AgentKind::Claude, path: store.clone() };
+        let cmd = resume_command(Shell::Posix, &root, "s-1", project.to_str().unwrap()).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.parent().unwrap().display());
+        let out = std::process::Command::new("/bin/sh").args(["-c", &format!("{cmd}; echo \"after=$CLAUDE_CONFIG_DIR\"")]).env("PATH", path).env_remove("CLAUDE_CONFIG_DIR").output().unwrap();
+        let want = format!("{}\n{}\n--resume\ns-1\nafter=\n", project.display(), store.parent().unwrap().display());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The same with the PowerShell that comes with Windows.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reads_it_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("it's $HOME `x` 项目 ’ & more");
+        let store = tmp.path().join("a $(id) store\\projects");
+        let (bin, out) = (tmp.path().join("bin"), tmp.path().join("out.txt"));
+        std::fs::create_dir_all(&project).unwrap();
+        write(&bin.join("claude.ps1"), "[IO.File]::WriteAllLines($env:TEST_OUT, [string[]](@((Get-Location).ProviderPath, $env:CLAUDE_CONFIG_DIR) + $args))");
+        let root = Root { label: "claude".into(), agent: AgentKind::Claude, path: store.clone() };
+        let cmd = resume_command(Shell::PowerShell, &root, "s-1", project.to_str().unwrap()).unwrap();
+        // With the mark that tells 5.1 it is UTF-8.
+        let script = tmp.path().join("run.ps1");
+        write(&script, &format!("\u{feff}{cmd}\n[IO.File]::AppendAllText($env:TEST_OUT, \"after=$env:CLAUDE_CONFIG_DIR\")\n"));
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let run = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .envs([("PATH", path.as_os_str()), ("TEST_OUT", out.as_os_str())])
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap();
+        let want = format!("{}\r\n{}\r\n--resume\r\ns-1\r\nafter=", project.display(), store.parent().unwrap().display());
+        assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), want, "{}", String::from_utf8_lossy(&run.stderr));
     }
 }

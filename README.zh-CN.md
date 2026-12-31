@@ -14,7 +14,7 @@
 [![License](https://img.shields.io/badge/license-MIT-18181B)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-52525B)
 
-**[官网](https://hibernut.com/zh)** &nbsp;·&nbsp; **[在线交互演示](docs/demo/index.html)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[常见问题](#常见问题)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
+**[官网](https://hibernut.com/zh)** &nbsp;·&nbsp; **[在线交互演示](https://hibernut.com/zh#app-preview)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[常见问题](#常见问题)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
 <br>
 
@@ -29,20 +29,21 @@
 
 ## 为什么需要 hibernut？
 
-AI 编程工具会把每个会话都留在硬盘上：完整对话、工具输出、粘贴进去的截图。每天用 **Claude Code**、**Codex** 和 **Antigravity** 写代码，慢慢就会占掉很多 GB。这些文件里又有以后还用得上的答案：上次打包后页面白屏是怎么修好的，本地登录配了哪几个环境变量，Token 都花在了哪里。
+AI 编程工具会把每个会话都留在硬盘上：完整对话、工具输出、粘贴进去的截图。每天用 **Claude Code**、**Codex** 和 **Antigravity** 写代码，慢慢就会占掉很多 GB。这些文件里又有以后还用得上的答案：上次打包后页面白屏是怎么修好的，本地登录配了哪几个环境变量，Token 都花在了哪里。而且它们不会一直都在：Claude Code 默认会自己删掉 30 天没用过的会话（`cleanupPeriodDays`）。
 
 在 **hibernut** 里，会话只有两种状态：**活跃** 和 **已归档**。
 
 - **归档**：手动挑选旧会话归档，或者让 hibernut 自动归档超过 30 天未修改的会话。第一次打开时由你选，选好之前不会归档任何东西。
 - **搜索**：活跃和已归档的会话一起搜，不用联网，可以按关键词，也可以按意思。
-- **恢复**：把会话放回原来的目录，用 `claude --resume` 或 `codex resume` 继续。
+- **恢复**：把会话放回原来的目录，用 `claude --resume`、`codex resume` 或 `agy --resume` 继续。
 - **用量**：每个请求只算一次，子代理和 `codex exec` 也算在内，会话归档后数据还在，可以导出成图片。
 
 ## 怎么用
 
 1. **选择旧会话怎么处理。** 只手动归档，或者超过 30 天未修改就自动归档。备份位置（移动硬盘、NAS、WebDAV、S3 兼容存储、Google Drive）可加可不加。
 2. **挑选并归档。** hibernut 列出旧会话，不想归档的取消勾选。每个会话都先备份、校验，然后才移除原文件。
-3. **查找和恢复。** 一个搜索框（`⌘K` 或 `/`）搜遍三款工具、两种状态。点开结果会直接定位到匹配的那条消息。**恢复** 之后会显示一张回执：文件放在哪里、和备份是否一致、用什么命令继续。
+3. **查找和阅读。** 一个搜索框（`⌘K` 或 `/`）搜遍三款工具、两种状态，还可以按工具、项目和时间筛选。点开结果会直接定位到匹配的那条消息。在对话里按 `⌘F` / `Ctrl+F` 可以查找整段对话，点 **提问列表** 能跳到你问过的任何一句。Claude Code 和 Codex 会话里的图片也会显示出来。
+4. **接着聊。** **恢复** 之后会显示一张回执：文件放在哪里、和备份是否一致、用什么命令继续。想换个工具接着做，点 **复制给其他工具**，会得到一份可以直接粘贴的精简版。
 
 ## 快速开始
 
@@ -66,7 +67,7 @@ AI 编程工具会把每个会话都留在硬盘上：完整对话、工具输�
 
 Windows 安装包会自动把 `hibernut` 命令加入 PATH。macOS 桌面版不会，想用下面的命令，还要运行一次表格里的安装命令。
 
-**2 · 第一个界面** —— 选 **只手动归档**，或者 **自动归档超过 30 天未修改的会话**；需要的话再加一个备份位置。不加的话，归档的会话加密压缩后留在这台电脑上，断网也能恢复，但没有异地副本。全文搜索马上可用；**语义搜索** 是可选的，需要下载一次 223 MB 的模型。
+**2 · 第一个界面** —— 选 **只手动归档**，或者 **自动归档超过 30 天未修改的会话**；需要的话再加一个备份位置。不加的话，归档的会话加密压缩后留在这台电脑上，断网也能恢复，但没有异地副本。如果你用 Claude Code，请把归档天数设得比 30 天短，或者加一个备份位置，这样在 Claude Code 删掉会话之前，hibernut 已经有了副本；第一个界面上可以直接选 14 天。全文搜索马上可用；**语义搜索** 是可选的，需要下载一次 223 MB 的模型。
 
 **3 · 命令行**
 
@@ -84,8 +85,10 @@ hibernut archive                             # 开始前会先问你；脚本里
 # 搜索和恢复
 hibernut recall "打包后页面白屏怎么修的"
 hibernut recall "跨域带不上 Cookie" --agent codex --since 30d
+hibernut search 跨域 Cookie                  # 列出同时包含这些词的会话
 hibernut show 4b9e1c2a                       # 查看一个会话
 hibernut restore 4b9e1c2a                    # 恢复会话，并给出继续对话的命令
+hibernut export 4b9e1c2a --brief             # 精简版，可以贴到别的工具里
 
 # 用量
 hibernut usage                               # 近 30 天，按模型
@@ -98,6 +101,10 @@ hibernut memory enable                       # 启用语义搜索：下载模型
 hibernut mcp install claude codex            # 让 AI 工具也能搜历史会话
 hibernut service install                     # 在后台自动备份和归档，登录时启动
 ```
+
+`recall` 找的是对话片段，只对上一部分词也会列出来。`search` 要求每个词都出现，先后不限；要按原文找一整句，就在单引号里再加一层双引号：`hibernut search '"跨域带不上 Cookie"'`。`archive --query` 也按这个规则挑选会话。
+
+`export --brief` 和 **复制给其他工具** 给出的内容一样：最早的提问加上最近的消息，最多 16,000 个字符，不含工具调用，密钥已遮盖。
 
 自动归档需要 hibernut 在后台运行（打开桌面版，或者运行 `hibernut service install`），并且在你保存恢复密钥之后才会开始。`hibernut init` 会列出你的会话，同时也等于选择了 30 天自动归档，除非你之前设置过 `auto-archive`。`4b9e1c2a` 代表会话 ID 的开头几位，用 `hibernut sessions` 可以查到。
 
@@ -123,7 +130,7 @@ hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.f
 
 hibernut 直接索引对话原文，不用大模型写摘要，所以报错码、参数和当时的理由都是原样。
 
-- **全文和语义**：SQLite `FTS5` 全文索引，能处理中文和代码标识符；启用语义搜索后再加上多语言模型的 `int8` 向量。每条结果都会标明匹配了哪些词，或者是按意思找到的。
+- **全文和语义**：SQLite `FTS5` 全文索引，能处理中文、代码标识符，以及 `C++`、`.env` 这类带符号的名称；启用语义搜索后再加上多语言模型的 `int8` 向量。每条结果都会标明匹配了哪些词，或者是按意思找到的。
 - **出处**：工具、项目、日期、会话 ID、消息编号，以及前后的片段。
 - **覆盖范围**：还没读完所有会话时，hibernut 会告诉你目前能搜到多少个。
 - **在本机运行**：模型（`ibm-granite/granite-embedding-107m-multilingual`，223 MB，Apache‑2.0）在你的 CPU 上运行，建索引用低优先级后台线程，可以暂停。搜索不需要联网。
@@ -152,7 +159,7 @@ hibernut mcp install claude codex
 | `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | 只读，直接返回结果 |
 | `restore_session`、`archive_sessions` | 只提交请求，你在 hibernut 里批准之后才会执行 |
 
-设置里可以关掉 AI 访问。
+`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。设置里可以关掉 AI 访问。
 
 ### 3 · 用量和分享卡
 
@@ -164,8 +171,8 @@ hibernut mcp install claude codex
 
 - **归档时做什么**：会话先切块、去重，用 `zstd` 压缩，再用 `age`（X25519）加密。存好的副本会读回来，用 BLAKE3 哈希比对，一致之后才移除原文件。中途出错的话，原文件保留，hibernut 会说明原因。
 - **存在哪里**：有备份位置时，归档的会话只存在那里，这台电脑上除了搜索索引不再占空间。这时要恢复会话或者查看完整对话，得能连上那个位置。在 **设置 → 归档后存在哪里** 可以改成本机也留一份压缩副本。没有备份位置时，加密压缩后留在这台电脑上。
-- **哪些不动**：最近 30 分钟内改动过的会话不归档；刚恢复的会话 30 分钟内也不会自动归档。
-- **恢复**：对话、工具输出、子代理文件和 Antigravity 的 `brain` 目录都放回工具原来读取的位置，每个文件都用 BLAKE3 和备份比对。项目挪了位置，可以用 `--project-dir 目录` 或 `--map 旧路径=新路径`。
+- **哪些不动**：最近 30 分钟内改动过的会话不归档；刚恢复的会话 30 分钟内也不会自动归档。Codex 会话如果有较新的分叉还接着它，会等分叉也归档了才能归档，因为分叉自己的文件里只有分叉之后的内容。
+- **恢复**：对话、工具输出、子代理文件和 Antigravity 的 `brain` 目录都放回工具原来读取的位置，每个文件都用 BLAKE3 和备份比对。恢复 Codex 分叉时，它所接续的已归档会话会一起恢复。项目挪了位置，可以用 `--project-dir 目录` 或 `--map 旧路径=新路径`。
 - **多台电脑**：都指向同一个备份位置，就能互相看到、搜索和恢复会话。第二台电脑要先添加这个位置，再归档或备份：两套各自独立的备份不能合并。
 
 ### 5 · 备份密码和恢复密钥
@@ -201,7 +208,12 @@ hibernut mcp install claude codex
 | :-- | :-- | :-- |
 | **Claude Code** | `~/.claude/projects` | `claude --resume <id>` |
 | **Codex**（桌面版、IDE、命令行） | `~/.codex/sessions`、`~/.codex/archived_sessions` | `codex resume <id>` |
-| **Antigravity**（桌面版与 `agy`） | `~/.gemini/antigravity`、`~/.gemini/antigravity-cli` | 在 Antigravity 中打开 |
+| **Antigravity**（桌面版） | `~/.gemini/antigravity` | 在 Antigravity 中打开 |
+| **Antigravity 命令行**（`agy`） | `~/.gemini/antigravity-cli` | `agy --resume <id>` |
+
+hibernut 会给出完整的命令，需要先进入项目目录的也会带上。在 Windows 上，这条命令要粘贴到 PowerShell，不能用于 `cmd.exe`。Claude Code 或 Codex 的目录不在默认位置时，用 `hibernut settings claude-dir 目录` 或 `codex-dir 目录` 指定。
+
+旧版 Antigravity 的对话（`.pb` 文件）同样可以归档和恢复，但 hibernut 读不出里面的文字，不能查看，也搜不到内容。
 
 只有你自己的对话会列为会话。子代理线程跟着启动它的会话一起归档。后台 `codex exec` 的文件留在原处。两者的用量都计入「用量」。
 
@@ -212,7 +224,7 @@ hibernut mcp install claude codex
 - **哪些是加密的**：归档的会话和用于同步的记忆包，不论在本机还是在备份位置。
 - **哪些没有加密**：本机的搜索索引 `index.db`。里面是遮盖过密钥的会话文字，只有你的系统账户能读。如果要防硬盘被人拿走，请开启 FileVault、BitLocker 或 LUKS。
 - **密钥遮盖**：密码、API Key、Token、私钥和 URL 里的凭据在写入索引之前替换为 `***`，显示或交给 AI 之前再处理一遍。它靠名称和已知格式识别，会有漏网的，比如写在普通句子里的密码（“my password is correcthorsebattery”）。归档的会话本身不遮盖，恢复出来和原来一模一样。
-- **联网**：只连接你添加的备份位置、GitHub（每天检查一次更新，可以关掉），以及启用语义搜索时的 Hugging Face 或其镜像。没有遥测。更新包会核对该版本的 SHA‑256 校验和。
+- **联网**：只连接你添加的备份位置、GitHub（每天检查一次更新，可以关掉），以及启用语义搜索时的 Hugging Face 或其镜像。代理优先用环境变量 `HTTPS_PROXY`，没有设置时用 macOS 或 Windows 系统设置里的 HTTPS 代理；局域网里的服务器直接连接。不支持 SOCKS 代理。没有遥测。更新包会核对该版本的 SHA‑256 校验和。
 
 ## 常见问题
 
@@ -234,6 +246,19 @@ hibernut mcp install claude codex
 <summary><strong>30 天能改吗？能关掉自动归档吗？</strong></summary>
 
 都可以，在 **设置 → 归档** 里选 7、14、30、90 天，或者关闭。命令行是 `hibernut settings auto-archive 14d` 或 `off`。天数从会话文件最后一次修改算起，只是查看不会重新计时。
+
+</details>
+
+<details>
+<summary><strong>Claude Code 不是会自己删除旧会话吗？</strong></summary>
+
+会。它默认删除超过 30 天未修改的会话，而且不会提示；从 Claude 桌面版发起的会话除外。在那之前已经由 hibernut 归档或备份的，照样能搜到，也能恢复。保险起见，下面三个办法任选一个，前两个需要 hibernut 在后台运行：
+
+- 提早归档：`hibernut settings auto-archive 14d`。
+- 添加备份位置，会话还没归档时就会自动备份。
+- 让 Claude Code 留久一点：在 `~/.claude/settings.json` 里调大 `cleanupPeriodDays`。
+
+如果你的设置可能来不及留副本，hibernut 会提醒你，但不会去改 Claude Code 的设置。恢复出来的会话保留原来的日期，所以请尽快继续；已归档的副本会保留。
 
 </details>
 

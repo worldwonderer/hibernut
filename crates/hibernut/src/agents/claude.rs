@@ -1,10 +1,10 @@
 //! Claude Code: `~/.claude/projects/<project-dir>/<session>.jsonl`, plus an
 //! optional `<session>/` folder next to it (subagents, tool results, title).
 
-use super::{stat, walk_files, Found, Meta, Root};
+use super::{denied, list, stat, walk_files, Found, Meta, Root};
 use anyhow::Result;
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Accept either `~/.claude/projects` (default) or outer `~/.claude` containing `projects/`.
 fn projects_base(root: &Path) -> Cow<'_, Path> {
@@ -16,17 +16,39 @@ fn projects_base(root: &Path) -> Cow<'_, Path> {
     }
 }
 
+/// Claude Code deletes sessions whose file wasn't changed for a while: after
+/// how many days, and the file where that is set. 30 if nothing (valid) is.
+pub fn cleanup(root: &Path) -> (u32, PathBuf) {
+    let file = projects_base(root).parent().unwrap_or(root).join("settings.json");
+    let set = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let days = set.and_then(|v| v["cleanupPeriodDays"].as_f64()).filter(|d| *d >= 1.0);
+    (days.map_or(30, |d| d as u32), file)
+}
+
+/// What CLAUDE_CONFIG_DIR has to be for Claude to use `root`. None if its
+/// sessions aren't in a folder `projects`: Claude can't be told of that one.
+pub fn config_dir(root: &Path) -> Option<&Path> {
+    if root.join("projects").is_dir() {
+        Some(root)
+    } else {
+        root.parent().filter(|_| root.ends_with("projects"))
+    }
+}
+
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    discover_all(root, &mut vec![])
+}
+
+/// Also hands back the folders that are there but can't be read.
+pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
     let mut out = vec![];
     let base = projects_base(&root.path);
-    for proj in std::fs::read_dir(&base)?.flatten() {
-        let proj_path = proj.path();
+    for proj_path in list(&base, unread) {
         if !proj_path.is_dir() {
+            denied(&proj_path, unread);
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&proj_path) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
+        for path in list(&proj_path, unread) {
             if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
                 continue;
             }
@@ -35,8 +57,9 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
                 continue;
             }
             let mut files = vec![];
-            if let Some(s) = stat(&root.path, &path) {
-                files.push(s);
+            match stat(&root.path, &path) {
+                Some(s) => files.push(s),
+                None => denied(&path, unread),
             }
             let dir = proj_path.join(&id);
             if dir.is_dir() {
@@ -110,6 +133,28 @@ mod tests {
             project_dir_name("/Users/me/code/muses/.claude/worktrees/a1"),
             "-Users-me-code-muses--claude-worktrees-a1"
         );
+    }
+
+    #[test]
+    fn days_until_claude_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let file = tmp.path().join("settings.json");
+        // The outer folder finds the same file.
+        assert_eq!((cleanup(&projects), cleanup(tmp.path())), ((30, file.clone()), (30, file.clone())));
+        for (text, days) in [
+            (r#"{"cleanupPeriodDays": 99999, "model": "x"}"#, 99999),
+            (r#"{"cleanupPeriodDays": 7}"#, 7),
+            (r#"{"cleanupPeriodDays": "7"}"#, 30),
+            (r#"{"cleanupPeriodDays": -1}"#, 30),
+            (r#"{"model": "x"}"#, 30),
+            ("[]", 30),
+            ("{not json", 30),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(cleanup(&projects).0, days, "{text}");
+        }
     }
 
     #[test]

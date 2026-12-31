@@ -7,10 +7,11 @@ use crate::agents::{self, AgentKind, FileStat, Found, Meta, Root};
 use crate::backend::{self, Backend, LocalBackend};
 use crate::config::{Config, Paths, PutAwayMode};
 use crate::crypto::{KeyError, Keys, WrappedKey};
-use crate::index::{session_key, Filter, Index, SessionRow, SnapshotRow, State};
+use crate::index::{self, is_damaged, session_key, Filter, Index, SessionRow, SnapshotRow, State};
 pub use crate::lock::FileLock;
 use crate::store::{chunk_reader, pack_key, place_of, wrapped_key_in, DeviceInfo, FileEntry, Manifest, Packer, RepoInfo, Store, WRAPPED_KEY_FILE};
 use crate::swap::{size_and_time, stamp_matches_stat, Stage, Stamp, Swap};
+use crate::transcript::Parsed;
 use crate::usage::{self, Source};
 use crate::util::now_ms;
 use anyhow::{bail, Context, Result};
@@ -30,8 +31,21 @@ const UNFINISHED: &str = "unfinished:";
 /// In `kv`: titles kept from a backup, see `settle_title`.
 const KEPT_TITLE: &str = "title:";
 
+/// In `kv`: which Codex sessions here go on from which others, see `forks`.
+const FORKS: &str = "forks";
+
+/// In `kv`: a folder of Codex has been unreadable since before `FORKS` was
+/// first noted, so what goes on in there from other sessions isn't known.
+const FORKS_UNKNOWN: &str = "forks-unknown";
+
 /// In `kv`: content of some sessions is gone from the backup.
 const READ_AGAIN: &str = "read-again";
+
+/// In `kv`: folders the last scan couldn't read.
+const UNREAD: &str = "unread";
+
+/// In `kv`: the index was made anew, see `IndexRebuilt`.
+const REBUILT: &str = "index-rebuilt";
 
 /// In `usage_files`, marks a hibernated snapshot (not a file) as read.
 const USAGE_SNAPSHOT: &str = "@";
@@ -47,6 +61,13 @@ fn in_order(sources: &mut [Source]) {
             (ms.unwrap_or(s.stat.mtime), None)
         }
     });
+}
+
+/// The first of the folders of a tool that couldn't be read.
+fn first_unread(root: &Root, unread: Vec<(PathBuf, std::io::Error)>) -> Option<Unread> {
+    let (path, e) = unread.into_iter().next()?;
+    let error = (e.kind() != std::io::ErrorKind::PermissionDenied).then(|| e.to_string());
+    Some(Unread { label: root.label.clone(), agent: root.agent, path, error })
 }
 
 fn usage_mark(row: &SessionRow) -> String {
@@ -69,6 +90,75 @@ pub struct ScanReport {
     pub found: usize,
     pub changed: usize,
     pub gone: usize,
+    /// What is in these is shown as it was before.
+    pub unread: Vec<Unread>,
+}
+
+/// A tool's folder that is there but can't be read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Unread {
+    pub label: String,
+    pub agent: AgentKind,
+    pub path: PathBuf,
+    /// None: permission denied.
+    pub error: Option<String>,
+}
+
+impl Unread {
+    pub fn text(&self) -> String {
+        let why = self.error.as_deref().unwrap_or(crate::i18n::s("没有读取权限", "permission denied"));
+        crate::t!("{}：无法读取文件夹（{why}）：{}", "{}: folder can't be read ({why}): {}", self.agent.name(), crate::util::tilde(&self.path))
+    }
+}
+
+/// index.db was damaged or gone, and what's in the local store is back in it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexRebuilt {
+    pub at: i64,
+    /// Otherwise it was missing.
+    pub damaged: bool,
+    /// There were archived sessions or versions in the store.
+    pub stored: bool,
+    /// Versions of them that can't be read.
+    pub unreadable: usize,
+    /// Archived sessions that nobody could look for: a backup location was away.
+    pub unchecked: usize,
+}
+
+impl IndexRebuilt {
+    pub fn text(&self) -> String {
+        let what = if self.damaged {
+            crate::i18n::s("搜索索引已损坏，现已重建。", "The search index was damaged and has been rebuilt.")
+        } else {
+            crate::i18n::s("搜索索引不见了，现已重建。", "The search index was missing and has been rebuilt.")
+        };
+        let bad = match self.unreadable {
+            0 if self.stored && self.unchecked == 0 => crate::t!("已归档的会话都完好。", " Your archived sessions are intact."),
+            0 => String::new(),
+            n => crate::t!("但有 {n} 个已保存的版本读不出来，请运行 hibernut verify 查看。", " But {n} saved version(s) can't be read. Run hibernut verify for details."),
+        };
+        let away = match self.unchecked {
+            0 => String::new(),
+            n => crate::t!("有 {n} 个已归档的会话没能检查，因为有备份位置没有连接。", " {n} archived session(s) couldn't be checked, because a backup location isn't connected."),
+        };
+        format!("{what}{bad}{away}")
+    }
+}
+
+/// Claude Code deletes old sessions by itself.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClaudeCleanup {
+    /// Those not changed for this many days.
+    pub days: u32,
+    /// As hibernut is set up now, they may go before it has a copy.
+    pub gap: bool,
+    /// It would be early enough, but nothing is done until this is over:
+    /// "paused", or "recovery_key" if that isn't confirmed as saved.
+    pub held_by: Option<&'static str>,
+    /// Archiving after this many days would be early enough.
+    pub archive_days: Option<u32>,
+    /// Where the number of days is set.
+    pub settings: PathBuf,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -122,6 +212,13 @@ pub struct RestoreOpts {
     pub dry_run: bool,
 }
 
+/// A session that came back because the one asked for goes on from it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AlsoRestored {
+    pub key: String,
+    pub title: String,
+}
+
 /// What was put back, and where. The receipt every front end shows.
 #[derive(Debug, Clone, Serialize)]
 pub struct RestoreReport {
@@ -146,13 +243,25 @@ pub struct RestoreReport {
     pub hash: Option<String>,
     /// Automatic and batch archiving leave it alone until then (ms).
     pub protected_until: Option<i64>,
+    /// So old that Claude Code will delete it again: it does after this many
+    /// days without a change.
+    pub cleanup_days: Option<u32>,
     /// It was here all along; nothing was written.
     pub already_local: bool,
     pub woken: bool,
     pub dry_run: bool,
+    /// Archived sessions it goes on from, put back with it.
+    pub also_restored: Vec<AlsoRestored>,
 }
 
 impl RestoreReport {
+    /// `also_restored` in words. None if there are none.
+    pub fn also_text(&self) -> Option<String> {
+        let titles: Vec<&str> = self.also_restored.iter().map(|a| a.title.as_str()).collect();
+        let titles = titles.join(crate::i18n::s("」「", "”, “"));
+        (!titles.is_empty()).then(|| crate::t!("它接着「{titles}」往下聊，所以那个会话也一起恢复。", "It continues from “{titles}”, which is restored along with it."))
+    }
+
     /// The same, but only what would happen: nothing was written or checked.
     pub fn planned(self) -> Self {
         Self { verified: false, hash: None, protected_until: None, dry_run: true, ..self }
@@ -259,6 +368,8 @@ pub struct Overview {
     pub ratio: f64,
     pub archivable: u64,
     pub archivable_bytes: u64,
+    /// As old, but left alone for now: just restored, or a fork needs them.
+    pub archivable_held: u64,
     /// Compressed locally: count, original size.
     pub archived: u64,
     pub archived_bytes: u64,
@@ -292,6 +403,10 @@ pub struct Overview {
     pub pending_requests: usize,
     pub device_name: String,
     pub paused: bool,
+    /// Only if Claude Code is used here.
+    pub claude_cleanup: Option<ClaudeCleanup>,
+    pub unread: Vec<Unread>,
+    pub index_rebuilt: Option<IndexRebuilt>,
 }
 
 #[derive(Debug, Default, Serialize, Clone)]
@@ -309,9 +424,20 @@ impl Engine {
     }
 
     pub fn open_at(paths: Paths) -> Result<Engine> {
+        let mut e = Self::open_quick(paths)?;
+        e.fill_new_index()?;
+        Ok(e)
+    }
+
+    /// `open_at` for who can't wait: if the index was damaged or gone, it's
+    /// empty until `open_at` or `reload` was called somewhere.
+    pub(crate) fn open_quick(paths: Paths) -> Result<Engine> {
         crate::util::private_dir(&paths.data_dir)?;
         let mut cfg = Config::load_or_init(&paths)?;
         crate::i18n::set(&cfg.language);
+        if agents::remember_folders(&mut cfg) {
+            cfg.save(&paths)?;
+        }
         let keys = match Keys::load(&paths.identity_file())? {
             Some(k) => k,
             None => {
@@ -331,11 +457,17 @@ impl Engine {
         for d in &cfg.destinations {
             match backend::open_destination(d) {
                 Ok(b) => remotes.push(b),
-                Err(e) => eprintln!("{}", crate::t!("连不上 {}，请检查地址和权限：{e:#}", "Couldn't connect to {} (check address and access): {e:#}", d.name)),
+                Err(e) => eprintln!("{}", crate::t!("{}：{e:#}", "{}: {e:#}", backend::unreachable_text(&d.name, d.kind.is_cloud()))),
             }
         }
         let store = Store::new(local, remotes, keys, cfg.compression_level)?;
-        let index = Index::open(&paths.index_db())?;
+        let index = match Index::open(&paths.index_db()) {
+            Err(e) if is_damaged(&e) => {
+                Self::replace_damaged(&paths)?;
+                Index::open(&paths.index_db())?
+            }
+            r => r?,
+        };
         index.upsert_device(&cfg.device_id, &cfg.device_name, std::env::consts::OS, now_ms())?;
         let connected = cfg.destinations.clone();
         Ok(Engine { paths, cfg, index, store, connected })
@@ -343,12 +475,166 @@ impl Engine {
 
     /// Pick up config changes made elsewhere. Destinations may have been
     /// added or removed, maybe by this engine itself, or the key replaced
-    /// (`hibernut key recover`).
+    /// (`hibernut key recover`), or the index.
     pub fn reload(&mut self) -> Result<()> {
+        self.reload_quick()?;
+        self.fill_new_index()
+    }
+
+    /// `reload`, but see `open_quick`.
+    pub(crate) fn reload_quick(&mut self) -> Result<()> {
         self.cfg = Config::load_or_init(&self.paths)?;
-        if self.cfg.destinations != self.connected || !self.has_current_key() {
-            *self = Engine::open_at(self.paths.clone())?;
+        if self.cfg.destinations != self.connected || !self.has_current_key() || !self.index.is_current(&self.paths.index_db()) {
+            *self = Engine::open_quick(self.paths.clone())?;
         }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- index
+
+    /// Put a damaged index aside, so that the next one to open it starts a new
+    /// one. Nothing in this process should have it open: Windows can't move it then.
+    pub(crate) fn replace_damaged(paths: &Paths) -> Result<()> {
+        // Nobody may be at work with it, or be filling a new one.
+        let _lock = alone_within(paths, 600)?;
+        // Another process may have replaced it in the meantime.
+        if index::check(&paths.index_db())? {
+            return Ok(());
+        }
+        index::put_aside(&paths.index_db()).with_context(|| {
+            crate::i18n::s(
+                "搜索索引已损坏，但另一个程序正在使用它。请退出 hibernut 应用和后台服务，再试一次",
+                "The search index is damaged, but another program is using it. Quit the hibernut app and its background service, then try again",
+            )
+        })
+    }
+
+    /// After an error: if SQLite found the index damaged, make a new one. Says
+    /// whether it did, so that what failed can be tried again.
+    pub fn mended(paths: &Paths, e: &anyhow::Error) -> Result<bool> {
+        if !is_damaged(e) {
+            return Ok(false);
+        }
+        Self::replace_damaged(paths)?;
+        Self::open_at(paths.clone()).map(|_| true)
+    }
+
+    fn mend(&mut self) -> Result<()> {
+        self.index = Index::open_memory()?;
+        let done = Self::replace_damaged(&self.paths);
+        // Also if that failed: most of a damaged one can still be read.
+        *self = Self::open_at(self.paths.clone())?;
+        done
+    }
+
+    /// Run `f`, and once more with a new index if this one turns out to be damaged.
+    /// Not while this thread has the lock.
+    pub(crate) fn with_whole_index<T>(&mut self, f: impl Fn(&mut Engine) -> Result<T>) -> Result<T> {
+        match f(self) {
+            Err(e) if is_damaged(&e) => match self.mend() {
+                Ok(()) => f(self),
+                Err(_) => Err(e),
+            },
+            r => r,
+        }
+    }
+
+    /// An index that was just made knows nothing. Unless this is a first run,
+    /// read the local store into it, and what can be saved of the damaged one.
+    fn fill_new_index(&mut self) -> Result<()> {
+        if !self.index.is_new()? {
+            return Ok(());
+        }
+        let old = index::aside(&self.paths.index_db());
+        let stored = |e: &Engine| -> Result<bool> { Ok(e.store.local.list("snapshots")?.iter().any(|k| !hidden(k))) };
+        if !old.exists() && !stored(self)? {
+            return self.index.not_new();
+        }
+        // Others wait until it's complete, also in this process.
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _lock = FileLock::acquire(&self.paths.lock_file())?;
+        if !self.index.is_new()? {
+            return Ok(());
+        }
+        let filled = (|| -> Result<IndexRebuilt> {
+            let archived = if old.exists() {
+                self.index.salvage(&old, &[UNFINISHED, KEPT_TITLE, FORKS, "woken:", "last_backup", "memory_paused"])?
+            } else {
+                HashMap::new()
+            };
+            // Before the scan looks at the files.
+            self.recover_unfinished()?;
+            self.reindex(&no_progress)?;
+            let (unreadable, unchecked) = self.settle_put_away(&archived)?;
+            // Only the index had the time of the last backup.
+            let last = self.index.all_snapshots()?.into_iter().filter(|s| s.device == self.cfg.device_id).map(|s| s.created).max();
+            if let (None, Some(t)) = (self.index.kv_get("last_backup")?, last) {
+                self.index.kv_set("last_backup", &t.to_string())?;
+            }
+            Ok(IndexRebuilt { at: now_ms(), damaged: old.exists(), stored: stored(self)?, unreadable, unchecked })
+        })();
+        match filled {
+            Ok(r) => {
+                self.index.kv_set(REBUILT, &serde_json::to_string(&r)?)?;
+                self.index.not_new()?;
+                eprintln!("{}", r.text());
+            }
+            // Better than nothing, and tried again next time.
+            Err(e) => eprintln!("{}", crate::t!("重建搜索索引时出错：{e:#}", "Couldn't rebuild all of the search index: {e:#}")),
+        }
+        Ok(())
+    }
+
+    /// The store doesn't say where a session is. One that was put away here has
+    /// a protected version, and its packs are here or not. Another one is still
+    /// here, unless its files are gone. Returns how many versions can't be read,
+    /// and how many may be in a location that's away.
+    fn settle_put_away(&self, archived: &HashMap<String, i64>) -> Result<(usize, usize)> {
+        let (mut bad, mut away) = (0, 0);
+        for k in self.store.local.list("snapshots")? {
+            if !hidden(&k) && !self.index.has_snapshot(id_of(&k))? && !self.index.is_deleted(id_of(&k))? {
+                bad += 1;
+            }
+        }
+        let all_at_hand = self.all_at_hand();
+        let unread = self.unread();
+        let f = Filter { states: vec![State::Gone], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        for row in self.index.list_sessions(&f)?.0 {
+            let Some(s) = self.put_away_snapshot(&row)?.filter(|s| s.device == self.cfg.device_id) else { continue };
+            if !s.pinned {
+                // In a folder that can't be read nobody knows. A scan that can
+                // read it tells.
+                if unread.iter().any(|u| u.label == row.root) && self.out_of_sight(&self.manifest(&s.id)?) {
+                    self.index.set_state(&row.key, State::Local)?;
+                }
+                continue;
+            }
+            let m = self.manifest(&s.id)?;
+            // What isn't known here may be in a location that's away.
+            let whole = self.check_complete(&m).is_ok();
+            let here = whole && self.packs_of(&m)?.iter().all(|p| self.store.pack_is_local(p));
+            bad += (!here && (self.cfg.destinations.is_empty() || !whole && all_at_hand)) as usize;
+            away += (!whole && !all_at_hand) as usize;
+            if !here && self.cfg.destinations.is_empty() {
+                continue;
+            }
+            self.index.set_state(&row.key, if here { State::Archived } else { State::Moved })?;
+            self.index.set_archived_at(&row.key, archived.get(&row.key).copied().unwrap_or(row.backed_up))?;
+        }
+        Ok((bad, away))
+    }
+
+    /// Whether nobody can tell if the files of this version are here.
+    fn out_of_sight(&self, m: &Manifest) -> bool {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let Some(root) = self.root(&m.root) else { return false };
+        m.files.iter().any(|f| std::fs::metadata(root.path.join(&f.stat.rel)).is_err_and(|e| !matches!(e.kind(), NotFound | NotADirectory)))
+    }
+
+    /// Nothing may be changed going by an index that isn't used any more.
+    fn ensure_current_index(&self) -> Result<()> {
+        anyhow::ensure!(self.index.is_current(&self.paths.index_db()), "{}", crate::i18n::s("搜索索引刚刚重建过，请重试", "The search index has just been rebuilt. Try again."));
         Ok(())
     }
 
@@ -392,7 +678,7 @@ impl Engine {
         let remote = backend::open_destination(&d)?;
         let remote = remote.as_ref();
         // Only looks. A wrong passphrase is found out before anything is written.
-        let (keys, wrapped) = self.key_for(remote, passphrase)?;
+        let (keys, wrapped) = self.key_for(remote, d.kind.is_cloud(), passphrase)?;
         let folder = match &d.kind {
             crate::config::DestinationKind::Folder { path } => Some(path.clone()),
             _ => None,
@@ -432,9 +718,9 @@ impl Engine {
 
     /// The wrapped key a new backup location is used with, and the key itself
     /// if it isn't this computer's. Changes nothing.
-    fn key_for(&self, remote: &dyn Backend, passphrase: Option<&str>) -> Result<(Option<Keys>, WrappedKey)> {
+    fn key_for(&self, remote: &dyn Backend, cloud: bool, passphrase: Option<&str>) -> Result<(Option<Keys>, WrappedKey)> {
         let passphrase = passphrase.filter(|p| !p.trim_end_matches(['\r', '\n']).is_empty());
-        let unreachable = || crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", remote.label());
+        let unreachable = || backend::unreachable_text(&remote.label(), cloud);
         let there = wrapped_key_in(remote).with_context(unreachable)?;
         // Without `hibernut.json`, a wrapped key still tells whose backups they are.
         let owner = match remote.exists("hibernut.json").with_context(unreachable)? {
@@ -579,7 +865,7 @@ impl Engine {
         for d in &self.cfg.destinations {
             let done = match self.store.remotes.iter().find(|r| r.label() == d.name) {
                 Some(r) => self.check_place(r.as_ref()).and_then(|()| self.share_key(r.as_ref())),
-                None => Err(anyhow::anyhow!("{}", crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", d.name))),
+                None => Err(anyhow::anyhow!("{}", backend::unreachable_text(&d.name, d.kind.is_cloud()))),
             };
             out.push(PassphraseReport { destination: d.name.clone(), error: done.err().map(|e| format!("{e:#}")) });
         }
@@ -646,7 +932,7 @@ impl Engine {
         let mut failed = |step: &str, e: anyhow::Error| errors.push(json!({"step": step, "error": archive::plain(&e), "code": code_of(&e)}));
         let do_auto_backup = self.cfg.auto_backup && !self.cfg.destinations.is_empty() && !self.store.remotes.is_empty();
         if do_auto_backup {
-            match self.backup(None, "auto", progress) {
+            match self.with_whole_index(|e| e.backup(None, "auto", progress)) {
                 Ok(r) => out["backup"] = serde_json::to_value(r)?,
                 Err(e) => failed("backup", e),
             }
@@ -718,7 +1004,10 @@ impl Engine {
 
     /// Look at every enabled root and refresh the session list.
     pub fn scan(&mut self, progress: Progress) -> Result<ScanReport> {
-        Ok(self.scan_found(progress)?.0)
+        if !self.index.is_current(&self.paths.index_db()) {
+            self.reload()?;
+        }
+        self.with_whole_index(|e| Ok(e.scan_found(progress)?.0))
     }
 
     /// `scan`, also handing back the sessions it found on disk.
@@ -739,20 +1028,35 @@ impl Engine {
         // Walking the folders can take a while on a big machine; say so.
         progress("scan", 0, 0, "");
         let bg = crate::util::is_background();
-        let per_root: Vec<Vec<Found>> = std::thread::scope(|s| {
+        let per_root: Vec<agents::Listing> = std::thread::scope(|s| {
             let hs: Vec<_> = roots
                 .iter()
                 .map(|r| {
                     s.spawn(move || {
                         crate::util::inherit_background(bg);
-                        agents::discover(r).unwrap_or_default()
+                        agents::look(r)
                     })
                 })
                 .collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| agents::Listing { unread: vec![(PathBuf::new(), std::io::Error::other("panic"))], ..Default::default() }))
+                .collect()
         });
-        let all_found: Vec<(Root, Found)> =
-            roots.iter().zip(per_root).flat_map(|(r, fs)| fs.into_iter().map(move |f| (r.clone(), f))).collect();
+        let mut all_found: Vec<(Root, Found)> = vec![];
+        // What can't be read now isn't gone: these stay as they are.
+        for (r, l) in roots.iter().zip(per_root) {
+            rep.unread.extend(first_unread(r, l.unread));
+            all_found.extend(l.found.into_iter().map(|f| (r.clone(), f)));
+        }
+        // One that may have more files in there isn't looked at either: what is
+        // known of it stays.
+        let mut partial: Vec<(Root, Found)> = vec![];
+        for (r, f) in std::mem::take(&mut all_found) {
+            match rep.unread.iter().any(|u| u.label == r.label) && self.may_lack_files(&r, &f)? {
+                true => partial.push((r, f)),
+                false => all_found.push((r, f)),
+            }
+        }
         // How well these sessions compress, so 收起 can say what it saves.
         if self.ratio_estimate() == 0.0 {
             let _ = self.estimate_ratio_from(&all_found);
@@ -803,6 +1107,13 @@ impl Engine {
             }
             seen.insert(key);
         }
+        for (root, f) in &partial {
+            let key = session_key(&f.root, &f.id);
+            // After the index was made again, only its backup was known.
+            if self.index.session(&key)?.is_some_and(|r| r.state != State::Local && r.device == device) && !left(root, f, &key)? {
+                self.index.set_state(&key, State::Local)?;
+            }
+        }
         // Read the new and changed ones on a few threads; write them here.
         let mut done = total - todo.len();
         progress("scan", done, total, "");
@@ -850,7 +1161,7 @@ impl Engine {
                 continue;
             }
             let Some(row) = self.index.session(&key)? else { continue };
-            if roots.iter().any(|r| r.label == row.root) {
+            if roots.iter().any(|r| r.label == row.root) && !rep.unread.iter().any(|u| u.label == row.root) {
                 missing.push((key, row));
             }
         }
@@ -862,12 +1173,14 @@ impl Engine {
                 t.commit()?;
             }
         }
-        let back: HashSet<String> = roots
-            .iter()
-            .filter(|r| missing.iter().any(|(_, row)| row.root == r.label))
-            .flat_map(|r| agents::discover(r).unwrap_or_default())
-            .map(|f| session_key(&f.root, &f.id))
-            .collect();
+        let mut back: HashSet<String> = HashSet::new();
+        for r in roots.iter().filter(|r| missing.iter().any(|(_, row)| row.root == r.label)).collect::<Vec<_>>() {
+            let l = agents::look(r);
+            back.extend(l.found.iter().map(|f| session_key(&f.root, &f.id)));
+            if !l.unread.is_empty() {
+                missing.retain(|(_, row)| row.root != r.label);
+            }
+        }
         if tx.is_none() {
             tx = Some(self.index.begin()?);
         }
@@ -886,6 +1199,10 @@ impl Engine {
             self.index.set_state(&key, State::Gone)?;
             rep.gone += 1;
         }
+        if roots.iter().any(|r| r.agent == AgentKind::Codex) {
+            self.note_forks(&all_found, rep.unread.iter().any(|u| agents::agent_of_label(&u.label) == Some(AgentKind::Codex)))?;
+        }
+        self.index.kv_set(UNREAD, &serde_json::to_string(&rep.unread)?)?;
         if let Some(t) = tx.take() {
             t.commit()?;
         }
@@ -893,11 +1210,37 @@ impl Engine {
         Ok((rep, all_found))
     }
 
+    /// Folders the last scan couldn't read.
+    pub fn unread(&self) -> Vec<Unread> {
+        self.index.kv_get(UNREAD).ok().flatten().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+    }
+
+    /// Whether Claude Code may delete sessions before there is a copy of them.
+    pub fn claude_cleanup(&self) -> Option<ClaudeCleanup> {
+        let root = self.roots().into_iter().find(|r| r.agent == AgentKind::Claude && r.path.exists())?;
+        let (days, settings) = agents::claude::cleanup(&root.path);
+        let backed_up = self.cfg.auto_backup && !self.cfg.destinations.is_empty();
+        let archived = !self.cfg.onboarding_pending() && self.cfg.auto_archive_days.is_some_and(|d| d < days);
+        let held_by = match (backed_up, archived) {
+            (false, false) => None,
+            _ if self.cfg.paused => Some("paused"),
+            (false, true) if !self.cfg.recovery_key_saved => Some("recovery_key"),
+            _ => None,
+        };
+        Some(ClaudeCleanup { days, gap: held_by.is_some() || !backed_up && !archived, held_by, archive_days: [14, 7, 3, 1].into_iter().find(|d| *d < days), settings })
+    }
+
     /// Read token counts from new and changed session files. The first time
     /// this reads every transcript, so it isn't part of `scan`.
     pub fn scan_usage(&mut self, progress: Progress) -> Result<usize> {
+        self.with_whole_index(|e| e.scan_usage_now(progress))
+    }
+
+    fn scan_usage_now(&mut self, progress: Progress) -> Result<usize> {
         if self.index.kv_get("usage_version")?.as_deref() != Some(usage::USAGE_VERSION) {
             self.index.conn.execute("DELETE FROM usage_files", [])?;
+            // Counted under a rollout instead of the session it belongs to.
+            self.index.conn.execute("DELETE FROM usage_events WHERE agent='codex' AND instr(session, '_')>0", [])?;
             self.index.kv_set("usage_version", usage::USAGE_VERSION)?;
         }
         progress("usage", 0, 0, "");
@@ -954,7 +1297,8 @@ impl Engine {
             }
             Ok(())
         })?;
-        for (root, rel) in known.keys() {
+        let unread = self.unread();
+        for (root, rel) in known.keys().filter(|k| !unread.iter().any(|u| u.label == k.0)) {
             let gone = !rel.starts_with(USAGE_SNAPSHOT) && !seen.contains(&(root.clone(), rel.clone()));
             if gone && roots.iter().any(|r| r.label == *root) {
                 self.index.remove_usage_file(root, rel)?;
@@ -1067,6 +1411,35 @@ impl Engine {
     /// Find one session on disk right now.
     fn find_on_disk(&self, root: &Root, id: &str) -> Option<Found> {
         agents::discover_one(root, id)
+    }
+
+    /// The same before its files are removed. An error if there may be more of
+    /// it in a folder that can't be read.
+    fn find_whole(&self, root: &Root, id: &str) -> Result<Option<Found>> {
+        // The files of a Codex session can be in any of its folders.
+        let (found, unread) = if root.agent == AgentKind::Codex {
+            let l = agents::look(root);
+            (l.found.into_iter().find(|f| f.id == id), first_unread(root, l.unread))
+        } else {
+            (self.find_on_disk(root, id), self.unread().into_iter().find(|u| u.label == root.label))
+        };
+        let part = match (&found, &unread) {
+            (_, None) => false,
+            (None, _) => true,
+            (Some(f), _) => self.may_lack_files(root, f)?,
+        };
+        anyhow::ensure!(!part, "{}", unread.map(|u| u.text()).unwrap_or_default());
+        Ok(found)
+    }
+
+    /// Whether a session that was found has files that weren't. Only for one of
+    /// a tool with a folder that can't be read.
+    fn may_lack_files(&self, root: &Root, f: &Found) -> Result<bool> {
+        if root.agent != AgentKind::Codex {
+            return Ok(false);
+        }
+        let known = self.index.session(&session_key(&f.root, &f.id))?.map_or(0, |r| r.files as usize);
+        Ok(f.files.len() < known || agents::codex::lacks_files(root, f))
     }
 
     // ---------------------------------------------------------------- backup
@@ -1324,6 +1697,7 @@ impl Engine {
             files: entries,
             reason,
             pinned,
+            needs: if f.agent == AgentKind::Codex { agents::codex::needs(root, f) } else { vec![] },
         };
         Ok(Some(m))
     }
@@ -1418,7 +1792,6 @@ impl Engine {
         ChunkStream { engine: self, entry: e, next: 0, buf: Vec::new(), pos: 0, whole: blake3::Hasher::new(), done: false }
     }
 
-
     /// Resolve user input (id prefix or key) to exactly one session.
     pub fn resolve(&self, needle: &str) -> Result<SessionRow> {
         let found = self.index.find_sessions(needle.trim())?;
@@ -1444,35 +1817,292 @@ impl Engine {
 
     /// Like `transcript`, without finding out why it failed.
     pub(crate) fn read_transcript(&self, key: &str, snapshot: Option<&str>) -> Result<(SessionRow, Vec<crate::transcript::Turn>)> {
+        let (row, parsed) = self.read_conversation(key, snapshot, Parsed::new(crate::transcript::FULL_BUDGET))?;
+        Ok((row, parsed.turns))
+    }
+
+    /// Like `transcript`, with what else is known about its messages.
+    pub fn conversation(&self, key: &str, snapshot: Option<&str>) -> Result<(SessionRow, Parsed)> {
+        self.read_conversation(key, snapshot, Parsed::new(crate::transcript::FULL_BUDGET)).map_err(|e| self.out_of_reach(key, snapshot, e))
+    }
+
+    /// Picture `n` of a message (both counted from 0) in base64.
+    pub fn picture(&self, key: &str, snapshot: Option<&str>, message: usize, n: usize) -> Result<Option<String>> {
+        let r = self.read_conversation(key, snapshot, Parsed::for_picture(message, n));
+        Ok(r.map_err(|e| self.out_of_reach(key, snapshot, e))?.1.picture())
+    }
+
+    /// Before a conversation is read again and again, for each picture and each
+    /// search in it: get what is only in a backup location, if there is plenty
+    /// of room. The next sync lets go of it again, which it only does with every
+    /// location connected: without that, it's read from there each time.
+    pub(crate) fn bring_here(&self, key: &str, snapshot: Option<&str>) -> Result<()> {
+        let Some(row) = self.index.session(key)?.filter(|r| snapshot.is_some() || r.state != State::Local) else { return Ok(()) };
+        let mut packs = self.packs_of(&self.manifest(snapshot.unwrap_or(&row.snapshot))?)?;
+        packs.retain(|p| !self.store.pack_is_local(p));
+        if packs.is_empty() || !self.all_at_hand() {
+            return Ok(());
+        }
+        let need: u64 = self.index.packs()?.iter().filter(|p| packs.contains(&p.0)).map(|p| p.1.max(p.2)).sum();
+        if crate::util::free_space(&self.paths.data_dir).is_some_and(|free| need < free / 2) {
+            for p in &packs {
+                self.store.ensure_local(p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A session short enough to paste into another tool (`transcript::brief`).
+    pub fn brief(&self, key: &str) -> Result<crate::transcript::Brief> {
+        let (row, turns) = self.transcript(key, None)?;
+        let last = chrono::DateTime::from_timestamp_millis(row.mtime).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+        let head = crate::transcript::BriefHead {
+            title: &row.meta.title,
+            tool: row.agent.name(),
+            project: &row.meta.project,
+            last_active: &last,
+            continues: self.continues_text(&row, true),
+            read_with: self.cfg.ai.enabled.then_some(&row.session_id),
+        };
+        Ok(crate::transcript::brief(&head, &turns))
+    }
+
+    /// Read the conversation into `parsed`, from disk if it's here, else from its backup.
+    fn read_conversation(&self, key: &str, snapshot: Option<&str>, mut parsed: Parsed) -> Result<(SessionRow, Parsed)> {
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         if row.state == State::Local && snapshot.is_none() {
             if let Some(root) = self.root(&row.root) {
-                if let Some(found) = self.find_on_disk(&root, &row.session_id) {
+                let found = match self.find_on_disk(&root, &row.session_id) {
+                    // A part of it mustn't pass for the whole conversation.
+                    Some(f) if self.may_lack_files(&root, &f)? && !agents::look(&root).unread.is_empty() => None,
+                    f => f,
+                };
+                if let Some(found) = found {
+                    if row.agent == AgentKind::Codex {
+                        return Ok((row, agents::codex::read(&root, &found, parsed)?));
+                    }
                     let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
                     if let Some(p) = agents::primary_file(row.agent, &row.session_id, &rels) {
-                        let parsed = crate::transcript::parse_file(row.agent, &root.path.join(&p), crate::transcript::FULL_BUDGET)?;
-                        return Ok((row.clone(), parsed.turns));
+                        parsed.read(row.agent, std::fs::File::open(root.path.join(&p))?, None);
+                        return Ok((row, parsed.finish()));
                     }
+                    readable_format(row.agent, &rels)?;
                 }
             }
         }
         let snap = match snapshot {
             Some(s) => s.to_string(),
             None if !row.snapshot.is_empty() => row.snapshot.clone(),
-            None => self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话还没有备份", "This session has no backup yet"))?.id,
+            None => match self.index.latest_snapshot(&row.root, &row.session_id)? {
+                Some(s) => s.id,
+                None => {
+                    let root = self.root(&row.root).filter(|_| row.state == State::Local);
+                    let unread = root.and_then(|r| first_unread(&r, agents::look(&r).unread));
+                    bail!("{}", unread.map_or_else(|| crate::t!("这个会话还没有备份", "This session has no backup yet"), |u| u.text()))
+                }
+            },
         };
         let m = self.manifest(&snap)?;
+        self.find_packs_of(&m)?;
         let rels: Vec<String> = m.files.iter().map(|f| f.stat.rel.clone()).collect();
+        readable_format(row.agent, &rels)?;
         let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(|| crate::t!("备份里没有对话内容", "The backup has no conversation in it"))?;
-        let e = m.files.iter().find(|f| f.stat.rel == p).unwrap();
         // The parser takes an error for the end. A copy that can't be read
         // mustn't pass for a conversation without messages.
-        let mut r = Watched { inner: self.file_reader(e), error: None };
-        let parsed = crate::transcript::parse_reader(m_agent(&m), &mut r, crate::transcript::FULL_BUDGET);
-        if let Some(e) = r.error {
-            bail!("{e}");
+        let open = |rel: &String| Watched { inner: self.file_reader(m.files.iter().find(|f| f.stat.rel == *rel).unwrap()), error: None };
+        let pieces = if row.agent == AgentKind::Codex {
+            agents::codex::pieces(&row.session_id, &rels, |rel| {
+                let mut r = open(rel);
+                let base = agents::codex::base_in(&mut r, rel);
+                r.error.map_or(Ok(base), |e| Err(anyhow::anyhow!("{e}")))
+            })?
+        } else {
+            vec![(p, None)]
+        };
+        for (rel, end) in pieces {
+            let mut r = open(&rel);
+            parsed.read(m_agent(&m), &mut r, end);
+            if let Some(e) = r.error {
+                bail!("{e}");
+            }
+            if parsed.has_picture() {
+                break;
+            }
         }
-        Ok((row, parsed.turns))
+        Ok((row, parsed.finish()))
+    }
+
+    // ------------------------------------------------------------ Codex forks
+
+    /// Note which of the Codex sessions found on disk go on from which others.
+    fn note_forks(&self, found: &[(Root, Found)], unread: bool) -> Result<()> {
+        let codex: Vec<_> = found.iter().filter(|(r, _)| r.agent == AgentKind::Codex).collect();
+        let mut of: HashMap<String, String> = HashMap::new();
+        for (_, f) in &codex {
+            let ids = agents::codex::rollout_ids(f.files.iter().map(|s| s.rel.as_str()));
+            of.extend(ids.into_iter().map(|id| (id, session_key(&f.root, &f.id))));
+        }
+        let mut forks: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (root, f) in &codex {
+            let key = session_key(&f.root, &f.id);
+            // Archived by another process since the files were listed.
+            if matches!(self.index.session_state(&key)?, Some(State::Archived | State::Moved)) {
+                continue;
+            }
+            // One that isn't here has the id of its first rollout.
+            let from = agents::codex::needs(root, f).into_iter().map(|id| of.get(&id).cloned().unwrap_or_else(|| session_key(&f.root, &id)));
+            let from: Vec<String> = from.filter(|k| *k != key).collect();
+            if !from.is_empty() {
+                forks.insert(key, from);
+            }
+        }
+        // What a folder that can't be read right now holds is still needed.
+        match self.index.kv_get(FORKS)? {
+            _ if !unread => self.index.kv_remove(FORKS_UNKNOWN)?,
+            None => self.index.kv_set(FORKS_UNKNOWN, "1")?,
+            Some(_) => {
+                for (fork, from) in self.forks()? {
+                    forks.entry(fork).or_insert(from);
+                }
+            }
+        }
+        let forks = serde_json::to_string(&forks)?;
+        if self.index.kv_get(FORKS)?.as_ref() != Some(&forks) {
+            self.index.kv_set(FORKS, &forks)?;
+        }
+        Ok(())
+    }
+
+    /// Codex sessions on this computer at the last scan and not archived since,
+    /// and the sessions each can't be opened without: a fork only points to what
+    /// was said before. Goes by this note and not by their state, which isn't
+    /// certain for one in a folder that can't be read, if the index was made again.
+    fn forks(&self) -> Result<HashMap<String, Vec<String>>> {
+        Ok(self.index.kv_get(FORKS)?.map(|v| serde_json::from_str(&v)).transpose()?.unwrap_or_default())
+    }
+
+    /// Why nobody can tell whether another session goes on from this one: the
+    /// folder that it would be in.
+    fn forks_unknown(&self, row: &SessionRow) -> Result<Option<Unread>> {
+        if row.agent != AgentKind::Codex || self.index.kv_get(FORKS_UNKNOWN)?.is_none() {
+            return Ok(None);
+        }
+        Ok(self.unread().into_iter().find(|u| u.label == row.root))
+    }
+
+    /// Which of `keys` have to stay if the rest of them go: a session that isn't
+    /// among them goes on from it, or one of them that has to stay itself does.
+    pub(crate) fn still_needed(&self, keys: &[String]) -> Result<HashSet<String>> {
+        let forks = self.forks()?;
+        let going: HashSet<&String> = keys.iter().collect();
+        let mut held: HashSet<String> = HashSet::new();
+        loop {
+            let before = held.len();
+            for (fork, from) in &forks {
+                if !going.contains(fork) || held.contains(fork) {
+                    held.extend(from.iter().filter(|k| going.contains(k)).cloned());
+                }
+            }
+            if held.len() == before {
+                return Ok(held);
+            }
+        }
+    }
+
+    /// A session that is here again needs what it goes on from, also before the
+    /// next scan.
+    fn remember_fork(&self, key: &str, root: &str, needs: &[String]) -> Result<()> {
+        if needs.is_empty() {
+            return Ok(());
+        }
+        let from: Vec<String> = needs.iter().map(|id| Ok(self.session_with(root, id)?.map_or_else(|| session_key(root, id), |r| r.key))).collect::<Result<_>>()?;
+        let mut forks: std::collections::BTreeMap<String, Vec<String>> = self.forks()?.into_iter().collect();
+        forks.insert(key.to_string(), from);
+        self.index.kv_set(FORKS, &serde_json::to_string(&forks)?)
+    }
+
+    fn forget_forks(&self, gone: &[String]) -> Result<()> {
+        let mut forks: std::collections::BTreeMap<String, Vec<String>> = self.forks()?.into_iter().collect();
+        let before = forks.len();
+        forks.retain(|k, _| !gone.contains(k));
+        if forks.len() < before {
+            self.index.kv_set(FORKS, &serde_json::to_string(&forks)?)?;
+        }
+        Ok(())
+    }
+
+    /// Whether another session on disk right now goes on from this one.
+    fn needed_on_disk(&self, root: &Root, found: &Found) -> Result<bool> {
+        if root.agent != AgentKind::Codex {
+            return Ok(false);
+        }
+        let ids = agents::codex::rollout_ids(found.files.iter().map(|f| f.rel.as_str()));
+        let all = agents::discover(root)?;
+        Ok(all.iter().any(|f| f.id != found.id && agents::codex::needs(root, f).iter().any(|n| ids.contains(n))))
+    }
+
+    /// For deleting: the Codex sessions of this computer, here or put away, and
+    /// the sessions each goes on from.
+    fn all_forks(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut forks = self.forks()?;
+        for k in forks.values_mut().flatten() {
+            // One that was put away before a scan could tell whose rollout it is.
+            let r = k.split_once(':').map(|(root, id)| self.session_with(root, id)).transpose()?;
+            if let Some(r) = r.flatten() {
+                *k = r.key;
+            }
+        }
+        let f = Filter { agent: Some(AgentKind::Codex), states: vec![State::Archived, State::Moved, State::Gone], device: Some(self.cfg.device_id.clone()), ..Default::default() };
+        for row in self.index.list_sessions(&f)?.0 {
+            let Some(s) = self.put_away_snapshot(&row)? else { continue };
+            let mut from = vec![];
+            for id in self.manifest(&s.id)?.needs {
+                from.extend(self.session_with(&row.root, &id)?.map(|r| r.key).filter(|k| *k != row.key));
+            }
+            if !from.is_empty() {
+                forks.insert(row.key, from);
+            }
+        }
+        Ok(forks)
+    }
+
+    /// The session a Codex rollout is part of: its id, unless an earlier prompt
+    /// was edited. Then only the names of the files tell, in backups or on disk.
+    fn session_with(&self, root: &str, rollout: &str) -> Result<Option<SessionRow>> {
+        if let Some(r) = self.index.session(&session_key(root, rollout))? {
+            return Ok(Some(r));
+        }
+        let mut st = self.index.conn.prepare("SELECT id, session_id FROM snapshots WHERE root=?1 AND instr(manifest, ?2 || '.jsonl')>0 ORDER BY created DESC")?;
+        let found = st.query_map([root, rollout], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        for (snapshot, id) in found {
+            let m = self.manifest(&snapshot)?;
+            if agents::codex::rollout_ids(m.files.iter().map(|f| f.stat.rel.as_str())).contains(rollout) {
+                return self.index.session(&session_key(root, &id));
+            }
+        }
+        let here = self.root(root).map(|r| agents::discover(&r)).transpose()?.unwrap_or_default();
+        let of = here.iter().find(|f| agents::codex::rollout_ids(f.files.iter().map(|s| s.rel.as_str())).contains(rollout));
+        of.map_or(Ok(None), |f| self.index.session(&session_key(root, &f.id)))
+    }
+
+    /// The session a Codex fork goes on from.
+    pub fn continues_from(&self, row: &SessionRow) -> Result<Option<SessionRow>> {
+        if row.agent != AgentKind::Codex {
+            return Ok(None);
+        }
+        if let Some((root, id)) = self.forks()?.get(&row.key).and_then(|from| from.first()?.split_once(':')) {
+            return self.session_with(root, id);
+        }
+        let Some(s) = self.put_away_snapshot(row)?.filter(|_| row.state != State::Local) else { return Ok(None) };
+        let Some(id) = self.manifest(&s.id)?.needs.into_iter().next() else { return Ok(None) };
+        Ok(self.session_with(&row.root, &id)?.filter(|r| r.key != row.key))
+    }
+
+    /// `continues_from` as a line above the conversation, which starts at the fork.
+    pub fn continues_text(&self, row: &SessionRow, hide: bool) -> Option<String> {
+        let from = self.continues_from(row).ok()??;
+        let title = crate::redact::for_output(&from.meta.title, hide);
+        Some(crate::t!("接着「{title}」往下聊（{}）", "Continues from “{title}” ({})", from.session_id))
     }
 
     // --------------------------------------------------------------- archive
@@ -1519,6 +2149,11 @@ impl Engine {
                 ok.push((key.clone(), row.size));
             }
         }
+        let held = self.still_needed(&ok.iter().map(|k| k.0.clone()).collect::<Vec<_>>())?;
+        ok.retain(|(key, _)| !held.contains(key));
+        for key in keys.iter().filter(|k| held.contains(*k)) {
+            rep.add(self.archive_item(key, archive::NEEDED, archive::needed_text()));
+        }
         if dry_run {
             let raw: u64 = ok.iter().map(|k| k.1).sum();
             let ratio = self.ratio_or_estimate().max(1.0);
@@ -1555,13 +2190,16 @@ impl Engine {
         }
         if mode == ArchiveMode::Move && self.store.remotes.is_empty() {
             // Not one could be opened. Don't pack anything here for nothing.
-            let why = crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", self.archive_place(mode));
+            let why = backend::unreachable_text(&self.archive_place(mode), self.cfg.destinations.iter().any(|d| d.kind.is_cloud()));
             for (k, _) in ok.iter().chain(&shift) {
                 rep.add(self.archive_item(k, archive::UNREACHABLE, why.clone()));
             }
             return Ok(rep);
         }
         self.check_recovery_key(keys)?;
+        // A fork goes first: if it can't, what it needs stays as well.
+        let order = forks_first(&self.forks()?);
+        ok.sort_by_key(|k| order.get(&k.0).copied().unwrap_or(0));
         // Count their tokens while the files (or the copies here) still exist.
         let chosen: Vec<String> = ok.iter().chain(&shift).map(|k| k.0.clone()).collect();
         let counted = self.count_sessions(&chosen).unwrap_or_default();
@@ -1691,6 +2329,7 @@ impl Engine {
                     let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
                     let snap = self.put_away_snapshot(&row)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?;
                     let m = self.manifest(&snap.id)?;
+                    self.find_packs_of(&m)?;
                     self.check_complete(&m).map_err(unverified)?;
                     let packs = self.packs_of(&m)?;
                     if mode == ArchiveMode::Move {
@@ -1768,7 +2407,10 @@ impl Engine {
         }
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
         let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
-        let found = self.find_on_disk(&root, &row.session_id).ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
+        let found = self.find_whole(&root, &row.session_id)?.ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
+        if let Some(u) = self.forks_unknown(&row)? {
+            bail!("{}", u.text());
+        }
         // Last check right before deleting: still idle, and no open SQLite write-ahead log.
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         if found.mtime() >= in_use_cutoff {
@@ -1822,11 +2464,16 @@ impl Engine {
                 }
             }
         }
+        // It may have been forked while this was running.
+        if self.needed_on_disk(&root, &found)? {
+            return Err(why(archive::NEEDED, archive::needed_text()));
+        }
         stage("archive");
         self.index.durable(true)?;
         let removed = self.remove_originals(&root, &row, &found, || {
             self.index.set_backed_up(key, &snap.id, row.backed_up.max(snap.created))?;
-            self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })
+            self.index.set_state(key, if mode == ArchiveMode::Keep { State::Archived } else { State::Moved })?;
+            self.forget_forks(std::slice::from_ref(&row.key))
         });
         let _ = self.index.durable(false);
         removed
@@ -1963,7 +2610,7 @@ impl Engine {
     pub fn delete(&mut self, keys: &[String], progress: Progress) -> Result<DeleteReport> {
         let mut rep = DeleteReport::default();
         let lock = self.lock()?;
-        self.scan(progress)?;
+        self.scan_found(progress)?;
         self.note_own_versions()?;
         // What a deleted session used was still used: keep its counts (numbers only).
         let _ = self.count_sessions(keys);
@@ -1971,6 +2618,11 @@ impl Engine {
         let in_use_cutoff = now_ms() - self.cfg.in_use_minutes as i64 * 60_000;
         let before = self.store.local.usage().unwrap_or(0);
         let mut freed = HashSet::new();
+        // Codex can't open a fork without what it goes on from, ever again.
+        let forks = self.all_forks()?;
+        let order = forks_first(&forks);
+        let mut keys = keys.to_vec();
+        keys.sort_by_key(|k| order.get(k).copied().unwrap_or(0));
         {
             let _lock = lock;
             let total = keys.len();
@@ -1984,15 +2636,34 @@ impl Engine {
                     rep.skipped_other.push((key.clone(), crate::t!("找不到", "Not found")));
                     continue;
                 };
+                if forks.iter().any(|(fork, from)| from.contains(key) && !rep.deleted.contains(fork)) {
+                    rep.skipped_other.push((key.clone(), archive::needed_text()));
+                    continue;
+                }
                 if row.device != me {
                     rep.skipped_other.push((key.clone(), crate::t!("原文件在另一台电脑上，请到那台电脑删除", "On another computer — delete it there")));
                     continue;
                 }
+                if let Some(u) = self.forks_unknown(&row)? {
+                    rep.skipped_other.push((key.clone(), u.text()));
+                    continue;
+                }
                 if row.state == State::Local {
                     let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
-                    if let Some(found) = self.find_on_disk(&root, &row.session_id) {
+                    let found = match self.find_whole(&root, &row.session_id) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            rep.skipped_other.push((key.clone(), format!("{e:#}")));
+                            continue;
+                        }
+                    };
+                    if let Some(found) = found {
                         if found.mtime() >= in_use_cutoff {
                             rep.skipped_in_use.push(key.clone());
+                            continue;
+                        }
+                        if self.needed_on_disk(&root, &found)? {
+                            rep.skipped_other.push((key.clone(), archive::needed_text()));
                             continue;
                         }
                         match self.remove_originals(&root, &row, &found, || Ok(())) {
@@ -2019,6 +2690,7 @@ impl Engine {
                 rep.deleted.push(key.clone());
             }
             progress("delete", total, total, "");
+            self.forget_forks(&rep.deleted)?;
         }
         if !rep.deleted.is_empty() {
             // Reclaim the backup space now; sync then removes it from destinations.
@@ -2075,7 +2747,7 @@ impl Engine {
             let packs = self.packs_of(&m)?;
             let whole = self.check_complete(&m).is_ok();
             // Nor do those that can't be woken from here either.
-            if row.state == State::Gone && !whole || row.state == State::Archived && packs.iter().all(|p| self.store.pack_is_local(p)) {
+            if row.state == State::Gone && !whole || row.state == State::Archived && whole && packs.iter().all(|p| self.store.pack_is_local(p)) {
                 continue;
             }
             if present.is_none() {
@@ -2131,7 +2803,16 @@ impl Engine {
     /// Every piece of this version is in some pack.
     fn check_complete(&self, m: &Manifest) -> Result<()> {
         for h in m.files.iter().flat_map(|f| &f.chunks) {
-            anyhow::ensure!(self.index.chunk(h)?.is_some(), "{}", crate::t!("备份缺少数据块 {}，请检查备份位置", "Missing chunk {} — check your backup location", &h[..12]));
+            anyhow::ensure!(self.index.chunk(h)?.is_some(), "{}", missing_chunk(h));
+        }
+        Ok(())
+    }
+
+    /// An index that was made again while a backup location was away doesn't
+    /// know the packs that are only there. Look for them before reading this.
+    fn find_packs_of(&self, m: &Manifest) -> Result<()> {
+        if self.check_complete(m).is_err() {
+            self.add_listed_packs()?;
         }
         Ok(())
     }
@@ -2298,9 +2979,20 @@ impl Engine {
         if let Some(mut rep) = self.already_here(&row, clean_dir)? {
             self.index.kv_set(&format!("woken:{}", row.key), &now_ms().to_string())?;
             rep.protected_until = self.protected_until(&row.key);
+            if let Some(found) = self.root(&row.root).filter(|r| r.agent == AgentKind::Codex).and_then(|r| Some((self.find_on_disk(&r, &row.session_id)?, r))) {
+                rep.also_restored = self.restore_needed(&row, agents::codex::needs(&found.1, &found.0), false)?;
+            }
             return Ok(rep);
         }
         self.restore(&row.key, &RestoreOpts { project_dir: clean_dir.map(str::to_string), force, ..Default::default() })
+    }
+
+    /// Command to continue a session here, if its tool has one.
+    pub fn resume_command(&self, root: &str, id: &str, project: &str) -> Option<String> {
+        let root = self.root(root)?;
+        // Antigravity finds a session from anywhere; Claude only from its project.
+        let project = if root.agent == AgentKind::Agy && !Path::new(project).is_dir() { "" } else { project };
+        agents::resume_command(agents::Shell::HERE, &root, id, project)
     }
 
     /// The receipt for a session that is on this computer, wherever its tool
@@ -2315,7 +3007,7 @@ impl Engine {
             } else {
                 project.as_str()
             };
-            let resume = agents::resume_command(row.agent, &row.session_id, resume_proj);
+            let resume = self.resume_command(&row.root, &row.session_id, resume_proj);
             let rels: Vec<String> = found.files.iter().map(|f| f.rel.clone()).collect();
             let main: PathBuf = root.path.join(main_file(row.agent, &row.session_id, &rels)).components().collect();
             let hash = hash_file(&main).ok();
@@ -2337,9 +3029,11 @@ impl Engine {
                 bytes: 0,
                 skipped_same: found.files.len(),
                 hash,
+                cleanup_days: None,
                 already_local: true,
                 woken: false,
                 dry_run: false,
+                also_restored: vec![],
             }));
         }
         Ok(None)
@@ -2372,7 +3066,57 @@ impl Engine {
     }
 
     pub fn restore(&mut self, key: &str, opts: &RestoreOpts) -> Result<RestoreReport> {
-        self.restore_files(key, opts).map_err(|e| self.out_of_reach(key, opts.snapshot.as_deref(), e))
+        let row = self.index.session(key)?;
+        let snap = match (&opts.snapshot, &row) {
+            (Some(s), _) => Some(s.clone()),
+            (None, Some(r)) => self.put_away_snapshot(r)?.map(|s| s.id),
+            _ => None,
+        };
+        // What it goes on from comes first: it's no use without.
+        let also = match (row, snap.map(|s| self.manifest(&s)).transpose()?) {
+            (Some(r), Some(m)) => self.restore_needed(&r, m.needs, opts.dry_run)?,
+            _ => vec![],
+        };
+        let mut rep = self.restore_files(key, opts).map_err(|e| self.out_of_reach(key, opts.snapshot.as_deref(), e))?;
+        rep.also_restored = also;
+        Ok(rep)
+    }
+
+    /// Put back the archived sessions that the Codex session `row` goes on from,
+    /// and those these go on from. `needs`: the rollouts, as in `Manifest::needs`.
+    fn restore_needed(&mut self, row: &SessionRow, needs: Vec<String>, dry_run: bool) -> Result<Vec<AlsoRestored>> {
+        let mut also: Vec<AlsoRestored> = vec![];
+        let Some(root) = self.root(&row.root).filter(|_| !needs.is_empty()) else { return Ok(also) };
+        let agents::Listing { found: here, unread } = agents::look(&root);
+        let mut seen: HashSet<String> = HashSet::from([row.key.clone()]);
+        let mut todo = needs;
+        while let Some(id) = todo.pop() {
+            let holds = |f: &&Found| agents::codex::rollout_ids(f.files.iter().map(|s| s.rel.as_str())).contains(&id);
+            if let Some(f) = here.iter().find(holds) {
+                if seen.insert(session_key(&f.root, &f.id)) {
+                    todo.extend(agents::codex::needs(&root, f));
+                }
+                continue;
+            }
+            // Without a backup of it there is nothing to put back.
+            let Some(r) = self.session_with(&row.root, &id)? else { continue };
+            // It is here, only in a folder that can't be read right now.
+            if !unread.is_empty() && r.state == State::Local && r.device == self.cfg.device_id {
+                continue;
+            }
+            let Some(s) = self.put_away_snapshot(&r)?.filter(|_| here.iter().all(|f| f.id != r.session_id)) else { continue };
+            if seen.insert(r.key.clone()) {
+                todo.extend(self.manifest(&s.id)?.needs);
+                also.push(AlsoRestored { key: r.key, title: r.meta.title });
+            }
+        }
+        // The oldest first, so that whatever is here can be opened.
+        also.reverse();
+        for a in &also {
+            let done = self.restore_files(&a.key, &RestoreOpts { dry_run, ..Default::default() }).map_err(|e| self.out_of_reach(&a.key, None, e));
+            done.with_context(|| crate::t!("它接着「{}」往下聊，而那个会话没能恢复", "It continues from “{}”, which couldn't be restored", a.title))?;
+        }
+        Ok(also)
     }
 
     /// Why a backed-up session couldn't be read, if it is because the only copy is
@@ -2386,7 +3130,7 @@ impl Engine {
                 Some(s) => s.to_string(),
                 None => self.index.session(key)?.map(|r| r.snapshot).unwrap_or_default(),
             };
-            self.within_reach(self.packs_of(&self.manifest(&snap)?)?.into_iter().collect())
+            self.at_hand(self.manifest(&snap)?.files.iter())
         };
         match reach() {
             Err(w) if code_of(&w) == archive::UNREACHABLE => w,
@@ -2403,6 +3147,7 @@ impl Engine {
             None => self.index.latest_snapshot(&row.root, &row.session_id)?.with_context(|| crate::t!("这个会话没有备份", "This session has no backup"))?.id,
         };
         let m = self.manifest(&snap_id)?;
+        self.find_packs_of(&m)?;
         let root = self.root(&m.root).with_context(|| crate::t!("找不到该工具的目录，请先安装并打开一次", "Tool folder not found here. Open the tool once first."))?;
         let agent = m_agent(&m);
         if opts.as_new && agent == AgentKind::Agy {
@@ -2445,17 +3190,21 @@ impl Engine {
             verified: false,
             hash: None,
             protected_until: None,
+            cleanup_days: None,
             already_local: false,
             woken: false,
             dry_run: opts.dry_run,
+            also_restored: vec![],
         };
         let mut new_ids = vec![(m.session_id.clone(), new_id.clone())];
         if opts.as_new && agent == AgentKind::Codex {
             // The threads it started are files with ids of their own.
             for e in &m.files {
                 let id = agents::codex::id_from_name(e.stat.rel.rsplit('/').next().unwrap_or_default());
-                if let Some(id) = id.filter(|id| new_ids.iter().all(|(old, _)| old != id)) {
-                    new_ids.push((id, uuid::Uuid::now_v7().to_string()));
+                for id in id.into_iter().chain(agents::codex::rollout_id(&e.stat.rel)) {
+                    if new_ids.iter().all(|(old, _)| *old != id) {
+                        new_ids.push((id, uuid::Uuid::now_v7().to_string()));
+                    }
                 }
             }
         }
@@ -2569,7 +3318,7 @@ impl Engine {
         }
         self.at_hand(writes.iter().map(|w| w.1))?;
         rep.files = writes.len() + logs.len();
-        rep.resume = agents::resume_command(agent, &new_id, &project);
+        rep.resume = self.resume_command(&m.root, &new_id, &project);
         // Nothing to write: it is all here as it should be.
         rep.already_local = rep.files == 0;
         rep.woken = !rep.already_local && !opts.dry_run;
@@ -2676,6 +3425,7 @@ impl Engine {
             let dev = self.cfg.device_id.clone();
             self.index.upsert_local(&root.label, agent, &new_id, &dev, Some(&meta), found.size(), found.mtime(), found.files.len() as u32, &found.fingerprint())?;
             self.index.set_text(&k, &meta.title, &text)?;
+            self.remember_fork(&k, &root.label, &m.needs)?;
             if !opts.as_new {
                 // An older version, or another computer's: the next backup
                 // makes it this computer's newest one.
@@ -2693,6 +3443,11 @@ impl Engine {
         rep.protected_until = self.protected_until(&k);
         rep.verified = rels.iter().all(|r| hashes.contains_key(&root.path.join(r)));
         rep.hash = hashes.remove(&main);
+        if agent == AgentKind::Claude {
+            let days = agents::claude::cleanup(&root.path).0;
+            let age = std::fs::metadata(&main).ok().map(|m| now_ms() - crate::util::mtime_ms(&m));
+            rep.cleanup_days = Some(days).filter(|d| age.is_some_and(|a| a > crate::util::days_ms(*d as i64)));
+        }
         Ok(rep)
     }
 
@@ -2745,7 +3500,7 @@ impl Engine {
         // One that couldn't even be opened has nothing new either.
         for d in &self.cfg.destinations {
             if !self.store.remotes.iter().any(|r| r.label() == d.name) {
-                let why = crate::t!("连不上 {}，请检查地址和权限", "Couldn't connect to {} (check address and access)", d.name);
+                let why = backend::unreachable_text(&d.name, d.kind.is_cloud());
                 self.index.kv_set(&format!("sync-error:{}", d.name), &why)?;
                 out.push(SyncReport { destination: d.name.clone(), error: Some(why), code: Some(archive::UNREACHABLE), ..Default::default() });
             }
@@ -2847,6 +3602,10 @@ impl Engine {
                 Err(_) if !self.store.local.exists(k)? => continue,
                 r => r?,
             };
+            // The same for the list of a pack. A sync there would stop at it.
+            if k.starts_with("index/") && !self.index.has_pack(id_of(k))? && self.store.open_pack_index(&data).is_err() {
+                continue;
+            }
             // Damaged here: other computers couldn't read it either.
             let data = if k.starts_with("snapshots/") && self.read_version(&data).is_none() {
                 if !self.index.has_snapshot(id_of(k))? {
@@ -3125,21 +3884,19 @@ impl Engine {
     }
 
     /// Say which backup location is missing if these files can only be read
-    /// from there, instead of failing halfway over some pack.
+    /// from there, or was removed: what to plug in, not the name of some pack.
     fn at_hand<'a>(&self, files: impl Iterator<Item = &'a FileEntry>) -> Result<()> {
         let mut packs = HashSet::new();
+        let mut known = true;
         for h in files.flat_map(|e| &e.chunks) {
-            packs.extend(self.index.chunk(h)?.map(|c| c.0));
+            match self.index.chunk(h)? {
+                Some(c) => _ = packs.insert(c.0),
+                None => known = false,
+            }
         }
-        self.within_reach(packs)
-    }
-
-    /// An error that says where these packs are, if that is a place which isn't
-    /// connected or was removed: what to plug in, not the name of a missing pack.
-    fn within_reach(&self, mut packs: HashSet<String>) -> Result<()> {
         packs.retain(|p| !self.store.pack_is_local(p));
         let there = |p: &String| self.store.remotes.iter().any(|r| r.exists(&crate::store::pack_key(p)).unwrap_or(false));
-        if packs.iter().all(there) {
+        if known && packs.iter().all(there) {
             return Ok(());
         }
         if self.cfg.destinations.is_empty() {
@@ -3736,28 +4493,10 @@ impl Engine {
     pub fn reindex(&mut self, progress: Progress) -> Result<usize> {
         // Deleted ones may have files left here, if that was cut short.
         self.apply_records(20)?;
-        let ids: Vec<String> = self.store.local.list("index")?;
-        // Whether index.db doesn't know any more what was synced.
-        let mut lost = self.index.packs()?.is_empty();
-        // A list is written before its pack, so one may be left without it. If
-        // the pack is only in a destination that's away, the next sync finds it.
-        let mut packs = pack_set(self.store.local.as_ref())?;
-        for r in &self.store.remotes {
-            packs.extend(pack_set(r.as_ref()).unwrap_or_default());
-        }
-        for k in &ids {
-            let id = k.trim_start_matches("index/");
-            if self.index.has_pack(id)? || self.index.is_deleted(id)? {
-                continue;
-            }
-            if !packs.contains(&pack_key(id)) {
-                lost = true;
-                continue;
-            }
-            let (raw, entries) = self.store.read_pack_index(id)?;
-            let dev = id.split('-').next().unwrap_or("");
-            self.index.add_pack(id, 0, raw, dev, &entries)?;
-        }
+        // Whether index.db doesn't know any more what was synced. A new one still
+        // doesn't, if it was only filled halfway before.
+        let mut lost = self.index.is_new()? || self.index.packs()?.is_empty();
+        lost |= !self.add_listed_packs()?;
         let snaps = self.store.local.list("snapshots")?;
         let total = snaps.len();
         for (i, k) in snaps.iter().enumerate() {
@@ -3766,10 +4505,10 @@ impl Engine {
                 continue;
             }
             // A damaged one comes back from a destination.
-            let Some(m) = self.read_version(&self.store.local.get(k)?) else { continue };
+            let Some(m) = self.store.local.get(k).ok().and_then(|sealed| self.read_version(&sealed)) else { continue };
             self.import_manifest(&m)?;
         }
-        self.scan(progress)?;
+        self.scan_found(progress)?;
         if let Ok(mem_keys) = self.store.local.list("memory") {
             for k in mem_keys {
                 if let Ok(sealed) = self.store.local.get(&k) {
@@ -3790,10 +4529,59 @@ impl Engine {
         Ok(total)
     }
 
+    /// Take in the packs that have a list here and that index.db doesn't know.
+    /// False if one can't be found or read now.
+    fn add_listed_packs(&self) -> Result<bool> {
+        let mut new = vec![];
+        for k in self.store.local.list("index")? {
+            if !self.index.has_pack(id_of(&k))? && !self.index.is_deleted(id_of(&k))? {
+                new.push(k);
+            }
+        }
+        if new.is_empty() {
+            return Ok(true);
+        }
+        // A list is written before its pack, so one may be left without it. The
+        // pack may also be only in a destination that's away.
+        let mut packs = pack_set(self.store.local.as_ref())?;
+        for r in &self.store.remotes {
+            packs.extend(pack_set(r.as_ref()).unwrap_or_default());
+        }
+        let mut all = true;
+        for k in &new {
+            let id = id_of(k);
+            // Without it, what is in that pack can't be read, but the rest can.
+            match packs.contains(&pack_key(id)).then(|| self.pack_list(k)).flatten() {
+                Some((raw, entries)) => self.index.add_pack(id, 0, raw, id.split('-').next().unwrap_or(""), &entries)?,
+                None => all = false,
+            }
+        }
+        Ok(all)
+    }
+
+    /// The list of a pack that is here. One that is damaged is replaced by a
+    /// whole one, if a destination has that.
+    fn pack_list(&self, k: &str) -> Option<(u64, Vec<(String, u64, u64)>)> {
+        if let Some(list) = self.store.local.get(k).ok().and_then(|sealed| self.store.open_pack_index(&sealed).ok()) {
+            return Some(list);
+        }
+        self.store.remotes.iter().find_map(|r| {
+            let sealed = r.get(k).ok()?;
+            let list = self.store.open_pack_index(&sealed).ok()?;
+            let _ = self.store.local.put(k, &sealed);
+            Some(list)
+        })
+    }
+
     // ----------------------------------------------------------------- prune
 
     /// Thin out old versions per the retention policy, then reclaim space.
     pub fn prune(&mut self, dry_run: bool, progress: Progress) -> Result<PruneReport> {
+        // A damaged index was kept in case something is missing in the new one.
+        let old = std::fs::metadata(index::aside(&self.paths.index_db())).ok().map(|m| now_ms() - crate::util::mtime_ms(&m));
+        if !dry_run && old.is_some_and(|age| age > 30 * 86_400_000) && !self.index.is_new()? {
+            let _ = index::drop_aside(&self.paths.index_db());
+        }
         self.reclaim(HashSet::new(), dry_run, progress)
     }
 
@@ -4163,9 +4951,15 @@ impl Engine {
             auto_put_away_days: self.cfg.auto_archive_days.unwrap_or(days),
             put_away_mode: self.cfg.put_away_mode,
             effective_put_away_mode: eff_mode,
+            claude_cleanup: self.claude_cleanup(),
+            unread: self.unread(),
+            index_rebuilt: self.index.kv_get(REBUILT)?.and_then(|v| serde_json::from_str(&v).ok()),
             ..Default::default()
         };
         let protected = self.protected()?;
+        let is_old = |r: &crate::index::SessionStat| r.state == State::Local && r.device == self.cfg.device_id && r.mtime < cutoff && r.mtime < in_use;
+        let old: Vec<String> = rows.iter().filter(|r| is_old(r) && !protected.contains_key(&r.key)).map(|r| r.key.clone()).collect();
+        let held = self.still_needed(&old)?;
         let mut per: HashMap<AgentKind, AgentStat> = HashMap::new();
         for r in &rows {
             let a = per.entry(r.agent).or_insert_with(|| AgentStat { agent: r.agent, name: r.agent.name(), sessions: 0, raw: 0, archivable: 0, archivable_bytes: 0, archived: 0, here: 0, here_bytes: 0 });
@@ -4178,7 +4972,9 @@ impl Engine {
                     o.here += 1;
                     a.here += 1;
                     a.here_bytes += r.size;
-                    if r.mtime < cutoff && r.mtime < in_use && !protected.contains_key(&r.key) {
+                    if is_old(r) && (held.contains(&r.key) || protected.contains_key(&r.key)) {
+                        o.archivable_held += 1;
+                    } else if is_old(r) {
                         a.archivable += 1;
                         a.archivable_bytes += r.size;
                         o.archivable += 1;
@@ -4297,7 +5093,11 @@ impl Engine {
 
     /// Serialize mutating work across processes (CLI, daemon, desktop app).
     pub fn lock(&self) -> Result<FileLock> {
-        let lock = FileLock::acquire_then(&self.paths.lock_file(), || self.recover_unfinished())?;
+        let lock = FileLock::acquire_then(&self.paths.lock_file(), || {
+            self.ensure_current_index()?;
+            self.recover_unfinished()
+        })?;
+        self.ensure_current_index()?;
         // Nothing may be written with a key that isn't this computer's any more.
         self.ensure_current_key()?;
         Ok(lock)
@@ -4325,7 +5125,12 @@ impl Engine {
 
 /// Wait until nobody is changing anything, this process included, to replace the key.
 fn alone(paths: &Paths) -> Result<FileLock> {
-    for n in 0..20 {
+    alone_within(paths, 20)
+}
+
+/// Try every half second, `tries` times.
+fn alone_within(paths: &Paths, tries: u32) -> Result<FileLock> {
+    for n in 0..tries {
         if n > 0 {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
@@ -4459,6 +5264,14 @@ impl<R: std::io::Read> std::io::Read for Watched<R> {
     }
 }
 
+fn missing_chunk(hash: &str) -> String {
+    crate::t!(
+        "备份缺少数据块 {}，请先同步，再试一次。如果还是不行，请检查备份位置",
+        "Missing chunk {} — sync, then try again. If that doesn't help, check your backup location",
+        &hash[..12]
+    )
+}
+
 /// Reads a backed-up file chunk by chunk, verifying each chunk and, at the end, the whole file.
 pub struct ChunkStream<'a> {
     engine: &'a Engine,
@@ -4490,7 +5303,7 @@ impl std::io::Read for ChunkStream<'_> {
                 .index
                 .chunk(h)
                 .map_err(|e| err(e.to_string()))?
-                .ok_or_else(|| err(crate::t!("备份缺少数据块 {}，请检查备份位置", "Missing chunk {} — check your backup location", &h[..12])))?;
+                .ok_or_else(|| err(missing_chunk(h)))?;
             let raw = self.engine.store.read_pack(&pack).map_err(|e| err(format!("{e:#}")))?;
             let data = raw.get(off as usize..(off + len) as usize).ok_or_else(|| err(crate::t!("备份包 {pack} 不完整，请检查备份位置", "Backup pack {pack} is incomplete — check your backup location")))?;
             if blake3::hash(data).to_hex().as_str() != h {
@@ -4506,6 +5319,37 @@ impl std::io::Read for ChunkStream<'_> {
         self.pos += n;
         Ok(n)
     }
+}
+
+/// Places in a queue where every fork is ahead of what it goes on from.
+/// Sessions that aren't in it can go at any time.
+fn forks_first(forks: &HashMap<String, Vec<String>>) -> HashMap<String, usize> {
+    let mut place: HashMap<String, usize> = HashMap::new();
+    // As many rounds as the longest chain can take.
+    for _ in 0..forks.len() {
+        for (fork, from) in forks {
+            let after = place.get(fork).copied().unwrap_or(0) + 1;
+            for k in from {
+                let p = place.entry(k.clone()).or_default();
+                *p = (*p).max(after);
+            }
+        }
+    }
+    place
+}
+
+/// Fails for a conversation that is all there but can't be shown.
+fn readable_format(agent: AgentKind, rels: &[String]) -> Result<()> {
+    if agent == AgentKind::Agy && agents::agy::only_old_format(rels) {
+        return Err(why(
+            archive::OLD_FORMAT,
+            crate::t!(
+                "这个 Antigravity 会话是旧格式，hibernut 读不出里面的文字，所以不能在这里显示。备份、归档和恢复都不受影响，要看内容请在 Antigravity 里打开。",
+                "This Antigravity conversation is in an old format. hibernut can't read its text, so it can't be shown here. Backing it up, archiving and restoring it all work; open it in Antigravity to read it."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The file that holds the conversation, else the session's first one.
@@ -4666,4 +5510,35 @@ fn set_mode(p: &Path, mode: u32) {
 /// Bytes under a folder (0 if it doesn't exist).
 fn dir_size(p: &Path) -> u64 {
     walkdir::WalkDir::new(p).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files are listed before the scan writes. A fork archived in between must
+    /// not come back into the note: its parent could never be archived while
+    /// another folder can't be read.
+    #[test]
+    fn a_fork_archived_during_a_scan_stays_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, f) = ("019a0000-0000-7000-8000-000000000001", "019a0000-0000-7000-8000-000000000002");
+        let codex = tmp.path().join("codex");
+        std::fs::create_dir_all(codex.join("sessions")).unwrap();
+        for (id, base) in [(a, serde_json::Value::Null), (f, serde_json::json!({"thread_id": a, "end_ordinal_exclusive": 1}))] {
+            let line = serde_json::json!({"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": id, "cwd": "/w", "history_base": base}});
+            std::fs::write(codex.join(format!("sessions/rollout-2026-12-01T10-00-00-{id}.jsonl")), format!("{line}\n")).unwrap();
+        }
+        let e = Engine::open_at(Paths { config_file: tmp.path().join("config.toml"), data_dir: tmp.path().join("data") }).unwrap();
+        let root = Root { label: "codex".into(), agent: AgentKind::Codex, path: codex };
+        let found: Vec<_> = agents::discover(&root).unwrap().into_iter().map(|x| (root.clone(), x)).collect();
+        let key = session_key("codex", f);
+        for (state, noted) in [(State::Local, true), (State::Archived, false), (State::Moved, false)] {
+            e.index.upsert_local("codex", AgentKind::Codex, f, "here", None, 1, 1, 1, "").unwrap();
+            e.index.set_state(&key, state).unwrap();
+            e.forget_forks(std::slice::from_ref(&key)).unwrap();
+            e.note_forks(&found, true).unwrap();
+            assert_eq!(e.forks().unwrap().contains_key(&key), noted);
+        }
+    }
 }
