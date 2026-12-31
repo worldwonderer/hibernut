@@ -112,6 +112,15 @@ pub fn open_destination(d: &Destination) -> Result<Box<dyn Backend>> {
     }
 }
 
+/// What to say about a destination that doesn't answer.
+pub fn unreachable_text(name: &str, cloud: bool) -> String {
+    if cloud {
+        crate::t!("连不上 {name}，请检查地址、代理和权限", "Couldn't connect to {name} (check address, proxy and access)")
+    } else {
+        crate::t!("连不上 {name}，请检查地址和权限", "Couldn't connect to {name} (check address and access)")
+    }
+}
+
 /// Display name for a destination type.
 pub fn kind_label(k: &DestinationKind) -> &'static str {
     match k {
@@ -127,6 +136,7 @@ pub mod remote {
     use super::Backend;
     use crate::config::DestinationKind;
     use anyhow::{Context, Result};
+    use opendal::raw::HttpClient;
     use opendal::Operator;
     use std::sync::OnceLock;
 
@@ -151,13 +161,15 @@ pub mod remote {
     impl OpendalBackend {
         pub fn new(name: &str, kind: &DestinationKind) -> Result<Self> {
             let root = |r: &str| if r.is_empty() { "/hibernut-store/".to_string() } else { format!("/{}/", r.trim_matches('/')) };
+            let http = |url: &str| -> Result<HttpClient> { Ok(HttpClient::with(crate::net::client(url)?.build()?)) };
             let op = match kind {
                 DestinationKind::Webdav { endpoint, username, password, root: r } => {
                     let b = opendal::services::Webdav::default()
                         .endpoint(endpoint)
                         .username(username)
                         .password(password)
-                        .root(&root(r));
+                        .root(&root(r))
+                        .http_client(http(endpoint)?);
                     Operator::new(b)?.finish()
                 }
                 DestinationKind::S3 { endpoint, bucket, region, access_key_id, secret_access_key, root: r } => {
@@ -167,7 +179,8 @@ pub mod remote {
                         .region(if region.is_empty() { "auto" } else { region })
                         .access_key_id(access_key_id)
                         .secret_access_key(secret_access_key)
-                        .root(&root(r));
+                        .root(&root(r))
+                        .http_client(http(endpoint)?);
                     Operator::new(b)?.finish()
                 }
                 DestinationKind::Gdrive { refresh_token, client_id, client_secret, root: r } => {
@@ -175,7 +188,8 @@ pub mod remote {
                         .refresh_token(refresh_token)
                         .client_id(client_id)
                         .client_secret(client_secret)
-                        .root(&root(r));
+                        .root(&root(r))
+                        .http_client(http("https://www.googleapis.com")?);
                     Operator::new(b)?.finish()
                 }
                 DestinationKind::Folder { .. } => anyhow::bail!("folder is not remote"),
@@ -190,11 +204,11 @@ pub mod remote {
         }
         fn put(&self, key: &str, data: &[u8]) -> Result<()> {
             let (op, key2, data) = (self.op.clone(), key.to_string(), data.to_vec());
-            block(async move { op.write(&key2, data).await.map(|_| ()) }).with_context(|| crate::t!("上传 {key} 失败，请检查网络和凭证", "Upload failed for {key} — check network and credentials"))
+            block(async move { op.write(&key2, data).await.map(|_| ()) }).with_context(|| crate::t!("上传 {key} 失败，请检查网络、代理和凭证", "Upload failed for {key} — check network, proxy and credentials"))
         }
         fn get(&self, key: &str) -> Result<Vec<u8>> {
             let (op, key2) = (self.op.clone(), key.to_string());
-            block(async move { op.read(&key2).await.map(|b| b.to_vec()) }).with_context(|| crate::t!("下载 {key} 失败，请检查网络和凭证", "Download failed for {key} — check network and credentials"))
+            block(async move { op.read(&key2).await.map(|b| b.to_vec()) }).with_context(|| crate::t!("下载 {key} 失败，请检查网络、代理和凭证", "Download failed for {key} — check network, proxy and credentials"))
         }
         fn exists(&self, key: &str) -> Result<bool> {
             let (op, key) = (self.op.clone(), key.to_string());
@@ -230,6 +244,11 @@ pub mod remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_proxy_may_be_in_the_way_of_a_cloud() {
+        assert!(unreachable_text("dav", true).contains("代理") && !unreachable_text("disk", false).contains("代理"));
+    }
+
     #[test]
     fn local_roundtrip() {
         let dir = tempfile::tempdir().unwrap();

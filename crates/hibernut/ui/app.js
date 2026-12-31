@@ -28,7 +28,7 @@ const S = {
   lang: (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en",
   ov: null,
   volumes: null,
-  onb: { choice: "", busy: false, adding: false, error: "" }, // first screen
+  onb: { choice: "", days: 30, busy: false, adding: false, error: "" }, // first screen
   arc: { starting: false, step: "", done: null }, // archiving: the step it is at, and { j, req, single } when over
   limit: 80,
   device: "",
@@ -56,6 +56,7 @@ const S = {
     agent: "",
     state: "all", // "all" | "on_hand" | "put_away"
     project: "", // a folder from /api/projects
+    days: "", // only the last so many
     neighbors: 1,
     limit: 24,
     res: null,
@@ -457,6 +458,11 @@ function copy(text, msg) {
     toast(L("这里不能直接复制，请选中文字手动复制", "Copying isn't possible here. Select the text and copy it by hand"), "err");
   }
 }
+
+/** On Windows the resume command is one for PowerShell and does nothing in cmd.exe. */
+const onPowerShell = () => Boolean(S.ov && S.ov.powershell);
+const pasteIntoPS = () => L("粘贴到 PowerShell", "Paste into PowerShell");
+const resumeCopied = () => L("续聊命令已复制", "Resume command copied") + (onPowerShell() ? L("，", ". ") + pasteIntoPS() : "");
 
 function projName(p) {
   if (!p) return "";
@@ -1130,7 +1136,7 @@ async function finishOnboarding() {
   w.error = "";
   paint();
   try {
-    await api("/api/settings", { body: { key: "auto_archive_days", value: w.choice === "auto" ? 30 : null } });
+    await api("/api/settings", { body: { key: "auto_archive_days", value: w.choice === "auto" ? w.days : null } });
     if (S.ov) S.ov.onboarding_needed = false;
     S.addDest = "";
     S.destDraft = {};
@@ -1170,6 +1176,49 @@ async function addFolder(path, name) {
   paint();
 }
 
+/** Claude Code deletes old sessions by itself. sooner: a button for an earlier archiving age. */
+function cleanupNotice(c, sooner) {
+  const what = L(
+    `Claude Code 会自己删除超过 ${n(c.days)} 天未修改的会话，而那时 hibernut 可能还没有副本。`,
+    `Claude Code itself deletes sessions not modified for ${enPl(c.days, "day")}, maybe before hibernut has a copy. `);
+  // Set up early enough, but nothing happens until this is over.
+  if (c.held_by) {
+    const paused = c.held_by === "paused";
+    return h("div", { class: "notice", id: "claude-cleanup" }, IC.warn(),
+      h("span", {}, what, paused
+        ? L("hibernut 已暂停，不会自动备份或归档。", "hibernut is paused, so nothing is backed up or archived automatically.")
+        : L("自动归档要等你保存恢复密钥后才会开始。", "Auto-archive starts once you have saved your recovery key.")),
+      paused
+        ? h("button", { type: "button", class: "btn sm", id: "cleanup-resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume"))
+        : h("button", { type: "button", class: "btn sm", id: "cleanup-key", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…")));
+  }
+  return h("div", { class: "notice", id: "claude-cleanup" }, IC.warn(),
+    h("span", {}, what, L(
+      `可以${sooner ? "提早归档、" : ""}添加备份位置，或在 Claude Code 的设置里调大 `,
+      `You can ${sooner ? "archive sooner, " : ""}add a backup location, or raise `),
+      h("code", { class: "cmd", "data-tip": tilde(c.settings) }, "cleanupPeriodDays"),
+      L("。", " in Claude Code's settings.")),
+    sooner);
+}
+
+const REBUILT_SEEN = "hibernut.rebuilt";
+/** Said for a day after the search index had to be made again, or until it is dismissed. */
+function rebuiltNotice(o) {
+  const r = o.index_rebuilt;
+  if (!r || Date.now() - r.at > 864e5 || S.rebuiltSeen === r.at) return null;
+  try { if (localStorage.getItem(REBUILT_SEEN) === String(r.at)) return null; } catch {}
+  const what = r.damaged ? L("搜索索引已损坏，现已重建。", "The search index was damaged and has been rebuilt.") : L("搜索索引不见了，现已重建。", "The search index was missing and has been rebuilt.");
+  const bad = r.unreadable > 0
+    ? L(`但有 ${n(r.unreadable)} 个已保存的版本读不出来，请在设置里运行完整校验。`, ` But ${enPl(r.unreadable, "saved version")} can't be read. Run Verify in Settings.`)
+    : r.stored && !r.unchecked ? L("已归档的会话都完好。", " Your archived sessions are intact.") : "";
+  const away = r.unchecked > 0
+    ? L(`有 ${n(r.unchecked)} 个已归档的会话没能检查，因为有备份位置没有连接。`, ` ${enPl(r.unchecked, "archived session")} couldn't be checked, because a backup location isn't connected.`)
+    : "";
+  return h("div", { class: "notice", id: "index-rebuilt" }, r.unreadable > 0 ? IC.warn() : IC.info(),
+    h("span", {}, what + bad + away),
+    h("button", { type: "button", class: "icon-btn", "aria-label": L("关闭提示", "Dismiss"), onclick: () => { S.rebuiltSeen = r.at; try { localStorage.setItem(REBUILT_SEEN, r.at); } catch {} paint(); } }, IC.close()));
+}
+
 /** The first screen: language, what happens to old sessions, and maybe a backup location. */
 function onboardingPage(o) {
   ensureVolumesLoaded();
@@ -1193,6 +1242,9 @@ function onboardingPage(o) {
     }),
     h("span", { class: "grow" }, h("span", { class: "t" }, title), h("span", { class: "sub" }, sub)));
 
+  const cl = o.claude_cleanup;
+  const early = cl && cl.gap && !(w.choice === "auto" && w.days < cl.days);
+
   const dests = o.destinations || [];
   const places = dests.map((d) => h("p", { class: "place" }, IC.ok(),
     h("span", {}, L(`已添加「${d.name}」。`, `Added “${d.name}”. `),
@@ -1207,9 +1259,16 @@ function onboardingPage(o) {
       h("h3", { id: "onboard-q1" }, L("旧会话怎么处理？", "What should happen to old sessions?")),
       option("manual", L("只手动归档", "Manual archive only"),
         L("hibernut 不会自己归档会话，由你挑选。", "hibernut never archives by itself. You pick the sessions.")),
-      option("auto", L("自动归档超过 30 天未修改的会话", "Auto-archive sessions not modified for 30+ days"),
+      option("auto", L(`自动归档超过 ${w.days} 天未修改的会话`, `Auto-archive sessions not modified for ${w.days}+ days`),
         L("每个会话先备份并校验，再移除原文件。归档后仍能搜索，随时可以恢复。", "Each one is backed up and checked before its original is removed. It stays searchable, and you can restore it anytime.")),
-      h("p", { class: "onboard-note" }, AGE_RULE())),
+      h("p", { class: "onboard-note" }, AGE_RULE()),
+      early ? cleanupNotice(cl, cl.archive_days ? h("button", {
+        type: "button",
+        class: "btn sm",
+        id: "archive-sooner",
+        disabled: w.busy,
+        onclick: () => { w.choice = "auto"; w.days = cl.archive_days; w.error = ""; paint(); },
+      }, L(`${cl.archive_days} 天就自动归档`, `Auto-archive after ${enPl(cl.archive_days, "day")}`)) : null) : null),
     h("div", { class: "onboard-part" },
       h("h3", {}, L("备份位置（可选）", "Backup location (optional)")),
       dests.length ? places : h("p", { class: "onboard-note" },
@@ -1246,9 +1305,15 @@ function overviewMetrics(o) {
     needsKey: o.recovery_key_saved === false || (o.scheduler || {}).reason === KEY_UNSAVED,
     autoDays: o.auto_put_away_days || 30,
     oldDays: o.archive_days || 30,
+    held: o.archivable_held ?? 0,
     onHand: o.here ?? 0,
   };
 }
+
+/** Old sessions there are, but none to archive now. */
+const heldText = (m) => L(
+  `${n(m.held)} 个会话超过 ${m.oldDays} 天未修改，但暂时不会归档：刚刚恢复过、还在工具里打开着，或有较新的分叉会话还要用到。`,
+  `${sessionsN(m.held)} not modified for ${m.oldDays}+ days, but left alone for now: just restored, still open in its tool, or needed by a newer fork. `);
 
 function butlerReportCard(o) {
   const m = overviewMetrics(o);
@@ -1282,10 +1347,10 @@ function butlerReportCard(o) {
             ? L("自动归档没有在运行", "Auto-archive isn't running")
             : L(`自动归档已开启 · ${m.autoDays} 天未修改`, `Auto-archive on · not modified for ${m.autoDays}+ days`));
 
-  const ready = m.ready > 0
+  const ready = m.ready > 0 || m.held > 0
     ? h("div", { class: "butler-ready" },
         h("span", { class: "butler-ready-info" },
-          L(`${n(m.ready)} 个会话超过 ${m.oldDays} 天未修改`, `${sessionsN(m.ready)} not modified for ${m.oldDays}+ days`),
+          m.ready > 0 ? L(`${n(m.ready)} 个会话超过 ${m.oldDays} 天未修改`, `${sessionsN(m.ready)} not modified for ${m.oldDays}+ days`) : heldText(m),
           m.readyFreed > 0 ? L(`，归档约可释放 ${bytes(m.readyFreed)}`, `, archiving frees about ${bytes(m.readyFreed)}`) : "",
           h("span", { class: "sub" }, AGE_RULE())),
         h("button", { type: "button", class: "btn", id: "put-away-now", disabled: working(), onclick: () => putAwayOldNow() },
@@ -1388,13 +1453,14 @@ function archiveReason(code, count, items, r) {
     case "destination_unreachable": return say(`连不上备份位置「${where}」。接好硬盘或检查网络，再重试。`, `the backup location “${where}” can't be reached. Connect the drive or check the network, then retry.`);
     case "verify_failed": return say(`备份没有通过校验，所以没有移除原文件。请重试；还不行的话，在设置里运行完整校验。`, `the backup didn't pass its check, so the originals were kept. Retry, and if it fails again run Verify in Settings.`);
     case "changed_meanwhile": return say(`归档时会话有变化，所以没有动。可以重试。`, `changed while being archived, so left as it was. You can retry.`);
-    case "in_use": return say(`正在使用，没有动。用完半小时后可以归档。`, `in use, so left alone. Can be archived half an hour after the last change.`);
+    case "in_use": return say(`正在使用，或还在工具里打开着，没有动。关闭它，等最后一次修改过了半小时再归档。`, `in use or still open in its tool, so left alone. Close it there and archive it half an hour after its last change.`);
     case "grace": {
       const until = Math.max(0, ...items.map((i) => i.protected_until || 0));
       return until
         ? say(`刚恢复过，${clock(until)} 之前不会归档。`, `just restored, so protected until ${clock(until)}.`)
         : say(`刚恢复过，暂时不归档。`, `just restored, so left alone for now.`);
     }
+    case "needed_by_fork": return say(`有较新的分叉会话还要用到它，没有动。`, `a newer fork still needs this conversation, so left alone.`);
     case "not_old": return say(`挑选之后又用过，没有动。`, `used since you picked it, so left alone.`);
     case "already_archived": return say(`已经归档过了。`, `already archived.`);
     case "not_here": return say(`不在这台电脑上。`, `not on this computer.`);
@@ -1682,7 +1748,7 @@ function fillReview(body, foot, p, move, ctl) {
           h("span", { class: "t" }, i.title || untitled(), " ", h("span", { class: "mono muted" }, shortId(i.id))),
           h("span", { class: "muted" }, i.code === "grace" && i.protected_until
             ? L(`刚恢复过，${clock(i.protected_until)} 之前不会归档`, `Just restored, protected until ${clock(i.protected_until)}`)
-            : i.code === "in_use" ? L("正在使用", "In use") : i.reason)))))
+            : i.reason)))))
     : null;
 
   if (!p.items.length) {
@@ -1804,7 +1870,7 @@ function home() {
     const sk = () => h("div", { class: "tile" }, h("span", { class: "sk v" }), h("span", { class: "sk l" }), h("span", { class: "sk s" }));
     return [h("section", { class: "card tiles", "aria-busy": "true", "aria-label": L("加载中…", "Loading…") }, sk(), sk(), sk())];
   }
-  const out = [requestsBanner()];
+  const out = [requestsBanner(), rebuiltNotice(o)];
   const scanning = o.scanning && o.scanning.running;
   if (o.sessions === 0 && scanning) {
     const t = o.scanning.total;
@@ -1815,7 +1881,7 @@ function home() {
         h("div", { class: "bar" + (t > 0 ? "" : " indet") }, h("span", { style: t > 0 ? `width:${Math.max(3, Math.round((o.scanning.done / t) * 100))}%` : "" }))))));
   }
 
-  if (isOnboardingNeeded(o)) return [requestsBanner(), onboardingPage(o)];
+  if (isOnboardingNeeded(o)) return [requestsBanner(), rebuiltNotice(o), onboardingPage(o)];
 
   out.push(archiveRunHost());
   out.push(butlerReportCard(o));
@@ -1884,7 +1950,7 @@ async function decide(id, action) {
 let rowsCache = { items: [], total: 0, loading: true, error: "", for: "" };
 
 /** Which question an answer belongs to: what was found with other filters must not be shown as the result of these. */
-const filterKey = () => JSON.stringify([S.find.agent, S.find.state, S.find.project, S.device]);
+const filterKey = () => JSON.stringify([S.find.agent, S.find.state, S.find.project, S.find.days, S.device]);
 
 function findSearchInput() {
   if (findSearchInput.el) {
@@ -1954,6 +2020,8 @@ function triggerFindSearch() {
   }
 }
 
+const daysText = (d) => (d ? L(`最近 ${d} 天`, `Last ${d} days`) : L("任何时间", "Any time"));
+
 /** Which filters are on, as shown on screen. They all count for searching and for the list. */
 function filterWords() {
   const f = S.find;
@@ -1962,6 +2030,7 @@ function filterWords() {
     f.agent ? (AG[f.agent] || {}).name || f.agent : null,
     f.state === "on_hand" ? L("活跃", "Active") : f.state === "put_away" ? L("已归档", "Archived") : null,
     f.project ? projLabel(f.project) : null,
+    f.days ? daysText(f.days) : null,
     dev ? (dev.me ? L("本机", "This computer") : dev.name) : null,
   ].filter(Boolean);
 }
@@ -1971,6 +2040,7 @@ function resetFilters() {
   S.find.agent = "";
   S.find.state = "all";
   S.find.project = "";
+  S.find.days = "";
   S.device = "";
   S.open = "";
 }
@@ -1982,6 +2052,19 @@ function applyFilters() {
   paint();
   if (S.find.q.trim()) runRecall();
   else loadRows();
+}
+
+/** A project's name that narrows Find to it. */
+function projectLink(project, cls, text) {
+  const f = S.find;
+  if (f.project === project) return h("span", { class: cls, "data-tip": tilde(project) }, text);
+  return h("button", {
+    type: "button",
+    class: `link proj ${cls}`,
+    "data-tip": L(`只看这个项目：${tilde(project)}`, `Only this project: ${tilde(project)}`),
+    "aria-label": L(`只看项目 ${projLabel(project)}`, `Show only the project ${projLabel(project)}`),
+    onclick: stop(() => { hideTip(); f.project = project; applyFilters(); $("find-project").focus({ preventScroll: true }); }),
+  }, text);
 }
 
 const clearFiltersButton = (cls) => h("button", {
@@ -2064,6 +2147,7 @@ async function loadRows() {
   if (f.agent) p.set("agent", f.agent);
   if (S.device) p.set("device", S.device);
   if (f.project) p.set("project", f.project);
+  if (f.days) p.set("since_days", f.days);
   if (f.state === "on_hand") p.set("state", "on_hand");
   else if (f.state === "put_away") p.set("state", "put_away");
   p.set("limit", String(S.limit));
@@ -2121,6 +2205,7 @@ async function runRecall(more) {
   });
   if (f.agent) p.set("agent", f.agent);
   if (f.project) p.set("project", f.project);
+  if (f.days) p.set("since_days", f.days);
   if (S.device) p.set("device", S.device);
   if (f.state === "on_hand" || f.state === "put_away") p.set("state", f.state);
 
@@ -2273,6 +2358,7 @@ function surfaceWokenResult(item, res) {
     cmd: res.resume || null,
     context: findContext(),
   };
+  for (const a of res.also_restored || []) markRows(a.key, { state: "local", is_put_away: false, here: true });
   if (!item.key || key === item.key) markRows(key, { state: "local", is_put_away: false, here: true, ...(res.resume ? { resume: res.resume } : {}) });
   const name = short(S.woken.title || untitled());
   const said = res.already_local
@@ -2455,14 +2541,18 @@ function wakeBannerCard() {
     h("dl", { class: "receipt" },
       w.path ? fact(L("位置", "Path"), h("span", { class: "mono selectable" }, w.path)) : null,
       fact(L("文件", "Files"), files),
+      (w.also_restored || []).length ? fact(L("一起恢复", "Also restored"), L(
+        `${w.also_restored.map((a) => `「${a.title || untitled()}」`).join("")}，它接着那里往下聊`,
+        `${w.also_restored.map((a) => `“${a.title || untitled()}”`).join(", ")}, which it continues from`)) : null,
       fact(L("校验", "Check"), w.verified
         ? h("span", { class: "good", "data-tip": w.hash ? "BLAKE3 " + w.hash : null }, L("BLAKE3 校验通过，和备份一致", "BLAKE3 verified, matches the backup"))
         : L("没有和现在内容一致的备份可以核对", "No backup of the present content to check against")),
       w.protected_until ? fact(L("保护", "Protected"), L(`${clock(w.protected_until)} 之前不会被自动归档`, `Not auto-archived before ${clock(w.protected_until)}`)) : null,
-      w.cmd ? fact(L("续聊", "Resume"), h("code", { class: "cmd", id: "wake-cmd-text" }, w.cmd)) : null),
+      w.cmd ? fact(onPowerShell() ? pasteIntoPS() : L("续聊", "Resume"), h("code", { class: "cmd", id: "wake-cmd-text" }, w.cmd)) : null),
+    w.cleanup_days ? h("p", { class: "muted", id: "wake-cleanup" }, L(`请尽快继续：Claude Code 会删除超过 ${n(w.cleanup_days)} 天未修改的会话。已归档的副本会保留。`, `Continue it soon: Claude Code deletes sessions unused for ${enPl(w.cleanup_days, "day")}. The archived copy stays.`)) : null,
     w.cmd ? null : h("p", { class: "muted" }, L(`打开 ${agName} 就能继续这个会话。`, `Open ${agName} to continue this session.`)),
     h("div", { class: "actions" },
-      w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, L("续聊命令已复制", "Resume command copied")) }, L("复制续聊命令", "Copy resume command")) : null,
+      w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
       h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open transcript"))));
 }
 
@@ -2576,7 +2666,7 @@ function detail(r) {
     storageWhere,
   ].filter(Boolean).join(" · ")));
 
-  if (r.meta && r.meta.project) box.append(h("span", { class: "meta mono" }, r.meta.project));
+  if (r.meta && r.meta.project) box.append(projectLink(r.meta.project, "meta mono", r.meta.project));
   if (d && d.usage && d.usage.total && d.usage.total.calls) {
     box.append(h("span", { class: "meta" },
       usageLine(d.usage),
@@ -2599,7 +2689,7 @@ function detail(r) {
 
   if (!putAway && resumeCmd) {
     box.append(h("div", { class: "okline" },
-      L("继续对话命令：", "Resume command:"),
+      onPowerShell() ? L(`继续对话，${pasteIntoPS()}：`, `${pasteIntoPS()} to resume:`) : L("继续对话命令：", "Resume command:"),
       h("code", { class: "cmd" }, resumeCmd)));
   }
 
@@ -2635,7 +2725,7 @@ function detail(r) {
     putAway
       ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
       : [
-          resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd, L("续聊命令已复制", "Resume command copied"))) }, L("复制续聊命令", "Copy resume command")) : null,
+          resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd, resumeCopied())) }, L("复制续聊命令", "Copy resume command")) : null,
           r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
         ],
     h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open transcript")),
@@ -2645,6 +2735,13 @@ function detail(r) {
       download: true,
       onclick: (e) => e.stopPropagation(),
     }, L("导出 Markdown", "Export Markdown")),
+    h("button", {
+      type: "button",
+      class: "btn ghost",
+      "data-f": `brief:${r.key}`,
+      "data-tip": L("最早的提问加上最近的消息，长度适合贴到别的工具里", "The first request and the latest messages, short enough to paste"),
+      onclick: stop(() => copyBrief(r)),
+    }, L("复制给其他工具", "Copy for another tool")),
     d && Array.isArray(d.versions) && d.versions.length > 1
       ? h("button", { type: "button", class: "btn ghost", onclick: stop(() => { S.mode = "versions"; S.ver = ""; paintFindResults(); }) },
           L(`历史版本 (${d.versions.length})`, `Versions (${d.versions.length})`))
@@ -2674,6 +2771,27 @@ function detail(r) {
       : null));
 
   return box;
+}
+
+async function copyBrief(r) {
+  const got = api("/api/session/" + encodeURIComponent(r.key) + "/brief");
+  // WebKit (the macOS app) only lets a page write to the clipboard during the
+  // click, so the text is promised then.
+  const can = navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined";
+  const put = can
+    ? navigator.clipboard.write([new ClipboardItem({ "text/plain": got.then((b) => new Blob([b.text], { type: "text/plain" })) })])
+    : got.then((b) => navigator.clipboard.writeText(b.text));
+  put.catch(() => {});
+  let b;
+  try { b = await got; } catch (e) {
+    toast(L("没能读取这个会话：", "Couldn't read this session: ") + e.message, "err");
+    return;
+  }
+  try { await put; } catch {
+    toast(L("没能复制到剪贴板", "Couldn't copy it to the clipboard"), "err");
+    return;
+  }
+  toast(L(`已复制 ${n(b.included)} / ${n(b.total)} 条消息。密码和密钥已遮盖，粘贴前请再检查一遍`, `Copied ${n(b.included)} of ${enPl(b.total, "message")}. Passwords and keys are masked, but check the text before you paste it`), "ok");
 }
 
 function doVersion(r, asNew) {
@@ -2952,7 +3070,7 @@ function memoryHitCard(hit, idx) {
           archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
           h("span", {}, ag.name),
-          hit.project ? ["·", h("span", { "data-tip": tilde(hit.project) }, projLabel(hit.project))] : null,
+          hit.project ? ["·", projectLink(hit.project, "", projLabel(hit.project))] : null,
           hit.ts ? ["·", h("span", { "data-tip": new Date(hit.ts).toLocaleString() }, fmtDay(hit.ts))] : null,
           shortId ? ["·", h("span", { class: "mono" }, shortId)] : null)),
       h("div", { class: "mem-hit-acts" },
@@ -2969,7 +3087,7 @@ function memoryHitCard(hit, idx) {
                 ? h("button", {
                     type: "button",
                     class: "btn ghost sm",
-                    onclick: () => copy(hit.resume, L("续聊命令已复制", "Resume command copied")),
+                    onclick: () => copy(hit.resume, resumeCopied()),
                   }, L("复制续聊命令", "Copy resume command"))
                 : null)
           : null,
@@ -3149,6 +3267,14 @@ function findPage() {
       S.devices.map((d) => h("option", { value: d.id, selected: S.device === d.id }, d.me ? L(`本机（${d.name}）`, `This computer (${d.name})`) : d.name)))
     : null;
 
+  const daysSel = h("select", {
+    class: "pick",
+    id: "find-days",
+    "aria-label": L("按时间筛选", "Filter by time"),
+    title: L("搜索时看消息的时间，浏览列表时看会话最后修改的时间", "When searching, the time of the message; in the list, when the session last changed"),
+    onchange: (e) => { f.days = e.target.value; applyFilters(); },
+  }, ["", "7", "30", "90"].map((d) => h("option", { value: d, selected: f.days === d }, daysText(d))));
+
   const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint());
 
   const searchCard = h("section", { class: "card mem-bar", id: "find-bar" },
@@ -3192,6 +3318,7 @@ function findPage() {
           onclick: () => { f.state = id; applyFilters(); },
         }, label))),
       projectSelect(),
+      daysSel,
       devSel,
       filterWords().length ? clearFiltersButton("btn quiet sm") : null));
 
@@ -3281,6 +3408,7 @@ function openTranscript(r, opts = {}) {
   const dr = $("drawer");
   const body = $("drawer-body");
   clearTimeout(closeDrawer.timer);
+  trEnd(openTranscript.now);
   if (dr.hidden) openTranscript.back = document.activeElement;
   dr.classList.remove("closing");
   dr.hidden = false;
@@ -3304,7 +3432,20 @@ function openTranscript(r, opts = {}) {
     data: null,
     lo: 0,
     hi: 0,
+    q: "", // looked for in the conversation, see trFind()
+    found: null,
+    cur: -1,
+    pics: new Map(), // pictures asked for: { url } or { error }
+    line: Promise.resolve(),
   };
+  t.near = new IntersectionObserver((seen) => {
+    for (const e of seen) {
+      if (!e.isIntersecting) continue;
+      t.near.unobserve(e.target);
+      // One at a time: the server reads the session anew for each.
+      t.line = t.line.then(() => trPictureLoad(t, e.target));
+    }
+  }, { root: body, rootMargin: "400px 0px" });
   openTranscript.now = t;
   body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
   body.onscroll = () => trScroll(t);
@@ -3313,13 +3454,25 @@ function openTranscript(r, opts = {}) {
   setTimeout(() => $("drawer-close").focus({ preventScroll: true }), 0);
 }
 
-const trUrl = (t, more) => `/api/session/${encodeURIComponent(t.key)}/transcript?${new URLSearchParams({ ...(t.version ? { version: t.version } : {}), ...more })}`;
+const trUrl = (t, more, what = "transcript") => `/api/session/${encodeURIComponent(t.key)}/${what}?${new URLSearchParams({ ...(t.version ? { version: t.version } : {}), ...more })}`;
+
+/** Another conversation is opened, or none. */
+function trEnd(t) {
+  for (const id of ["drawer-find", "drawer-asked"]) {
+    $(id).hidden = true;
+    $(id).replaceChildren();
+  }
+  if (!t) return;
+  t.near.disconnect();
+  for (const p of t.pics.values()) if (p.url) URL.revokeObjectURL(p.url);
+}
 
 /** Get the messages and show them: at `place` if there is one, else at the message asked for, else from the start. */
 async function trLoad(t, tools, place) {
   const seq = (t.seq = (t.seq || 0) + 1);
   const body = $("drawer-body");
   body.setAttribute("aria-busy", "true");
+  t.failed = false;
   let data;
   let switched = false;
   try {
@@ -3335,6 +3488,13 @@ async function trLoad(t, tools, place) {
     if (t.data) {
       $("drawer-tools").checked = t.tools;
       toast(L("没能切换工具调用的显示：", "Couldn't switch tool calls: ") + e.message, "err");
+      return;
+    }
+    t.failed = true;
+    if (!$("drawer-find").hidden) trFindClose(t);
+    // It is all there, and trying again wouldn't help.
+    if (e.code === "old_format") {
+      body.replaceChildren(h("div", { class: "empty" }, h("span", { class: "ic" }, IC.list()), h("span", { class: "h selectable" }, e.message)));
       return;
     }
     body.replaceChildren(h("div", { class: "empty" },
@@ -3358,6 +3518,8 @@ async function trLoad(t, tools, place) {
   if (!place && t.at !== null) await trWholeTarget(t);
   if (seq !== t.seq || openTranscript.now !== t) return;
   body.removeAttribute("aria-busy");
+  if (!$("drawer-asked").hidden) trAskedClose();
+  if (!$("drawer-find").hidden) trFind(t, Boolean(place));
   if (!data.turns.length) {
     trInfo(t);
     body.replaceChildren(h("div", { class: "empty" }, h("span", { class: "ic" }, IC.list()),
@@ -3418,8 +3580,12 @@ function trNode(t, i) {
   const x = all[i];
   const target = x.index === t.at;
   const starts = x.role === "user" || i === 0 || all[i - 1].turn !== x.turn;
-  const body = h("div", { class: "body" }, x.role === "tool" ? toolLine(x.text) : richText(x.text));
+  // The pictures themselves take the place of what stands for them.
+  const marks = x.pictures && x.role === "user" ? x.text.match(PICTURE_MARK) || [] : [];
+  const text = marks.length && marks.length <= x.pictures ? x.text.replace(PICTURE_MARK, "").trim() : x.text;
+  const body = h("div", { class: "body" }, x.role === "tool" ? toolLine(text) : richText(text));
   if (target) markIn(body, t.find);
+  if (x.pictures) body.append(h("div", { class: "pics" }, Array.from({ length: x.pictures }, (_, k) => trPicture(t, x.index, k))));
   const node = h("div", { class: "turn " + x.role + (target ? " at" : ""), "data-i": String(x.index) },
     h("div", { class: "who" }, roleBadge(x.role),
       h("span", { class: "msg-no" }, messageText(x.index)),
@@ -3444,7 +3610,350 @@ function trNode(t, i) {
             },
           }, L("显示全部", "Show all of it")))
       : null);
+  trMark(t, node);
   return node;
+}
+
+// ---- Pictures
+const PICTURE_MARK = /^(?:\[图片\]|\[image\])$/gm;
+
+const pictureProblem = (code) => ({
+  destination_unreachable: L("备份位置没有连接，暂时看不了", "Its backup location isn't connected"),
+  too_large: L("图片超过 10 MB，不在这里显示", "Larger than 10 MB, so it isn't shown"),
+  unsupported: L("不支持这种图片格式", "This kind of picture can't be shown"),
+}[code] || L("图片没有加载出来", "The picture couldn't be loaded"));
+
+/** A place for picture `k` of a message, asked for once it comes near. */
+function trPicture(t, index, k) {
+  const box = h("div", { class: "pic" });
+  box.dataset.pic = `${index}/${k}`;
+  box.name = L(`第 ${n(index + 1)} 条消息的图片 ${k + 1}`, `Picture ${k + 1} of message ${n(index + 1)}`);
+  trPicturePaint(t, box);
+  if (!t.pics.has(box.dataset.pic)) t.near.observe(box);
+  return box;
+}
+
+function trPicturePaint(t, box) {
+  const p = t.pics.get(box.dataset.pic);
+  box.classList.toggle("off", !(p && p.url));
+  if (!p) box.replaceChildren(h("span", { class: "spin" }), L("图片加载中…", "Loading the picture…"));
+  else if (p.url) {
+    box.replaceChildren(h("button", {
+      type: "button",
+      "aria-label": L(`放大${box.name}`, `Enlarge ${box.name}`),
+      onclick: () => showPicture(p.url, box.name),
+    }, h("img", { src: p.url, alt: "", width: p.width, height: p.height })));
+  } else {
+    box.replaceChildren(h("span", {}, `${L("[图片]", "[image]")} ${pictureProblem(p.error)}`),
+      ["too_large", "unsupported"].includes(p.error) ? "" : h("button", {
+        type: "button",
+        class: "btn quiet sm",
+        "aria-label": L(`重新加载${box.name}`, `Load ${box.name} again`),
+        onclick: () => {
+          t.pics.delete(box.dataset.pic);
+          trPicturePaint(t, box);
+          $("drawer-body").focus({ preventScroll: true });
+          t.line = t.line.then(() => trPictureLoad(t, box));
+        },
+      }, L("重试", "Try again")));
+  }
+}
+
+async function trPictureLoad(t, box) {
+  const id = box.dataset.pic;
+  // Scrolled out and dropped again by now: it is asked for when it comes back.
+  if (openTranscript.now !== t || !box.isConnected) return;
+  if (!t.pics.has(id)) {
+    let p;
+    try {
+      const r = await fetch(trUrl(t, {}, `picture/${id}`), { credentials: "same-origin" });
+      if (r.ok) {
+        const url = URL.createObjectURL(await r.blob());
+        const img = new Image();
+        img.src = url;
+        await new Promise((ok) => { img.onload = img.onerror = ok; });
+        if (img.naturalWidth) p = { url, width: img.naturalWidth, height: img.naturalHeight };
+        else { URL.revokeObjectURL(url); p = { error: "unsupported" }; }
+      } else p = { error: (await r.json()).code };
+    } catch { p = { error: "other" }; }
+    if (openTranscript.now !== t) { if (p.url) URL.revokeObjectURL(p.url); return; }
+    t.pics.set(id, p);
+  }
+  // What is being read stays where it is when the picture comes in above it.
+  const body = $("drawer-body");
+  const above = box.getBoundingClientRect().bottom < body.getBoundingClientRect().top;
+  const before = body.scrollHeight;
+  trPicturePaint(t, box);
+  if (above) body.scrollTop += body.scrollHeight - before;
+}
+
+function showPicture(url, name) {
+  let ctl;
+  const close = h("button", { type: "button", class: "btn ghost", "data-dlg-ok": "1", onclick: () => ctl.close(true) }, L("关闭", "Close"));
+  ctl = openModal(h("div", { class: "dialog pic-dlg", role: "dialog", "aria-modal": "true", "aria-label": name },
+    h("img", { src: url, alt: name }),
+    h("div", { class: "actions" }, close)));
+  close.focus({ preventScroll: true });
+}
+
+// ---- Finding words in the conversation
+// The server looks through all of it, the page only has a stretch.
+
+/** ⌘F, from the keyboard or the app's menu. */
+function findCommand() {
+  if (S.dlg) return;
+  if ($("drawer").hidden || !openTranscript.now) focusFindInput();
+  else trFindOpen(openTranscript.now);
+}
+
+/** A text as it is searched (`plain` in transcript.rs), and where in `text` each part of it is. */
+function trPlain(text) {
+  let out = "";
+  const at = [];
+  for (let i = 0; i < text.length;) {
+    const c = String.fromCodePoint(text.codePointAt(i));
+    if (c <= " " || (c > "\u007f" && /\s/.test(c))) {
+      if (!out.endsWith(" ")) { out += " "; at.push(i); }
+    } else if (c !== "*" && c !== "`" && c !== "•") {
+      const low = c.toLowerCase();
+      out += low;
+      for (let k = 0; k < low.length; k++) at.push(i);
+    }
+    i += c.length;
+  }
+  return { text: out, at };
+}
+
+/** Mark what was found in one message on the page, instead of what was marked before. */
+function trMark(t, node) {
+  const body = node.querySelector(".body");
+  const old = body.querySelectorAll("mark.found");
+  if (old.length) {
+    for (const m of old) m.replaceWith(...m.childNodes);
+    body.normalize();
+  }
+  const cur = t.found && t.found.list[t.cur];
+  if (!cur) return;
+  const index = Number(node.dataset.i);
+  if (!t.found.has.has(index)) return;
+  const walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let all = "";
+  let block;
+  while (walk.nextNode()) {
+    const x = walk.currentNode;
+    // Lines of their own don't run into each other.
+    const own = x.parentElement.closest("pre, .li");
+    if (own !== block && all) all += "\n";
+    block = own;
+    nodes.push({ x, a: all.length, to: [] });
+    all += x.data;
+  }
+  const p = trPlain(all);
+  const q = t.found.q;
+  for (let i = p.text.indexOf(q), k = 0; i >= 0; i = p.text.indexOf(q, i + q.length), k++) {
+    const a = p.at[i];
+    const last = p.at[i + q.length - 1];
+    const b = last + String.fromCodePoint(all.codePointAt(last)).length;
+    for (const o of nodes) {
+      const from = Math.max(a, o.a);
+      const to = Math.min(b, o.a + o.x.data.length);
+      if (from < to) o.to.push({ a: from - o.a, b: to - o.a, k });
+    }
+  }
+  for (const { x, to } of nodes) {
+    if (!to.length) continue;
+    const out = [];
+    let from = 0;
+    for (const { a, b, k } of to) {
+      out.push(x.data.slice(from, a), h("mark", { class: "found" + (index === cur.index && k === cur.k ? " now" : ""), "data-k": String(k) }, x.data.slice(a, b)));
+      from = b;
+    }
+    out.push(x.data.slice(from));
+    x.replaceWith(...out.filter((o) => o !== ""));
+  }
+}
+
+const trMarkAll = (t) => { for (const x of $("drawer-body").querySelectorAll(".turn")) trMark(t, x); };
+
+function trFindOpen(t) {
+  // There is no text to look through.
+  if (t.failed) return;
+  const bar = $("drawer-find");
+  trAskedClose();
+  if (bar.hidden) {
+    const typed = (e) => {
+      if (e.isComposing) return;
+      t.q = e.target.value;
+      clearTimeout(t.typed);
+      t.typed = setTimeout(() => trFind(t), 180);
+    };
+    const step = (d, icon, label) => h("button", { type: "button", class: "icon-btn", id: d < 0 ? "drawer-prev" : "drawer-next", "aria-label": label, "data-tip": label, onclick: () => trFindGo(t, t.cur + d) }, icon);
+    const up = IC.chev();
+    up.style.transform = "rotate(-90deg)";
+    const down = IC.chev();
+    down.style.transform = "rotate(90deg)";
+    const label = L("在对话中查找", "Find in this conversation");
+    bar.setAttribute("aria-label", label);
+    bar.replaceChildren(
+      h("div", { class: "drawer-find-row" },
+        h("input", {
+          type: "search",
+          id: "drawer-q",
+          autocomplete: "off",
+          spellcheck: "false",
+          value: t.q,
+          placeholder: label,
+          "aria-label": label,
+          oninput: typed,
+          oncompositionend: (e) => { t.q = e.target.value; clearTimeout(t.typed); trFind(t); },
+          onkeydown: (e) => {
+            if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            // Typed and not looked for yet: that comes first.
+            clearTimeout(t.typed);
+            if (t.found && t.found.typed === t.q) trFindGo(t, t.cur + (e.shiftKey ? -1 : 1));
+            else trFind(t);
+          },
+        }),
+        h("span", { id: "drawer-count", class: "drawer-count", role: "status" }),
+        step(-1, up, L("上一处", "Previous match")),
+        step(1, down, L("下一处", "Next match")),
+        h("button", { type: "button", class: "icon-btn", "aria-label": L("关闭查找", "Close find"), "data-tip": L("关闭查找", "Close find"), onclick: () => trFindClose(t) }, IC.close())),
+      h("div", { id: "drawer-find-notes" }));
+    bar.hidden = false;
+    trFind(t);
+  }
+  $("drawer-q").focus({ preventScroll: true });
+  $("drawer-q").select();
+}
+
+function trFindClose(t) {
+  clearTimeout(t.typed);
+  t.looking = (t.looking || 0) + 1;
+  t.found = null;
+  t.error = "";
+  trMarkAll(t);
+  $("drawer-find").hidden = true;
+  $("drawer-find").replaceChildren();
+  $("drawer-body").focus({ preventScroll: true });
+}
+
+/** Look for what is typed. `stay`: the messages changed, not the words, so don't go anywhere. */
+async function trFind(t, stay) {
+  const seq = (t.looking = (t.looking || 0) + 1);
+  const typed = t.q;
+  const q = trPlain(typed).text;
+  t.error = "";
+  if (!q.trim()) {
+    t.found = null;
+    trMarkAll(t);
+    trFindInfo(t);
+    return;
+  }
+  // Still loading: trLoad comes back to this.
+  if (!t.data) return;
+  let r;
+  try { r = await api(trUrl(t, { q: typed, tools: t.tools }, "find")); } catch (e) {
+    if (seq !== t.looking || openTranscript.now !== t) return;
+    t.found = null;
+    t.error = e.message;
+    trMarkAll(t);
+    trFindInfo(t);
+    return;
+  }
+  if (seq !== t.looking || openTranscript.now !== t) return;
+  const list = r.matches.flatMap((m) => m.at.map((at, k) => ({ index: m.index, at, k })));
+  // The match one was at if it still is one, else the next from there.
+  const from = t.spot || { index: (trPlace(t) || { index: 0 }).index, at: 0 };
+  const cur = list.findIndex((x) => x.index > from.index || (x.index === from.index && x.at >= from.at));
+  const was = Boolean(t.found && t.found.list.length);
+  t.found = { ...r, list, q, typed, has: new Set(r.matches.map((m) => m.index)) };
+  t.cur = list.length ? Math.max(0, cur) : -1;
+  trMarkAll(t);
+  trFindInfo(t);
+  if (list.length && !(stay && was)) trFindGo(t, t.cur);
+}
+
+/** Go to a match, round and round. */
+async function trFindGo(t, i) {
+  const len = t.found ? t.found.list.length : 0;
+  if (!len) return;
+  t.cur = (i + len) % len;
+  const m = (t.spot = t.found.list[t.cur]);
+  trFindInfo(t);
+  const body = $("drawer-body");
+  const node = () => body.querySelector(`.turn[data-i="${m.index}"]`);
+  const hit = () => node().querySelector(`mark.found[data-k="${m.k}"]`);
+  if (!node()) trShow(t, m.index, 0);
+  if (!node()) return;
+  const x = t.data.turns[trPos(t, m.index)];
+  if (!hit() && x.clipped && !x.full) {
+    // Further into a long message than what came with the conversation.
+    try { await trWhole(t, x); } catch (e) { toast(L("完整内容没有加载出来：", "Couldn't load all of it: ") + e.message, "err"); }
+    if (openTranscript.now !== t || !t.found || t.found.list[t.cur] !== m) return;
+    if (!node()) trShow(t, m.index, 0);
+    node().replaceWith(trNode(t, trPos(t, m.index)));
+  }
+  for (const e of body.querySelectorAll("mark.now")) e.classList.remove("now");
+  for (const e of node().querySelectorAll(`mark.found[data-k="${m.k}"]`)) e.classList.add("now");
+  // Markdown can hide a place from view, like the address of a link: then the message will do.
+  const to = hit() || node();
+  const y = to.getBoundingClientRect().top - body.getBoundingClientRect().top;
+  const room = body.clientHeight;
+  if (y < 32 || y > room - 72) body.scrollTop += y - (to === node() ? 16 : room * 0.35);
+}
+
+function trFindInfo(t) {
+  if ($("drawer-find").hidden) return;
+  const f = t.found;
+  const none = !f || !f.list.length;
+  $("drawer-count").textContent = t.error ? L("没能查找", "Couldn't search") : !f ? "" : none ? L("没有找到", "No matches") : `${n(t.cur + 1)} / ${n(f.total)}`;
+  $("drawer-prev").disabled = $("drawer-next").disabled = none;
+  $("drawer-find-notes").replaceChildren(...[
+    t.error ? h("p", { class: "drawer-note" }, t.error) : null,
+    f && f.hidden
+      ? h("p", { class: "drawer-note" }, L(`没有显示的工具消息里有 ${n(f.hidden)} 处。`, `${n(f.hidden)} in tool messages that aren't shown.`),
+          h("button", { type: "button", class: "btn quiet sm", onclick: () => { trLoad(t, true, trPlace(t)); $("drawer-q").focus({ preventScroll: true }); } }, L("显示工具调用", "Show tool calls")))
+      : null,
+    f && f.cut ? h("p", { class: "drawer-note quiet" }, L(`有 ${n(f.cut)} 条消息太长，只查找了开头的部分。`, `${enPl(f.cut, "message")} too long to keep in full: only the beginning was searched.`)) : null,
+  ].filter(Boolean));
+}
+
+// ---- What the user asked, to go there
+function trAskedClose() {
+  $("drawer-asked").hidden = true;
+  $("drawer-asked").replaceChildren();
+  const b = $("drawer-asked-open");
+  if (b) b.setAttribute("aria-expanded", "false");
+}
+
+/** Messages in the user's place that a tool wrote. */
+const notAsked = (text) => /^\s*(?:<task-notification>|This session is being continued from a previous conversation)/.test(text);
+
+function trAsked(t) {
+  const box = $("drawer-asked");
+  if (!box.hidden) { trAskedClose(); return; }
+  if (!$("drawer-find").hidden) trFindClose(t);
+  const asked = t.data.turns.filter((x) => x.role === "user" && !notAsked(x.text));
+  const at = (trPlace(t) || { index: 0 }).index;
+  const here = asked.filter((x) => x.index <= at).pop();
+  box.setAttribute("aria-label", L("提问列表", "Questions"));
+  box.replaceChildren(asked.length
+    ? h("ol", {}, asked.map((x) => h("li", {}, h("button", {
+        type: "button",
+        "aria-current": x === here ? "true" : null,
+        onclick: () => { trAskedClose(); trShow(t, x.index, 0); $("drawer-body").focus({ preventScroll: true }); },
+        onkeydown: (e) => {
+          const li = e.key === "ArrowDown" ? e.currentTarget.parentElement.nextElementSibling : e.key === "ArrowUp" ? e.currentTarget.parentElement.previousElementSibling : null;
+          if (li) { e.preventDefault(); li.firstElementChild.focus(); }
+        },
+      }, h("span", { class: "no", "aria-hidden": "true" }, n(x.turn)), h("span", { class: "msg-text" }, plainMd(x.text.slice(0, 600)).slice(0, 200))))))
+    : h("p", { class: "drawer-note" }, L("这个对话里没有你的提问。", "You asked nothing in this conversation.")));
+  box.hidden = false;
+  $("drawer-asked-open").setAttribute("aria-expanded", "true");
+  const go = box.querySelector("[aria-current]") || box.querySelector("button");
+  if (go) { go.focus({ preventScroll: true }); box.scrollTop = go.offsetTop - box.clientHeight / 3; }
 }
 
 /** Show the stretch around a message, with its top `top` px below the edge, or (null) where it is easy to read. */
@@ -3541,10 +4050,16 @@ function trInfo(t) {
         hidden ? L(`${n(hidden)} 条工具消息未显示`, `${enPl(hidden, "tool message")} hidden`) : null,
       ].filter(Boolean).join(" · ")),
       h("span", { class: "sp" }),
+      h("button", { type: "button", class: "btn quiet sm", onclick: () => trFindOpen(t) }, L("查找", "Find")),
+      h("button", { type: "button", class: "btn quiet sm", id: "drawer-asked-open", "aria-expanded": String(!$("drawer-asked").hidden), "aria-controls": "drawer-asked", onclick: () => trAsked(t) }, L("提问列表", "Questions")),
       goto && !targetHidden ? jump(L(`回到第 ${n(t.at + 1)} 条`, `Back to message ${n(t.at + 1)}`), () => trShow(t, t.at, null)) : null,
       long ? jump(L("开头", "Start"), () => trShow(t, 0, 0)) : null,
       long ? jump(L("末尾", "End"), toEnd) : null),
     t.switched ? h("p", { class: "drawer-note" }, L("定位到的是一条工具消息，已打开「显示工具调用」。", "This is a tool message, so “Show tool calls” was turned on.")) : null,
+    d.continues_from
+      ? h("p", { class: "drawer-note" }, L("前面的内容在另一个会话里，这里接着往下聊：", "Continues from "),
+          jump(d.continues_from.title || untitled(), () => openTranscript(d.continues_from)))
+      : null,
     ...t.notes.map((x) => h("p", { class: "drawer-note" }, x)),
     targetHidden
       ? h("p", { class: "drawer-note" }, L(`定位的第 ${n(t.at + 1)} 条是工具消息，现在没有显示。`, `Message ${n(t.at + 1)} is a tool message and hidden now.`),
@@ -3558,6 +4073,7 @@ function closeDrawer() {
   const dr = $("drawer");
   if (dr.hidden || dr.classList.contains("closing")) return;
   dr.classList.add("closing");
+  trEnd(openTranscript.now);
   openTranscript.now = null;
   closeDrawer.timer = setTimeout(() => { dr.hidden = true; dr.classList.remove("closing"); $("drawer-body").replaceChildren(); }, 150);
   // Back to the button it was opened with, which may have been painted anew.
@@ -3581,7 +4097,18 @@ function drawerTab(e) {
 function settings() {
   const c = S.settings;
   if (!c) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
-  const out = [requestsBanner(), archiveRunHost()];
+  const cl = c.claude_cleanup;
+  const out = [
+    requestsBanner(),
+    archiveRunHost(),
+    (c.unread || []).map((u) => h("div", { class: "notice" }, IC.warn(),
+      h("span", { class: "selectable" }, L(
+        `${(AG[u.agent] || AG.claude).name}：无法读取文件夹（${u.error || "没有读取权限"}）：${tilde(u.path)}。它的会话仍按上次读到的显示。`,
+        `${(AG[u.agent] || AG.claude).name}: folder can't be read (${u.error || "permission denied"}): ${tilde(u.path)}. Its sessions are shown as they were last seen.`)))),
+    cl && cl.gap ? cleanupNotice(cl, cl.archive_days
+      ? h("button", { type: "button", class: "btn sm", id: "archive-sooner", onclick: () => setKey("auto_archive_days", cl.archive_days) }, L(`${cl.archive_days} 天就自动归档`, `Auto-archive after ${enPl(cl.archive_days, "day")}`))
+      : null) : null,
+  ];
   const group = (label, rows) => [h("span", { class: "label" }, label), h("section", { class: "card" }, rows)];
   const row = (title, sub, right) => {
     // A switch or a list has no text of its own.
@@ -3615,7 +4142,7 @@ function settings() {
     : inMove
       ? L(`归档后只存到「${destName()}」，不占本机空间。恢复时要能连上它。`, `Archived sessions are stored only in “${destName()}” and take no space here. Restoring needs that location.`)
       : L("还没有备份位置，所以归档后在本机保留压缩副本。添加备份位置后，会改为只存到那里。", "There is no backup location yet, so archived sessions stay here compressed. Once you add one, they go there instead.");
-  const m = S.ov ? overviewMetrics(S.ov) : { ready: 0, oldDays: 30 };
+  const m = S.ov ? overviewMetrics(S.ov) : { ready: 0, held: 0, oldDays: 30 };
   const compressed = (S.ov && S.ov.archived) || 0;
 
   out.push(...group(L("归档", "Archiving"), [
@@ -3642,6 +4169,7 @@ function settings() {
       L("归档旧会话", "Archive old sessions"),
       m.ready > 0
         ? L(`现在有 ${n(m.ready)} 个会话超过 ${m.oldDays} 天未修改。`, `${sessionsN(m.ready)} not modified for ${m.oldDays}+ days right now.`)
+        : m.held > 0 ? heldText(m)
         : L(`现在没有超过 ${m.oldDays} 天未修改的会话。`, `No sessions have gone ${m.oldDays}+ days without changes.`),
       h("button", { type: "button", class: "btn ghost sm", id: "archive-now", disabled: working(), onclick: () => putAwayOldNow() }, L("挑选并归档…", "Review and archive…")),
     ),
@@ -5740,6 +6268,13 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  // In a browser ⌘F stays the browser's, except in a conversation: most of a long one isn't on the page.
+  if ((IS_MAC ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f" && (!$("drawer").hidden || ROOT.classList.contains("native"))) {
+    e.preventDefault();
+    findCommand();
+    return;
+  }
+
   // Global "/" shortcut when outside editable controls
   if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const a = document.activeElement;
@@ -5752,7 +6287,13 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "Escape") {
-    if (!$("drawer").hidden) { closeDrawer(); return; }
+    if (e.isComposing) return;
+    if (!$("drawer").hidden) {
+      if (!$("drawer-find").hidden) trFindClose(openTranscript.now);
+      else if (!$("drawer-asked").hidden) { trAskedClose(); $("drawer-asked-open").focus({ preventScroll: true }); }
+      else closeDrawer();
+      return;
+    }
     if (S.moreOpen) { S.moreOpen = ""; if (S.page === "find") paintFindResults(); return; }
     const a = document.activeElement;
     if (a && a.tagName === "INPUT") a.blur();

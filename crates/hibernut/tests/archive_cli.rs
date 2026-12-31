@@ -283,6 +283,84 @@ fn every_way_to_archive_picks_the_same_sessions() {
     assert_eq!(text(&j["result"]["skipped"][0]["code"]), "already_archived", "{j}");
 }
 
+/// Claude Code would go on in a new file without the earlier messages.
+#[test]
+fn a_session_still_open_in_claude_stays() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let (_, old) = four(&pc);
+    // Next to the folder of the sessions, as in ~/.claude.
+    let record = pc.dir("sessions").join("1.json");
+    let now = hibernut::util::now_ms();
+    put(&record, &json!({"pid": std::process::id(), "sessionId": A, "startedAt": now, "status": "idle"}).to_string(), 0);
+
+    let left = &old[1..];
+    assert_eq!(keys(&pc.json(&["sessions", "--can-archive"]).1["items"]), left);
+    let (ok, v) = pc.json(&["archive", "--dry-run"]);
+    assert!(ok && keys(&v["archived"]) == left, "{v}");
+    let it = &v["skipped_in_use"][0];
+    assert!(text(&it["key"]) == old[0] && text(&it["reason"]).contains("open in its tool"), "{v}");
+    let e = pc.engine();
+    let o = e.overview().unwrap();
+    assert_eq!((o.archivable, o.archivable_held), (2, 1));
+    drop(e);
+
+    // Not by name either, and not through the page or the library.
+    let (_, v) = pc.json(&["archive", A, "--yes"]);
+    assert_eq!((keys(&v["archived"]), keys(&v["skipped_in_use"])), (vec![], vec![old[0].clone()]), "{v}");
+    let web = Server::start(&pc, &["web", "--no-open"]);
+    let j = web.job("/api/archive", json!({"keys": [old[0]]}));
+    assert_eq!((keys(&j["result"]["archived"]), keys(&j["result"]["skipped_in_use"])), (vec![], vec![old[0].clone()]), "{j}");
+    drop(web);
+    let mut e = pc.engine();
+    let r = e.archive(&old[..1], ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert!(r.archived.is_empty() && r.skipped_in_use.len() == 1, "{r:?}");
+    let r = e.delete(&old[..1], &no_progress).unwrap();
+    assert!(r.deleted.is_empty() && r.skipped_in_use == old[..1], "{r:?}");
+
+    // Opened after it was picked, while the archiving was running.
+    std::fs::remove_file(&record).unwrap();
+    let open = |stage: &str, _: usize, _: usize, _: &str| {
+        if stage == "verify" {
+            put(&record, &json!({"pid": std::process::id(), "sessionId": A, "startedAt": now}).to_string(), 0);
+        }
+    };
+    let r = e.archive(&old[..1], ArchiveMode::Keep, false, &open).unwrap();
+    assert!(r.archived.is_empty() && r.skipped_in_use.len() == 1, "{r:?}");
+
+    std::fs::remove_file(&record).unwrap();
+    let r = e.archive(&old[..1], ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert_eq!(r.archived.len(), 1, "{r:?}");
+}
+
+/// `--query` decides what is taken away, so it takes only sessions that have
+/// every word, wherever in them.
+#[test]
+fn archive_by_words_takes_only_sessions_with_all_of_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let proj = pc.dir("work");
+    pc.claude(A, &proj, "the backfill of all orders needs a checkpoint", 40);
+    pc.claude(B, &proj, "orders and a checkpoint, nothing else", 50);
+    pc.claude(C, &proj, "checkpoint backfill", 45);
+    pc.codex(X, &proj, "orders: checkpoint backfill", 60);
+    pc.engine();
+    let planned = |q: &str| {
+        let (ok, v) = pc.json(&["archive", "--dry-run", "--query", q]);
+        assert!(ok, "{v}");
+        keys(&v["archived"])
+    };
+    let (a, b, c, x) = (format!("claude:{A}"), format!("claude:{B}"), format!("claude:{C}"), format!("codex:{X}"));
+    assert_eq!(planned("orders checkpoint"), [a.clone(), b.clone(), x.clone()]);
+    assert_eq!(planned("\"checkpoint backfill\""), [c.clone(), x.clone()]);
+    for nothing in ["orders backfill checkpoint missing", "\"\"", "\"orders backfill\""] {
+        assert!(planned(nothing).is_empty(), "{nothing}");
+    }
+    let (ok, v) = pc.json(&["archive", "--yes", "--query", "orders backfill checkpoint"]);
+    assert!(ok && keys(&v["archived"]) == [a, x], "{v}");
+    assert_eq!(keys(&pc.json(&["sessions", "--can-archive"]).1["items"]), [b, c]);
+}
+
 /// Issue #6: a session that was named but doesn't fit a filter is a mistake,
 /// not something to do half of.
 #[test]
@@ -674,6 +752,85 @@ fn a_new_project_folder_may_be_typed_in_any_way() {
     assert_eq!(pc.json(&["restore", A]).1["already_local"], false);
     let (ok, v) = pc.json(&["restore", A]);
     assert!(ok && v["already_local"] == true && v["woken"] == false && v["files"] == 0 && v["verified"] == true, "{v}");
+}
+
+/// Older versions of Antigravity keep a conversation in a `.pb` file, which goes
+/// and comes back with the rest of the session. Its text is only for them.
+#[test]
+fn old_antigravity_conversations_go_and_come_back_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let app = pc.dir("agy-ide");
+    let files = [
+        // Nothing but the conversation; with its folder; with a log of what was said.
+        put(&app.join(format!("conversations/{A}.pb")), "\u{8}old conversation A", 40),
+        put(&app.join(format!("conversations/{B}.pb")), "\u{8}old conversation B", 40),
+        put(&app.join(format!("brain/{B}/task.md")), "- [x] the task", 40),
+        put(&app.join(format!("conversations/{C}.pb")), "\u{8}old conversation C", 40),
+        put(&app.join(format!("brain/{C}/.system_generated/logs/transcript.jsonl")), "{\"type\":\"USER_INPUT\",\"content\":\"readable question\"}\n", 40),
+    ];
+    let before: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+    let all = [A, B, C].map(|id| format!("agy-ide:{id}"));
+    assert_eq!(keys(&pc.json(&["sessions"]).1["items"]), all);
+
+    let web = Server::start(&pc, &["web", "--no-open"]);
+    let cant_be_shown = || {
+        for id in [A, B] {
+            let raw = web.try_call("GET", &format!("/api/session/agy-ide%3A{id}/transcript"), "").unwrap();
+            assert!(raw.starts_with("HTTP/1.1 400") && raw.contains("\"code\":\"old_format\"") && raw.contains("in an old format"), "{raw}");
+            let out = pc.run(&["show", id]);
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("in an old format"));
+        }
+        assert!(pc.ok(&["show", C]).contains("readable question"));
+    };
+    cant_be_shown();
+
+    let mut e = pc.engine();
+    let r = e.archive(&all, ArchiveMode::Keep, false, &no_progress).unwrap();
+    assert!(r.archived == all && r.not_archived().next().is_none(), "{r:?}");
+    assert!(files.iter().all(|f| !f.exists()), "nothing is left behind");
+    e.scan(&no_progress).unwrap();
+    assert_eq!(keys(&pc.json(&["sessions", "--archived"]).1["items"]), all);
+    cant_be_shown();
+    // Not one that is tried again and again to be searched.
+    assert_eq!(hibernut::memory::engine_coverage(&e).unwrap().unreadable_sessions, 0);
+
+    for key in &all {
+        let r = e.restore(key, &RestoreOpts::default()).unwrap();
+        assert!(r.verified && r.resume.is_none() && r.path.contains("conversations") | r.path.contains("transcript"), "{r:?}");
+    }
+    for (f, was) in files.iter().zip(&before) {
+        assert_eq!(&std::fs::read(f).unwrap(), was, "{}", f.display());
+    }
+    e.scan(&no_progress).unwrap();
+    assert!(all.iter().all(|k| e.index.session(k).unwrap().unwrap().state == hibernut::index::State::Local));
+    assert!(e.restore(&all[1], &RestoreOpts::default()).unwrap().already_local);
+
+    e.delete(&all[..1], &no_progress).unwrap();
+    assert!(!files[0].exists() && files[1].exists());
+}
+
+/// A session of `agy` is continued with it, from its project if that is still there.
+#[test]
+fn a_session_of_the_antigravity_command_line_has_a_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pc = Pc::new(tmp.path(), "a");
+    let cli = pc.dir("agy-cli");
+    let proj = folder(tmp.path(), "app");
+    for id in [A, B] {
+        put(&cli.join(format!("brain/{id}/.system_generated/logs/transcript.jsonl")), "{\"type\":\"USER_INPUT\",\"content\":\"question\"}\n", 40);
+    }
+    let db = rusqlite::Connection::open(cli.join("conversation_summaries.db")).unwrap();
+    db.execute_batch("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, workspace_uris TEXT);").unwrap();
+    for (id, dir) in [(A, proj.to_str().unwrap()), (B, "/no/such/project")] {
+        db.execute("INSERT INTO conversation_summaries VALUES(?1, 'title', '', 1, ?2)", [id, &json!([format!("file://{dir}")]).to_string()]).unwrap();
+    }
+    drop(db);
+    assert!(pc.json(&["archive", "--yes"]).0);
+    let command = |id: &str| pc.json(&["restore", id]).1["resume"].as_str().unwrap().to_string();
+    let (here, gone) = (command(A), command(B));
+    assert!(here.contains(&format!("agy --resume {A}")) && here.contains(proj.to_str().unwrap()), "{here}");
+    assert_eq!(gone, format!("agy --resume {B}"));
 }
 
 /// Archiving can take hours. What the user restores in the meantime stays,

@@ -235,7 +235,7 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
     let mut held = None;
     let (rows, total) = if can_archive {
         let p = e.select_archive(&sel)?;
-        held = Some((p.skipped_in_use, p.skipped_grace));
+        held = Some((p.skipped_in_use, p.skipped_grace, p.skipped));
         (p.candidates, p.total)
     } else {
         let f = Filter {
@@ -255,9 +255,10 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
     let rows: Vec<_> = rows.into_iter().map(|r| r.masked()).collect();
     if as_json {
         let mut v = json!({"total": total, "items": rows});
-        if let Some((in_use, grace)) = held {
+        if let Some((in_use, grace, other)) = held {
             v["skipped_in_use"] = json!(in_use);
             v["skipped_grace"] = json!(grace);
+            v["skipped"] = json!(other);
         }
         return print_json(&v);
     }
@@ -279,8 +280,8 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
     if total > rows.len() {
         println!("{}", t!("显示 {} 个，共 {total} 个。加 --all 查看全部。", "Showing {} of {total}. Add --all to see every one.", rows.len()));
     }
-    if let Some((in_use, grace)) = held {
-        print_skipped(in_use.iter().chain(&grace));
+    if let Some((in_use, grace, other)) = held {
+        print_skipped(in_use.iter().chain(&grace).chain(&other));
     }
     Ok(())
 }
@@ -544,8 +545,14 @@ fn print_restored(rep: &RestoreReport, as_json: bool) -> Result<()> {
             println!("{}", t!("  已逐字节校验：{}", "  Verified byte for byte: {}", crate::util::tilde(std::path::Path::new(&rep.path))));
         }
     }
+    if let Some(also) = rep.also_text() {
+        println!("  {also}");
+    }
     if let Some(cmd) = &rep.resume {
-        println!("{}", t!("  继续对话：{cmd}", "  Resume with: {cmd}"));
+        println!("{}", t!("  {}：{cmd}", "  {}: {cmd}", crate::agents::resume_label()));
+    }
+    if let Some(days) = rep.cleanup_days {
+        println!("{}", t!("  请尽快继续：Claude Code 会删除超过 {days} 天未修改的会话。已归档的副本会保留。", "  Continue it soon: Claude Code deletes sessions unused for {days} days. The archived copy stays."));
     }
     Ok(())
 }

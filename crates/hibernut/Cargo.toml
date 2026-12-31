@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [features]
 default = ["remote", "tui"]
-remote = ["dep:opendal", "dep:reqwest"]
+remote = ["dep:opendal", "dep:reqwest", "dep:windows-registry"]
 tui = ["dep:ratatui", "dep:crossterm"]
 
 [dependencies]
@@ -59,7 +59,7 @@ candle-nn = "0.11"
 candle-transformers = "0.11"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 opendal = { version = "0.50", default-features = false, features = ["services-webdav", "services-s3", "services-gdrive"], optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking", "system-proxy"], optional = true }
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
 
@@ -68,6 +68,10 @@ tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The proxy settings; already in the tree via reqwest.
+windows-registry = { version = "0.101", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 candle-core = { version = "0.11", features = ["accelerate"] }

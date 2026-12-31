@@ -14,7 +14,7 @@ Works on your computer alone: no external drive, account, or server needed.
 [![License](https://img.shields.io/badge/license-MIT-18181B)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-52525B)
 
-**[Website](https://hibernut.com)** &nbsp;·&nbsp; **[Interactive Demo](docs/demo/index.html)** &nbsp;·&nbsp; **[Quick Start](#quick-start)** &nbsp;·&nbsp; **[FAQ](#faq)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
+**[Website](https://hibernut.com)** &nbsp;·&nbsp; **[Interactive Demo](https://hibernut.com/#app-preview)** &nbsp;·&nbsp; **[Quick Start](#quick-start)** &nbsp;·&nbsp; **[FAQ](#faq)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
 <br>
 
@@ -29,20 +29,21 @@ Works on your computer alone: no external drive, account, or server needed.
 
 ## Why hibernut?
 
-AI coding tools keep every session on disk: the conversation, tool output, and pasted screenshots. With daily work in **Claude Code**, **Codex**, and **Antigravity** that grows to many gigabytes. The same files also hold answers you will need again: how you fixed a blank page after a production build, which environment variables made the local login work, or where your tokens went.
+AI coding tools keep every session on disk: the conversation, tool output, and pasted screenshots. With daily work in **Claude Code**, **Codex**, and **Antigravity** that grows to many gigabytes. The same files also hold answers you will need again: how you fixed a blank page after a production build, which environment variables made the local login work, or where your tokens went. And they don't stay forever: by default, Claude Code itself deletes sessions you haven't used for 30 days (`cleanupPeriodDays`).
 
 In **hibernut**, every session is either **Active** or **Archived**:
 
 - **Archive** old sessions yourself, or let hibernut archive those not modified for 30 days. You choose on the first screen, and nothing is archived before that.
 - **Search** active and archived sessions together, offline, by keyword or by meaning.
-- **Restore** a session to its original folder and continue it with `claude --resume` or `codex resume`.
+- **Restore** a session to its original folder and continue it with `claude --resume`, `codex resume`, or `agy --resume`.
 - **Usage** counts every request once, sub‑agents and `codex exec` runs included, and keeps the numbers after sessions are archived. You can export them as an image.
 
 ## How it works
 
 1. **Choose what happens to old sessions.** Archive only by hand, or automatically once a session hasn't been modified for 30 days. A backup location (external drive, NAS, WebDAV, S3‑compatible storage, Google Drive) is optional.
 2. **Review and archive.** hibernut lists the old sessions, you untick what should stay. Each one is backed up and checked before its original is removed.
-3. **Find and restore.** One search box (`⌘K` or `/`) covers all tools and both states. A result opens the conversation at the matching message. **Restore** puts the files back and shows a receipt: where they are, that they match the backup, and the command to continue.
+3. **Find and read.** One search box (`⌘K` or `/`) covers all tools and both states; narrow it by tool, project, or time. A result opens the conversation at the matching message. There, `⌘F` / `Ctrl+F` searches the whole conversation, and **Questions** jumps to anything you asked. Pictures in Claude Code and Codex sessions are shown.
+4. **Continue.** **Restore** puts the files back and shows a receipt: where they are, that they match the backup, and the command to continue. To go on in a different tool, **Copy for another tool** gives you a short version to paste.
 
 ## Quick start
 
@@ -66,7 +67,7 @@ Every release comes with SHA‑256 checksums: [SHA256SUMS.txt](https://github.co
 
 The Windows installer also adds the `hibernut` command to your PATH. The macOS app doesn't: for the commands below, run the install line from the table as well.
 
-**2 · First screen** — Pick **Manual archive only** or **Auto‑archive sessions not modified for 30+ days**, and add a backup location if you want one. Without one, archived sessions stay on this computer, encrypted and compressed. They restore offline, but there is no second copy elsewhere. Full‑text search works right away; **semantic search** is optional and downloads a 223 MB model once.
+**2 · First screen** — Pick **Manual archive only** or **Auto‑archive sessions not modified for 30+ days**, and add a backup location if you want one. Without one, archived sessions stay on this computer, encrypted and compressed. They restore offline, but there is no second copy elsewhere. If you use Claude Code, archive after fewer than 30 days or add a backup location, so that hibernut has a copy before Claude Code deletes a session; the first screen offers 14 days. Full‑text search works right away; **semantic search** is optional and downloads a 223 MB model once.
 
 **3 · Command line**
 
@@ -84,8 +85,10 @@ hibernut archive                             # asks before it starts; --yes for 
 # Search and restore
 hibernut recall "blank page after production build"
 hibernut recall "SameSite cookie" --agent codex --since 30d
+hibernut search SameSite cookie              # list the sessions that contain all these words
 hibernut show 4b9e1c2a                       # read a conversation
 hibernut restore 4b9e1c2a                    # put it back; prints the command to continue
+hibernut export 4b9e1c2a --brief             # a short version to paste into another tool
 
 # Usage
 hibernut usage                               # last 30 days by model
@@ -98,6 +101,10 @@ hibernut memory enable                       # semantic search: download the mod
 hibernut mcp install claude codex            # let your AI tools search past sessions
 hibernut service install                     # background backup and auto-archive, starts at login
 ```
+
+`recall` finds passages, also those with only some of your words. `search` wants every word, in any order; for an exact phrase, put it in double quotes inside single ones: `hibernut search '"SameSite cookie"'`. `archive --query` picks sessions the same way.
+
+`export --brief` and **Copy for another tool** give the first request and the latest messages, at most 16,000 characters, without tool calls and with secrets masked.
 
 Automatic archiving needs hibernut running in the background (the desktop app, or `hibernut service install`) and starts once you have saved the recovery key. `hibernut init` lists your sessions and also counts as choosing auto‑archive after 30 days, unless you have set `auto-archive` before. `4b9e1c2a` stands for the start of a session id, as listed by `hibernut sessions`.
 
@@ -123,7 +130,7 @@ Run `hibernut --help` for the rest, such as `export`, `versions`, `verify`, `pru
 
 hibernut indexes the conversations themselves, without an LLM summary, so error codes, flags, and reasons stay as they were written.
 
-- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese and code identifiers, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
+- **Full‑text and semantic**: SQLite `FTS5` that handles Chinese, code identifiers, and names like `C++` and `.env`, plus `int8` vectors from a multilingual model if you enable it. Each result says which words matched, or that it was found by meaning.
 - **Where it came from**: tool, project, date, session id, and message numbers, with the passages before and after.
 - **Honest coverage**: while sessions are still being read, hibernut says how many of them are searchable.
 - **Local**: the model (`ibm-granite/granite-embedding-107m-multilingual`, 223 MB, Apache‑2.0) runs on your CPU in low‑priority background threads. You can pause indexing. Searching doesn't use the network.
@@ -152,7 +159,7 @@ This registers hibernut's local MCP server with Claude Code and Codex. For Antig
 | `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | Only read, answer directly |
 | `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it in hibernut |
 
-You can turn AI access off in Settings.
+`recall_memory` and `read_session` return about 8,000 tokens at most per call. You can turn AI access off in Settings.
 
 ### 3 · Usage and share card
 
@@ -164,8 +171,8 @@ The **share card** is a 2400×1350 PNG of what you have filtered: period, tool, 
 
 - **What happens to a session**: it is split into chunks, deduplicated, compressed with `zstd`, and encrypted with `age` (X25519). The stored copy is read back and compared by BLAKE3 hash. Only then is the original removed. If anything fails, the original stays and hibernut says why.
 - **Where it goes**: with a backup location, archived sessions are stored only there and take no space here apart from the search index. Restoring one, or reading all of it, then needs that location. **Settings → Where archived sessions go** can keep a compressed copy on this computer too. Without a location, they stay here, encrypted and compressed.
-- **What is left alone**: sessions modified in the last 30 minutes. A restored session isn't archived automatically for 30 minutes.
-- **Restore** writes the conversation, tool output, sub‑agent files, and Antigravity's `brain` folder to where the tool expects them, and compares each file with the backup by BLAKE3. If the project moved, use `--project-dir DIR` or `--map OLD=NEW`.
+- **What is left alone**: sessions modified in the last 30 minutes, and Claude Code sessions that are still open, however long ago you last typed. A restored session isn't archived automatically for 30 minutes. A Codex session that a newer fork continues stays until the fork is archived too, because the fork's own file only has what came after.
+- **Restore** writes the conversation, tool output, sub‑agent files, and Antigravity's `brain` folder to where the tool expects them, and compares each file with the backup by BLAKE3. A Codex fork brings back the archived sessions it continues. If the project moved, use `--project-dir DIR` or `--map OLD=NEW`.
 - **Several computers**: point them at the same backup location. They see each other's sessions and can search and restore them. Add the location before you archive or back up anything on the second computer: two separate sets of backups can't be merged.
 
 ### 5 · Backup passphrase and recovery key
@@ -201,7 +208,12 @@ A new process has to open the index, look for new sessions, and load the model i
 | :-- | :-- | :-- |
 | **Claude Code** | `~/.claude/projects` | `claude --resume <id>` |
 | **Codex** (app, IDE & CLI) | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume <id>` |
-| **Antigravity** (app & `agy`) | `~/.gemini/antigravity`, `~/.gemini/antigravity-cli` | open in Antigravity |
+| **Antigravity** (app) | `~/.gemini/antigravity` | open in Antigravity |
+| **Antigravity CLI** (`agy`) | `~/.gemini/antigravity-cli` | `agy --resume <id>` |
+
+hibernut gives you the whole command, with the project folder where the tool needs it. On Windows it is for PowerShell, not `cmd.exe`. If your Claude Code or Codex folder is somewhere else, set it with `hibernut settings claude-dir DIR` or `codex-dir DIR`.
+
+Old Antigravity conversations (`.pb` files) can be archived and restored like the others, but hibernut can't show or search their text.
 
 Only conversations of your own are listed as sessions. Sub‑agent threads are archived together with the session that started them. Headless `codex exec` runs stay where they are. Both count in **Usage**.
 
@@ -212,7 +224,7 @@ Only conversations of your own are listed as sessions. Sub‑agent threads are a
 - **What is encrypted**: archived sessions and the memory packs that are synced, on this computer and in backup locations.
 - **What is not**: the search index `index.db` on your computer. It holds the text of your sessions with secrets masked, and is readable only by your user account. Use FileVault, BitLocker, or LUKS if the disk itself should be protected.
 - **Masking**: passwords, API keys, tokens, private keys, and credentials in URLs are replaced with `***` before text goes into the index, and again before it is shown or given to an AI. It goes by names and known formats, so it can miss some, for example a password in a plain sentence ("my password is correcthorsebattery"). The archived sessions themselves are not masked: you get back exactly what you had.
-- **Network**: hibernut talks to the backup locations you add, GitHub for a daily update check (can be turned off), and Hugging Face or its mirror when you enable semantic search. No telemetry. Updates are checked against the release's SHA‑256 checksums.
+- **Network**: hibernut talks to the backup locations you add, GitHub for a daily update check (can be turned off), and Hugging Face or its mirror when you enable semantic search. It uses the proxy in `HTTPS_PROXY`, or else the HTTPS proxy in the macOS or Windows settings; servers in your local network are reached directly. SOCKS proxies aren't supported. No telemetry. Updates are checked against the release's SHA‑256 checksums.
 
 ## FAQ
 
@@ -234,6 +246,19 @@ No. Without a backup location, archived sessions stay on this computer, encrypte
 <summary><strong>Can I change the 30 days or turn auto‑archive off?</strong></summary>
 
 Yes, in **Settings → Archiving**: 7, 14, 30, or 90 days, or off. On the command line: `hibernut settings auto-archive 14d` or `off`. Age counts from when the session file was last modified. Viewing a session doesn't reset it.
+
+</details>
+
+<details>
+<summary><strong>Doesn't Claude Code delete old sessions by itself?</strong></summary>
+
+Yes. By default it deletes sessions that haven't been modified for 30 days, without a message. Those from the Claude desktop app are an exception. What hibernut has archived or backed up by then stays searchable and can be restored. To be on the safe side, do one of these; the first two need hibernut running in the background:
+
+- Archive earlier: `hibernut settings auto-archive 14d`.
+- Add a backup location, so that sessions are backed up while they are still active.
+- Let Claude Code keep them longer: raise `cleanupPeriodDays` in `~/.claude/settings.json`.
+
+hibernut warns you if your setup leaves a gap, and never changes Claude Code's settings. A restored session keeps its old date, so continue it soon. Its archived copy stays.
 
 </details>
 

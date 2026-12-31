@@ -1,6 +1,7 @@
 //! Antigravity (CLI `~/.gemini/antigravity-cli` and app `~/.gemini/antigravity`):
-//! a session is `conversations/<id>.db` (SQLite, plus -wal/-shm while open),
-//! its `brain/<id>/` folder and any `annotations/<id>*`. Titles come from
+//! a session is `conversations/<id>.db` (SQLite, plus -wal/-shm while open;
+//! older versions wrote `<id>.pb`, which only they can read), its
+//! `brain/<id>/` folder and any `annotations/<id>*`. Titles come from
 //! `conversation_summaries.db`, which we only ever open read-only.
 
 use super::{stat, walk_files, Found, Meta, Root};
@@ -15,7 +16,7 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
     if conv.is_dir() {
         for e in std::fs::read_dir(&conv)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if let Some(id) = name.strip_suffix(".db") {
+            if let Some(id) = name.strip_suffix(".db").or(name.strip_suffix(".pb")) {
                 if have.insert(id.to_string()) {
                     ids.push(id.to_string());
                 }
@@ -48,7 +49,8 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
     if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
         return None;
     }
-    let known = root.path.join("conversations").join(format!("{id}.db")).exists() || (id.len() >= 32 && root.path.join("brain").join(id).is_dir());
+    let conv = root.path.join("conversations");
+    let known = conv.join(format!("{id}.db")).exists() || conv.join(format!("{id}.pb")).exists() || (id.len() >= 32 && root.path.join("brain").join(id).is_dir());
     if !known {
         return None;
     }
@@ -59,7 +61,7 @@ fn session(root: &Root, annotations: &[std::path::PathBuf], id: String) -> Optio
     let conv = root.path.join("conversations");
     let brain = root.path.join("brain");
     let mut files = vec![];
-    for suffix in [".db", ".db-wal", ".db-shm"] {
+    for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
         if let Some(s) = stat(&root.path, &conv.join(format!("{id}{suffix}"))) {
             files.push(s);
         }
@@ -76,6 +78,13 @@ fn session(root: &Root, annotations: &[std::path::PathBuf], id: String) -> Optio
         }
     }
     (!files.is_empty()).then(|| Found { agent: root.agent, root: root.label.clone(), id, files })
+}
+
+/// Whether all there is of a conversation is in the old format (given the names
+/// of its files), so that its text can't be read.
+pub fn only_old_format(files: &[String]) -> bool {
+    let conversation = |end: &str| files.iter().any(|f| f.starts_with("conversations/") && f.ends_with(end));
+    super::primary_file(super::AgentKind::Agy, "", files).is_none() && conversation(".pb") && !conversation(".db")
 }
 
 #[derive(Debug, Default, Clone)]

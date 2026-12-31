@@ -161,6 +161,9 @@ impl Ui {
                         match self.engine.transcript(&r.key, None) {
                             Ok((_, turns)) => {
                                 let mut lines = vec![];
+                                if let Some(from) = self.engine.continues_text(&r, self.engine.cfg.ai.mask_secrets) {
+                                    lines.extend([Line::from(from), Line::from("")]);
+                                }
                                 for t in turns.into_iter().filter(|t| t.role != Role::Tool) {
                                     let (who, color) = match t.role {
                                         Role::User => (s("你", "You"), Color::Rgb(217, 119, 87)),
@@ -234,8 +237,9 @@ impl Ui {
             }
             'r' => {
                 let rep = self.engine.wake(key, None, false)?;
+                let also = rep.also_text().map(|a| crate::t!("{a}", " {a}")).unwrap_or_default();
                 Ok(match rep.resume {
-                    Some(c) => crate::t!("✓ 已恢复。继续对话：{c}", "✓ Restored. Resume with: {c}"),
+                    Some(c) => crate::t!("✓ 已恢复。{also}{}：{c}", "✓ Restored.{also} {}: {c}", crate::agents::resume_label()),
                     None => s("✓ 已恢复", "✓ Restored").into(),
                 })
             }

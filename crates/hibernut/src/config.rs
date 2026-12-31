@@ -157,6 +157,7 @@ pub struct AgentSettings {
     pub codex: bool,
     pub agy: bool,
     /// Override locations (otherwise ~/.claude/projects, ~/.codex, ~/.gemini/antigravity-cli and ~/.gemini/antigravity).
+    /// The first two are filled in once they are found, see `agents::remember_folders`.
     pub claude_dir: Option<PathBuf>,
     pub codex_dir: Option<PathBuf>,
     pub agy_cli_dir: Option<PathBuf>,
@@ -204,6 +205,13 @@ pub enum DestinationKind {
     },
     /// Google Drive (drive.file scope: only sees files hibernut created).
     Gdrive { refresh_token: String, client_id: String, client_secret: String, root: String },
+}
+
+impl DestinationKind {
+    /// Reached over the network by hibernut itself.
+    pub fn is_cloud(&self) -> bool {
+        !matches!(self, DestinationKind::Folder { .. })
+    }
 }
 
 impl Default for Retention {
@@ -408,6 +416,19 @@ impl Config {
             "agent.claude" => self.agents.claude = b()?,
             "agent.codex" => self.agents.codex = b()?,
             "agent.agy" => self.agents.agy = b()?,
+            "claude-dir" | "codex-dir" => {
+                let dir = match value.trim() {
+                    "" | "auto" => None,
+                    v => {
+                        let p = std::path::absolute(v)?;
+                        anyhow::ensure!(p.is_dir(), "{}", crate::t!("没有这个文件夹：{}", "No such folder: {}", p.display()));
+                        Some(p)
+                    }
+                };
+                *if key == "claude-dir" { &mut self.agents.claude_dir } else { &mut self.agents.codex_dir } = dir;
+                // "auto" means as found from here, not from wherever hibernut runs next.
+                crate::agents::remember_folders(self);
+            }
             "web-port" | "web.port" => self.web.port = value.parse()?,
             "paused" => self.paused = b()?,
             "language" => self.language = value.to_string(),
@@ -415,8 +436,8 @@ impl Config {
             _ => anyhow::bail!(
                 "{}",
                 crate::t!(
-                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive put-away-mode onboarding-done compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates",
-                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive put-away-mode onboarding-done compression retention ai ai-mask agent.claude agent.codex agent.agy web-port paused language check-updates"
+                    "未知设置：{key}。可用：device-name auto-backup backup-interval old-after auto-archive put-away-mode onboarding-done compression retention ai ai-mask agent.claude agent.codex agent.agy claude-dir codex-dir web-port paused language check-updates",
+                    "Unknown setting: {key}. Available: device-name auto-backup backup-interval old-after auto-archive put-away-mode onboarding-done compression retention ai ai-mask agent.claude agent.codex agent.agy claude-dir codex-dir web-port paused language check-updates"
                 )
             ),
         }

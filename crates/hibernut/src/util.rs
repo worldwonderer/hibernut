@@ -1,4 +1,5 @@
 use anyhow::Context as _;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -184,13 +185,13 @@ pub fn fit(s: &str, w: usize) -> String {
 
 /// Free bytes on the disk holding `path` (None where we can't tell).
 pub fn free_space(path: &Path) -> Option<u64> {
+    let mut p = path;
+    while !p.exists() {
+        p = p.parent()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let mut p = path;
-        while !p.exists() {
-            p = p.parent()?;
-        }
         let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
         // SAFETY: statvfs fills the struct we pass; c is a valid C string.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -200,11 +201,22 @@ pub fn free_space(path: &Path) -> Option<u64> {
         #[allow(clippy::unnecessary_cast)]
         Some(st.f_bavail as u64 * st.f_frsize as u64)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
-        None
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(folder: *const u16, for_me: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let name: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: the name ends in 0, `free` lives until the call returns, and
+        // the other two may be null.
+        let ok = unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
+        ok.then_some(free)
     }
+    #[cfg(not(any(unix, windows)))]
+    None
 }
 
 /// Lower the current thread's CPU and disk priority, for scheduled work that
@@ -363,6 +375,77 @@ fn read_only(p: &Path) -> bool {
     flags & libc::ST_RDONLY as u64 != 0
 }
 
+/// Which of these processes are running, and since when (ms); 0 if that can't
+/// be told.
+#[cfg(unix)]
+pub fn running_since(pids: &[u32]) -> HashMap<u32, i64> {
+    // One number that no process here can have makes `ps` refuse the whole list.
+    let exists = |pid: &&u32| {
+        // SAFETY: signal 0 only asks.
+        i32::try_from(**pid).is_ok_and(|p| p > 0 && (unsafe { libc::kill(p, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)))
+    };
+    let mut running: HashMap<u32, i64> = pids.iter().filter(exists).map(|p| (*p, 0)).collect();
+    if running.is_empty() {
+        return running;
+    }
+    let list = running.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let out = std::process::Command::new("ps").args(["-o", "pid=,etime=", "-p", &list]).env("LC_ALL", "C").stderr(std::process::Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let now = now_ms();
+    let line = |l: &str| {
+        let (pid, age) = l.trim().split_once(char::is_whitespace)?;
+        Some((pid.parse::<u32>().ok()?, now - elapsed_ms(age.trim())?))
+    };
+    // Small systems have no `ps`, or one that doesn't know these options.
+    for (pid, since) in text.lines().filter_map(line) {
+        running.entry(pid).and_modify(|s| *s = since);
+    }
+    running
+}
+
+/// How `ps` writes the age of a process: `[[days-]hours:]minutes:seconds`.
+#[cfg(unix)]
+fn elapsed_ms(s: &str) -> Option<i64> {
+    let (days, time) = s.split_once('-').unwrap_or(("0", s));
+    let secs = time.split(':').try_fold(0i64, |sum, part| Some(sum * 60 + part.parse::<i64>().ok()?))?;
+    Some((days.parse::<i64>().ok()? * 86_400 + secs) * 1000)
+}
+
+/// Which of these processes are running, and since when (ms).
+#[cfg(windows)]
+pub fn running_since(pids: &[u32]) -> HashMap<u32, i64> {
+    type Handle = *mut std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(process: Handle, ms: u32) -> u32;
+        fn GetProcessTimes(process: Handle, created: *mut [u32; 2], exited: *mut [u32; 2], kernel: *mut [u32; 2], user: *mut [u32; 2]) -> i32;
+        fn CloseHandle(process: Handle) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TIMEOUT: u32 = 258;
+    // From 1601 in steps of 100 ns to 1970 in ms.
+    let ms = |[low, high]: [u32; 2]| (((high as u64) << 32 | low as u64) / 10_000) as i64 - 11_644_473_600_000;
+    let since = |pid: u32| {
+        // SAFETY: the handle is checked and closed here, and the four times are
+        // FILETIMEs, two u32 each, that live until the call returns.
+        unsafe {
+            let p = OpenProcess(SYNCHRONIZE | QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return None;
+            }
+            let (mut created, mut other) = ([0u32; 2], [[0u32; 2]; 3]);
+            let [exited, kernel, user] = &mut other;
+            // One that has ended can still be opened while others hold on to it.
+            let runs = WaitForSingleObject(p, 0) == TIMEOUT && GetProcessTimes(p, &mut created, exited, kernel, user) != 0;
+            CloseHandle(p);
+            runs.then(|| ms(created))
+        }
+    };
+    pids.iter().filter_map(|pid| Some((*pid, since(*pid)?))).collect()
+}
+
 /// Ask for a folder with the system's own picker. None if cancelled or
 /// there's no picker on this system.
 pub fn pick_folder(prompt: &str) -> Option<std::path::PathBuf> {
@@ -390,6 +473,39 @@ pub fn pick_folder(prompt: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_space_is_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Also for a folder that isn't there yet.
+        for p in [tmp.path().to_path_buf(), tmp.path().join("not/yet")] {
+            assert!(free_space(&p).is_some_and(|n| n > 1_000_000 && n < 1 << 60), "{:?}", free_space(&p));
+        }
+    }
+
+    #[test]
+    fn a_process_runs_until_it_ends() {
+        let started = now_ms();
+        let mut c = if cfg!(windows) { std::process::Command::new("ping") } else { std::process::Command::new("sleep") };
+        let mut child = c.args(if cfg!(windows) { &["-n", "60", "127.0.0.1"][..] } else { &["60"] }).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let (pid, me) = (child.id(), std::process::id());
+        let r = running_since(&[pid, me, 999_999_999]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!((r[&pid] - started).abs() < 30_000 && r[&me] <= r[&pid] + 1000, "{r:?}, {started}");
+        assert!(!running_since(&[pid, me]).contains_key(&pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ages_as_ps_writes_them() {
+        let min = 60_000;
+        assert_eq!(elapsed_ms("00:07"), Some(7000));
+        assert_eq!(elapsed_ms("02:00:00"), Some(120 * min));
+        assert_eq!(elapsed_ms("03-01:00:00"), Some(73 * 60 * min));
+        assert_eq!(elapsed_ms("ELAPSED"), None);
+    }
     #[test]
     fn durations() {
         assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);

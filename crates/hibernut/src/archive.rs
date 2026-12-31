@@ -22,6 +22,8 @@ pub const NOT_HERE: &str = "not_here";
 pub const NOT_FOUND: &str = "not_found";
 /// Used again since it was picked, so it doesn't count as old any more.
 pub const NOT_OLD: &str = "not_old";
+/// A session that stays here goes on from it, see `Engine::still_needed`.
+pub const NEEDED: &str = "needed_by_fork";
 pub const DISK_FULL: &str = "disk_full";
 pub const UNREACHABLE: &str = "destination_unreachable";
 pub const VERIFY_FAILED: &str = "verify_failed";
@@ -29,6 +31,8 @@ pub const CHANGED: &str = "changed_meanwhile";
 pub const OTHER: &str = "other";
 /// Not of a session but of a request: a session named in it contradicts one of its filters.
 pub const FILTER_CONFLICT: &str = "filter_conflict";
+/// Not of archiving but of reading: the text is in a format only the tool knows.
+pub const OLD_FORMAT: &str = "old_format";
 
 /// An error that knows which of the codes above it is.
 #[derive(Debug)]
@@ -50,6 +54,11 @@ pub fn why(code: &'static str, msg: impl Into<String>) -> anyhow::Error {
 
 pub fn in_use_error() -> std::io::Error {
     std::io::Error::other(Why { code: IN_USE, msg: crate::t!("正在使用中，先跳过", "In use; skipped") })
+}
+
+/// Of a session that isn't being used but is open in a terminal or an app.
+pub fn open_text() -> String {
+    crate::t!("这个会话正在工具中打开，请先在那里关闭它", "This session is open in its tool. Close it there first")
 }
 
 /// Which code an error is, from what caused it.
@@ -131,7 +140,7 @@ impl ArchiveReport {
         match item.code {
             IN_USE => &mut self.skipped_in_use,
             GRACE => &mut self.skipped_grace,
-            ALREADY | NOT_HERE | NOT_FOUND | NOT_OLD => &mut self.skipped,
+            ALREADY | NOT_HERE | NOT_FOUND | NOT_OLD | NEEDED => &mut self.skipped,
             _ => &mut self.failed,
         }
         .push(item);
@@ -202,6 +211,10 @@ impl ArchiveSelection {
 
 pub(crate) fn grace_text() -> String {
     crate::t!("刚刚恢复，暂不归档", "Just restored, so left alone for now")
+}
+
+pub(crate) fn needed_text() -> String {
+    crate::t!("有较新的分叉会话还要用到它", "A newer fork still needs this conversation")
 }
 
 fn day_text(ms: i64) -> String {
@@ -276,9 +289,12 @@ impl Engine {
             };
             let mut rows = self.index.list_sessions(&f)?.0;
             self.mark_protected(&mut rows)?;
+            let open = self.open_in_tool();
             for r in rows.into_iter().filter(in_project) {
                 if r.mtime >= in_use {
                     out.skip(&r, IN_USE, crate::t!("正在使用", "In use"));
+                } else if open.contains(&r.key) {
+                    out.skip(&r, IN_USE, open_text());
                 } else if r.protected_until.is_some() {
                     out.skip(&r, GRACE, grace_text());
                 } else {
@@ -288,9 +304,22 @@ impl Engine {
         } else {
             self.select_named(sel, in_use, &in_project, &mut out)?;
         }
+        let held = self.still_needed(&out.keys())?;
+        let (held, free): (Vec<_>, Vec<_>) = std::mem::take(&mut out.candidates).into_iter().partition(|r| held.contains(&r.key));
+        out.candidates = free;
+        held.iter().for_each(|r| out.skip(r, NEEDED, needed_text()));
         out.total = out.candidates.len();
-        out.candidates.truncate(sel.limit.unwrap_or(usize::MAX));
-        Ok(out)
+        // One whose fork is past the limit waits like the fork does, and the
+        // next in line takes its place.
+        loop {
+            let n = sel.limit.unwrap_or(usize::MAX).min(out.candidates.len());
+            let held = self.still_needed(&out.keys()[..n])?;
+            if held.is_empty() {
+                out.candidates.truncate(n);
+                return Ok(out);
+            }
+            out.candidates.retain(|r| !held.contains(&r.key));
+        }
     }
 
     fn select_named(&self, sel: &ArchiveSelect, in_use: i64, in_project: &dyn Fn(&SessionRow) -> bool, out: &mut ArchiveSelection) -> Result<()> {
@@ -339,6 +368,7 @@ impl Engine {
             }
         }
         self.mark_protected(&mut rows)?;
+        let open = self.open_in_tool();
         for r in rows {
             let local = r.state == State::Local && r.device == self.cfg.device_id;
             if !local && sel.batch {
@@ -348,6 +378,8 @@ impl Engine {
                 out.skip(&r, code, reason);
             } else if local && r.mtime >= in_use {
                 out.skip(&r, IN_USE, crate::t!("正在使用", "In use"));
+            } else if local && open.contains(&r.key) {
+                out.skip(&r, IN_USE, open_text());
             } else if sel.batch && r.protected_until.is_some() {
                 out.skip(&r, GRACE, grace_text());
             } else {

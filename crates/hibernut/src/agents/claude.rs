@@ -1,10 +1,10 @@
 //! Claude Code: `~/.claude/projects/<project-dir>/<session>.jsonl`, plus an
 //! optional `<session>/` folder next to it (subagents, tool results, title).
 
-use super::{stat, walk_files, Found, Meta, Root};
+use super::{denied, list, stat, walk_files, Found, Meta, Root};
 use anyhow::Result;
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Accept either `~/.claude/projects` (default) or outer `~/.claude` containing `projects/`.
 fn projects_base(root: &Path) -> Cow<'_, Path> {
@@ -16,17 +16,68 @@ fn projects_base(root: &Path) -> Cow<'_, Path> {
     }
 }
 
-pub fn discover(root: &Root) -> Result<Vec<Found>> {
-    let mut out = vec![];
-    let base = projects_base(&root.path);
-    for proj in std::fs::read_dir(&base)?.flatten() {
-        let proj_path = proj.path();
-        if !proj_path.is_dir() {
+/// Claude Code deletes sessions whose file wasn't changed for a while: after
+/// how many days, and the file where that is set. 30 if nothing (valid) is.
+pub fn cleanup(root: &Path) -> (u32, PathBuf) {
+    let file = projects_base(root).parent().unwrap_or(root).join("settings.json");
+    let set = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let days = set.and_then(|v| v["cleanupPeriodDays"].as_f64()).filter(|d| *d >= 1.0);
+    (days.map_or(30, |d| d as u32), file)
+}
+
+/// The sessions Claude Code has open right now. Every running one keeps a
+/// record, `sessions/<pid>.json`. That isn't documented, so whatever is missing
+/// or looks different there only means that nothing is known to be open.
+pub fn open_sessions(root: &Path) -> Vec<String> {
+    let dir = projects_base(root).parent().unwrap_or(root).join("sessions");
+    let mut open: Vec<(u32, i64, String)> = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&proj_path) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
+        let Some(v) = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+        let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0);
+        if let (Some(pid), Some(id)) = (pid, v["sessionId"].as_str()) {
+            open.push((pid, v["startedAt"].as_i64().unwrap_or(i64::MAX), id.to_string()));
+        }
+    }
+    if open.is_empty() {
+        return vec![];
+    }
+    let running = crate::util::running_since(&open.iter().map(|o| o.0).collect::<Vec<_>>());
+    // After a crash the record stays, and its number may be another program's by
+    // now: one that started later. Well later, as the clock may have been set in
+    // between, or have gone on while a virtual machine stood still.
+    const SLACK: i64 = 86_400_000;
+    open.retain(|(pid, started, _)| running.get(pid).is_some_and(|since| *since <= started.saturating_add(SLACK)));
+    open.into_iter().map(|o| o.2).collect()
+}
+
+/// What CLAUDE_CONFIG_DIR has to be for Claude to use `root`. None if its
+/// sessions aren't in a folder `projects`: Claude can't be told of that one.
+pub fn config_dir(root: &Path) -> Option<&Path> {
+    if root.join("projects").is_dir() {
+        Some(root)
+    } else {
+        root.parent().filter(|_| root.ends_with("projects"))
+    }
+}
+
+pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    discover_all(root, &mut vec![])
+}
+
+/// Also hands back the folders that are there but can't be read.
+pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
+    let mut out = vec![];
+    let base = projects_base(&root.path);
+    for proj_path in list(&base, unread) {
+        if !proj_path.is_dir() {
+            denied(&proj_path, unread);
+            continue;
+        }
+        for path in list(&proj_path, unread) {
             if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
                 continue;
             }
@@ -35,8 +86,9 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
                 continue;
             }
             let mut files = vec![];
-            if let Some(s) = stat(&root.path, &path) {
-                files.push(s);
+            match stat(&root.path, &path) {
+                Some(s) => files.push(s),
+                None => denied(&path, unread),
             }
             let dir = proj_path.join(&id);
             if dir.is_dir() {
@@ -110,6 +162,53 @@ mod tests {
             project_dir_name("/Users/me/code/muses/.claude/worktrees/a1"),
             "-Users-me-code-muses--claude-worktrees-a1"
         );
+    }
+
+    #[test]
+    fn only_a_running_claude_has_a_session_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("projects");
+        let dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(open_sessions(&root).is_empty(), "no records");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (me, now) = (std::process::id(), crate::util::now_ms());
+        let put = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+        put("1.json", format!(r#"{{"pid":{me},"sessionId":"open","startedAt":{now}}}"#));
+        put("2.json", format!(r#"{{"pid":{me},"sessionId":"no-time"}}"#));
+        put("3.json", format!(r#"{{"pid":{me},"sessionId":"number-used-again","startedAt":{}}}"#, now - 3 * 86_400_000));
+        put("4.json", format!(r#"{{"pid":999999999,"sessionId":"gone","startedAt":{now}}}"#));
+        put("5.json", format!(r#"{{"pid":0,"sessionId":"zero","startedAt":{now}}}"#));
+        put("6.json", "{\"pid\":".into());
+        put("7.json", r#"["another format"]"#.into());
+        put("8.key", format!(r#"{{"pid":{me},"sessionId":"no-record","startedAt":{now}}}"#));
+        for r in [&root, &tmp.path().to_path_buf()] {
+            let mut open = open_sessions(r);
+            open.sort();
+            assert_eq!(open, ["no-time", "open"]);
+        }
+    }
+
+    #[test]
+    fn days_until_claude_deletes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let file = tmp.path().join("settings.json");
+        // The outer folder finds the same file.
+        assert_eq!((cleanup(&projects), cleanup(tmp.path())), ((30, file.clone()), (30, file.clone())));
+        for (text, days) in [
+            (r#"{"cleanupPeriodDays": 99999, "model": "x"}"#, 99999),
+            (r#"{"cleanupPeriodDays": 7}"#, 7),
+            (r#"{"cleanupPeriodDays": "7"}"#, 30),
+            (r#"{"cleanupPeriodDays": -1}"#, 30),
+            (r#"{"model": "x"}"#, 30),
+            ("[]", 30),
+            ("{not json", 30),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(cleanup(&projects).0, days, "{text}");
+        }
     }
 
     #[test]

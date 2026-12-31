@@ -75,6 +75,9 @@ pub struct Manifest {
     pub reason: String,
     #[serde(default)]
     pub pinned: bool,
+    /// What a Codex session goes on from that isn't in it (`codex::needs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 impl Manifest {

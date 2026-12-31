@@ -7,6 +7,7 @@ use crate::agents::{AgentKind, Meta};
 use crate::redact;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -22,6 +23,10 @@ pub struct Turn {
     pub text: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub ts: String,
+    /// Someone asking hibernut about past sessions, or its answer. Shown like
+    /// any other call, but nothing to find: it only repeats other sessions.
+    #[serde(skip)]
+    pub echo: bool,
 }
 
 #[derive(Debug, Default)]
@@ -30,10 +35,23 @@ pub struct Parsed {
     pub meta: Meta,
     /// Stopped keeping turns after `budget` bytes (meta is still complete).
     pub truncated: bool,
+    /// How many pictures a message has, by its place in `turns`.
+    pub pictures: BTreeMap<usize, usize>,
+    /// Messages of which only the beginning was kept, by their place in `turns`.
+    pub cut: BTreeSet<usize>,
+    /// The one picture to keep: of this message, this one (both counted from 0).
+    want: Option<(usize, usize)>,
+    /// That picture, in base64.
+    picture: Option<String>,
     budget: usize,
     used: usize,
     user_turns: u32,
     last_reply: String,
+    /// Calls to hibernut whose result is still to come, by their id.
+    asked: HashSet<String>,
+    /// Antigravity gives results no id: for each call of the last reply, in
+    /// order, whether it was one to hibernut.
+    steps: VecDeque<bool>,
 }
 
 /// How much text to keep: enough for previews and search, or a full read.
@@ -42,11 +60,43 @@ pub const FULL_BUDGET: usize = 64 << 20;
 const TURN_CLIP: usize = 20_000;
 
 impl Parsed {
+    pub fn new(budget: usize) -> Parsed {
+        Parsed { budget, ..Default::default() }
+    }
+
+    /// To look for picture `n` of a message (both counted from 0). Doesn't read
+    /// on once it has it.
+    pub fn for_picture(message: usize, n: usize) -> Parsed {
+        Parsed { want: Some((message, n)), ..Parsed::new(FULL_BUDGET) }
+    }
+
+    pub fn has_picture(&self) -> bool {
+        self.picture.is_some()
+    }
+
+    /// The one `for_picture` was after, in base64.
+    pub fn picture(self) -> Option<String> {
+        self.picture
+    }
+
+    /// Go on with the next file of the same conversation. `end`: only its lines
+    /// before this `ordinal`.
+    pub fn read<R: std::io::Read>(&mut self, agent: AgentKind, r: R, end: Option<u64>) {
+        read_into(self, agent, r, end);
+    }
+
+    pub fn finish(mut self) -> Parsed {
+        finish(&mut self);
+        self
+    }
+
     fn push(&mut self, mut t: Turn) {
         if t.text.trim().is_empty() {
             return;
         }
+        let mut cut = t.role == Role::Tool && t.text.ends_with('…');
         if t.role != Role::Tool && t.text.len() > TURN_CLIP {
+            cut = t.text.trim().chars().nth(TURN_CLIP).is_some();
             t.text = redact::clip(&t.text, TURN_CLIP);
         }
         if t.role == Role::Assistant {
@@ -71,6 +121,24 @@ impl Parsed {
         } else {
             self.turns.push(t);
         }
+        if cut {
+            self.cut.insert(self.turns.len() - 1);
+        }
+    }
+
+    /// Pictures (base64) that belong to the message just pushed.
+    fn add_pictures<'a>(&mut self, found: impl Iterator<Item = &'a str>) {
+        if self.truncated || self.turns.is_empty() {
+            return;
+        }
+        let message = self.turns.len() - 1;
+        for data in found {
+            let n = self.pictures.entry(message).or_default();
+            if self.want == Some((message, *n)) {
+                self.picture = Some(data.to_string());
+            }
+            *n += 1;
+        }
     }
 }
 
@@ -87,6 +155,12 @@ pub fn parse_file(agent: AgentKind, path: &std::path::Path, budget: usize) -> st
 /// Stream-parse JSON lines (zstd-compressed or not), keeping at most `budget`
 /// bytes of conversation text while still reading all metadata.
 pub fn parse_reader<R: std::io::Read>(agent: AgentKind, r: R, budget: usize) -> Parsed {
+    let mut p = Parsed::new(budget);
+    p.read(agent, r, None);
+    p.finish()
+}
+
+fn read_into<R: std::io::Read>(p: &mut Parsed, agent: AgentKind, r: R, end: Option<u64>) {
     use std::io::{BufRead, BufReader, Read};
     let mut r = BufReader::with_capacity(1 << 20, r);
     let is_zst = r.fill_buf().map(|b| b.len() >= 4 && b[..4] == [0x28, 0xB5, 0x2F, 0xFD]).unwrap_or(false);
@@ -96,12 +170,11 @@ pub fn parse_reader<R: std::io::Read>(agent: AgentKind, r: R, budget: usize) -> 
                 let _ = d.window_log_max(31);
                 Box::new(BufReader::with_capacity(1 << 20, d))
             }
-            Err(_) => return Parsed::default(),
+            Err(_) => return,
         }
     } else {
         Box::new(r)
     };
-    let mut p = Parsed { budget, ..Default::default() };
     let mut line = Vec::new();
     let mut reader = reader;
     loop {
@@ -115,23 +188,36 @@ pub fn parse_reader<R: std::io::Read>(agent: AgentKind, r: R, budget: usize) -> 
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        if end.is_some_and(|end| ordinal(&line).is_some_and(|n| n >= end)) {
+            break;
+        }
         if agent == AgentKind::Codex {
             if p.meta.started != 0 && codex_skippable(&line, p.truncated) {
                 continue;
             }
-            if codex_tool_output(&mut p, &line) {
+            if codex_tool_output(p, &line) {
                 continue;
             }
         }
         let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
         match agent {
-            AgentKind::Claude => claude_line(&mut p, &v),
-            AgentKind::Codex => codex_line(&mut p, &v),
-            AgentKind::Agy => agy_line(&mut p, &v),
+            AgentKind::Claude => claude_line(p, &v),
+            AgentKind::Codex => codex_line(p, &v),
+            AgentKind::Agy => agy_line(p, &v),
+        }
+        if p.picture.is_some() {
+            break;
         }
     }
-    finish(&mut p);
-    p
+}
+
+/// The number Codex gives a line. It goes on counting in the next file.
+fn ordinal(line: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Line {
+        ordinal: Option<u64>,
+    }
+    serde_json::from_slice::<Line>(line).ok()?.ordinal
 }
 
 fn finish(p: &mut Parsed) {
@@ -164,7 +250,125 @@ fn s(v: &Value, k: &str) -> String {
 const TOOL_CLIP: usize = 600;
 
 fn tool(text: String, ts: &str) -> Turn {
-    Turn { role: Role::Tool, text: redact::clip(&text, TOOL_CLIP), ts: ts.to_string() }
+    Turn { role: Role::Tool, text: redact::clip(&text, TOOL_CLIP), ts: ts.to_string(), echo: false }
+}
+
+/// Is this call one to hibernut, over MCP or in a shell? `name` with the server
+/// it belongs to, where that is kept apart.
+fn asks_hibernut(name: &str, input: &Value) -> bool {
+    name.contains("hibernut")
+        || ["command", "cmd", "CommandLine"].iter().any(|k| match &input[*k] {
+            Value::String(line) => shell_asks(line),
+            Value::Array(words) => command_asks(&words.iter().map(|w| w.as_str().unwrap_or("").to_string()).collect::<Vec<_>>()),
+            _ => false,
+        })
+}
+
+/// Codex also calls tools from a script of its own:
+/// `tools.mcp__hibernut__recall_memory({…})`, `tools.exec_command({cmd: "…"})`.
+fn script_asks(js: &str) -> bool {
+    let calls = |rest: &str| {
+        let (name, rest) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()));
+        name.contains("hibernut__") && rest.trim_start().starts_with('(')
+    };
+    js.split("tools.").skip(1).any(calls)
+        || js.match_indices("cmd").any(|(i, _)| {
+            let Some(rest) = js[i + 3..].trim_start_matches(['"', '\'']).trim_start().strip_prefix(':') else { return false };
+            let mut it = rest.trim_start().chars();
+            let Some(quote) = it.next().filter(|c| matches!(c, '"' | '\'' | '`')) else { return false };
+            let mut line = String::new();
+            while let Some(c) = it.next().filter(|c| *c != quote) {
+                match if c == '\\' { it.next() } else { Some(c) } {
+                    Some('n') if c == '\\' => line.push('\n'),
+                    c => line.extend(c),
+                }
+            }
+            shell_asks(&line)
+        })
+}
+
+/// Does a shell line run `hibernut recall`, `search` or `show`? Only naming
+/// them, as in a commit message or a `grep`, isn't running them.
+fn shell_asks(line: &str) -> bool {
+    line.contains("hibernut") && shell_commands(line).iter().any(|c| command_asks(c))
+}
+
+fn command_asks(words: &[String]) -> bool {
+    let mut words = words;
+    let mut wrapped = false;
+    let (program, args) = loop {
+        let Some((first, rest)) = words.split_first() else { return false };
+        // `if`, `sudo`, `timeout 30`, `NO_COLOR=1`: the program comes after.
+        let wraps = matches!(first.as_str(), "if" | "then" | "else" | "while" | "do" | "!" | "{" | "sudo" | "env" | "time" | "timeout" | "nohup" | "exec" | "command");
+        let sets = first.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        let option = wrapped && first.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+        if !(wraps || sets || option) {
+            break (first, rest);
+        }
+        wrapped |= wraps;
+        words = rest;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or("");
+    match name.strip_suffix(".exe").unwrap_or(name) {
+        "hibernut" => args.first().is_some_and(|a| matches!(a.as_str(), "recall" | "search" | "show")),
+        "sh" | "bash" | "zsh" | "fish" | "cmd" | "powershell" | "pwsh" => {
+            let flag = |a: &String| a.eq_ignore_ascii_case("-command") || a.eq_ignore_ascii_case("/c") || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'));
+            args.iter().position(flag).and_then(|i| args.get(i + 1)).is_some_and(|line| shell_asks(line))
+        }
+        _ => false,
+    }
+}
+
+/// The commands of a shell line, each as its words without their quotes. Good
+/// enough to tell what is run from what is only text.
+fn shell_commands(line: &str) -> Vec<Vec<String>> {
+    let mut all: Vec<Vec<String>> = vec![vec![]];
+    let mut word: Option<String> = None;
+    // Where each text that follows (`<<EOF`) ends.
+    let mut texts: Vec<String> = vec![];
+    let mut it = line.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\'' => word.get_or_insert_default().extend(it.by_ref().take_while(|c| *c != '\'')),
+            '"' => {
+                let w = word.get_or_insert_default();
+                while let Some(c) = it.next().filter(|c| *c != '"') {
+                    let escaped = c == '\\' && matches!(it.peek(), Some('"' | '\\' | '$' | '`'));
+                    w.extend(if escaped { it.next() } else { Some(c) });
+                }
+            }
+            // The backslashes of a Windows path stay.
+            '\\' if it.peek().is_some_and(|c| c.is_alphanumeric()) => word.get_or_insert_default().push(c),
+            '\\' => {
+                if let Some(c) = it.next().filter(|c| *c != '\n') {
+                    word.get_or_insert_default().push(c);
+                }
+            }
+            '#' if word.is_none() => while it.next_if(|c| *c != '\n').is_some() {},
+            '<' if it.next_if_eq(&'<').is_some() => {
+                if it.next_if_eq(&'<').is_none() {
+                    while it.next_if(|c| matches!(c, '-' | ' ')).is_some() {}
+                    let mut end = String::new();
+                    while let Some(c) = it.next_if(|c| !c.is_whitespace() && !matches!(c, ';' | '&' | '|' | '<' | '>' | ')')) {
+                        end.extend(Some(c).filter(|c| !matches!(c, '"' | '\'' | '\\')));
+                    }
+                    texts.push(end);
+                }
+            }
+            c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`') => {
+                all.last_mut().unwrap().extend(word.take());
+                if c == '\n' || !c.is_whitespace() {
+                    all.push(vec![]);
+                }
+                for end in texts.drain(..if c == '\n' { texts.len() } else { 0 }) {
+                    while it.peek().is_some() && it.by_ref().take_while(|c| *c != '\n').collect::<String>().trim() != end {}
+                }
+            }
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    all.last_mut().unwrap().extend(word);
+    all
 }
 
 /// A title from the first thing the person actually asked.
@@ -193,7 +397,28 @@ fn is_weak_title(t: &str) -> bool {
         || t.starts_with("This session is being continued from a previous conversation")
         || t.starts_with("<")
         || t.starts_with("[external")
+        || t.lines().all(|l| matches!(l, "" | "[图片]" | "[image]"))
         || t.chars().count() < 2
+}
+
+/// Stands for a picture wherever only text goes: search, export, MCP.
+fn picture_mark() -> &'static str {
+    crate::i18n::s("[图片]", "[image]")
+}
+
+/// The base64 of a picture in a Claude message. One that is only a link isn't fetched.
+fn claude_picture(v: &Value) -> Option<&str> {
+    let src = &v["source"];
+    (v["type"] == "image" && src["type"] == "base64").then(|| src["data"].as_str()).flatten()
+}
+
+/// The same in a Codex message or tool output.
+fn codex_picture(v: &Value) -> Option<&str> {
+    if v["type"] != "input_image" {
+        return None;
+    }
+    let (head, data) = v["image_url"].as_str()?.split_once(',')?;
+    (head.starts_with("data:") && head.ends_with(";base64")).then_some(data)
 }
 
 /// Is this user text injected by the harness rather than typed by a person?
@@ -251,7 +476,7 @@ fn claude_line(p: &mut Parsed, v: &Value) {
             let content = &v["message"]["content"];
             if let Some(t) = content.as_str() {
                 if !is_noise(t) {
-                    p.push(Turn { role: Role::User, text: t.to_string(), ts });
+                    p.push(Turn { role: Role::User, text: t.to_string(), ts, echo: false });
                 }
             } else if let Some(items) = content.as_array() {
                 for it in items {
@@ -259,23 +484,28 @@ fn claude_line(p: &mut Parsed, v: &Value) {
                         "text" => {
                             let t = it["text"].as_str().unwrap_or("");
                             if !is_noise(t) {
-                                p.push(Turn { role: Role::User, text: t.to_string(), ts: ts.clone() });
+                                p.push(Turn { role: Role::User, text: t.to_string(), ts: ts.clone(), echo: false });
                             }
                         }
-                        "image" => p.push(Turn { role: Role::User, text: crate::i18n::s("[图片]", "[image]").into(), ts: ts.clone() }),
+                        "image" => {
+                            p.push(Turn { role: Role::User, text: picture_mark().into(), ts: ts.clone(), echo: false });
+                            p.add_pictures(claude_picture(it).into_iter());
+                        }
                         "tool_result" => {
                             let body = match &it["content"] {
                                 Value::String(s) => s.clone(),
                                 Value::Array(a) => a
                                     .iter()
                                     .map(|x| x["text"].as_str().map(str::to_string).unwrap_or_else(|| {
-                                        if x["type"] == "image" { crate::i18n::s("[图片]", "[image]").into() } else { String::new() }
+                                        if x["type"] == "image" { picture_mark().into() } else { String::new() }
                                     }))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                                 _ => String::new(),
                             };
-                            p.push(tool(format!("→ {}", body), &ts));
+                            let echo = p.asked.remove(it["tool_use_id"].as_str().unwrap_or(""));
+                            p.push(Turn { echo, ..tool(format!("→ {}", body), &ts) });
+                            p.add_pictures(it["content"].as_array().into_iter().flatten().filter_map(claude_picture));
                         }
                         _ => {}
                     }
@@ -294,11 +524,16 @@ fn claude_line(p: &mut Parsed, v: &Value) {
                             role: Role::Assistant,
                             text: it["text"].as_str().unwrap_or("").to_string(),
                             ts: ts.clone(),
+                            echo: false,
                         }),
                         "tool_use" => {
                             let name = it["name"].as_str().unwrap_or("tool");
                             let input = summarize_input(&it["input"]);
-                            p.push(tool(crate::t!("调用 {name} {input}", "call {name} {input}"), &ts));
+                            let echo = asks_hibernut(name, &it["input"]);
+                            if echo {
+                                p.asked.extend(it["id"].as_str().map(str::to_string));
+                            }
+                            p.push(Turn { echo, ..tool(crate::t!("调用 {name} {input}", "call {name} {input}"), &ts) });
                         }
                         _ => {}
                     }
@@ -365,12 +600,15 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
     struct Payload {
         #[serde(default)]
         output: Output,
+        #[serde(default)]
+        call_id: String,
     }
-    /// The output, already clipped the way `codex_line` would.
-    struct Output(String);
+    /// The output, already clipped the way `codex_line` would, and how many
+    /// pictures it has.
+    struct Output(String, usize);
     impl Default for Output {
         fn default() -> Self {
-            Output(clip_arrow_json(&Value::Null))
+            Output(clip_arrow_json(&Value::Null), 0)
         }
     }
     impl<'de> serde::Deserialize<'de> for Output {
@@ -382,19 +620,19 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
                     f.write_str("any JSON value")
                 }
                 fn visit_str<E>(self, s: &str) -> Result<Output, E> {
-                    Ok(Output(clip_arrow(s)))
+                    Ok(Output(clip_arrow(s), 0))
                 }
                 fn visit_bool<E>(self, b: bool) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&Value::Bool(b))))
+                    Ok(Output(clip_arrow_json(&Value::Bool(b)), 0))
                 }
                 fn visit_i64<E>(self, n: i64) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&Value::from(n))))
+                    Ok(Output(clip_arrow_json(&Value::from(n)), 0))
                 }
                 fn visit_u64<E>(self, n: u64) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&Value::from(n))))
+                    Ok(Output(clip_arrow_json(&Value::from(n)), 0))
                 }
                 fn visit_f64<E>(self, n: f64) -> Result<Output, E> {
-                    Ok(Output(clip_arrow_json(&serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number))))
+                    Ok(Output(clip_arrow_json(&serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)), 0))
                 }
                 fn visit_unit<E>(self) -> Result<Output, E> {
                     Ok(Output::default())
@@ -404,11 +642,12 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
                 }
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(self, a: A) -> Result<Output, A::Error> {
                     let v = ShortStrings.visit_seq(a)?;
-                    Ok(Output(clip_arrow_json(&v)))
+                    let pictures = v.as_array().into_iter().flatten().filter(|x| codex_picture(x).is_some()).count();
+                    Ok(Output(clip_arrow_json(&v), pictures))
                 }
                 fn visit_map<A: serde::de::MapAccess<'de>>(self, a: A) -> Result<Output, A::Error> {
                     let v = ShortStrings.visit_map(a)?;
-                    Ok(Output(clip_arrow_json(&v)))
+                    Ok(Output(clip_arrow_json(&v), 0))
                 }
             }
             d.deserialize_any(V)
@@ -419,11 +658,18 @@ fn codex_tool_output(p: &mut Parsed, line: &[u8]) -> bool {
         _ => return false,
     }
     let Ok(l) = serde_json::from_slice::<Line>(line) else { return false };
+    let pictures = l.payload.output.1;
+    if pictures > 0 && p.want.is_some_and(|(message, _)| message == p.turns.len()) {
+        return false;
+    }
     if p.meta.started == 0 && !l.timestamp.is_empty() {
         p.meta.started = parse_ts(&l.timestamp);
     }
     // Already clipped, so `tool` would leave it as is.
-    p.push(Turn { role: Role::Tool, text: l.payload.output.0, ts: l.timestamp.into_owned() });
+    let echo = p.asked.remove(&l.payload.call_id);
+    p.push(Turn { role: Role::Tool, text: l.payload.output.0, ts: l.timestamp.into_owned(), echo });
+    // Only counted: the pictures themselves weren't kept.
+    p.add_pictures(std::iter::repeat_n("", pictures));
     true
 }
 
@@ -570,16 +816,23 @@ fn codex_line(p: &mut Parsed, v: &Value) {
         "response_item" => match pl["type"].as_str().unwrap_or("") {
             "message" => {
                 let role = pl["role"].as_str().unwrap_or("");
-                let body: Vec<String> = pl["content"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|c| c["text"].as_str().map(str::to_string)).collect())
-                    .unwrap_or_default();
-                let body = body.join("\n");
+                let parts: &[Value] = pl["content"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let pictures = parts.iter().filter(|c| c["type"] == "input_image").count();
+                // Codex puts a pair of tags around each picture.
+                let tag = |t: &str| matches!(t, "<image>" | "</image>") || (t.starts_with("<image name=") && t.ends_with('>') && !t.contains('\n'));
+                let body: Vec<&str> = parts.iter().filter_map(|c| c["text"].as_str()).filter(|t| pictures == 0 || !tag(t.trim())).collect();
+                let mut body = body.join("\n");
+                if pictures > 0 && body.trim().is_empty() {
+                    body = vec![picture_mark(); pictures].join("\n");
+                }
                 match role {
                     // Sessions imported from another agent carry its tool calls as user text.
                     "user" | "assistant" if body.trim_start().starts_with("[external_agent_tool") => p.push(tool(body, &ts)),
-                    "user" if !is_noise(&body) => p.push(Turn { role: Role::User, text: body, ts }),
-                    "assistant" => p.push(Turn { role: Role::Assistant, text: body, ts }),
+                    "user" if !is_noise(&body) => {
+                        p.push(Turn { role: Role::User, text: body, ts, echo: false });
+                        p.add_pictures(parts.iter().filter_map(codex_picture));
+                    }
+                    "assistant" => p.push(Turn { role: Role::Assistant, text: body, ts, echo: false }),
                     _ => {}
                 }
             }
@@ -590,14 +843,22 @@ fn codex_line(p: &mut Parsed, v: &Value) {
                     Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::String(s.clone())),
                     a => a.clone(),
                 };
-                p.push(tool(crate::t!("调用 {name} {}", "call {name} {}", summarize_input(&args)), &ts));
+                let echo = asks_hibernut(&format!("{}{name}", s(pl, "namespace")), &args)
+                    || asks_hibernut("", &pl["action"])
+                    || (name == "exec" && args.as_str().is_some_and(script_asks));
+                if echo {
+                    p.asked.extend(pl["call_id"].as_str().map(str::to_string));
+                }
+                p.push(Turn { echo, ..tool(crate::t!("调用 {name} {}", "call {name} {}", summarize_input(&args)), &ts) });
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let out = match &pl["output"] {
                     Value::String(s) => s.clone(),
                     o => o.to_string(),
                 };
-                p.push(tool(format!("→ {out}"), &ts));
+                let echo = p.asked.remove(pl["call_id"].as_str().unwrap_or(""));
+                p.push(Turn { echo, ..tool(format!("→ {out}"), &ts) });
+                p.add_pictures(pl["output"].as_array().into_iter().flatten().filter_map(codex_picture));
             }
             _ => {}
         },
@@ -616,17 +877,40 @@ fn agy_line(p: &mut Parsed, v: &Value) {
         o => o.to_string(),
     };
     match s(v, "type").as_str() {
-        "USER_INPUT" => p.push(Turn { role: Role::User, text: content, ts }),
+        "USER_INPUT" => {
+            p.steps.clear();
+            p.push(Turn { role: Role::User, text: agy_request(&content).to_string(), ts, echo: false });
+        }
         "PLANNER_RESPONSE" => {
             let m = s(v, "model");
             if !m.is_empty() {
                 p.meta.model = m;
             }
-            p.push(Turn { role: Role::Assistant, text: content, ts });
+            p.steps = v["tool_calls"].as_array().into_iter().flatten().map(agy_asks).collect();
+            p.push(Turn { role: Role::Assistant, text: content, ts, echo: false });
         }
-        _ if !content.is_empty() => p.push(tool(content, &ts)),
-        _ => {}
+        // Notes to the model come in between.
+        _ => {
+            let echo = s(v, "source") != "SYSTEM" && p.steps.pop_front().unwrap_or(false);
+            p.push(Turn { echo, ..tool(content, &ts) });
+        }
     }
+}
+
+/// What the person typed. Antigravity puts it between tags, with the time and
+/// changed settings behind it.
+fn agy_request(content: &str) -> &str {
+    let typed = content.trim_start().strip_prefix("<USER_REQUEST>").and_then(|t| t.rsplit_once("</USER_REQUEST>"));
+    typed.map_or(content, |(t, _)| t.trim())
+}
+
+/// Antigravity writes each argument as JSON once more: `"\"hibernut\""`.
+fn agy_asks(call: &Value) -> bool {
+    let arg = |k: &str| {
+        let raw = s(&call["args"], k);
+        serde_json::from_str::<String>(&raw).unwrap_or(raw)
+    };
+    asks_hibernut(&format!("{} {}", arg("ServerName"), s(call, "name")), &serde_json::json!({"CommandLine": arg("CommandLine")}))
 }
 
 /// Compact one-line view of a tool call's input.
@@ -721,6 +1005,182 @@ pub fn to_markdown(title: &str, turns: &[Turn], opts: RenderOpts) -> String {
     out
 }
 
+/// `to_markdown` with a line about the conversation below its title.
+pub fn with_note(md: String, note: Option<String>) -> String {
+    match note {
+        Some(n) => md.replacen("\n\n", &format!("\n\n{n}\n\n"), 1),
+        None => md,
+    }
+}
+
+/// A message the way it is searched: as it reads on the page, in lower case,
+/// without Markdown's stars and backticks and with one space for any gap.
+/// `trPlain` in app.js does the same with what is on the page.
+pub fn plain(text: &str, role: Role) -> String {
+    if role == Role::Tool {
+        let t = text.strip_prefix("调用 ").or_else(|| text.strip_prefix("call ")).unwrap_or(text);
+        return plain_words(t.strip_prefix("→ ").unwrap_or(t));
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split("```").enumerate() {
+        // The language after the backticks isn't shown.
+        let code = part.split_once('\n').filter(|(lang, _)| i % 2 == 1 && lang.chars().all(|c| c.is_alphanumeric() || "_+-".contains(c)));
+        add_plain(&mut out, code.map_or(part, |(_, code)| code));
+    }
+    out
+}
+
+/// The same for what someone types to look for: all of it counts.
+pub fn plain_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    add_plain(&mut out, text);
+    out
+}
+
+fn add_plain(out: &mut String, text: &str) {
+    for c in text.chars().filter(|c| !matches!(c, '*' | '`' | '•')) {
+        if !c.is_whitespace() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+}
+
+/// Where `text` has `needle`, both `plain`: byte offsets that don't overlap.
+pub fn find_all(text: &str, needle: &str) -> Vec<usize> {
+    if needle.trim().is_empty() {
+        return vec![];
+    }
+    text.match_indices(needle).map(|(at, _)| at).collect()
+}
+
+/// How long `brief` may get, and one message in it, in characters.
+pub const BRIEF_MAX: usize = 16_000;
+const BRIEF_MESSAGE_MAX: usize = 3_500;
+/// A message goes in as long as each can have this much, or all of itself.
+const BRIEF_MESSAGE_MIN: usize = 1_000;
+
+/// What `brief` says about the conversation besides its messages.
+pub struct BriefHead<'a> {
+    pub title: &'a str,
+    pub tool: &'a str,
+    pub project: &'a str,
+    pub last_active: &'a str,
+    /// Says so if it starts where another session was forked.
+    pub continues: Option<String>,
+    /// The session's id if an AI can read the rest with `read_session`.
+    pub read_with: Option<&'a str>,
+}
+
+pub struct Brief {
+    pub text: String,
+    /// Messages in it, those of the conversation, and how many were shortened.
+    pub included: usize,
+    pub total: usize,
+    pub shortened: usize,
+}
+
+/// The conversation word for word but short, to go on with in another tool:
+/// its first request and the latest messages that fit, always masked.
+pub fn brief(head: &BriefHead, turns: &[Turn]) -> Brief {
+    // Masked before anything is cut, or part of a secret could be left.
+    let said: Vec<usize> = (0..turns.len()).filter(|&i| turns[i].role != Role::Tool).collect();
+    let text = |i: usize| redact::for_output(&turns[i].text, true).trim().to_string();
+    let label = |i: usize| format!("{} · #{}\n\n", if turns[i].role == Role::User { crate::i18n::s("**你**", "**You**") } else { "**AI**" }, i + 1);
+    let line = |t: &str, max| redact::one_line(&redact::for_output(t, true), max);
+    let total = said.len();
+    let around = |included: usize, shortened: usize| {
+        let (tool, project, last) = (head.tool, line(head.project, 300), head.last_active);
+        let mut top = format!("# {}\n\n", line(head.title, 200));
+        top += &crate::t!(
+            "这是从 {tool} 里一段较早的对话摘出来的原文，由 hibernut 复制。请只当作背景：以当前的要求为准，没有核实过的细节先核实再用。\n\n",
+            "These are verbatim excerpts from an earlier {tool} conversation, copied by hibernut. Use them as background only: follow the current request, and check any detail before you rely on it.\n\n"
+        );
+        if !project.is_empty() {
+            top += &crate::t!("- 项目：{project}\n", "- Project: {project}\n");
+        }
+        top += &crate::t!("- 最后更新：{last}\n", "- Last activity: {last}\n");
+        if let Some(from) = &head.continues {
+            top += &format!("- {}\n", line(from, 300));
+        }
+        top += &if included == total {
+            crate::t!("- 消息：共 {total} 条，全部在内", "- Messages: all {total}")
+        } else {
+            crate::t!("- 消息：共 {total} 条，这里有 {included} 条（最早的一条提问和最近的消息）", "- Messages: {included} of {total} (the first request and the latest ones)")
+        };
+        if shortened > 0 {
+            top += &crate::t!("，其中 {shortened} 条缩短了中间部分", ", {shortened} of them shortened in the middle");
+        }
+        top += crate::i18n::s("。不含工具调用。\n\n", ". Tool calls are left out.\n\n");
+        let end = head.read_with.map(|id| {
+            crate::t!("完整对话可以用 hibernut 的 read_session 工具读取，id：{id}\n", "The full conversation can be read with hibernut's read_session tool, id: {id}\n")
+        });
+        (top, end.unwrap_or_default())
+    };
+    let chars = |t: &str| t.chars().count();
+    let mut room = {
+        // With the largest numbers it can have, and as if some were left out.
+        let (top, end) = around(total.saturating_sub(1), total);
+        BRIEF_MAX.saturating_sub(chars(&top) + chars(&end))
+    };
+
+    // The first request, then the latest messages, for as long as they fit.
+    let mut picked: Vec<(usize, String, usize)> = vec![];
+    let first = said.iter().copied().find(|&i| turns[i].role == Role::User);
+    for i in first.into_iter().chain(said.iter().rev().copied().filter(|&i| Some(i) != first)) {
+        let t = text(i);
+        let len = chars(&t);
+        // And the blank line after it.
+        let own = chars(&label(i)) + 2;
+        let least: usize = picked.iter().map(|p| p.2.min(BRIEF_MESSAGE_MIN)).sum();
+        if least + len.min(BRIEF_MESSAGE_MIN) + own > room {
+            break;
+        }
+        room -= own;
+        picked.push((i, t, len));
+    }
+    // What short messages don't need goes to the long ones.
+    let mut lens: Vec<usize> = picked.iter().map(|p| p.2.min(BRIEF_MESSAGE_MAX)).collect();
+    lens.sort_unstable();
+    let mut share = BRIEF_MESSAGE_MAX;
+    for (k, len) in lens.iter().enumerate() {
+        let each = room / (lens.len() - k);
+        if *len > each {
+            share = each;
+            break;
+        }
+        room -= len;
+    }
+
+    picked.sort_unstable_by_key(|p| p.0);
+    let mut shortened = 0;
+    let mut body = String::new();
+    for (i, t, len) in &picked {
+        body.push_str(&label(*i));
+        if *len > share {
+            shortened += 1;
+            body.push_str(&middle_out(t, share));
+        } else {
+            body.push_str(t);
+        }
+        body.push_str("\n\n");
+    }
+    let (top, end) = around(picked.len(), shortened);
+    Brief { text: top + &body + &end, included: picked.len(), total, shortened }
+}
+
+/// The start and the end of a text (already masked), at most `max` characters
+/// with the note between them.
+fn middle_out(text: &str, max: usize) -> String {
+    let note = crate::i18n::s("\n\n[… 中间部分已省略 …]\n\n", "\n\n[… middle left out …]\n\n");
+    let room = max.saturating_sub(note.chars().count());
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (start, end) = (room * 3 / 5, room - room * 3 / 5);
+    let from = at(text.chars().count().saturating_sub(end));
+    format!("{}{note}{}", redact::cut_at(text, at(start)).trim_end(), text[from..].trim_start())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -805,6 +1265,113 @@ mod tests {
     }
 
     #[test]
+    fn running_hibernut_is_told_from_naming_it() {
+        for line in [
+            "hibernut recall 'why zstd'",
+            "/usr/local/bin/hibernut search foo | head -5",
+            r#"& "C:\Program Files\hibernut\hibernut.exe" recall foo"#,
+            r"C:\tools\hibernut.exe show 1234",
+            "cd /w/app && NO_COLOR=1 hibernut show 12345678 2>&1",
+            "timeout 30 hibernut recall x",
+            "for q in a b; do hibernut recall $q; done",
+            "out=$(hibernut search x)",
+            "bash -lc \"hibernut recall 'a b'\"",
+            "ls # it's here\nhibernut recall x",
+            "cat > a.txt <<'EOF'\nit's\nEOF\nhibernut recall x",
+        ] {
+            assert!(shell_asks(line), "{line}");
+        }
+        for line in [
+            "git commit -m 'hibernut recall: rank better'",
+            "echo \"then run; hibernut recall x\"",
+            "grep -rn 'hibernut search' docs",
+            "hibernut backup",
+            "hibernut",
+            "hibernut-desktop recall x",
+            "ls recall # hibernut recall x",
+            "cat > notes.md <<EOF\nhibernut recall x\nEOF\ncargo test",
+            "cd hibernut && cargo test recall",
+        ] {
+            assert!(!shell_asks(line), "{line}");
+        }
+        assert!(script_asks(r#"const r = await tools.mcp__hibernut__recall_memory({query: "x"}); text(r)"#));
+        assert!(script_asks(r#"text(await tools.exec_command({cmd: "cd \"/w/a b\" && hibernut recall 'x'", workdir: "/w"}))"#));
+        assert!(!script_asks(r#"text(await tools.exec_command({cmd: "rg 'hibernut recall' docs"}))"#));
+        // Only named, in a patch or a search.
+        assert!(!script_asks(r#"text(await tools.apply_patch("*** Update File: a.json\n+  \"allow\": [\"mcp__hibernut__recall_memory\"]\n"))"#));
+        assert!(!script_asks(r#"text(await tools.exec_command({cmd: "grep -rn mcp__hibernut__ src"}))"#));
+    }
+
+    /// Asking hibernut and its answers, over MCP and in a shell, among other
+    /// calls: whose text is marked.
+    #[test]
+    fn calls_to_hibernut_are_marked_in_every_format() {
+        let marked = |agent: AgentKind, lines: Vec<Value>| {
+            let p = parse(agent, lines.iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes());
+            for t in &p.turns {
+                assert!(!t.text.is_empty());
+                assert_eq!(t.echo, t.text.contains("old news") || t.text.contains("hibernut"), "{t:?}");
+            }
+            assert_eq!(p.turns.iter().filter(|t| t.echo).count(), if agent == AgentKind::Agy { 2 } else { 4 });
+            p.turns.len()
+        };
+        use serde_json::json;
+        let call = |id: &str, name: &str, input: Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+        let result = |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": [{"type": "text", "text": text}]});
+        // Two calls at once, answered in another order.
+        let claude = vec![
+            json!({"type": "user", "message": {"content": "look it up"}}),
+            json!({"type": "assistant", "message": {"content": [call("a", "mcp__hibernut__recall_memory", json!({"query": "x"})), call("b", "Bash", json!({"command": "ls"}))]}}),
+            json!({"type": "user", "message": {"content": [result("b", "a.txt"), result("a", "old news")]}}),
+            json!({"type": "assistant", "message": {"content": [call("c", "Bash", json!({"command": "hibernut recall x"}))]}}),
+            json!({"type": "user", "message": {"content": [result("c", "old news")]}}),
+        ];
+        assert_eq!(marked(AgentKind::Claude, claude), 7);
+
+        let item = |payload: Value| json!({"timestamp": "2026-01-01T00:00:00Z", "type": "response_item", "payload": payload});
+        let call = |ty: &str, id: &str, more: Value| {
+            let mut v = json!({"type": ty, "call_id": id});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            item(v)
+        };
+        let codex = vec![
+            call("function_call", "a", json!({"name": "hibernut__recall_memory", "arguments": "{\"query\":\"x\"}"})),
+            call("function_call", "b", json!({"name": "shell", "arguments": "{\"command\":[\"bash\",\"-lc\",\"ls\"]}"})),
+            call("function_call_output", "b", json!({"output": "a.txt"})),
+            call("function_call_output", "a", json!({"output": [{"type": "input_text", "text": "old news"}]})),
+            call("function_call", "c", json!({"name": "shell", "arguments": "{\"command\":[\"bash\",\"-lc\",\"hibernut recall x\"]}"})),
+            // Not read by the shortcut for outputs.
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c", "output": "old news"}}),
+        ];
+        assert_eq!(marked(AgentKind::Codex, codex), 6);
+        // Named without the server it belongs to, a command of its own kind, and a script.
+        for ask in [
+            json!({"type": "function_call", "call_id": "a", "namespace": "mcp__hibernut__", "name": "search_sessions", "arguments": "{}"}),
+            json!({"type": "local_shell_call", "call_id": "a", "action": {"type": "exec", "command": ["hibernut", "show", "x"]}}),
+            json!({"type": "custom_tool_call", "call_id": "a", "name": "exec", "input": "text(await tools.exec_command({cmd: 'hibernut recall x'}))"}),
+        ] {
+            let lines = [item(ask), item(json!({"type": "custom_tool_call_output", "call_id": "a", "output": "old"}))];
+            let p = parse(AgentKind::Codex, lines.map(|l| format!("{l}\n")).concat().as_bytes());
+            assert_eq!(p.turns.iter().map(|t| t.echo).collect::<Vec<_>>(), [true, true], "{:?}", p.turns);
+        }
+
+        let step = |ty: &str, text: &str| json!({"source": "MODEL", "type": ty, "content": text});
+        let agy = vec![
+            json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "look it up"}),
+            json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok", "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "\"ls\""}},
+                {"name": "call_mcp_tool", "args": {"ServerName": "\"hibernut\"", "ToolName": "\"recall_memory\""}},
+                {"name": "run_command", "args": {"CommandLine": "\"hibernut recall x\""}}]}),
+            step("RUN_COMMAND", "a.txt"),
+            json!({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "a note"}),
+            step("MCP_TOOL", "old news"),
+            step("RUN_COMMAND", "old news"),
+            step("VIEW_FILE", "something else"),
+        ];
+        assert_eq!(marked(AgentKind::Agy, agy), 7);
+    }
+
+    #[test]
     fn weak_titles() {
         crate::i18n::set("zh");
         let data = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"This session is being continued from a previous conversation that ran out of context."}]}}
@@ -821,6 +1388,163 @@ mod tests {
         let z = zstd::encode_all(&raw[..], 3).unwrap();
         let p = parse(AgentKind::Codex, &z);
         assert_eq!(p.meta.turns, 1);
+    }
+
+    fn lines(v: &[Value]) -> String {
+        v.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    /// A Codex line with these parts of a message, as Codex writes it.
+    fn codex_says(role: &str, content: Value) -> Value {
+        serde_json::json!({"timestamp": "2026-01-01T00:00:00Z", "type": "response_item", "payload": {"type": "message", "role": role, "content": content}})
+    }
+
+    fn find_picture(agent: AgentKind, files: &[&[u8]], message: usize, n: usize) -> Option<String> {
+        let mut p = Parsed::for_picture(message, n);
+        for f in files {
+            p.read(agent, *f, None);
+        }
+        p.picture()
+    }
+
+    #[test]
+    fn antigravity_messages_are_what_was_typed() {
+        let says = |t: &str| serde_json::json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-31T09:52:58Z", "content": t}).to_string();
+        let first = |t: &str| parse(AgentKind::Agy, says(t).as_bytes()).turns[0].text.clone();
+        let meta = "\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-31T01:52:58-08:00.\n</ADDITIONAL_METADATA>";
+        assert_eq!(first(&format!("<USER_REQUEST>\nFix the login\nand its test\n</USER_REQUEST>{meta}")), "Fix the login\nand its test");
+        assert_eq!(first(&format!("<USER_REQUEST>\nWhat is </USER_REQUEST> for?\n</USER_REQUEST>{meta}")), "What is </USER_REQUEST> for?");
+        // Older versions, and a person who writes about the tag.
+        for t in ["Fix the login", "Why is there <USER_REQUEST> in the log?", "<USER_REQUEST> without an end"] {
+            assert_eq!(first(t), t);
+        }
+    }
+
+    /// Messages are counted through all files of a thread, for pictures too.
+    #[test]
+    fn pictures_in_the_next_file_are_found() {
+        let picture = |data: &str| serde_json::json!({"type": "input_image", "image_url": format!("data:image/png;base64,{data}")});
+        let said = |t: &str| codex_says("assistant", serde_json::json!([{"type": "output_text", "text": t}]));
+        let first = lines(&[codex_says("user", serde_json::json!([picture("AAAA")])), said("A window.")]);
+        let next = lines(&[codex_says("user", serde_json::json!([picture("BBBB"), picture("CCCC")])), said("Two doors.")]);
+        let files = [first.as_bytes(), next.as_bytes()];
+        let mut p = Parsed::new(FULL_BUDGET);
+        files.iter().for_each(|f| p.read(AgentKind::Codex, *f, None));
+        assert_eq!(p.finish().pictures, BTreeMap::from([(0, 1), (2, 2)]));
+        let get = |m, n| find_picture(AgentKind::Codex, &files, m, n);
+        assert_eq!((get(0, 0).as_deref(), get(2, 1).as_deref(), get(2, 2)), (Some("AAAA"), Some("CCCC"), None));
+    }
+
+    #[test]
+    fn claude_pictures_are_counted_and_found() {
+        let picture = |data: &str| serde_json::json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}});
+        let link = serde_json::json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}});
+        let data = lines(&[
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "text", "text": "Look"}, picture("AAAA"), link, picture("BBBB")]}}),
+            serde_json::json!({"type": "user", "message": {"content": [picture("CCCC")]}}),
+            serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.png"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": "a.png"}, picture("DDDD")]}]}}),
+        ]);
+        let p = parse(AgentKind::Claude, data.as_bytes());
+        // Two messages in a row are one here, and so are their pictures.
+        assert_eq!(p.turns.len(), 3);
+        assert_eq!(p.pictures, BTreeMap::from([(0, 3), (2, 1)]));
+        assert!(p.turns.iter().all(|t| !t.text.contains("AAAA") && !t.text.contains("DDDD")));
+        let get = |m, n| find_picture(AgentKind::Claude, &[data.as_bytes()], m, n);
+        assert_eq!([get(0, 0), get(0, 1), get(0, 2), get(2, 0)].map(Option::unwrap), ["AAAA", "BBBB", "CCCC", "DDDD"]);
+        assert_eq!((get(0, 3), get(1, 0), get(9, 0)), (None, None, None));
+    }
+
+    #[test]
+    fn codex_pictures_leave_a_mark_and_are_found() {
+        let picture = |data: &str| serde_json::json!({"type": "input_image", "image_url": format!("data:image/png;base64,{data}")});
+        let text = |t: &str| serde_json::json!({"type": "input_text", "text": t});
+        let output = serde_json::json!({"timestamp": "2026-01-01T00:00:00Z", "type": "response_item", "payload": {"type": "function_call_output", "output": [text("shot"), picture("CCCC"), picture("DDDD")]}});
+        let data = lines(&[
+            codex_says("user", serde_json::json!([picture("AAAA")])),
+            codex_says("assistant", serde_json::json!([{"type": "output_text", "text": "A window."}])),
+            codex_says("user", serde_json::json!([text("<image name=[Image #1]>"), picture("BBBB"), text("</image>"), text("[Image #1] and now?")])),
+            output.clone(),
+            codex_says("user", serde_json::json!([text("<image>"), text("is a tag")])),
+        ]);
+        let p = parse(AgentKind::Codex, data.as_bytes());
+        let said: Vec<&str> = p.turns.iter().filter(|t| t.role != Role::Tool).map(|t| t.text.as_str()).collect();
+        assert_eq!(said, ["[图片]", "A window.", "[Image #1] and now?", "<image>\nis a tag"]);
+        assert_eq!(p.pictures, BTreeMap::from([(0, 1), (2, 1), (3, 2)]));
+        // A picture says nothing as a title.
+        assert_eq!(p.meta.title, "[Image #1] and now?");
+        let get = |m, n| find_picture(AgentKind::Codex, &[data.as_bytes()], m, n);
+        assert_eq!([get(0, 0), get(2, 0), get(3, 0), get(3, 1)].map(Option::unwrap), ["AAAA", "BBBB", "CCCC", "DDDD"]);
+        assert_eq!(get(3, 2), None);
+        // Read either way, a tool's output has the same pictures.
+        let mut slow = Parsed { budget: usize::MAX, ..Default::default() };
+        codex_line(&mut slow, &output);
+        assert_eq!((&slow.turns[0].text, slow.pictures[&0]), (&p.turns[3].text, 2));
+    }
+
+    #[test]
+    fn searched_the_way_it_reads() {
+        assert_eq!(plain("Run `cargo test` **first**,\n\n- then  PUSH", Role::Assistant), "run cargo test first, - then push");
+        assert_eq!(plain("See:\n```rust\nlet x = 1;\n```\ndone", Role::Assistant), "see: let x = 1; done");
+        assert_eq!(plain("call Bash ls", Role::Tool), "bash ls");
+        assert_eq!(plain("→ call it", Role::Tool), "call it");
+        assert_eq!(find_all("aaaa", "aa"), [0, 2]);
+        assert!(find_all("a b", " ").is_empty() && find_all("a", "").is_empty());
+    }
+
+    fn turn(role: Role, text: impl Into<String>) -> Turn {
+        Turn { role, text: text.into(), ts: String::new(), echo: false }
+    }
+
+    const HEAD: BriefHead = BriefHead { title: "The shop", tool: "Codex", project: "/w/shop", last_active: "2026-12-01 10:00", continues: None, read_with: None };
+
+    #[test]
+    fn a_short_conversation_is_whole_in_a_brief() {
+        let turns = [turn(Role::User, "Fix it"), turn(Role::Tool, "call Bash ls"), turn(Role::Assistant, "Done")];
+        let b = brief(&BriefHead { read_with: Some("abc-123"), ..HEAD }, &turns);
+        assert_eq!((b.included, b.total, b.shortened), (2, 2, 0));
+        assert!(b.text.contains("消息：共 2 条，全部在内。") && !b.text.contains("缩短") && !b.text.contains("Bash"), "{}", b.text);
+        assert!(b.text.contains("· #1\n\nFix it") && b.text.contains("· #3\n\nDone"), "{}", b.text);
+        assert!(b.text.trim_end().ends_with("read_session 工具读取，id：abc-123"));
+        assert!(!brief(&HEAD, &turns).text.contains("read_session"));
+    }
+
+    #[test]
+    fn a_brief_keeps_within_its_limits() {
+        let chars = |t: &str| t.chars().count();
+        let long = |c: &str, k: usize| format!("START{k} {} END{k}", c.repeat(6000));
+        // Many long ones, in a script of 3 bytes a character.
+        let turns: Vec<Turn> = (0..60).map(|k| turn(if k % 2 == 0 { Role::User } else { Role::Assistant }, long("字", k))).collect();
+        let b = brief(&HEAD, &turns);
+        assert!(chars(&b.text) <= BRIEF_MAX && chars(&b.text) > BRIEF_MAX - 500, "{}", chars(&b.text));
+        assert_eq!((b.total, b.shortened), (60, b.included));
+        assert!(b.included >= 10, "{}", b.included);
+        assert!(b.text.contains(&format!("共 60 条，这里有 {} 条", b.included)) && b.text.contains(&format!("其中 {} 条缩短", b.shortened)));
+        // The first request, then the latest without a gap, each with both its ends.
+        for k in std::iter::once(0).chain(60 - (b.included - 1)..60) {
+            assert!(b.text.contains(&format!("START{k} ")) && b.text.contains(&format!(" END{k}\n")), "{k}");
+        }
+        assert!(!b.text.contains(&format!("START{} ", 60 - b.included)));
+
+        // What the short ones leave goes to a long one, but not without end.
+        let mut turns: Vec<Turn> = (0..4).map(|k| turn(Role::User, format!("short {k}"))).collect();
+        turns.push(turn(Role::Assistant, long("x ", 9)));
+        let b = brief(&HEAD, &turns);
+        assert_eq!((b.included, b.shortened), (5, 1));
+        let body = b.text.split("#5\n\n").nth(1).unwrap().trim_end();
+        assert!((BRIEF_MESSAGE_MAX - 5..=BRIEF_MESSAGE_MAX).contains(&chars(body)), "{}", chars(body));
+        assert!(brief(&HEAD, &[]).text.contains("共 0 条"));
+    }
+
+    /// A secret across a cut must not be left in part.
+    #[test]
+    fn a_brief_is_masked_before_it_is_cut() {
+        let secret = "sk-ant-api03-SUPERSECRETKEY9876543210abcdefghijklmnop";
+        for at in (0..4000).step_by(17) {
+            let b = brief(&HEAD, &[turn(Role::User, format!("{} {secret} {}", "a ".repeat(at / 2), "b ".repeat(4000 - at / 2)))]);
+            assert_eq!(b.shortened, 1);
+            assert!(!b.text.contains("SECRET") && !b.text.contains("9876") && !b.text.contains("lmnop"), "{at}");
+        }
     }
 
     #[test]

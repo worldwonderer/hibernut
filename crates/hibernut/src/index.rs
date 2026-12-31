@@ -1,7 +1,8 @@
 //! Local index (SQLite): what sessions exist, which snapshots hold them,
 //! where each chunk lives, and a full-text index for search. Everything in
 //! here can be rebuilt from the encrypted store (`hibernut reindex`), except
-//! token counts of sessions whose files are gone (`usage_events`).
+//! token counts of sessions whose files are gone (`usage_events`). A damaged or
+//! missing one is made again when it's opened, see `Engine::fill_new_index`.
 
 use crate::agents::{AgentKind, Meta};
 use crate::usage::{Event, RequestFilter, Scope, Sort};
@@ -9,7 +10,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The condition (on `usage_events u`) for requests in `span` (ms, end excluded)
 /// that `scope` lets through, and its arguments.
@@ -42,6 +43,128 @@ fn usage_where((from, to): (i64, i64), scope: Scope) -> (String, Vec<rusqlite::t
 
 pub struct Index {
     pub conn: Connection,
+    /// The file it was opened from. None in memory.
+    file: Option<FileId>,
+    path: PathBuf,
+    /// Only while it's being closed, so after `conn`.
+    closing: Option<std::fs::File>,
+}
+
+/// The last one to close a database deletes the log, also by its name.
+impl Drop for Index {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            self.closing = gate(&self.path, false);
+        }
+    }
+}
+
+/// Which file is at a path, to tell when another one took its place. On Unix
+/// without opening it: closing it again would drop the locks of `conn`.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+type FileId = same_file::Handle;
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> Option<FileId> {
+    same_file::Handle::from_path(path).ok()
+}
+
+/// In `kv` of an index that was just made: it doesn't know yet what is in the
+/// local store.
+const NEW: &str = "new";
+
+/// Whether SQLite says that the file itself is broken. One that is locked,
+/// can't be read or has no room to grow isn't.
+pub fn is_damaged(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    e.chain().any(|c| matches!(c.downcast_ref(), Some(rusqlite::Error::SqliteFailure(f, _)) if matches!(f.code, DatabaseCorrupt | NotADatabase)))
+}
+
+/// Read all of an index to see whether it's whole. Takes a while with a large
+/// one, so this is only for when SQLite has complained.
+pub fn check(path: &Path) -> Result<bool> {
+    let read = || -> Result<bool> { Ok(Index::open(path)?.conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))? == "ok") };
+    match read() {
+        Err(e) if is_damaged(&e) => Ok(false),
+        r => r,
+    }
+}
+
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(end);
+    p.into()
+}
+
+/// Held while an index is opened or closed (shared) or moved (alone). SQLite finds the
+/// log by its name: one that was moved between opening the database and its log
+/// would write into the log of the next index. Where the disk can't lock files,
+/// there's nothing to hold.
+fn gate(path: &Path, alone: bool) -> Option<std::fs::File> {
+    let f = crate::util::private_file().write(true).create(true).truncate(false).open(beside(path, "-open")).ok()?;
+    if alone { f.lock() } else { f.lock_shared() }.ok()?;
+    Some(f)
+}
+
+/// Where a damaged index is kept.
+pub fn aside(path: &Path) -> PathBuf {
+    beside(path, ".damaged")
+}
+
+/// Drop the copy of a damaged index.
+pub fn drop_aside(path: &Path) -> std::io::Result<()> {
+    for end in ["", "-wal", "-shm"] {
+        match std::fs::remove_file(beside(&aside(path), end)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Move a damaged index out of the way, in the place of an earlier one.
+/// Windows can't while another program has it open. Mostly that one has just
+/// found the damage as well and is about to close it.
+pub fn put_aside(path: &Path) -> std::io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let start = std::time::Instant::now();
+    loop {
+        match try_put_aside(path) {
+            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION)) && start.elapsed().as_secs() < 10 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The log goes first: left behind, it would be taken for that of the next
+/// index. All of it or nothing, as the others go on once the gate is open.
+fn try_put_aside(path: &Path) -> std::io::Result<()> {
+    let _gate = gate(path, true);
+    drop_aside(path)?;
+    let mut moved = vec![];
+    for end in ["-shm", "-wal", ""] {
+        let (from, to) = (beside(path, end), beside(&aside(path), end));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => moved.push((from, to)),
+            Err(e) if end.is_empty() || e.kind() != std::io::ErrorKind::NotFound => {
+                for (from, to) in moved {
+                    let _ = std::fs::rename(to, from);
+                }
+                return Err(e);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,6 +283,8 @@ pub struct Filter {
     pub project: Option<String>,
     /// Only sessions not modified for at least this long (ms).
     pub idle_ms: Option<i64>,
+    /// Only sessions modified at this time (ms) or later.
+    pub since_ms: Option<i64>,
     pub limit: Option<usize>,
     pub offset: usize,
     pub sort_size: bool,
@@ -178,7 +303,7 @@ pub struct ProjectRow {
 
 /// Bump when what is searched is made or kept differently. An index of another
 /// version loses it, and the next scan makes it again from the sessions.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DROP_SEARCH: &str = "
 DROP TABLE IF EXISTS fts;
 DROP TABLE IF EXISTS fts_keys;
@@ -235,7 +360,7 @@ CREATE TABLE IF NOT EXISTS memory_chunks(
   body TEXT NOT NULL, segs TEXT NOT NULL, tokens TEXT NOT NULL, UNIQUE(key, chunk_idx));
 CREATE INDEX IF NOT EXISTS memory_chunks_key ON memory_chunks(key, chunk_idx);
 CREATE INDEX IF NOT EXISTS memory_chunks_filter ON memory_chunks(agent, ts);
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.''');
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(title, tokens, tokenize='unicode61 tokenchars ''_-:.+#''');
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts_terms USING fts5vocab(memory_fts, row);
 CREATE TABLE IF NOT EXISTS memory_vectors(
   chunk_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
@@ -287,6 +412,13 @@ impl Index {
         if let Some(p) = path.parent() {
             crate::util::private_dir(p)?;
         }
+        // Until it has its log open, which `set_up` sees to.
+        let mut _gate = gate(path, false);
+        // SQLite doesn't wait for others that also turn on the log of a new one.
+        if std::fs::metadata(path).map_or(true, |m| m.len() == 0) {
+            drop(_gate);
+            _gate = gate(path, true);
+        }
         // Made here, as SQLite would let everyone read it. Its -wal and -shm
         // take the mode of the database. Never opened if it's there: closing it
         // again would drop the locks other connections of this process have.
@@ -294,10 +426,27 @@ impl Index {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
             _ => {}
         }
+        // Before it's opened: if another one comes in between, this one counts
+        // as replaced, and not the other way round.
+        let file = file_id(path);
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        Index::set_up(conn)
+        Index::set_up(conn, file, path)
+    }
+
+    /// Whether this is still the index at `path`. Another process may have put
+    /// it aside as damaged, or someone deleted it.
+    pub fn is_current(&self, path: &Path) -> bool {
+        self.file.is_some() && self.file == file_id(path)
+    }
+
+    /// Whether it was just made and what is in the local store is still missing.
+    pub fn is_new(&self) -> Result<bool> {
+        Ok(self.kv_get(NEW)?.is_some())
+    }
+    pub fn not_new(&self) -> Result<()> {
+        self.kv_remove(NEW)
     }
 
     /// From now on, wait until what is written is on the disk itself. Otherwise
@@ -307,23 +456,31 @@ impl Index {
     }
 
     pub fn open_memory() -> Result<Index> {
-        Index::set_up(Connection::open_in_memory()?)
+        Index::set_up(Connection::open_in_memory()?, None, Path::new(""))
     }
 
-    fn set_up(conn: Connection) -> Result<Index> {
-        let index = Index { conn };
+    fn set_up(conn: Connection, file: Option<FileId>, path: &Path) -> Result<Index> {
+        // Without its file until it's done: `open` may hold the gate alone, and
+        // closing it again would wait for that.
+        let mut index = Index { conn, file: None, path: path.to_path_buf(), closing: None };
         let version = || index.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
         if version()? == SCHEMA_VERSION {
+            index.file = file;
             return Ok(index);
         }
         let tx = index.begin()?;
         // Another process may have just done it.
-        if version()? != SCHEMA_VERSION {
+        let had = version()?;
+        if had != SCHEMA_VERSION {
             tx.execute_batch(DROP_SEARCH)?;
             tx.execute_batch(SCHEMA)?;
             tx.execute_batch(&format!("UPDATE sessions SET meta_fp=''; DELETE FROM kv WHERE k LIKE 'mem-imported:%'; PRAGMA user_version={SCHEMA_VERSION};"))?;
+            if had == 0 {
+                index.kv_set(NEW, "1")?;
+            }
         }
         tx.commit()?;
+        index.file = file;
         Ok(index)
     }
 
@@ -644,6 +801,11 @@ impl Index {
         Ok(())
     }
 
+    pub fn set_archived_at(&self, key: &str, at: i64) -> Result<()> {
+        self.conn.execute("UPDATE sessions SET archived_at=?2 WHERE key=?1", params![key, at])?;
+        Ok(())
+    }
+
     /// `set_state`, only if it is still in `from`. Says whether it was.
     pub fn change_state(&self, key: &str, from: State, to: State) -> Result<bool> {
         let tx = self.begin()?;
@@ -732,23 +894,34 @@ impl Index {
             wh.push("mtime < ?".into());
             args.push(Box::new(crate::util::now_ms() - ms));
         }
+        if let Some(t) = f.since_ms {
+            wh.push("mtime >= ?".into());
+            args.push(Box::new(t));
+        }
         if let Some(q) = f.query.as_ref().filter(|q| !q.trim().is_empty()) {
-            let q = q.trim();
-            let like = format!("%{}%", q.replace('%', ""));
-            if q.chars().count() >= 3 {
-                wh.push(
-                    "(key IN (SELECT key FROM fts WHERE fts MATCH ?) OR title LIKE ? OR project LIKE ? OR session_id LIKE ?)"
-                        .into(),
-                );
-                args.push(Box::new(fts_phrase(q)));
-            } else {
-                wh.push("(key IN (SELECT key FROM fts WHERE body LIKE ? OR title LIKE ?) OR title LIKE ? OR project LIKE ? OR session_id LIKE ?)".into());
+            // Every word has to be somewhere in the session, not all in one place.
+            for w in search_words(q) {
+                // Only signs that nobody can see, or type: no session has them.
+                if w.is_empty() {
+                    wh.push("0".into());
+                    continue;
+                }
+                let literal = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+                let like = format!("%{literal}%");
+                // The index knows nothing shorter than three characters.
+                let text = if w.chars().count() >= 3 {
+                    args.push(Box::new(fts_phrase(&w)));
+                    "fts MATCH ?"
+                } else {
+                    args.push(Box::new(like.clone()));
+                    args.push(Box::new(like.clone()));
+                    r"body LIKE ? ESCAPE '\' OR title LIKE ? ESCAPE '\'"
+                };
+                wh.push(format!(r"(key IN (SELECT key FROM fts WHERE {text}) OR title LIKE ? ESCAPE '\' OR project LIKE ? ESCAPE '\' OR session_id LIKE ? ESCAPE '\')"));
                 args.push(Box::new(like.clone()));
-                args.push(Box::new(like.clone()));
+                args.push(Box::new(like));
+                args.push(Box::new(format!("{literal}%")));
             }
-            args.push(Box::new(like.clone()));
-            args.push(Box::new(like.clone()));
-            args.push(Box::new(format!("{}%", q)));
         }
         let where_sql = wh.join(" AND ");
         let params: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
@@ -829,14 +1002,14 @@ impl Index {
         Ok(self.text_rowid(key)?.is_some())
     }
 
-    /// A short snippet around the first match.
+    /// A short snippet around the query as a whole, or else its first word there is.
     pub fn snippet(&self, key: &str, q: &str) -> Result<String> {
         let Some(rid) = self.text_rowid(key)? else { return Ok(String::new()) };
         let body: Option<String> = self.conn.query_row("SELECT body FROM fts WHERE rowid=?", [rid], |r| r.get(0)).optional()?;
         let Some(body) = body else { return Ok(String::new()) };
         let lower = body.to_lowercase();
-        let ql = q.to_lowercase();
-        if let Some(mut pos) = lower.find(&ql) {
+        let found = std::iter::once(q.trim().to_string()).chain(search_words(q)).find_map(|w| lower.find(&w.to_lowercase()));
+        if let Some(mut pos) = found {
             // Lowercasing can change byte lengths (K → k, İ → i̇): land on a char boundary of `body`.
             pos = pos.min(body.len());
             while !body.is_char_boundary(pos) {
@@ -898,6 +1071,72 @@ impl Index {
             ])?;
         }
         Ok(())
+    }
+
+    /// Take over from a damaged index what can still be read there and nothing
+    /// else can bring back: token counts, and the notes that start with one of
+    /// `notes`. Hands back when each session was archived.
+    pub fn salvage(&self, from: &Path, notes: &[&str]) -> Result<HashMap<String, i64>> {
+        let mut archived = HashMap::new();
+        let Ok(old) = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Ok(archived) };
+        // Up to a damaged page from either side. A row that makes no sense is left out.
+        let both_ways = |sql: &str, args: &[&dyn rusqlite::ToSql], f: &mut dyn FnMut(&rusqlite::Row) -> Result<()>| {
+            for dir in ["ASC", "DESC"] {
+                let mut read = || -> rusqlite::Result<()> {
+                    let mut st = old.prepare(&format!("{sql} {dir}"))?;
+                    let mut rows = st.query(args)?;
+                    while let Some(r) = rows.next()? {
+                        let _ = f(r);
+                    }
+                    Ok(())
+                };
+                if read().is_ok() {
+                    break;
+                }
+            }
+        };
+        let tx = self.begin()?;
+        // The ids are hashes, so this looks at a few pages at a time.
+        for first in 0..=255u8 {
+            let end = if first == 255 { vec![255; 17] } else { vec![first + 1] };
+            both_ways(
+                "SELECT id, agent, session, ts, model, input, cache_read, cache_write, cache_write_1h, output, reasoning, fast, effort, kind, request, ms
+                 FROM usage_events WHERE id>=? AND id<? ORDER BY id",
+                &[&vec![first], &end],
+                &mut |r| {
+                    let n = |i| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+                    let e = Event {
+                        id: r.get(0)?,
+                        ts: r.get(3)?,
+                        model: r.get(4)?,
+                        input: n(5)?,
+                        cache_read: n(6)?,
+                        cache_write: n(7)?,
+                        cache_write_1h: n(8)?,
+                        output: n(9)?,
+                        reasoning: n(10)?,
+                        fast: r.get(11)?,
+                        effort: r.get(12)?,
+                        kind: r.get(13)?,
+                        request: r.get(14)?,
+                        ms: r.get(15)?,
+                    };
+                    match AgentKind::parse(&r.get::<_, String>(1)?) {
+                        Some(a) => self.add_usage(a, &r.get::<_, String>(2)?, &[e]),
+                        None => Ok(()),
+                    }
+                },
+            );
+        }
+        for start in notes {
+            both_ways("SELECT k, v FROM kv WHERE substr(k, 1, length(?1))=?1 ORDER BY k", &[start], &mut |r| self.kv_set(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?));
+        }
+        both_ways("SELECT key, archived_at FROM sessions WHERE archived_at>0 ORDER BY key", &[], &mut |r| {
+            archived.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        });
+        tx.commit()?;
+        Ok(archived)
     }
 
     /// Hand every request in `span` (ms, end excluded) that `scope` lets through to `f`.
@@ -1121,6 +1360,44 @@ pub struct Request {
     pub result: String,
 }
 
+/// What a search looks for: each word by itself, and "what is quoted" as one.
+fn search_words(q: &str) -> Vec<String> {
+    let unseen = |c: char| c.is_control() && !c.is_whitespace();
+    let space = |c: char| c.is_whitespace() || c.is_control();
+    let mut out: Vec<String> = vec![];
+    let mut rest = q.trim_matches(space);
+    while !rest.is_empty() {
+        // Chinese keyboards type curly quotes. One that is never closed means nothing.
+        let quoted = rest.strip_prefix(['"', '“']).map(|r| (r, r.find(['"', '”'])));
+        let word = match quoted {
+            Some((r, Some(end))) => {
+                rest = r[end..].strip_prefix(['"', '”']).unwrap_or_default();
+                r[..end].trim_matches(space).replace(unseen, " ")
+            }
+            Some((r, None)) => {
+                rest = r;
+                continue;
+            }
+            None => {
+                let (w, r) = rest.split_at(rest.find(space).unwrap_or(rest.len()));
+                rest = r;
+                w.to_string()
+            }
+        };
+        rest = rest.trim_start_matches(space);
+        if !word.is_empty() && !out.contains(&word) {
+            out.push(word);
+        }
+    }
+    // Nothing but quotes must not stand for "any session".
+    if out.is_empty() {
+        out.push(q.trim_matches(space).replace(unseen, " "));
+    }
+    // A pasted text: its first words tell it apart, also if it was wrapped anew.
+    out.truncate(50);
+    out
+}
+
 /// Quote a user query as an FTS5 phrase.
 fn fts_phrase(q: &str) -> String {
     format!("\"{}\"", q.replace('"', "\"\""))
@@ -1145,6 +1422,69 @@ mod tests {
         ix.set_state("claude:2c81d0e4-aaaa", State::Archived).unwrap();
         let f = Filter { states: vec![State::Archived], ..Default::default() };
         assert_eq!(ix.list_sessions(&f).unwrap().1, 1);
+    }
+
+    #[test]
+    fn every_word_has_to_be_there() {
+        let ix = Index::open_memory().unwrap();
+        for (id, title, project, body) in [
+            ("s1", "Orders table", "/w/shop_app", "The backfill keeps a checkpoint after every batch. Written in C++ and C#, 50% done."),
+            ("s2", "Orders page", "/w/shopXapp", "The checkpoint comes first, no filling back. Written in C, 500 lines."),
+            ("s3", "数据迁移", "/w/etl", "用批次加检查点的方式做迁移"),
+            ("s4", "Two lines", "/w/etl", "Once for every batch.\nWritten twice."),
+        ] {
+            let meta = Meta { title: title.into(), project: project.into(), ..Default::default() };
+            ix.upsert_local("claude", AgentKind::Claude, id, "me", Some(&meta), 1, 1, 1, "fp").unwrap();
+            ix.set_text(&format!("claude:{id}"), title, body).unwrap();
+        }
+        let find = |q: &str| {
+            let (rows, total) = ix.list_sessions(&Filter { query: Some(q.into()), ..Default::default() }).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert_eq!(rows.len(), total);
+            let mut ids: Vec<String> = rows.into_iter().map(|r| r.session_id).collect();
+            ids.sort();
+            ids.join(" ")
+        };
+        for (q, ids) in [
+            ("orders backfill checkpoint", "s1"),
+            ("checkpoint  ORDERS", "s1 s2"),
+            ("orders checkpoint 迁移", ""),
+            // As typed, in that order.
+            ("\"checkpoint after every\"", "s1"),
+            ("\"checkpoint every\"", ""),
+            ("“comes first” orders", "s2"),
+            ("\"checkpoint", "s1 s2"),
+            ("迁移 检查点", "s3"),
+            ("\"批次加检查点\" 数据", "s3"),
+            ("C++", "s1"),
+            ("c# checkpoint", "s1"),
+            // Signs stand for themselves.
+            ("50%", "s1"),
+            ("0%", "s1"),
+            ("shop_app", "s1"),
+            ("p_", "s1"),
+            // As pasted, over two lines.
+            ("\"every batch.\nWritten\"", "s4"),
+            ("\0\0\0", ""),
+            ("\u{1}", ""),
+            // Only quotes: not a search for anything at all.
+            ("\"\"", ""),
+            ("\"  \"", ""),
+        ] {
+            assert_eq!(find(q), ids, "{q}");
+        }
+        for q in ["a AND", "NOT", "(orders", "orders*", "title:x", "NEAR(a b)", "^a", "-orders", "a\"b", "'", "\\", "{x}", "a\0b orders", "\0\0\0", "+++", "\"a\"\"b\""] {
+            find(q);
+        }
+        // A pasted text may be long, and wrapped in another way.
+        let long = (0..3000).map(|i| format!("word{i}")).collect::<Vec<_>>();
+        assert_eq!(find(&long.join(" ")), "");
+        ix.set_text("claude:s3", "数据迁移", &long.join("\n")).unwrap();
+        assert_eq!((find(&long.join(" ")), find(&long[9..99].join("\n"))), ("s3".into(), "s3".into()));
+
+        let snippet = |q: &str| ix.snippet("claude:s1", q).unwrap();
+        assert!(snippet("orders checkpoint batch").contains("keeps a checkpoint after"));
+        assert!(snippet("\"every batch\"").contains("every batch"));
+        assert_eq!(snippet("orders"), "", "only in the title");
     }
 
     #[test]
@@ -1181,6 +1521,21 @@ mod tests {
         assert!(ix.has_text("b").unwrap());
     }
 
+    /// A full disk while the first index is made: an error, not a wait for itself.
+    #[test]
+    fn an_index_that_cant_be_made_is_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _gate = gate(&path, true);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA max_page_count=4").unwrap();
+            let _ = send.send(Index::set_up(conn, file_id(&path), &path).is_err());
+        });
+        assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(30)), Ok(true));
+    }
+
     /// Another version's search tables go; sessions and backups stay.
     #[test]
     fn another_schema_version_is_made_again() {
@@ -1198,5 +1553,69 @@ mod tests {
             assert_eq!(ix.session_meta_fp("claude:a").unwrap().as_deref(), Some(""));
             assert_eq!(ix.conn.query_row("SELECT COUNT(msg_start) FROM memory_chunks", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         }
+    }
+
+    /// Windows can't move a file that another program has open.
+    #[cfg(windows)]
+    #[test]
+    fn put_aside_waits_until_it_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        std::fs::write(&path, "damaged").unwrap();
+        std::fs::write(beside(&path, "-wal"), "log").unwrap();
+        // To be read and written by others, but not moved.
+        let open = std::fs::File::options().read(true).share_mode(3).open(&path).unwrap();
+        assert!(try_put_aside(&path).is_err());
+        assert!(path.exists() && beside(&path, "-wal").exists() && !beside(&aside(&path), "-wal").exists());
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(open);
+        });
+        put_aside(&path).unwrap();
+        closes.join().unwrap();
+        assert!(!path.exists() && !beside(&path, "-wal").exists());
+        assert_eq!(std::fs::read_to_string(beside(&aside(&path), "-wal")).unwrap(), "log");
+    }
+
+    /// Programs that open the index while it's put aside get the old or the
+    /// next one, and never the database of one with the log of the other.
+    #[test]
+    #[cfg(unix)] // Windows can't move a file that is open
+    fn opening_while_it_is_put_aside() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.db");
+        drop(Index::open(&path).unwrap());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let open: Vec<_> = (0..4)
+                .map(|t| {
+                    let (path, done) = (&path, &done);
+                    s.spawn(move || -> Result<()> {
+                        for n in 0.. {
+                            if done.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            let ix = Index::open(path)?;
+                            ix.kv_set(&format!("{t}:{n}"), &"x".repeat(5000))?;
+                            anyhow::ensure!(ix.kv_get(&format!("{t}:{n}"))?.is_some());
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if path.exists() {
+                    put_aside(&path).unwrap();
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            for h in open {
+                h.join().unwrap().unwrap();
+            }
+        });
+        assert!(check(&path).unwrap() && check(&aside(&path)).unwrap());
     }
 }
