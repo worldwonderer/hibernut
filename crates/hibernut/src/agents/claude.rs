@@ -1,7 +1,7 @@
 //! Claude Code: `~/.claude/projects/<project-dir>/<session>.jsonl`, plus an
 //! optional `<session>/` folder next to it (subagents, tool results, title).
 
-use super::{denied, list, stat, walk_files, Found, Meta, Root};
+use super::{denied, list, stat, walk_files, Found, Meta, Names, Root};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -65,11 +65,11 @@ pub fn config_dir(root: &Path) -> Option<&Path> {
 }
 
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
-    discover_all(root, &mut vec![])
+    discover_all(root, &Names::default(), &mut vec![])
 }
 
 /// Also hands back the folders that are there but can't be read.
-pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
+pub fn discover_all(root: &Root, names: &Names, unread: &mut Vec<(PathBuf, std::io::Error)>) -> Result<Vec<Found>> {
     let mut out = vec![];
     let base = projects_base(&root.path);
     for proj_path in list(&base, unread) {
@@ -92,7 +92,7 @@ pub fn discover_all(root: &Root, unread: &mut Vec<(PathBuf, std::io::Error)>) ->
             }
             let dir = proj_path.join(&id);
             if dir.is_dir() {
-                walk_files(&root.path, &dir, &mut files);
+                walk_files(&root.path, &dir, names, &mut files);
             }
             if !files.is_empty() {
                 out.push(Found { agent: root.agent, root: root.label.clone(), id, files });
@@ -118,7 +118,7 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
         let mut files = vec![s];
         let dir = proj_path.join(id);
         if dir.is_dir() {
-            walk_files(&root.path, &dir, &mut files);
+            walk_files(&root.path, &dir, &Names::default(), &mut files);
         }
         return Some(Found { agent: root.agent, root: root.label.clone(), id: id.to_string(), files });
     }

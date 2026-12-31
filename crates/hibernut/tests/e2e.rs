@@ -656,6 +656,65 @@ fn scanning_while_another_process_writes() {
     });
 }
 
+/// Most sessions haven't changed since the last scan: nothing is written about
+/// them. Every other change shows, but only what a session's text comes from is
+/// read again.
+#[test]
+fn a_scan_reads_only_what_changed() {
+    use std::io::Write;
+    let w = World::new();
+    w.seed();
+    let mut a = w.engine("a");
+    assert_eq!(a.scan(&no_progress).unwrap().changed, 4);
+    let b = w.engine("a");
+    let version = || b.index.conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)).unwrap();
+    let was = version();
+    for _ in 0..2 {
+        let rep = a.scan(&no_progress).unwrap();
+        assert_eq!((rep.found, rep.changed, rep.gone), (4, 0, 0));
+    }
+    assert_eq!(version(), was, "nothing was written");
+
+    let (claude, _, agy, _) = w.agent_dirs("a");
+    let project = claude.join(hibernut::agents::claude::project_dir_name(&w.project.to_string_lossy()));
+    let brain = agy.join(format!("brain/{AGY_ID}"));
+    let (claude_key, agy_key) = (format!("claude:{CLAUDE_ID}"), format!("agy-cli:{AGY_ID}"));
+    let append = |p: &Path, text: &str| std::fs::File::options().append(true).open(p).unwrap().write_all(text.as_bytes()).unwrap();
+    let mut change = |key: &str, change: &dyn Fn(), read: usize| {
+        let old = a.index.session(key).unwrap().unwrap();
+        change();
+        assert_eq!(a.scan(&no_progress).unwrap().changed, read);
+        let new = a.index.session(key).unwrap().unwrap();
+        assert!(new.fingerprint != old.fingerprint && new.mtime >= old.mtime);
+        (new.size as i64 - old.size as i64, new.files as i64 - old.files as i64, new.meta)
+    };
+    // What a tool wrote, and a helper: the conversation itself is the same.
+    let (size, files, _) = change(&agy_key, &|| append(&brain.join("steps/1/output.txt"), "more"), 0);
+    assert_eq!((size, files), (4, 0));
+    let (size, files, _) = change(&agy_key, &|| _ = write(&brain.join("steps/2/output.txt"), b"new"), 0);
+    assert_eq!((size, files), (3, 1));
+    let (size, files, _) = change(&claude_key, &|| _ = write(&project.join(CLAUDE_ID).join("subagents/agent-1.jsonl"), b"{}\n"), 0);
+    assert_eq!((size, files), (3, 1));
+    let (.., meta) = change(&claude_key, &|| _ = write(&project.join(CLAUDE_ID).join("custom-title.json"), br#"{"customTitle":"A name of its own"}"#), 1);
+    assert_eq!(meta.title, "A name of its own");
+    let line = json!({"type":"PLANNER_RESPONSE","model":"gemini-4","content":"Sent it out"}).to_string() + "\n";
+    let (.., meta) = change(&agy_key, &|| append(&brain.join(".system_generated/logs/transcript_full.jsonl"), &line), 1);
+    assert_eq!(meta.last_reply, "Sent it out");
+    let line = json!({"type":"assistant","sessionId":CLAUDE_ID,"message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"All moved"}]}}).to_string() + "\n";
+    let (.., meta) = change(&claude_key, &|| append(&project.join(format!("{CLAUDE_ID}.jsonl")), &line), 1);
+    assert_eq!(meta.last_reply, "All moved");
+    // The title is in Antigravity's database.
+    let (.., meta) = change(
+        &agy_key,
+        &|| {
+            rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute("UPDATE conversation_summaries SET title='Release notes'", []).unwrap();
+            append(&brain.join("steps/1/output.txt"), "more");
+        },
+        1,
+    );
+    assert_eq!(meta.title, "Release notes");
+}
+
 /// A scan that listed the files just before they were hibernated must not call
 /// those sessions local again (the next one would then take them for lost).
 #[test]

@@ -86,10 +86,10 @@ pub fn is_source(agent: AgentKind, rel: &str) -> bool {
 pub fn sources(root: &Root) -> Vec<Source> {
     let mut stats: Vec<FileStat> = vec![];
     match root.agent {
-        AgentKind::Claude => crate::agents::walk_files(&root.path, &root.path, &mut stats),
+        AgentKind::Claude => crate::agents::walk_files(&root.path, &root.path, &Default::default(), &mut stats),
         AgentKind::Codex => {
             for sub in ["sessions", "archived_sessions"] {
-                crate::agents::walk_files(&root.path, &root.path.join(sub), &mut stats);
+                crate::agents::walk_files(&root.path, &root.path.join(sub), &Default::default(), &mut stats);
             }
         }
         // The brain folders hold plenty of other files; go straight to the logs.

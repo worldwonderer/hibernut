@@ -1674,10 +1674,21 @@ fn scheduler_loop(app: Shared) {
                 }
             }
         };
+        // It has just looked at every session: the page needn't do the same again.
+        if looked_at_all(&result) {
+            let mut s = app.scan.lock().unwrap();
+            s.last = s.last.max(last_backup);
+        }
         hb.finished(&result, &error);
         hb.beat(&paths);
         eprintln!("[{}] {}", chrono::Local::now().format("%F %T"), scheduled_summary(&result, &error));
     }
+}
+
+/// Whether a round of `Engine::run_scheduled` came to look at every session.
+fn looked_at_all(result: &Value) -> bool {
+    let failed = |step: &str| result["errors"].as_array().is_some_and(|all| all.iter().any(|e| e["step"] == step));
+    result.is_object() && result["paused"].is_null() && !failed("scan") && !failed("backup")
 }
 
 /// The daemon's log line about a finished round.
@@ -1952,6 +1963,21 @@ mod tests {
     use super::*;
     use crate::config::PutAwayMode;
     use std::io::{Read, Write};
+
+    /// After such a round the page doesn't look at everything again.
+    #[test]
+    fn a_round_looked_at_every_session() {
+        for (result, looked) in [
+            (json!({}), true),
+            (json!({"backup": {}, "errors": [{"step": "sync", "error": "gone"}]}), true),
+            (json!({"errors": [{"step": "scan", "error": "busy"}]}), false),
+            (json!({"errors": [{"step": "sync", "error": "gone"}, {"step": "backup", "error": "full"}]}), false),
+            (json!({"paused": true}), false),
+            (Value::Null, false),
+        ] {
+            assert_eq!(looked_at_all(&result), looked, "{result}");
+        }
+    }
 
     fn test_app(port: u16) -> (tempfile::TempDir, Shared) {
         let tmp = tempfile::tempdir().unwrap();

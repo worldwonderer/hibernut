@@ -233,26 +233,22 @@ pub fn par_map<T: Send, R: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) ->
     if threads <= 1 || items.len() < 64 {
         return items.into_iter().map(f).collect();
     }
-    let per = items.len().div_ceil(threads);
-    let mut chunks: Vec<Vec<T>> = vec![];
-    let mut it = items.into_iter().peekable();
-    while it.peek().is_some() {
-        chunks.push(it.by_ref().take(per).collect());
-    }
-    let f = &f;
+    // Handed out a few at a time: some take a hundred times as long as others.
+    let few = (items.len() / threads / 64).clamp(1, 64);
+    let next = std::sync::Mutex::new(items.into_iter().enumerate());
+    let (f, next) = (&f, &next);
     let bg = is_background();
-    std::thread::scope(|s| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|c| {
-                s.spawn(move || {
-                    inherit_background(bg);
-                    c.into_iter().map(f).collect::<Vec<R>>()
-                })
-            })
-            .collect();
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
+        let work = move || {
+            inherit_background(bg);
+            let take = || Some(next.lock().unwrap().by_ref().take(few).collect::<Vec<_>>()).filter(|v| !v.is_empty());
+            std::iter::from_fn(take).flatten().map(|(i, x)| (i, f(x))).collect::<Vec<_>>()
+        };
+        let handles: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
         handles.into_iter().flat_map(|h| h.join().expect("worker panicked")).collect()
-    })
+    });
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 /// The allocator both binaries use (`#[global_allocator]`).

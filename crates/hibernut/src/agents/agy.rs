@@ -4,12 +4,16 @@
 //! `brain/<id>/` folder and any `annotations/<id>*`. Titles come from
 //! `conversation_summaries.db`, which we only ever open read-only.
 
-use super::{stat, walk_files, Found, Meta, Root};
+use super::{stat, walk_files, Found, Meta, Names, Root};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
 
 pub fn discover(root: &Root) -> Result<Vec<Found>> {
+    discover_all(root, &Names::default())
+}
+
+pub fn discover_all(root: &Root, names: &Names) -> Result<Vec<Found>> {
     let conv = root.path.join("conversations");
     let mut ids: Vec<String> = vec![];
     let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -36,7 +40,7 @@ pub fn discover(root: &Root) -> Result<Vec<Found>> {
         }
     }
     let annotations = annotation_paths(root);
-    let found = crate::util::par_map(ids, crate::util::io_threads(), |id| session(root, &annotations, id));
+    let found = crate::util::par_map(ids, crate::util::io_threads(), |id| session(root, &annotations, names, id));
     Ok(found.into_iter().flatten().collect())
 }
 
@@ -54,10 +58,10 @@ pub fn discover_one(root: &Root, id: &str) -> Option<Found> {
     if !known {
         return None;
     }
-    session(root, &annotation_paths(root), id.to_string())
+    session(root, &annotation_paths(root), &Names::default(), id.to_string())
 }
 
-fn session(root: &Root, annotations: &[std::path::PathBuf], id: String) -> Option<Found> {
+fn session(root: &Root, annotations: &[std::path::PathBuf], names: &Names, id: String) -> Option<Found> {
     let conv = root.path.join("conversations");
     let brain = root.path.join("brain");
     let mut files = vec![];
@@ -68,11 +72,11 @@ fn session(root: &Root, annotations: &[std::path::PathBuf], id: String) -> Optio
     }
     let b = brain.join(&id);
     if b.is_dir() {
-        walk_files(&root.path, &b, &mut files);
+        walk_files(&root.path, &b, names, &mut files);
     }
     for a in annotations.iter().filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&id)).unwrap_or(false)) {
         if a.is_dir() {
-            walk_files(&root.path, a, &mut files);
+            walk_files(&root.path, a, names, &mut files);
         } else if let Some(s) = stat(&root.path, a) {
             files.push(s);
         }
