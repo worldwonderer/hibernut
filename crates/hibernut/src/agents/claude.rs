@@ -47,8 +47,9 @@ pub fn open_sessions(root: &Path) -> Vec<String> {
     }
     let running = crate::util::running_since(&open.iter().map(|o| o.0).collect::<Vec<_>>());
     // After a crash the record stays, and its number may be another program's by
-    // now: one that started later. The clock may have been set in between.
-    const SLACK: i64 = 10 * 60_000;
+    // now: one that started later. Well later, as the clock may have been set in
+    // between, or have gone on while a virtual machine stood still.
+    const SLACK: i64 = 86_400_000;
     open.retain(|(pid, started, _)| running.get(pid).is_some_and(|since| *since <= started.saturating_add(SLACK)));
     open.into_iter().map(|o| o.2).collect()
 }
@@ -175,7 +176,7 @@ mod tests {
         let put = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
         put("1.json", format!(r#"{{"pid":{me},"sessionId":"open","startedAt":{now}}}"#));
         put("2.json", format!(r#"{{"pid":{me},"sessionId":"no-time"}}"#));
-        put("3.json", format!(r#"{{"pid":{me},"sessionId":"number-used-again","startedAt":{}}}"#, now - 86_400_000));
+        put("3.json", format!(r#"{{"pid":{me},"sessionId":"number-used-again","startedAt":{}}}"#, now - 3 * 86_400_000));
         put("4.json", format!(r#"{{"pid":999999999,"sessionId":"gone","startedAt":{now}}}"#));
         put("5.json", format!(r#"{{"pid":0,"sessionId":"zero","startedAt":{now}}}"#));
         put("6.json", "{\"pid\":".into());

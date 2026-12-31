@@ -1453,7 +1453,7 @@ function archiveReason(code, count, items, r) {
     case "destination_unreachable": return say(`连不上备份位置「${where}」。接好硬盘或检查网络，再重试。`, `the backup location “${where}” can't be reached. Connect the drive or check the network, then retry.`);
     case "verify_failed": return say(`备份没有通过校验，所以没有移除原文件。请重试；还不行的话，在设置里运行完整校验。`, `the backup didn't pass its check, so the originals were kept. Retry, and if it fails again run Verify in Settings.`);
     case "changed_meanwhile": return say(`归档时会话有变化，所以没有动。可以重试。`, `changed while being archived, so left as it was. You can retry.`);
-    case "in_use": return say(`正在使用，没有动。用完半小时后可以归档。`, `in use, so left alone. Can be archived half an hour after the last change.`);
+    case "in_use": return say(`正在使用，或还在工具里打开着，没有动。关闭它，等最后一次修改过了半小时再归档。`, `in use or still open in its tool, so left alone. Close it there and archive it half an hour after its last change.`);
     case "grace": {
       const until = Math.max(0, ...items.map((i) => i.protected_until || 0));
       return until
@@ -1748,7 +1748,7 @@ function fillReview(body, foot, p, move, ctl) {
           h("span", { class: "t" }, i.title || untitled(), " ", h("span", { class: "mono muted" }, shortId(i.id))),
           h("span", { class: "muted" }, i.code === "grace" && i.protected_until
             ? L(`刚恢复过，${clock(i.protected_until)} 之前不会归档`, `Just restored, protected until ${clock(i.protected_until)}`)
-            : i.code === "in_use" ? L("正在使用", "In use") : i.reason)))))
+            : i.reason)))))
     : null;
 
   if (!p.items.length) {

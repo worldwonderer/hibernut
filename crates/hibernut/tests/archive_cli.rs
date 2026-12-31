@@ -315,6 +315,8 @@ fn a_session_still_open_in_claude_stays() {
     let mut e = pc.engine();
     let r = e.archive(&old[..1], ArchiveMode::Keep, false, &no_progress).unwrap();
     assert!(r.archived.is_empty() && r.skipped_in_use.len() == 1, "{r:?}");
+    let r = e.delete(&old[..1], &no_progress).unwrap();
+    assert!(r.deleted.is_empty() && r.skipped_in_use == old[..1], "{r:?}");
 
     // Opened after it was picked, while the archiving was running.
     std::fs::remove_file(&record).unwrap();

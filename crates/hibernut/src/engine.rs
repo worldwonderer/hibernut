@@ -2672,7 +2672,7 @@ impl Engine {
                         }
                     };
                     if let Some(found) = found {
-                        if found.mtime() >= in_use_cutoff {
+                        if found.mtime() >= in_use_cutoff || self.open_in_tool().contains(key) {
                             rep.skipped_in_use.push(key.clone());
                             continue;
                         }

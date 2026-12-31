@@ -364,7 +364,8 @@ fn read_only(p: &Path) -> bool {
     flags & libc::ST_RDONLY as u64 != 0
 }
 
-/// Which of these processes are running, and since when (ms).
+/// Which of these processes are running, and since when (ms); 0 if that can't
+/// be told.
 #[cfg(unix)]
 pub fn running_since(pids: &[u32]) -> HashMap<u32, i64> {
     // One number that no process here can have makes `ps` refuse the whole list.
@@ -372,18 +373,23 @@ pub fn running_since(pids: &[u32]) -> HashMap<u32, i64> {
         // SAFETY: signal 0 only asks.
         i32::try_from(**pid).is_ok_and(|p| p > 0 && (unsafe { libc::kill(p, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)))
     };
-    let list = pids.iter().filter(exists).map(u32::to_string).collect::<Vec<_>>().join(",");
-    if list.is_empty() {
-        return HashMap::new();
+    let mut running: HashMap<u32, i64> = pids.iter().filter(exists).map(|p| (*p, 0)).collect();
+    if running.is_empty() {
+        return running;
     }
+    let list = running.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
     let out = std::process::Command::new("ps").args(["-o", "pid=,etime=", "-p", &list]).env("LC_ALL", "C").stderr(std::process::Stdio::null()).output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let now = now_ms();
     let line = |l: &str| {
         let (pid, age) = l.trim().split_once(char::is_whitespace)?;
-        Some((pid.parse().ok()?, now - elapsed_ms(age.trim())?))
+        Some((pid.parse::<u32>().ok()?, now - elapsed_ms(age.trim())?))
     };
-    text.lines().filter_map(line).collect()
+    // Small systems have no `ps`, or one that doesn't know these options.
+    for (pid, since) in text.lines().filter_map(line) {
+        running.entry(pid).and_modify(|s| *s = since);
+    }
+    running
 }
 
 /// How `ps` writes the age of a process: `[[days-]hours:]minutes:seconds`.
