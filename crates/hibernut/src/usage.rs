@@ -1384,6 +1384,7 @@ mod tests {
         put("claude/-w-app/s1.jsonl", "");
         put("claude/-w-app/s1/subagents/x.jsonl", "");
         put("other/s9.jsonl", "");
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut want = vec![("s1".to_string(), "-w-app/s1.jsonl".to_string()), ("s1".into(), "-w-app/s1/subagents/x.jsonl".into())];
         #[cfg(unix)]
         {
