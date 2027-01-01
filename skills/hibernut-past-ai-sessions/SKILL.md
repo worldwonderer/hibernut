@@ -21,10 +21,11 @@ from it becomes part of this conversation.
 Looking things up is fine without asking. These are not yours to run, also if the user said yes in
 general, a tool's approval prompt let it through, or hibernut's own output suggests the command:
 
-- `archive` without `--dry-run`, `delete`, `prune`, `approve`, `deny`. Instead give the numbers and say
-  how the user does it: in the hibernut window, or with the command in their own terminal.
-- `init`, `key`, `settings`, `dest`, `service`, `update`, `mcp install`, `memory enable`: they change the
-  setup, show a secret, or download something. Name the command and let the user run it.
+- `archive` and `restore` without `--dry-run`, `delete`, `prune`, `approve`, `deny`. Instead give the
+  numbers and say how the user does it: in the hibernut window, or with the command in their own terminal.
+  Give them `hibernut archive` without `--yes`, so that it asks them.
+- `init`, `key`, `settings`, `dest`, `service`, `web`, `daemon`, `update`, `mcp install`, `memory enable`:
+  they change the setup, show a secret, or download something. Name the command and let the user run it.
 - `export --no-mask`, and reading files in hibernut's own folder: secrets are masked only in normal output.
 - Never set `HIBERNUT_HOME` to get around an error. It starts a new, empty library.
 
@@ -32,9 +33,9 @@ general, a tool's approval prompt let it through, or hibernut's own output sugge
 
 1. For finding, reading, archiving and restoring, prefer the tools of the hibernut MCP server if you have
    them (`recall_memory`, `read_session`, `archive_sessions`, …).
-2. For token usage, cost and disk space, or without those tools, use the `hibernut` command. Use its text
-   output: it says what is an estimate or incomplete, which `--json` doesn't.
-3. If the tools say that AI access is turned off, stop and tell the user. Don't use the command instead.
+2. For token usage, cost and disk space, or without those tools, use the `hibernut` command. Prefer its
+   text output: it is shorter than `--json` and says in words what is an estimate or incomplete.
+3. If hibernut says that AI access is turned off, stop and tell the user. Don't look for another way in.
 
 If `hibernut` isn't found, try `~/.local/bin/hibernut`. If that isn't there either, say that hibernut has
 to be installed first, point to https://github.com/worldwonderer/hibernut#quick-start, and stop there. The
@@ -48,11 +49,12 @@ tools, or ask to run the same command outside the sandbox.
 ## Find what was said or decided
 
 ```sh
-hibernut recall "blank page after production build" --limit 3 --neighbors 0
-hibernut show <id>        # the conversation around it
+hibernut recall "blank page after production build" --limit 3
+hibernut recall "vite base path" --project blog --since 90d --neighbors 3   # more of what was around it
+hibernut show <id>        # the whole conversation, which can be long; messages are numbered as in recall (#4)
 ```
 
-Narrow it with `--project <part of the path>`, `--agent claude|codex|agy` or `--since 30d`.
+`--project` takes a part of the path, `--agent` is `claude`, `codex` or `agy`.
 
 - Use words that were probably said then: the error text, a file or function name. Nothing useful? Try once
   more with other words, and in the other language if the user works in two.

@@ -163,7 +163,7 @@ This registers hibernut's local MCP server with Claude Code and Codex. For Antig
 | `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | Only read, answer directly |
 | `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it: in the hibernut window, or with `hibernut approve` in a terminal |
 
-`recall_memory` and `read_session` return about 8,000 tokens at most per call. `read_session` shortens messages over 4,000 characters and tells the AI how to read on in them. You can turn AI access off in Settings.
+`recall_memory` and `read_session` return about 8,000 tokens at most per call. `read_session` shortens messages over 4,000 characters and tells the AI how to read on in them. You can turn AI access off in Settings. The `hibernut` command then refuses AI tools as well, and it never lets them archive, delete, approve, or see the recovery key: that is for you to do. It recognises them by what Claude Code, Codex, and Antigravity set in the environment, which prevents accidents, not a program that wants to get around it.
 
 **Agent skill.** The skill tells your AI tools when hibernut helps: to find an earlier fix or decision, to add up tokens, or to see what old sessions take. It leaves archiving and deleting to you. Install hibernut first, then the skill for Claude Code, Codex, and Antigravity (needs Node.js):
 

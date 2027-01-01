@@ -163,7 +163,7 @@ hibernut mcp install claude codex
 | `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | 只读，直接返回结果 |
 | `restore_session`、`archive_sessions` | 只提交请求，你批准之后才会执行：在 hibernut 窗口里，或在终端里运行 `hibernut approve` |
 
-`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。超过 4,000 个字符的消息，`read_session` 会先缩短，并告诉 AI 怎样接着往下读。设置里可以关掉 AI 访问。
+`recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。超过 4,000 个字符的消息，`read_session` 会先缩短，并告诉 AI 怎样接着往下读。设置里可以关掉 AI 访问，关掉后 AI 工具也不能用 `hibernut` 命令。归档、删除、批准请求和查看恢复密钥，任何时候都只能由你本人来做。hibernut 靠 Claude Code、Codex 和 Antigravity 设置的环境变量认出它们：能防止误操作，但防不住存心绕过的程序。
 
 **Agent Skill**：这个 skill 让 AI 工具知道什么时候该用 hibernut：找以前的修复办法和决定、统计 Token、看旧会话占了多少空间。归档和删除仍然由你自己来做。先装好 hibernut，再给 Claude Code、Codex 和 Antigravity 装上 skill（需要 Node.js）：
 

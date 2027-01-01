@@ -2,7 +2,7 @@
 //! they print. With `--json`, stdout holds one JSON value, also when it fails;
 //! progress and messages for people go to stderr.
 
-use super::{agent_mark, confirm, confirm_recovery_key, en_sessions, en_sessions_u64, parse_agent, progress, resolve_version, state_tag};
+use super::{agent_mark, confirm, confirm_recovery_key, en_sessions, en_sessions_u64, only_the_user, parse_agent, progress, resolve_version, state_tag};
 use crate::agents::AgentKind;
 use crate::archive::{self, sync_problems};
 use crate::crypto::KeyError;
@@ -408,6 +408,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
         return Ok(());
     }
     let ask = s("会先压缩/备份并校验，确认完整后才移除原文件。继续？", "Sessions will be verified before originals are removed. Continue?");
+    only_the_user(false)?;
     if !a.yes && !confirm(ask)? {
         return if a.json { Err(archive::why("cancelled", s("已取消", "Cancelled"))) } else { Ok(()) };
     }

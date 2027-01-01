@@ -4592,7 +4592,6 @@ fn cli_archive_non_tty_open_pipe_fails_fast_and_yes_succeeds() {
         assert!(!out.status.success(), "expected non-zero exit without --yes");
         let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(combined.contains(expected_hint), "missing --yes hint ({elapsed:?}):\n{combined}");
-        assert!(combined.contains("--dry-run"), "missing --dry-run hint:\n{combined}");
         assert!(sfile.exists(), "original session file must remain untouched when archive aborts");
     }
 

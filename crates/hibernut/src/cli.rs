@@ -756,6 +756,7 @@ pub fn main() {
         }
     }
     if let Err(e) = done {
+        let e = crate::config::Paths::resolve().ok().and_then(|p| crate::engine::no_access(&p, &e)).unwrap_or(e);
         // Whoever reads JSON gets some also when it fails. A report that says
         // what failed was printed already.
         if json && !e.is::<Partly>() {
@@ -875,17 +876,19 @@ fn at_terminal() -> bool {
     std::io::IsTerminal::is_terminal(&std::io::stdin())
 }
 
-/// For what only the user may do, never an AI tool that runs commands for them:
-/// those have no terminal.
-fn only_at_terminal() -> Result<()> {
-    if at_terminal() {
+/// For what only the user may do, never an AI tool that runs commands for them.
+/// It says so itself (`util::run_by_ai`); `terminal`: nor anything else without
+/// a terminal. An accident is prevented this way, not malice: whoever may read
+/// the user's files can also read the key.
+fn only_the_user(terminal: bool) -> Result<()> {
+    if !crate::util::run_by_ai() && (at_terminal() || !terminal) {
         return Ok(());
     }
     Err(crate::archive::why(
-        "needs_terminal",
+        "only_the_user",
         s(
-            "这一步只能由用户本人来做：请用户在自己的终端里运行这条命令，或者在 hibernut 窗口里操作。",
-            "Only the user can do this: in the hibernut window, or by running this command in their own terminal.",
+            "这一步只能由用户本人来做：在 hibernut 窗口里，或者在自己的终端里运行这条命令。由 AI 工具打开的终端不算，请新开一个。",
+            "Only the user can do this: in the hibernut window, or by running this command in their own terminal. One that an AI tool opened doesn't count; open a new one.",
         ),
     ))
 }
@@ -895,8 +898,8 @@ fn confirm(q: &str) -> Result<bool> {
         bail!(
             "{}",
             s(
-                "没有执行：这一步需要用户确认，但这里没有终端可以问。请用户在自己的终端里运行；自己写的脚本可以加 --yes（-y）。用 --dry-run 可以先看会怎样。",
-                "Nothing was done: this needs the user's yes, and there is no terminal to ask in. The user can run it in their own terminal, or with --yes (-y) in a script of theirs. --dry-run shows what would happen."
+                "没有执行：这一步需要用户确认，但这里没有终端可以问。请用户在自己的终端里运行；自己写的脚本可以加 --yes（-y）。",
+                "Nothing was done: this needs the user's yes, and there is no terminal to ask in. The user can run it in their own terminal, or with --yes (-y) in a script of theirs."
             )
         );
     }
@@ -916,11 +919,18 @@ fn en_sessions_u64(n: u64) -> &'static str {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if crate::util::run_by_ai() && !matches!(cli.cmd, Some(Cmd::Mcp { .. })) {
+        let paths = crate::config::Paths::resolve()?;
+        if paths.config_file.exists() && !crate::config::Config::load_or_init(&paths)?.ai.enabled {
+            return Err(crate::archive::why("ai_access_off", crate::mcp::access_off()));
+        }
+    }
     let Some(cmd) = cli.cmd else {
         return status(false);
     };
     match cmd {
-        Cmd::Init => init(),
+        // Both choose when sessions are archived.
+        Cmd::Init => only_the_user(false).and_then(|()| init()),
         Cmd::Status { json } => status(json),
         Cmd::Usage { range, agent, by, session, limit, json } => usage(&range, agent.as_deref(), &by, session.as_deref(), limit, json),
         Cmd::Backup { json } => sessions::backup(json),
@@ -992,6 +1002,7 @@ fn run(cli: Cli) -> Result<()> {
                     rows.len()
                 )
             };
+            only_the_user(false)?;
             if !yes && !confirm(&prompt)? {
                 return Ok(());
             }
@@ -1090,6 +1101,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Dest { cmd } => dest(cmd),
         Cmd::Sync { json } => sessions::sync(json),
         Cmd::Prune { dry_run } => {
+            only_the_user(false).or_else(|e| if dry_run { Ok(()) } else { Err(e) })?;
             let mut e = Engine::open()?;
             let rep = e.prune(dry_run, &progress)?;
             let (snaps, packs, rewritten, freed) = (rep.versions_removed, rep.packs_removed, rep.packs_rewritten, human_bytes(rep.bytes_freed));
@@ -1159,6 +1171,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Key { cmd } => {
+            only_the_user(matches!(cmd, KeyCmd::Show | KeyCmd::Saved))?;
             if matches!(cmd, KeyCmd::Recover) {
                 // Before anything is opened with the key it replaces.
                 return key_recover();
@@ -1167,7 +1180,6 @@ fn run(cli: Cli) -> Result<()> {
             match cmd {
                 KeyCmd::Recover => {}
                 KeyCmd::Show => {
-                    only_at_terminal()?;
                     println!("{}\n", recovery_key_intro());
                     println!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
                 }
@@ -1185,7 +1197,6 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 KeyCmd::Passphrase { passphrase_stdin } => set_passphrase(&mut e, passphrase_stdin)?,
                 KeyCmd::Saved => {
-                    only_at_terminal()?;
                     e.confirm_recovery_key()?;
                     println!("{}", s("✓ 好的", "✓ Got it"));
                 }
@@ -1193,6 +1204,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Settings { key, value } => {
+            only_the_user(false).or_else(|e| if value.is_none() { Ok(()) } else { Err(e) })?;
             let mut e = Engine::open()?;
             match (key, value) {
                 (Some(k), Some(v)) => {
@@ -1227,7 +1239,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         #[cfg(feature = "tui")]
-        Cmd::Tui => crate::tui::run(),
+        Cmd::Tui => only_the_user(false).and_then(|()| crate::tui::run()),
         #[cfg(not(feature = "tui"))]
         Cmd::Tui => bail!(s("这个版本没有终端界面，可以用 hibernut web 打开网页界面", "This build doesn't include the terminal UI. Use hibernut web instead.")),
         Cmd::Approve { id } => {
@@ -1244,7 +1256,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             let r = e.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
             // Who asked could say yes to itself otherwise.
-            only_at_terminal()?;
+            only_the_user(true)?;
             if r.status == "pending" && !confirm(&t!("AI 请求：{}。同意？", "An AI asks: {}. Approve?", r.summary))? {
                 return Ok(());
             }
@@ -1304,7 +1316,7 @@ fn resolve_version(e: &Engine, row: &crate::index::SessionRow, v: &str) -> Resul
 /// confirm that it's saved. Without a terminal it would end up in a log or with
 /// an AI, and nobody would have saved it.
 fn confirm_recovery_key(e: &mut Engine) -> Result<bool> {
-    if !at_terminal() {
+    if only_the_user(true).is_err() {
         bail!(crate::crypto::KeyError::RecoveryKeyUnconfirmed);
     }
     eprintln!("\n{}\n", recovery_key_intro());

@@ -439,8 +439,7 @@ pub struct DestStatus {
 impl Engine {
     /// Open (and on first run, initialise) everything.
     pub fn open() -> Result<Engine> {
-        let paths = Paths::resolve()?;
-        Self::open_at(paths.clone()).map_err(|e| no_access(&paths, &e).unwrap_or(e))
+        Self::open_at(Paths::resolve()?)
     }
 
     pub fn open_at(paths: Paths) -> Result<Engine> {
@@ -5397,25 +5396,26 @@ impl Engine {
 
 /// What to say instead of `e` if hibernut may not write to its own folder. Else
 /// it reads as if the index was damaged.
-fn no_access(paths: &Paths, e: &anyhow::Error) -> Option<anyhow::Error> {
-    use rusqlite::ErrorCode::{CannotOpen, PermissionDenied, ReadOnly, SystemIoFailure};
+pub(crate) fn no_access(paths: &Paths, e: &anyhow::Error) -> Option<anyhow::Error> {
+    use rusqlite::ErrorCode::{CannotOpen, PermissionDenied, ReadOnly};
     use std::io::ErrorKind;
     let refused = |e: &std::io::Error| matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem);
     let about_files = e.chain().any(|c| {
         c.downcast_ref().is_some_and(refused)
-            || matches!(c.downcast_ref(), Some(rusqlite::Error::SqliteFailure(f, _)) if matches!(f.code, CannotOpen | PermissionDenied | ReadOnly | SystemIoFailure))
+            || matches!(c.downcast_ref(), Some(rusqlite::Error::SqliteFailure(f, _)) if matches!(f.code, CannotOpen | PermissionDenied | ReadOnly))
     });
     // The first folder there is: the others would be made in it.
-    let there = |dir: &Path| dir.ancestors().find(|d| d.is_dir()).map(Path::to_path_buf);
-    let dir = [Some(paths.data_dir.as_path()), paths.config_file.parent()].into_iter().flatten().find(|dir| {
-        about_files && there(dir).is_some_and(|d| tempfile_in(&d).is_err_and(|e| refused(&e)))
-    })?;
+    let dir = paths.data_dir.as_path();
+    let there = dir.ancestors().find(|d| d.is_dir())?;
+    if !about_files || !tempfile_in(there).is_err_and(|e| refused(&e)) {
+        return None;
+    }
     let dir = crate::util::tilde(dir);
     Some(crate::archive::why(
         "no_access",
         crate::t!(
-            "hibernut 不能写入自己的文件夹 {dir}，所以这次什么也没查到。数据没有损坏。如果是 AI 工具运行的，是它的沙箱拦住了：请让用户允许这条命令在沙箱外运行，或者改用 hibernut 的 MCP 工具。",
-            "hibernut may not write to its own folder {dir}, so nothing was looked up. Nothing is damaged. If an AI tool ran this, its sandbox is in the way: ask the user to let this command run outside the sandbox, or use hibernut's MCP tools instead."
+            "hibernut 不能写入自己的文件夹 {dir}，所以什么也没做。数据没有损坏。如果是 AI 工具运行的，是它的沙箱拦住了：请让用户允许这条命令在沙箱外运行，或者改用 hibernut 的 MCP 工具。",
+            "hibernut may not write to its own folder {dir}, so nothing was done. Nothing is damaged. If an AI tool ran this, its sandbox is in the way: ask the user to let this command run outside the sandbox, or use hibernut's MCP tools instead."
         ),
     ))
 }

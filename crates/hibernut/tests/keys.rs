@@ -662,6 +662,13 @@ fn answer(mut c: Command, answers: &[(&str, &str)]) -> (bool, String) {
 fn typing_a_passphrase() {
     let w = World::new();
     let file = w.session("a", OLD, "hi");
+    // Some AI tools can make a terminal.
+    for args in [&["key", "show"][..], &["key", "saved"]] {
+        let mut c = w.cli("a");
+        c.args(args).env("AI_AGENT", "some-tool");
+        let (ok, out) = answer(c, &[]);
+        assert!(!ok && out.contains("Only the user") && !out.contains("AGE-SECRET-KEY-"), "{out}");
+    }
     let add = |who: &str| {
         let mut c = w.cli(who);
         c.args(["dest", "add", "folder"]).arg(w.base.join("nas"));

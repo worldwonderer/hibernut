@@ -211,11 +211,7 @@ pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
 /// `fresh`: the sessions were looked at just now. If not, and nothing matches,
 /// they are before saying so.
 fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String> {
-    anyhow::ensure!(
-        engine.cfg.ai.enabled,
-        "{}",
-        s("AI 访问已在 hibernut 设置里关闭，开启后再试。", "AI access is off in hibernut settings. Turn it on to use this.")
-    );
+    anyhow::ensure!(engine.cfg.ai.enabled, access_off());
     check_names(name, a)?;
     match name {
         "recall_memory" => recall_memory(engine, a, fresh),
@@ -286,6 +282,10 @@ fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String
         }
         _ => anyhow::bail!("{}", crate::t!("未知工具：{name}", "Unknown tool: {name}")),
     }
+}
+
+pub fn access_off() -> &'static str {
+    s("用户在 hibernut 设置里关闭了 AI 访问。只有用户本人能重新开启：在 hibernut 窗口里，或者在新开的终端里运行 `hibernut settings ai on`。", "The user has turned AI access off in hibernut's settings. Only the user can turn it on again: in the hibernut window, or with `hibernut settings ai on` in a terminal they newly open.")
 }
 
 fn new_request(engine: &Engine, kind: &str, payload: &Value, summary: &str) -> Result<String> {

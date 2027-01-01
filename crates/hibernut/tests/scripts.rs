@@ -543,7 +543,7 @@ fn without_write_access_it_says_so() {
         if std::fs::write(home.join("x"), "").is_ok() {
             return; // root may write anywhere
         }
-        for args in [&["status"][..], &["recall", "alpha"], &["usage"]] {
+        for args in [&["status"][..], &["recall", "alpha"], &["usage"], &["archive", "--dry-run"], &["init"], &["web", "--no-open"]] {
             let out = pc.run(args);
             let text = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success() && text.contains("sandbox") && text.contains("Nothing is damaged"), "{first} {args:?}: {text}");
@@ -552,4 +552,60 @@ fn without_write_access_it_says_so() {
         allow(true);
         assert!(pc.ok(&["recall", "alpha"]).contains("alpha"));
     }
+}
+
+/// Another cause stays what it is, also if an index can't be opened.
+#[test]
+fn another_error_isnt_about_access() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    std::fs::create_dir_all(pc.base.join("home/data/index.db")).unwrap();
+    let out = pc.run(&["status"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && !text.contains("sandbox"), "{text}");
+}
+
+/// An AI tool looks things up, if the user lets it. What removes something or
+/// opens the backups is the user's.
+#[test]
+fn an_ai_tool_is_not_the_user() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let file = pc.write(A, "alpha");
+    pc.key_saved();
+    let asked = pc.tool("archive_sessions", json!({"ids": [A]})).1;
+    let id = asked.split_whitespace().nth(2).unwrap().trim_end_matches(':').to_string();
+    let key = t.path().join("key.txt");
+    let ai = |args: &[&str]| {
+        let out = pc.command(args).env("AI_AGENT", "some-tool").output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    for args in [
+        &["approve", &id][..],
+        &["archive", "--yes"],
+        &["archive", A, "--yes", "--json"],
+        &["delete", A, "--yes"],
+        &["prune"],
+        &["key", "export", key.to_str().unwrap()],
+        &["key", "show"],
+        &["key", "passphrase"],
+        &["key", "recover"],
+        &["settings", "auto-archive", "7d"],
+        &["init"],
+    ] {
+        let (ok, text) = ai(args);
+        assert!(!ok && text.contains("Only the user can do this") && !text.contains("AGE-SECRET"), "{args:?}: {text}");
+    }
+    assert!(file.exists() && !key.exists());
+    for args in [&["recall", "alpha"][..], &["status"], &["archive", "--dry-run"], &["prune", "--dry-run"]] {
+        assert!(ai(args).0, "{args:?}");
+    }
+    // The user turned it off: for the command as for the MCP server.
+    pc.ok(&["settings", "ai", "off"]);
+    for args in [&["recall", "alpha"][..], &["show", A], &["sessions"], &["settings", "ai", "on"], &[]] {
+        let (ok, text) = ai(args);
+        assert!(!ok && text.contains("turned AI access off") && !text.contains("alpha"), "{args:?}: {text}");
+    }
+    assert!(pc.tool("recall_memory", json!({"query": "alpha"})).1.contains("turned AI access off"));
+    assert!(pc.ok(&["recall", "alpha"]).contains("alpha"), "the user still can");
 }

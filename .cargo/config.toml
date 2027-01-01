@@ -1,0 +1,6 @@
+# Tests behave the same when an AI tool runs them: hibernut looks at these.
+[env]
+AI_AGENT = { value = "", force = true }
+CLAUDECODE = { value = "", force = true }
+CODEX_THREAD_ID = { value = "", force = true }
+ANTIGRAVITY_CONVERSATION_ID = { value = "", force = true }

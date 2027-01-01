@@ -359,7 +359,7 @@ fn provider_tokens(text: &str, out: &mut Vec<(usize, usize)>) {
 /// them, which may also be wrapped. It has 58 characters after the 1.
 fn recovery_keys(text: &str, out: &mut Vec<(usize, usize)>) {
     static P: OnceLock<Regex> = OnceLock::new();
-    let p = re(&P, r"AGE-SECRET-KEY-1(?:(?:\\[nrt]|[\s>|│*`]){0,12}[02-9AC-HJ-NP-Z]){8,58}");
+    let p = re(&P, r"AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{7}(?:(?:\\[nrt]|[\s>|│*`]){0,12}[02-9AC-HJ-NP-Z]){1,51}");
     out.extend(p.find_iter(text).map(|m| (m.start(), m.end())));
 }
 
@@ -1645,6 +1645,7 @@ mod tests {
     /// Text that must come out exactly as it went in.
     fn harmless() -> Vec<&'static str> {
         vec![
+            "AGE-SECRET-KEY-1\n\nREAD THE DOCS",
             "the token is short", "password: required", "Password is required.", "token = parse(x)", "let token = lexer.next_token();", "max_tokens: 4096", "\"max_tokens\": 4096", "tokens: 1234", "input_tokens=1200",
             "primary_key: id", "key: value", "keyboard=us", "cache_key = foo()", "cache_key = \"user-profile-cache-v2-2024\"", "token: String", "secret: Option<String>", "pub token: &'a str,", "token: string;", "password?: string",
             "AUTH_SECRET=$AUTH_SECRET", "AUTH_SECRET=${AUTH_SECRET}", "token: process.env.TOKEN", "TOKEN=process.env.TOKEN", "password=\"${DB_PASSWORD}\"", "Authorization: `Bearer ${token}`", "Authorization: Bearer <token>",
