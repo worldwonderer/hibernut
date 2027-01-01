@@ -573,24 +573,22 @@ fn the_recovery_key_on_the_command_line() {
     let w = World::new();
     let saved = |who: &str| Config::load_or_init(&w.paths(who)).unwrap().recovery_key_saved;
     let shown = |t: &str| t.lines().find(|l| l.contains("AGE-SECRET-KEY-")).map(|l| l.trim().to_string());
-    let out = w.cli("a").args(["key", "show"]).output().unwrap();
-    let key = shown(&text(&out)).unwrap();
-    assert!(!saved("a"), "showing isn't saving");
-
-    // Archiving without questions shows it, once.
+    // Not for who has no terminal, such as an AI: it would end up in a log.
+    for cmd in ["show", "saved"] {
+        let out = w.cli("a").args(["key", cmd]).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success() && shown(&text(&out)).is_none() && !saved("a"), "{}", text(&out));
+    }
     let file = w.session("a", OLD, "hi");
     let out = w.cli("a").args(["archive", "--dry-run"]).output().unwrap();
     assert!(out.status.success() && shown(&text(&out)).is_none());
-    let out = w.cli("a").arg("archive").stdin(Stdio::null()).output().unwrap();
-    assert!(!out.status.success() && shown(&text(&out)).is_none() && file.exists() && !saved("a"), "{}", text(&out));
+    for args in [&["archive"][..], &["archive", "--yes"], &["archive", "--yes", "--json"]] {
+        let out = w.cli("a").args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success() && shown(&text(&out)).is_none() && file.exists() && !saved("a"), "{}", text(&out));
+        assert!(!args.contains(&"--yes") || text(&out).contains("key export"), "{}", text(&out));
+    }
+    assert!(w.cli("a").args(["key", "export"]).arg(w.base.join("a.txt")).output().unwrap().status.success());
     let out = w.cli("a").args(["archive", "--yes"]).stdin(Stdio::null()).output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(shown(&String::from_utf8_lossy(&out.stderr)), Some(key.clone()));
-    assert!(shown(&String::from_utf8_lossy(&out.stdout)).is_none());
-    assert!(!file.exists() && saved("a"));
-    w.session("a", NEW, "hi");
-    let out = w.cli("a").args(["archive", "--yes"]).output().unwrap();
-    assert!(out.status.success() && shown(&text(&out)).is_none());
+    assert!(out.status.success() && shown(&text(&out)).is_none() && !file.exists(), "{}", text(&out));
 
     let to = w.base.join("key.txt");
     std::fs::write(&to, "mine").unwrap();
@@ -608,61 +606,69 @@ fn the_recovery_key_on_the_command_line() {
     let out = with_input(w.cli("c").args(["key", "recover"]), &exported);
     assert!(out.status.success(), "{}", text(&out));
     assert!(saved("c"));
-    let c = w.cli("c").args(["key", "show"]).output().unwrap();
-    let b = w.cli("b").args(["key", "show"]).output().unwrap();
-    assert_eq!(shown(&text(&c)), shown(&text(&b)));
+    let again = w.base.join("again.txt");
+    assert!(w.cli("c").args(["key", "export"]).arg(&again).output().unwrap().status.success());
+    assert_eq!(std::fs::read_to_string(&again).unwrap(), exported);
+}
+
+/// Run it at a terminal and type these answers, each once its question is there.
+#[cfg(unix)]
+fn answer(mut c: Command, answers: &[(&str, &str)]) -> (bool, String) {
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut main, mut side) = (0, 0);
+    // SAFETY: openpty fills the two descriptors; each gets one owner below.
+    let (main, side) = unsafe {
+        assert_eq!(libc::openpty(&mut main, &mut side, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
+        (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let mut child = c.stdin(side.try_clone().unwrap()).stdout(side.try_clone().unwrap()).stderr(side).spawn().unwrap();
+    // It keeps copies of the terminal's end, which would never close then.
+    drop(c);
+    let mut term = std::fs::File::from(main);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut from = term.try_clone().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = from.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (mut all, mut seen) = (vec![], 0);
+    for (question, a) in answers {
+        while !String::from_utf8_lossy(&all[seen..]).contains(question) {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(b) => all.extend(b),
+                Err(_) => {
+                    let _ = child.kill();
+                    panic!("no {question:?} in {}", String::from_utf8_lossy(&all));
+                }
+            }
+        }
+        seen = all.len();
+        term.write_all(format!("{a}\n").as_bytes()).unwrap();
+    }
+    while let Ok(b) = rx.recv_timeout(Duration::from_secs(30)) {
+        all.extend(b);
+    }
+    (child.wait().unwrap().success(), String::from_utf8_lossy(&all).into_owned())
 }
 
 /// Someone at a terminal: asked twice, nothing shown.
 #[cfg(unix)]
 #[test]
 fn typing_a_passphrase() {
-    use std::io::Read;
-    use std::os::fd::{FromRawFd, OwnedFd};
-
-    fn answer(mut c: Command, answers: &[(&str, &str)]) -> (bool, String) {
-        let (mut main, mut side) = (0, 0);
-        // SAFETY: openpty fills the two descriptors; each gets one owner below.
-        let (main, side) = unsafe {
-            assert_eq!(libc::openpty(&mut main, &mut side, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), 0);
-            (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
-        };
-        let mut child = c.stdin(side.try_clone().unwrap()).stdout(side.try_clone().unwrap()).stderr(side).spawn().unwrap();
-        // It keeps copies of the terminal's end, which would never close then.
-        drop(c);
-        let mut term = std::fs::File::from(main);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut from = term.try_clone().unwrap();
-        std::thread::spawn(move || {
-            let mut buf = [0; 4096];
-            while let Ok(n @ 1..) = from.read(&mut buf) {
-                if tx.send(buf[..n].to_vec()).is_err() {
-                    break;
-                }
-            }
-        });
-        let (mut all, mut seen) = (vec![], 0);
-        for (question, a) in answers {
-            while !String::from_utf8_lossy(&all[seen..]).contains(question) {
-                match rx.recv_timeout(Duration::from_secs(30)) {
-                    Ok(b) => all.extend(b),
-                    Err(_) => {
-                        let _ = child.kill();
-                        panic!("no {question:?} in {}", String::from_utf8_lossy(&all));
-                    }
-                }
-            }
-            seen = all.len();
-            term.write_all(format!("{a}\n").as_bytes()).unwrap();
-        }
-        while let Ok(b) = rx.recv_timeout(Duration::from_secs(30)) {
-            all.extend(b);
-        }
-        (child.wait().unwrap().success(), String::from_utf8_lossy(&all).into_owned())
-    }
-
     let w = World::new();
     let file = w.session("a", OLD, "hi");
+    // Some AI tools can make a terminal.
+    for args in [&["key", "show"][..], &["key", "saved"]] {
+        let mut c = w.cli("a");
+        c.args(args).env("AI_AGENT", "some-tool");
+        let (ok, out) = answer(c, &[]);
+        assert!(!ok && out.contains("Only the user") && !out.contains("AGE-SECRET-KEY-"), "{out}");
+    }
     let add = |who: &str| {
         let mut c = w.cli(who);
         c.args(["dest", "add", "folder"]).arg(w.base.join("nas"));
@@ -686,10 +692,37 @@ fn typing_a_passphrase() {
         c.arg("archive");
         c
     };
+    // No questions doesn't mean that the key is saved.
+    let mut c = archive();
+    c.arg("--yes");
+    let (ok, out) = answer(c, &[("Have you saved", "n")]);
+    assert!(ok && out.contains("AGE-SECRET-KEY-") && file.exists(), "{out}");
+    assert_eq!(hibernut::redact::mask(&out).matches("AGE-SECRET-KEY-").count(), 0, "masked as it is shown");
     let (ok, out) = answer(archive(), &[("Continue?", "y"), ("Have you saved", "n")]);
     assert!(ok && out.contains("AGE-SECRET-KEY-") && file.exists(), "{out}");
     let (ok, out) = answer(archive(), &[("Continue?", "y"), ("Have you saved", "y")]);
     assert!(ok && !file.exists(), "{out}");
+
+    let mut show = w.cli("a");
+    show.args(["key", "show"]);
+    assert!(answer(show, &[]).1.contains("AGE-SECRET-KEY-"));
+    // What an AI asked for: only the user says yes.
+    let id = "a1b2c3d4";
+    let e = Engine::open_at(w.paths("a")).unwrap();
+    let key = e.index.list_sessions(&Default::default()).unwrap().0[0].key.clone();
+    e.index.add_request(id, "restore", &json!({"key": key}).to_string(), "Restore it").unwrap();
+    drop(e);
+    let approve = || {
+        let mut c = w.cli("a");
+        c.args(["approve", id]);
+        c
+    };
+    let out = approve().stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success() && text(&out).contains("Only the user") && !file.exists(), "{}", text(&out));
+    let (ok, out) = answer(approve(), &[("Approve?", "n")]);
+    assert!(ok && !file.exists(), "{out}");
+    let (ok, out) = answer(approve(), &[("Approve?", "y")]);
+    assert!(ok && file.exists(), "{out}");
 }
 
 // ------------------------------------------------------------ permissions
@@ -721,6 +754,7 @@ fn only_this_user_can_read_it() {
     run("a", &["dest", "add", "folder", nas.to_str().unwrap()]);
     run("a", &["dest", "add", "folder", disk.to_str().unwrap()]);
     run("a", &["backup"]);
+    run("a", &["key", "export", w.base.join("saved.txt").to_str().unwrap()]);
     run("a", &["archive", "--yes"]);
     assert!(!file.exists());
     run("a", &["restore", OLD]);

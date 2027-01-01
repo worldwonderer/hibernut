@@ -2,6 +2,7 @@
 //! arguments, JSON on failure, and requests that were answered already.
 
 use hibernut::config::{Config, Paths};
+use hibernut::engine::Engine;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -21,11 +22,33 @@ impl Pc {
         for d in ["claude", "codex", "agy-cli", "agy-ide", "models", "home"] {
             std::fs::create_dir_all(pc.base.join(d)).unwrap();
         }
-        let paths = Paths { config_file: pc.base.join("home/config.toml"), data_dir: pc.base.join("home/data") };
+        let paths = pc.paths();
         let mut cfg = Config::load_or_init(&paths).unwrap();
         cfg.check_updates = false;
+        // For `approve`, which uses the library.
+        cfg.agents.claude_dir = Some(pc.base.join("claude"));
+        cfg.agents.codex_dir = Some(pc.base.join("codex"));
+        cfg.agents.agy_cli_dir = Some(pc.base.join("agy-cli"));
+        cfg.agents.agy_ide_dir = Some(pc.base.join("agy-ide"));
         cfg.save(&paths).unwrap();
         pc
+    }
+
+    fn paths(&self) -> Paths {
+        Paths { config_file: self.base.join("home/config.toml"), data_dir: self.base.join("home/data") }
+    }
+
+    /// The user saves the recovery key, so archiving may remove originals.
+    fn key_saved(&self) {
+        Engine::open_at(self.paths()).unwrap().confirm_recovery_key().unwrap();
+    }
+
+    /// The user says yes to what an AI was told it asked for. Not with
+    /// `hibernut approve`: that takes a terminal.
+    fn approve(&self, asked: &str) -> anyhow::Result<String> {
+        let id = asked.split_whitespace().nth(2).unwrap().trim_end_matches(':');
+        assert!(!self.run(&["approve", id]).status.success(), "nobody at a terminal");
+        hibernut::mcp::execute_request(&mut Engine::open_at(self.paths())?, id)
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -183,6 +206,7 @@ fn a_session_is_restored_once() {
     let (ok, v) = pc.json(&["restore", A, "--dry-run"]);
     assert!(ok && v["already_local"] == true && v["dry_run"] == true && v["hash"].is_null(), "{v}");
 
+    pc.key_saved();
     pc.ok(&["archive", A, "--yes"]);
     assert_eq!(pc.copies(A), 0);
     let new = folder(&pc.base.join("elsewhere"));
@@ -214,6 +238,7 @@ fn a_missing_location_is_named() {
     pc.session(A, "alpha");
     let nas = t.path().join("nas");
     pc.ok(&["dest", "add", "folder", nas.to_str().unwrap(), "--name", "shelf"]);
+    pc.key_saved();
     pc.ok(&["archive", A, "--move", "--yes"]);
     let project = std::fs::read_dir(pc.base.join("claude")).unwrap().flatten().next();
     project.into_iter().for_each(|d| std::fs::remove_dir(d.path()).unwrap());
@@ -258,14 +283,15 @@ fn an_answered_request_stays_answered() {
     let pc = Pc::new(t.path(), "pc");
     pc.session(A, "alpha");
     pc.ok(&["key", "export", t.path().join("key.txt").to_str().unwrap()]);
-    let ask = |args: Value| pc.tool("archive_sessions", args).1.split_whitespace().nth(2).unwrap().trim_end_matches(':').to_string();
-    let id = ask(json!({"ids": [A]}));
+    let asked = pc.tool("archive_sessions", json!({"ids": [A]})).1;
+    assert!(asked.contains("Only the user can approve it"), "{asked}");
+    let id = asked.split_whitespace().nth(2).unwrap().trim_end_matches(':').to_string();
     // Not even the newest is meant by no id at all.
     for cmd in ["approve", "deny"] {
         assert!(!pc.run(&[cmd, ""]).status.success());
     }
     assert!(pc.tool("check_request", json!({"request_id": ""})).0);
-    pc.ok(&["approve", &id]);
+    pc.approve(&asked).unwrap();
     assert_eq!(pc.copies(A), 0);
     let out = pc.run(&["deny", &id]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("approved"));
@@ -360,6 +386,7 @@ fn mcp_asks_only_for_what_can_work() {
     let t = tempfile::tempdir().unwrap();
     let pc = Pc::new(t.path(), "pc");
     let project = pc.session(A, "alpha");
+    pc.key_saved();
     pc.ok(&["archive", A, "--yes"]);
     std::fs::remove_dir(&project).unwrap();
     let mut ai = pc.chat();
@@ -378,12 +405,12 @@ fn mcp_asks_only_for_what_can_work() {
     let id = text.split_whitespace().nth(2).unwrap().trim_end_matches(':').to_string();
     // It went away before the user said yes.
     std::fs::remove_dir(&new).unwrap();
-    assert!(!pc.run(&["approve", &id]).status.success());
+    assert!(pc.approve(&text).is_err());
     let text = ai.ask("check_request", json!({"request_id": id}));
     assert!(text.contains("make a new request"), "{text}");
     folder(Path::new(&new));
     let text = ai.ask("restore_session", json!({"id": A, "project_dir": new}));
-    pc.ok(&["approve", text.split_whitespace().nth(2).unwrap().trim_end_matches(':')]);
+    pc.approve(&text).unwrap();
     assert_eq!(pc.copies(A), 1);
 
     // With the others left out, what can be done is asked for.
@@ -399,9 +426,9 @@ fn an_ais_archive_goes_to_the_backup_location() {
     let pc = Pc::new(t.path(), "pc");
     pc.session(A, "alpha");
     pc.ok(&["dest", "add", "folder", t.path().join("nas").to_str().unwrap()]);
-    pc.ok(&["key", "saved"]);
+    pc.key_saved();
     let text = pc.tool("archive_sessions", json!({"ids": [A]})).1;
-    pc.ok(&["approve", text.split_whitespace().nth(2).unwrap().trim_end_matches(':')]);
+    pc.approve(&text).unwrap();
     assert_eq!(pc.json(&["sessions"]).1["items"][0]["state"], "moved");
 }
 
@@ -492,4 +519,93 @@ fn a_shortened_message_says_so() {
     pc.session(B, &long(3000));
     let export = pc.ok(&["export", B]);
     assert!(export.contains("tailword") || export.contains("only the beginning is here: #1."), "{}", &export[..300]);
+}
+
+/// The sandbox of an AI tool: no error that reads as if the index was damaged.
+#[cfg(unix)]
+#[test]
+fn without_write_access_it_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    pc.session(A, "alpha");
+    let home = pc.base.join("home");
+    let allow = |on: bool| {
+        for d in [home.join("data/store"), home.join("data"), home.clone()] {
+            if d.is_dir() {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(if on { 0o700 } else { 0o500 })).unwrap();
+            }
+        }
+    };
+    // Before there is an index, and with one.
+    for first in [true, false] {
+        allow(false);
+        if std::fs::write(home.join("x"), "").is_ok() {
+            return; // root may write anywhere
+        }
+        for args in [&["status"][..], &["recall", "alpha"], &["usage"], &["archive", "--dry-run"], &["init"], &["web", "--no-open"]] {
+            let out = pc.run(args);
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && text.contains("sandbox") && text.contains("Nothing is damaged"), "{first} {args:?}: {text}");
+        }
+        assert_eq!(pc.json(&["status"]).1["code"], "no_access");
+        allow(true);
+        assert!(pc.ok(&["recall", "alpha"]).contains("alpha"));
+    }
+}
+
+/// Another cause stays what it is, also if an index can't be opened.
+#[test]
+fn another_error_isnt_about_access() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    std::fs::create_dir_all(pc.base.join("home/data/index.db")).unwrap();
+    let out = pc.run(&["status"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && !text.contains("sandbox"), "{text}");
+}
+
+/// An AI tool looks things up, if the user lets it. What removes something or
+/// opens the backups is the user's.
+#[test]
+fn an_ai_tool_is_not_the_user() {
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    let file = pc.write(A, "alpha");
+    pc.key_saved();
+    let asked = pc.tool("archive_sessions", json!({"ids": [A]})).1;
+    let id = asked.split_whitespace().nth(2).unwrap().trim_end_matches(':').to_string();
+    let key = t.path().join("key.txt");
+    let ai = |args: &[&str]| {
+        let out = pc.command(args).env("AI_AGENT", "some-tool").output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    for args in [
+        &["approve", &id][..],
+        &["archive", "--yes"],
+        &["archive", A, "--yes", "--json"],
+        &["delete", A, "--yes"],
+        &["prune"],
+        &["key", "export", key.to_str().unwrap()],
+        &["key", "show"],
+        &["key", "passphrase"],
+        &["key", "recover"],
+        &["settings", "auto-archive", "7d"],
+        &["init"],
+    ] {
+        let (ok, text) = ai(args);
+        assert!(!ok && text.contains("Only the user can do this") && !text.contains("AGE-SECRET"), "{args:?}: {text}");
+    }
+    assert!(file.exists() && !key.exists());
+    for args in [&["recall", "alpha"][..], &["status"], &["archive", "--dry-run"], &["prune", "--dry-run"]] {
+        assert!(ai(args).0, "{args:?}");
+    }
+    // The user turned it off: for the command as for the MCP server.
+    pc.ok(&["settings", "ai", "off"]);
+    for args in [&["recall", "alpha"][..], &["show", A], &["sessions"], &["settings", "ai", "on"], &[]] {
+        let (ok, text) = ai(args);
+        assert!(!ok && text.contains("turned AI access off") && !text.contains("alpha"), "{args:?}: {text}");
+    }
+    assert!(pc.tool("recall_memory", json!({"query": "alpha"})).1.contains("turned AI access off"));
+    assert!(pc.ok(&["recall", "alpha"]).contains("alpha"), "the user still can");
 }

@@ -122,7 +122,7 @@ hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.s
 hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
 ```
 
-`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. `delete` exits with 1 if it left out a session you named. The first `archive --yes` prints the recovery key to stderr and counts it as saved, so in CI run `hibernut key export <file>` before it to keep the key out of the log. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
+`archive`, `backup`, and `sync` exit with 1 if a session failed or a backup location could not be reached; the report is printed either way. `delete` exits with 1 if it left out a session you named. Until the recovery key is saved, `archive` refuses to run without a terminal, also with `--yes`: run `hibernut key export <file>` once before it. Set the backup passphrase with `HIBERNUT_PASSPHRASE`, or pipe it in with `--passphrase-stdin`.
 
 </details>
 
@@ -161,9 +161,25 @@ This registers hibernut's local MCP server with Claude Code and Codex. For Antig
 | Tool | |
 | :-- | :-- |
 | `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | Only read, answer directly |
-| `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it in hibernut |
+| `restore_session`, `archive_sessions` | File a request. Nothing happens until you approve it: in the hibernut window, or with `hibernut approve` in a terminal |
 
-`recall_memory` and `read_session` return about 8,000 tokens at most per call. `read_session` shortens messages over 4,000 characters and tells the AI how to read on in them. You can turn AI access off in Settings.
+`recall_memory` and `read_session` return about 8,000 tokens at most per call. `read_session` shortens messages over 4,000 characters and tells the AI how to read on in them. You can turn AI access off in Settings. The `hibernut` command then refuses AI tools as well, and it never lets them archive, delete, approve, or see the recovery key: that is for you to do. It recognises them by what Claude Code, Codex, and Antigravity set in the environment, which prevents accidents, not a program that wants to get around it.
+
+**Agent skill.** The skill tells your AI tools when hibernut helps: to find an earlier fix or decision, to add up tokens, or to see what old sessions take. It leaves archiving and deleting to you. Install hibernut first, then the skill for Claude Code, Codex, and Antigravity (needs Node.js):
+
+```sh
+npx skills add worldwonderer/hibernut -g
+```
+
+Or for Claude Code alone, without Node.js:
+
+```sh
+claude plugin install hibernut --marketplace worldwonderer/hibernut
+```
+
+Use one of the two. In Codex, set up the MCP server above as well: its sandbox keeps the `hibernut` command from running until you allow it. `npx skills` isn't part of hibernut and reports installs anonymously; `DISABLE_TELEMETRY=1` in front of the command turns that off.
+
+What your AI finds in old sessions becomes part of the conversation with it, so it goes to the provider of the tool that asked.
 
 ### 3 · Usage and share card
 

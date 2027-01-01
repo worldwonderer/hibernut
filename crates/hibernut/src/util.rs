@@ -80,6 +80,12 @@ pub fn private_file() -> std::fs::OpenOptions {
     o
 }
 
+/// Whether an AI tool started this. Claude Code, Codex and Antigravity each leave
+/// a sign of their own, and some set `AI_AGENT`. Empty counts as not set.
+pub fn run_by_ai() -> bool {
+    ["AI_AGENT", "CLAUDECODE", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
 /// `create_dir_all`, but what it makes is only for this user.
 pub fn private_dir(path: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();

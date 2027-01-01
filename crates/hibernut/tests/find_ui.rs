@@ -300,6 +300,7 @@ fn pictures_of_active_and_archived_sessions() {
         assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
     };
     run(&["dest", "add", "folder", drive.to_str().unwrap()]);
+    run(&["key", "export", web.tmp.path().join("recovery.txt").to_str().unwrap()]);
     run(&["archive", LONG, "--move", "--yes"]);
     // While it is away nothing can be read, so first without any copy in memory.
     std::fs::rename(&drive, web.tmp.path().join("unplugged")).unwrap();
