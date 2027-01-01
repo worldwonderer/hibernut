@@ -122,7 +122,7 @@ hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.s
 hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.failed | length), freed}'
 ```
 
-只要有会话失败，或者备份位置连不上，`archive`、`backup` 和 `sync` 就以 1 退出，报告照样输出。你指定的会话只要有一个没删掉，`delete` 也以 1 退出。第一次运行 `archive --yes` 会把恢复密钥输出到 stderr，并视为已经保存；在 CI 里请先运行 `hibernut key export <文件>`，免得密钥进日志。备份密码用环境变量 `HIBERNUT_PASSPHRASE` 传入，或者用 `--passphrase-stdin` 从标准输入读取。
+只要有会话失败，或者备份位置连不上，`archive`、`backup` 和 `sync` 就以 1 退出，报告照样输出。你指定的会话只要有一个没删掉，`delete` 也以 1 退出。恢复密钥还没保存时，没有终端就不能归档，加了 `--yes` 也一样：请先运行一次 `hibernut key export <文件>`。备份密码用环境变量 `HIBERNUT_PASSPHRASE` 传入，或者用 `--passphrase-stdin` 从标准输入读取。
 
 </details>
 
@@ -161,9 +161,25 @@ hibernut mcp install claude codex
 | 工具 | |
 | :-- | :-- |
 | `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | 只读，直接返回结果 |
-| `restore_session`、`archive_sessions` | 只提交请求，你在 hibernut 里批准之后才会执行 |
+| `restore_session`、`archive_sessions` | 只提交请求，你批准之后才会执行：在 hibernut 窗口里，或在终端里运行 `hibernut approve` |
 
 `recall_memory` 和 `read_session` 每次最多返回约 8,000 个 Token。超过 4,000 个字符的消息，`read_session` 会先缩短，并告诉 AI 怎样接着往下读。设置里可以关掉 AI 访问。
+
+**Agent Skill**：这个 skill 让 AI 工具知道什么时候该用 hibernut：找以前的修复办法和决定、统计 Token、看旧会话占了多少空间。归档和删除仍然由你自己来做。先装好 hibernut，再给 Claude Code、Codex 和 Antigravity 装上 skill（需要 Node.js）：
+
+```sh
+npx skills add worldwonderer/hibernut -g
+```
+
+只用 Claude Code、没有 Node.js 的话：
+
+```sh
+claude plugin install hibernut --marketplace worldwonderer/hibernut
+```
+
+两种选一种就行。用 Codex 的话，请把上面的 MCP 服务也装上：Codex 的沙箱会拦住 `hibernut` 命令，要你允许才能运行。`npx skills` 不是 hibernut 的一部分，它会匿名上报安装次数；在命令前加上 `DISABLE_TELEMETRY=1` 可以关掉。
+
+AI 在旧会话里查到的内容会成为当前对话的一部分，也就会发给这个 AI 工具的服务商。
 
 ### 3 · 用量和分享卡
 

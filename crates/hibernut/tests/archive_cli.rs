@@ -32,6 +32,7 @@ impl Pc {
         cfg.agents.agy_ide_dir = Some(pc.dir("agy-ide"));
         cfg.check_updates = false;
         cfg.save(&pc.paths()).unwrap();
+        pc.engine();
         pc
     }
 

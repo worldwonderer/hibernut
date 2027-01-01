@@ -222,6 +222,7 @@ pub fn spans(text: &str) -> Vec<(usize, usize)> {
     let mut out = vec![];
     private_key_blocks(text, &mut out);
     provider_tokens(text, &mut out);
+    recovery_keys(text, &mut out);
     url_passwords(text, &mut out);
     auth_schemes(text, &mut out);
     command_passwords(text, &mut out);
@@ -352,6 +353,14 @@ fn provider_tokens(text: &str, out: &mut Vec<(usize, usize)>) {
         out.push((start, end));
         at = end;
     }
+}
+
+/// An age key as `hibernut key show` prints it: in blocks with spaces between
+/// them, which may also be wrapped. It has 58 characters after the 1.
+fn recovery_keys(text: &str, out: &mut Vec<(usize, usize)>) {
+    static P: OnceLock<Regex> = OnceLock::new();
+    let p = re(&P, r"AGE-SECRET-KEY-1(?:(?:\\[nrt]|[\s>|│*`]){0,12}[02-9AC-HJ-NP-Z]){8,58}");
+    out.extend(p.find_iter(text).map(|m| (m.start(), m.end())));
 }
 
 /// `scheme://user:password@host`: the password, or a token used as the user.
@@ -1556,6 +1565,8 @@ mod tests {
             c("ghp_abcdefghijklmnopqrstuvwxyz12 github_pat_11ABCDEFG0abcdefghijkl", &["ghp_", "github_pat_"], &[]),
             c("AKIAABCDEFGHIJKLMNOP and sk_live_abcdefghij0123", &["AKIA", "sk_live"], &[" and "]),
             c("AIzaSyA1234567890abcdefghijklmnopqrstuv", &["AIza"], &[]),
+            c("  AGE-SECRET-KEY-1QPZRY9X 8GF2TVDW 0S3JN54K HCE6MUA7 LQPZRY9X 8GF2TVDW 0S3JN54K HC9\n\nSaved?", &["QPZRY", "8GF2", "54K", "HC9"], &["Saved?"]),
+            c("AGE-SECRET-KEY-1QPZRY9X 8GF2TVDW\n> 0S3JN54K HCE6MUA7 LQPZ", &["QPZRY", "8GF2", "HCE6", "LQPZ"], &[]),
             c("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9P", &["eyJ", "dozjg"], &["jwt "]),
             c("https://hooks.slack.com/services/T0000/B0000/XXXXabcd1234", &["T0000", "abcd1234"], &["hooks.slack.com/services/"]),
             c("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nafter", &["MIIE", "BEGIN"], &["after"]),

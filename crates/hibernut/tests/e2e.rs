@@ -4596,7 +4596,8 @@ fn cli_archive_non_tty_open_pipe_fails_fast_and_yes_succeeds() {
         assert!(sfile.exists(), "original session file must remain untouched when archive aborts");
     }
 
-    // Passing --yes over non-TTY piped stdin succeeds cleanly, and restore brings it back.
+    // Passing --yes over non-TTY piped stdin succeeds cleanly once the key is saved, and restore brings it back.
+    assert!(base_cmd("en").args(["key", "export"]).arg(tmp.path().join("key.txt")).output().unwrap().status.success());
     let ok = base_cmd("en").args(["archive", "--yes"]).stdin(Stdio::piped()).output().unwrap();
     assert!(ok.status.success(), "stderr: {}", String::from_utf8_lossy(&ok.stderr));
     assert!(!sfile.exists(), "archived original removed after verification");
@@ -4755,6 +4756,7 @@ fn cli_singular_session_grammar_and_zero_freed_tiny_file_copy() {
 
         let st_before = run_cli(&["status"]);
         let dry = run_cli(&["archive", "--dry-run"]);
+        run_cli(&["key", "export", tmp.path().join(format!("{lang}.txt")).to_str().unwrap()]);
         let arch = run_cli(&["archive", "--yes"]);
         let st_after = run_cli(&["status"]);
         let all = format!("{st_before}\n---\n{dry}\n---\n{arch}\n---\n{st_after}");

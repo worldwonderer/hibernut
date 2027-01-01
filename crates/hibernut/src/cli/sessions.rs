@@ -411,7 +411,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
     if !a.yes && !confirm(ask)? {
         return if a.json { Err(archive::why("cancelled", s("已取消", "Cancelled"))) } else { Ok(()) };
     }
-    if e.check_recovery_key(&plan.archived).is_err() && !confirm_recovery_key(&mut e, a.yes)? {
+    if e.check_recovery_key(&plan.archived).is_err() && !confirm_recovery_key(&mut e)? {
         return if a.json { Err(KeyError::RecoveryKeyUnconfirmed.into()) } else { Ok(()) };
     }
     let mut rep = if named {

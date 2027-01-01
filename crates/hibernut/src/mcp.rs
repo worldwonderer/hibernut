@@ -292,8 +292,8 @@ fn new_request(engine: &Engine, kind: &str, payload: &Value, summary: &str) -> R
     let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
     engine.index.add_request(&id, kind, &payload.to_string(), summary)?;
     Ok(crate::t!(
-        "已创建请求 {id}：{summary}。\n需要用户在 hibernut 里确认（网页界面会提示，或运行 `hibernut approve {id}`）。之后可以用 check_request 查看结果。",
-        "Created request {id}: {summary}.\nApprove it in the hibernut web UI or run `hibernut approve {id}`. Then call check_request for the result."
+        "已创建请求 {id}：{summary}。\n只有用户本人能确认：在 hibernut 窗口里，或在自己的终端里运行 `hibernut approve {id}`。请告诉用户，不要替用户确认。之后可以用 check_request 查看结果。",
+        "Created request {id}: {summary}.\nOnly the user can approve it: in the hibernut window, or with `hibernut approve {id}` in their own terminal. Tell them, and don't do it for them. Then call check_request for the result."
     ))
 }
 

@@ -871,14 +871,32 @@ fn update(check_only: bool, yes: bool) -> Result<()> {
     Ok(())
 }
 
+fn at_terminal() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdin())
+}
+
+/// For what only the user may do, never an AI tool that runs commands for them:
+/// those have no terminal.
+fn only_at_terminal() -> Result<()> {
+    if at_terminal() {
+        return Ok(());
+    }
+    Err(crate::archive::why(
+        "needs_terminal",
+        s(
+            "这一步只能由用户本人来做：请用户在自己的终端里运行这条命令，或者在 hibernut 窗口里操作。",
+            "Only the user can do this: in the hibernut window, or by running this command in their own terminal.",
+        ),
+    ))
+}
+
 fn confirm(q: &str) -> Result<bool> {
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
+    if !at_terminal() {
         bail!(
             "{}",
             s(
-                "检测到非交互终端，请加上 --yes（-y）确认执行，或用 --dry-run 预览。",
-                "Non-interactive stdin detected; pass --yes (-y) to confirm, or --dry-run to preview."
+                "没有执行：这一步需要用户确认，但这里没有终端可以问。请用户在自己的终端里运行；自己写的脚本可以加 --yes（-y）。用 --dry-run 可以先看会怎样。",
+                "Nothing was done: this needs the user's yes, and there is no terminal to ask in. The user can run it in their own terminal, or with --yes (-y) in a script of theirs. --dry-run shows what would happen."
             )
         );
     }
@@ -1149,6 +1167,7 @@ fn run(cli: Cli) -> Result<()> {
             match cmd {
                 KeyCmd::Recover => {}
                 KeyCmd::Show => {
+                    only_at_terminal()?;
                     println!("{}\n", recovery_key_intro());
                     println!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
                 }
@@ -1166,6 +1185,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 KeyCmd::Passphrase { passphrase_stdin } => set_passphrase(&mut e, passphrase_stdin)?,
                 KeyCmd::Saved => {
+                    only_at_terminal()?;
                     e.confirm_recovery_key()?;
                     println!("{}", s("✓ 好的", "✓ Got it"));
                 }
@@ -1223,6 +1243,11 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             };
             let r = e.index.request(&id)?.context(s("找不到这个请求", "No such request"))?;
+            // Who asked could say yes to itself otherwise.
+            only_at_terminal()?;
+            if r.status == "pending" && !confirm(&t!("AI 请求：{}。同意？", "An AI asks: {}. Approve?", r.summary))? {
+                return Ok(());
+            }
             println!("{}", t!("执行：{}", "Running: {}", r.summary));
             let out = crate::mcp::execute_request(&mut e, &r.id)?;
             println!("✓ {out}");
@@ -1276,8 +1301,12 @@ fn resolve_version(e: &Engine, row: &crate::index::SessionRow, v: &str) -> Resul
 }
 
 /// Before the first originals go: show the recovery key, and have the user
-/// confirm that it's saved. `yes`: they did, by asking for no questions.
-fn confirm_recovery_key(e: &mut Engine, yes: bool) -> Result<bool> {
+/// confirm that it's saved. Without a terminal it would end up in a log or with
+/// an AI, and nobody would have saved it.
+fn confirm_recovery_key(e: &mut Engine) -> Result<bool> {
+    if !at_terminal() {
+        bail!(crate::crypto::KeyError::RecoveryKeyUnconfirmed);
+    }
     eprintln!("\n{}\n", recovery_key_intro());
     eprintln!("  {}\n", crate::crypto::pretty_recovery_key(&e.store.keys().recovery_key()));
     eprintln!(
@@ -1287,7 +1316,7 @@ fn confirm_recovery_key(e: &mut Engine, yes: bool) -> Result<bool> {
             "Archiving removes the original files. If this computer breaks or gets lost, only this key or the backup passphrase opens the archived sessions."
         )
     );
-    if !yes && !confirm(s("已经把恢复密钥保存好了？", "Have you saved the recovery key?"))? {
+    if !confirm(s("已经把恢复密钥保存好了？", "Have you saved the recovery key?"))? {
         return Ok(false);
     }
     e.confirm_recovery_key()?;
@@ -1689,7 +1718,7 @@ fn status(json: bool) -> Result<()> {
     if o.pending_requests > 0 {
         println!(
             "{}",
-            t!("\n  ! 有 {} 个 AI 请求等你确认：hibernut approve", "\n  ! {} AI requests waiting for approval: hibernut approve", o.pending_requests)
+            t!("\n  ! 有 {} 个 AI 请求等用户本人确认：在 hibernut 窗口里，或在自己的终端里运行 hibernut approve", "\n  ! {} AI requests are waiting for the user: in the hibernut window, or with hibernut approve in their own terminal", o.pending_requests)
         );
     }
     if o.put_away_ready_sessions > 0 {

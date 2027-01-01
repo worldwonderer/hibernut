@@ -66,8 +66,8 @@ impl std::fmt::Display for KeyError {
                 "The backups here have no usable key file, so a passphrase can't open them. Run `hibernut key passphrase` on the first computer, or `hibernut key recover` on this one to enter the recovery key, then add this location again"
             ),
             KeyError::RecoveryKeyUnconfirmed => crate::t!(
-                "归档会移除原文件，请先保存恢复密钥：运行 `hibernut key export <文件>`，或在 hibernut 界面里确认已保存",
-                "Archiving removes the original files, so save your recovery key first: run `hibernut key export <file>`, or confirm in the hibernut window that you saved it"
+                "归档会移除原文件，所以要先由用户本人保存恢复密钥：在 hibernut 窗口里，或在自己的终端里运行 `hibernut key export <文件>`",
+                "Archiving removes the original files, so the user has to save the recovery key first: in the hibernut window, or with `hibernut key export <file>` in their own terminal"
             ),
         })
     }
