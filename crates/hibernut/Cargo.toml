@@ -1,6 +1,6 @@
 [package]
 name = "hibernut"
-description = "Compress, back up and archive your AI coding sessions (Claude Code, Codex, Antigravity). Let old sessions hibernate, wake them anytime."
+description = "Local encrypted archive, verbatim search, MCP memory, and token analytics for Claude Code, Codex, and Antigravity sessions."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
