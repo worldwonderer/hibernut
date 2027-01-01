@@ -1,0 +1,12 @@
+{
+  "name": "hibernut",
+  "owner": { "name": "worldwonderer" },
+  "description": "Find past AI coding sessions, count their tokens, and see the space they take",
+  "plugins": [
+    {
+      "name": "hibernut",
+      "source": "./",
+      "description": "Search your past Claude Code, Codex and Antigravity sessions, and see token usage and disk space. Needs hibernut: https://github.com/worldwonderer/hibernut"
+    }
+  ]
+}
