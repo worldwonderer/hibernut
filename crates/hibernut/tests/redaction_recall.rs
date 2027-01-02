@@ -518,6 +518,70 @@ fn a_growing_session_only_writes_what_is_new() {
     assert_eq!(rows(&e).into_iter().map(|r| (r.1, r.3)).collect::<Vec<_>>(), now.into_iter().map(|r| (r.1, r.3)).collect::<Vec<_>>());
 }
 
+/// A session with very many passages, as `says` has them.
+fn long_session(turns: usize) -> Vec<Say> {
+    (0..turns).flat_map(|i| [user(format!("question {i} about module{i}")), ai(format!("module{i}: {}", "it is fine because of the checkpoint. ".repeat(40)))]).collect()
+}
+
+/// Making vectors can be stopped within a session, and goes on where it was.
+#[test]
+fn a_long_session_gets_its_vectors_bit_by_bit() {
+    let w = World::new(true);
+    w.claude(&numbered(1), "/w/x", &long_session(200));
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    let rep = memory::read_texts(&mut e, &no_progress).unwrap();
+    let total = rep.chunks_written;
+    assert!(total > 150, "{total}");
+    assert_eq!((rep.indexed_sessions, rep.chunks_embedded, rep.remaining_sessions), (1, 0, 1));
+
+    // hibernut is closed after the first few.
+    let asked = std::cell::Cell::new(0);
+    let rep = memory::embed(&mut e, &|| asked.replace(asked.get() + 1) < 1).unwrap();
+    let first = rep.chunks_embedded;
+    assert!(first > 0 && first < total && !rep.paused && rep.remaining_sessions == 1, "{rep:?}");
+    let st = e.memory_status().unwrap();
+    assert_eq!((st.embedded_sessions, st.embedded_chunks as usize), (0, first));
+    drop(e);
+
+    // Started again, and then paused on the way: both settings are heeded.
+    let mut e = w.engine(|_| ());
+    let seen = std::sync::Mutex::new(vec![]);
+    let other = w.engine(|_| ());
+    let rep = e
+        .memory_backfill(None, &|stage, done, all, _| {
+            seen.lock().unwrap().push((stage.to_string(), done, all));
+            if done > 0 {
+                let c = rusqlite::Connection::open(w.paths().data_dir.join("index.db")).unwrap();
+                c.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('memory_paused', '1')", []).unwrap();
+            }
+        })
+        .unwrap();
+    assert!(rep.paused && rep.chunks_embedded == first && rep.remaining_sessions == 1, "{rep:?}");
+    assert_eq!(seen.into_inner().unwrap(), [("embed".to_string(), 0, total - first), ("embed".to_string(), first, total - first)]);
+    assert!(memory::paused(&other).unwrap());
+
+    // Asked for all the same, the rest is done, and nothing twice.
+    let rep = e.memory_backfill(None, &no_progress).unwrap();
+    assert_eq!((rep.chunks_embedded, rep.indexed_sessions, rep.remaining_sessions, rep.paused), (total - 2 * first, 1, 0, false));
+    let st = e.memory_status().unwrap();
+    assert_eq!((st.embedded_sessions, st.embedded_chunks as usize, st.unembedded_sessions), (1, total, 0));
+}
+
+/// A backup keeps others waiting: it doesn't make the vectors of a whole library.
+#[test]
+fn a_backup_leaves_most_vectors_for_later() {
+    let w = World::new(true);
+    w.claude(&numbered(1), "/w/x", &long_session(600));
+    let mut e = w.engine(|_| ());
+    e.backup(None, "manual", &no_progress).unwrap();
+    let st = e.memory_status().unwrap();
+    assert!(st.total_chunks > 400 && st.embedded_chunks > 0 && st.embedded_chunks < 350, "{st:?}");
+    assert_eq!((st.pending_sessions, st.embedded_sessions, e.store.local.list("memory").unwrap().len()), (0, 0, 0));
+    let rep = memory::embed(&mut e, &|| true).unwrap();
+    assert_eq!((rep.chunks_embedded as u64, rep.packs_written), (st.total_chunks - st.embedded_chunks, 1));
+}
+
 /// `search` covers all of a session, however much is said and shown in it.
 #[test]
 fn search_reads_long_sessions_to_the_end() {
@@ -860,7 +924,7 @@ fn a_rebuild_keeps_what_was_said_since_the_backup() {
     let drive = w.base().join("drive");
     std::fs::create_dir_all(&drive).unwrap();
     e.add_destination(Destination { name: "drive".into(), kind: DestinationKind::Folder { path: drive } }, Some("correct horse battery")).unwrap();
-    memory::rebuild(&mut e, &no_progress).unwrap();
+    memory::rebuild(&mut e, true, &no_progress).unwrap();
     e.backup(None, "manual", &no_progress).unwrap();
     e.sync(&no_progress).unwrap();
     assert!(e.store.local.list("memory").unwrap().len() == 1);

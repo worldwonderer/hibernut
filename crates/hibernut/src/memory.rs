@@ -49,6 +49,9 @@ const TARGET_CHUNK_CHARS: usize = 1350;
 const MAX_CHUNK_CHARS: usize = 2100;
 const MAX_SEQ_TOKENS: usize = 384;
 const EMBED_BATCH_SIZE: usize = 8;
+/// Passages whose vectors are stored together: what is lost at most when
+/// hibernut is closed, and how long a pause takes to have an effect.
+const EMBED_SLICE: usize = 64;
 const CANDIDATE_LIMIT: usize = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1592,10 +1595,13 @@ fn store_chunks(index: &Index, row: &SessionRow, chunks: &[ChunkRecord], unreada
 
 /// Add vectors to passages of a session (id, scale, vector). The session has
 /// them once none is missing, unless its text has changed since it was read.
-fn store_vectors(index: &Index, key: &str, fingerprint: &str, model_id: &str, dims: usize, vectors: &[(i64, f32, Vec<u8>)]) -> Result<bool> {
+/// Says how many were stored (a passage may be gone by now), and whether the
+/// session has all of its vectors.
+fn store_vectors(index: &Index, key: &str, fingerprint: &str, model_id: &str, dims: usize, vectors: &[(i64, f32, Vec<u8>)]) -> Result<(usize, bool)> {
     index.atomically(|| {
+        let mut stored = 0;
         for (id, scale, vec) in vectors {
-            index
+            stored += index
                 .conn
                 .prepare_cached("INSERT OR REPLACE INTO memory_vectors(chunk_id, model_id, dims, scale, vec) SELECT id,?3,?4,?5,?6 FROM memory_chunks WHERE id=?1 AND key=?2")?
                 .execute(params![id, key, model_id, dims as i64, *scale as f64, vec])?;
@@ -1604,7 +1610,7 @@ fn store_vectors(index: &Index, key: &str, fingerprint: &str, model_id: &str, di
             .conn
             .prepare_cached(&format!("UPDATE memory_sources SET model_id=?2 WHERE key=?1 AND fingerprint=?3 AND NOT EXISTS({NO_VECTOR})"))?
             .execute(params![key, model_id, fingerprint])?;
-        Ok(n == 1)
+        Ok((stored, n == 1))
     })
 }
 
@@ -1692,8 +1698,8 @@ fn todo(index: &Index, model: &str) -> Result<Vec<(String, bool)>> {
 fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
     let messages = match engine.read_transcript(&row.key, None) {
         Ok((_, m)) => m,
-        // There is nothing to find in it, now or later.
-        Err(e) if crate::archive::code_of(&e) == crate::archive::OLD_FORMAT => vec![],
+        // There is nothing to find in it as it is.
+        Err(e) if matches!(crate::archive::code_of(&e), crate::archive::OLD_FORMAT | crate::archive::NO_MESSAGES) => vec![],
         Err(e) => {
             // Keep what an earlier version of it said, and don't try again at once.
             let n = engine.index.conn.execute(
@@ -1717,10 +1723,13 @@ fn index_text(engine: &Engine, row: &SessionRow) -> Result<usize> {
 }
 
 /// Give the passages of an indexed session the vectors they lack, from the text
-/// already in the index.
-fn embed_session(engine: &Engine, key: &str, embedder: &ActiveEmbedder) -> Result<usize> {
+/// already in the index. They are stored a slice at a time, so one that was
+/// stopped goes on where it was: `go_on` is asked before each slice, and `done`
+/// told how many passages it had. Says how many vectors were stored, and
+/// whether none is missing now.
+fn embed_session(engine: &Engine, key: &str, embedder: &ActiveEmbedder, go_on: &dyn Fn() -> bool, mut done: impl FnMut(usize)) -> Result<(usize, bool)> {
     let ix = &engine.index;
-    let Some((fp, title)) = ix.conn.prepare_cached("SELECT fingerprint, title FROM memory_sources WHERE key=?")?.query_row([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(0) };
+    let Some((fp, title)) = ix.conn.prepare_cached("SELECT fingerprint, title FROM memory_sources WHERE key=?")?.query_row([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok((0, false)) };
     let passages: Vec<(i64, String)> = ix
         .conn
         .prepare_cached(&format!("SELECT id, body, segs FROM memory_chunks WHERE id IN ({NO_VECTOR}) ORDER BY chunk_idx"))?
@@ -1730,16 +1739,33 @@ fn embed_session(engine: &Engine, key: &str, embedder: &ActiveEmbedder) -> Resul
         })?
         .collect::<Result<_, _>>()?;
     let (ids, texts): (Vec<i64>, Vec<String>) = passages.into_iter().unzip();
-    let vectors: Vec<(i64, f32, Vec<u8>)> = ids
-        .into_iter()
-        .zip(embedder.embed_passages(&texts)?)
-        .map(|(id, v)| {
-            let (scale, bytes) = quantize_int8(&v);
-            (id, scale, bytes)
-        })
-        .collect();
-    let stored = store_vectors(ix, key, &fp, embedder.model_id(), embedder.dims(), &vectors)?;
-    Ok(if stored { vectors.len() } else { 0 })
+    if ids.is_empty() {
+        return store_vectors(ix, key, &fp, embedder.model_id(), embedder.dims(), &[]);
+    }
+    let (mut stored, mut complete) = (0, false);
+    for (ids, texts) in ids.chunks(EMBED_SLICE).zip(texts.chunks(EMBED_SLICE)) {
+        if !go_on() {
+            break;
+        }
+        let vectors: Vec<(i64, f32, Vec<u8>)> = ids
+            .iter()
+            .zip(embedder.embed_passages(texts)?)
+            .map(|(id, v)| {
+                let (scale, bytes) = quantize_int8(&v);
+                (*id, scale, bytes)
+            })
+            .collect();
+        let (n, all) = store_vectors(ix, key, &fp, embedder.model_id(), embedder.dims(), &vectors)?;
+        stored += n;
+        complete = all;
+        done(ids.len());
+        if n == 0 {
+            // It was read again meanwhile, and these passages are no more. The
+            // next round takes the new ones.
+            break;
+        }
+    }
+    Ok((stored, complete))
 }
 
 /// Give a session backed up here the encrypted pack that lets another computer
@@ -1965,14 +1991,66 @@ pub fn catch_up(engine: &Engine, budget: std::time::Duration, mut go_on: impl Fn
 
 /// Bring up to `max_sessions` sessions up to date: first the text of all of
 /// them, then their vectors if there is a model.
-pub fn backfill(engine: &mut Engine, max_sessions: Option<usize>, respect_pause: bool, progress: Progress) -> Result<BackfillReport> {
+pub fn backfill(engine: &mut Engine, max_sessions: Option<usize>, progress: Progress) -> Result<BackfillReport> {
+    run(engine, &Extent { max_sessions, ..ALL }, progress)
+}
+
+/// The text of every session, which takes seconds. Vectors can take hours, so
+/// they are left to `embed`; `remaining_sessions` are those that lack them.
+pub fn read_texts(engine: &mut Engine, progress: Progress) -> Result<BackfillReport> {
+    run(engine, &Extent { vectors: false, ..ALL }, progress)
+}
+
+/// Like `backfill`, for as long as `go_on` says: it is asked every few seconds.
+pub fn embed(engine: &mut Engine, go_on: &dyn Fn() -> bool) -> Result<BackfillReport> {
+    run(engine, &Extent { pause: Pause::Any, go_on, ..ALL }, &crate::engine::no_progress)
+}
+
+/// Which pause stops `run`.
+#[derive(Clone, Copy, PartialEq)]
+enum Pause {
+    Any,
+    /// Who starts it while only indexing is paused wants it done now. Pausing
+    /// it afterwards stops it.
+    Later,
+    Never,
+}
+
+/// How far `run` goes.
+struct Extent<'a> {
+    max_sessions: Option<usize>,
+    vectors: bool,
+    pause: Pause,
+    go_on: &'a dyn Fn() -> bool,
+}
+
+const ALL: Extent<'static> = Extent { max_sessions: None, vectors: true, pause: Pause::Later, go_on: &|| true };
+
+/// How many passages of each session have no vector of `model`.
+fn without_vectors(index: &Index, model: &str) -> Result<HashMap<String, usize>> {
+    let mut st = index
+        .conn
+        .prepare_cached("SELECT c.key, COUNT(*) FROM memory_chunks c WHERE NOT EXISTS(SELECT 1 FROM memory_vectors v WHERE v.chunk_id=c.id AND v.model_id=?1) GROUP BY c.key")?;
+    let rows = st.query_map([model], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as usize)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn run(engine: &mut Engine, extent: &Extent, progress: Progress) -> Result<BackfillReport> {
+    let Extent { max_sessions, vectors, pause, go_on } = *extent;
     let _ = engine.reload();
-    if respect_pause && engine.cfg.paused {
+    // Before the model is loaded, which takes a while.
+    let index_paused = |engine: &Engine| engine.index.kv_get("memory_paused").is_ok_and(|v| v.as_deref() == Some("1"));
+    let was_paused = pause == Pause::Later && index_paused(engine);
+    let paused = |engine: &Engine| {
+        pause != Pause::Never && (crate::config::Config::load_or_init(&engine.paths).is_ok_and(|c| c.paused) || !was_paused && index_paused(engine))
+    };
+    if pause != Pause::Never && engine.cfg.paused {
         return Ok(BackfillReport { paused: true, mode: status(engine)?.mode, ..Default::default() });
     }
     let removed_sessions = drop_orphans(engine)?;
     let embedder = ActiveEmbedder::try_load(&engine.paths);
-    let mut todo = todo(&engine.index, embedder.as_ref().map(|e| e.model_id()).unwrap_or(""))?;
+    let model = embedder.as_ref().map(|e| e.model_id()).unwrap_or("");
+    let mut todo = todo(&engine.index, if vectors { model } else { "" })?;
     let total: i64 = engine.index.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
     let cap = max_sessions.unwrap_or(todo.len()).min(todo.len());
     let mut rep = BackfillReport {
@@ -1983,16 +2061,15 @@ pub fn backfill(engine: &mut Engine, max_sessions: Option<usize>, respect_pause:
         ..Default::default()
     };
     todo.truncate(cap);
-    let paused = |i: usize| respect_pause && i % 4 == 3 && crate::config::Config::load_or_init(&engine.paths).is_ok_and(|c| c.paused);
-
     let texts: Vec<&String> = todo.iter().filter(|t| t.1).map(|t| &t.0).collect();
     let mut failed: HashSet<&String> = HashSet::new();
-    if !texts.is_empty() || embedder.is_none() {
+    let only_text = embedder.is_none() || !vectors;
+    if !texts.is_empty() || only_text {
         progress("index", 0, texts.len(), "");
     }
     for (i, key) in texts.iter().enumerate() {
-        if paused(i) {
-            rep.paused = true;
+        if i % 4 == 3 && (paused(engine) || !go_on()) {
+            rep.paused = paused(engine);
             rep.remaining_sessions += cap - i;
             return Ok(rep);
         }
@@ -2000,7 +2077,7 @@ pub fn backfill(engine: &mut Engine, max_sessions: Option<usize>, respect_pause:
         match index_text(engine, &row) {
             Ok(n) => {
                 rep.chunks_written += n;
-                rep.indexed_sessions += embedder.is_none() as usize;
+                rep.indexed_sessions += only_text as usize;
                 rep.packs_written += ensure_pack(engine, key, embedder.is_some()).unwrap_or(false) as usize;
             }
             Err(e) => {
@@ -2013,30 +2090,57 @@ pub fn backfill(engine: &mut Engine, max_sessions: Option<usize>, respect_pause:
         progress("index", i + 1, texts.len(), key);
     }
     let Some(embedder) = &embedder else { return Ok(rep) };
+    if !vectors {
+        let c = coverage(&engine.index, embedder.model_id())?;
+        rep.remaining_sessions = (c.discovered_sessions - c.embedded_sessions) as usize;
+        return Ok(rep);
+    }
 
     // This takes a while and all the cores it gets: let everything else go first.
-    crate::util::background_thread();
-    progress("embed", 0, cap, "");
+    crate::util::patient_thread();
+    // Counted in passages: one session may have thousands, and most have a few.
+    let lacking = without_vectors(&engine.index, embedder.model_id())?;
+    let lacks = |key: &String| lacking.get(key).copied().unwrap_or(0);
+    let total: usize = todo.iter().map(|t| lacks(&t.0)).sum();
+    let mut before = 0;
+    let shown = std::cell::Cell::new(0);
+    progress("embed", 0, total, "");
     for (i, (key, _)) in todo.iter().enumerate() {
-        if paused(i) {
-            rep.paused = true;
-            rep.remaining_sessions += cap - i;
-            return Ok(rep);
-        }
-        match embed_session(engine, key, embedder) {
-            Ok(n) => {
+        let stopped = std::cell::Cell::new(false);
+        let may = || {
+            stopped.set(paused(engine) || !go_on());
+            !stopped.get()
+        };
+        let mut done = before;
+        let res = embed_session(engine, key, embedder, &may, |n| {
+            done += n;
+            shown.set(done.min(total));
+            progress("embed", shown.get(), total, key);
+        });
+        match res {
+            Ok((n, complete)) => {
                 rep.chunks_embedded += n;
-                rep.indexed_sessions += !failed.contains(key) as usize;
+                if stopped.get() {
+                    rep.paused = paused(engine);
+                    rep.remaining_sessions += cap - i;
+                    return Ok(rep);
+                }
+                rep.indexed_sessions += (complete && !failed.contains(key)) as usize;
                 rep.packs_written += ensure_pack(engine, key, true).unwrap_or(false) as usize;
             }
             Err(e) => rep.failed.push((key.clone(), format!("{e:#}"))),
         }
-        progress("embed", i + 1, cap, key);
+        before += lacks(key);
+    }
+    if shown.get() < total {
+        // Some failed, or changed meanwhile.
+        progress("embed", total, total, "");
     }
     Ok(rep)
 }
 
-pub fn rebuild(engine: &mut Engine, progress: Progress) -> Result<BackfillReport> {
+/// Read everything anew. Without `vectors`, those are left to `embed`.
+pub fn rebuild(engine: &mut Engine, vectors: bool, progress: Progress) -> Result<BackfillReport> {
     engine.index.conn.execute_batch(
         "BEGIN IMMEDIATE;
          DELETE FROM memory_vectors;
@@ -2054,7 +2158,7 @@ pub fn rebuild(engine: &mut Engine, progress: Progress) -> Result<BackfillReport
             }
         }
     }
-    let mut rep = backfill(engine, None, false, progress)?;
+    let mut rep = run(engine, &Extent { vectors, pause: Pause::Never, ..ALL }, progress)?;
     engine.index.tidy()?;
     // Also what came from the packs.
     let st = status(engine)?;
@@ -2077,12 +2181,17 @@ pub fn index_keys_incremental(engine: &Engine, keys: &[String]) -> Result<()> {
         let Some(row) = engine.index.session(key)? else { continue };
         let _ = index_text(engine, &row);
     }
-    // Keep a huge first backup snappy: the rest get their vectors, and with
-    // them their pack, in the background.
-    const EMBED_NOW: usize = 32;
+    // Nobody else can back up or archive meanwhile, so only a few passages:
+    // the rest get their vectors, and with them their pack, in the background.
+    const EMBED_NOW: usize = 256;
     if let Some(emb) = &embedder {
-        for key in keys.iter().filter(|k| due.contains_key(*k)).take(EMBED_NOW) {
-            let _ = embed_session(engine, key, emb);
+        let done = std::cell::Cell::new(0);
+        let room = || done.get() < EMBED_NOW;
+        for key in keys.iter().filter(|k| due.contains_key(*k)) {
+            if !room() {
+                break;
+            }
+            let _ = embed_session(engine, key, emb, &room, |n| done.set(done.get() + n));
         }
     }
     for key in keys {

@@ -297,6 +297,20 @@ pub fn background_thread() {
     }
 }
 
+/// Like `background_thread`, for work that takes hours and that someone waits
+/// for. On a Mac that one keeps to the slow cores and made vectors at a third
+/// of the speed; this gives way to what is being used, and is as fast as any
+/// other thread if nothing is.
+pub fn patient_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: only changes the calling thread's priority.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    background_thread();
+}
+
 
 /// `~/…` for paths under the home folder, for display.
 pub fn tilde(p: &std::path::Path) -> String {

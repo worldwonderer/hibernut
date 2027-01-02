@@ -483,6 +483,78 @@ fn an_empty_conversation_says_so() {
     assert_eq!(said(&e), "There are no messages in this session");
 }
 
+/// One where nothing was said is no session that can't be read: no warning, and
+/// it isn't tried again and again. One that lost the file with its messages is.
+#[test]
+fn an_empty_conversation_is_not_an_unreadable_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let id = |n: u32| format!("2c81d0e4-1111-4222-8333-00000000000{n}");
+    let db = |n: u32, steps: u32| {
+        let p = base.join(format!("agy-ide/conversations/{}.db", id(n)));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY)").unwrap();
+        (0..steps).for_each(|i| assert_eq!(c.execute("INSERT INTO steps VALUES(?)", [i]).unwrap(), 1));
+        drop(c);
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(SystemTime::now() - Duration::from_secs(45 * 86_400)).unwrap();
+    };
+    // Empty; with steps of its own; with steps only Antigravity's list knows of.
+    for (n, steps) in [(1, 0), (2, 3), (3, 0)] {
+        db(n, steps);
+    }
+    let list = rusqlite::Connection::open(base.join("agy-ide/conversation_summaries.db")).unwrap();
+    list.execute_batch(&format!(
+        "CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, workspace_uris TEXT);
+         INSERT INTO conversation_summaries VALUES('{}','','',0,''),('{}','','',5,'')",
+        id(1),
+        id(3)
+    ))
+    .unwrap();
+    drop(list);
+    let mut e = engine(base);
+    e.scan(&no_progress).unwrap();
+    let unreadable = |e: &Engine| {
+        let mut st = e.index.conn.prepare("SELECT key FROM memory_sources WHERE unreadable ORDER BY key").unwrap();
+        let keys = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        keys.map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let key = |n: u32| format!("agy-ide:{}", id(n));
+    let rep = hibernut::memory::read_texts(&mut e, &no_progress).unwrap();
+    assert_eq!((rep.failed.len(), unreadable(&e)), (2, vec![key(2), key(3)]));
+    let c = hibernut::memory::engine_coverage(&e).unwrap();
+    assert_eq!((c.discovered_sessions, c.unreadable_sessions, c.complete), (3, 2, true));
+    let said = |e: &Engine, n: u32| e.transcript(&key(n), None).unwrap_err().to_string();
+    assert_eq!(said(&e, 1), "There are no messages in this session");
+    assert!(said(&e, 2).contains("is missing") && said(&e, 3).contains("is missing"), "{} {}", said(&e, 2), said(&e, 3));
+
+    // Their archives are what they were.
+    assert_eq!(e.archive(&[key(1), key(2), key(3)], ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 3);
+    hibernut::memory::read_texts(&mut e, &no_progress).unwrap();
+    assert_eq!((said(&e, 1).as_str(), unreadable(&e)), ("There are no messages in this session", vec![key(2), key(3)]));
+    assert!(said(&e, 2).contains("is missing") && said(&e, 3).contains("is missing"), "{} {}", said(&e, 2), said(&e, 3));
+}
+
+/// Something was said only after the first backup: that version is still empty.
+#[test]
+fn a_version_from_before_the_first_message_is_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    let p = base.join(format!("agy-ide/conversations/{ID}.db"));
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&p).unwrap().execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY)").unwrap();
+    let key = format!("agy-ide:{ID}");
+    let mut e = engine(base);
+    e.backup(None, "manual", &no_progress).unwrap();
+    let first = e.index.all_snapshots().unwrap().remove(0).id;
+    conversation(base, ID);
+    e.scan(&no_progress).unwrap();
+    e.backup(None, "manual", &no_progress).unwrap();
+    assert_eq!(e.index.all_snapshots().unwrap().len(), 2);
+    assert!(e.transcript(&key, None).unwrap().1[0].text.contains("question of"));
+    assert_eq!(e.transcript(&key, Some(&first)).unwrap_err().to_string(), "There are no messages in this session");
+}
+
 /// Whichever of Claude's two folders is set, now or when a session was
 /// archived, it goes where Claude looks for it.
 #[test]

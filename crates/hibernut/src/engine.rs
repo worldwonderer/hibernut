@@ -1970,7 +1970,15 @@ impl Engine {
     /// Read the conversation into `parsed`, from disk if it's here, else from its backup.
     fn read_conversation(&self, key: &str, snapshot: Option<&str>, mut parsed: Parsed) -> Result<(SessionRow, Parsed)> {
         let row = self.index.session(key)?.with_context(|| crate::t!("找不到会话", "Session not found"))?;
-        let empty = || crate::t!("这个会话里没有任何对话内容", "There are no messages in this session");
+        // Without the file its text is in, a conversation is empty only if the
+        // tool counts no steps in it either.
+        let no_text = |steps: Option<u32>| match steps {
+            Some(0) => why(archive::NO_MESSAGES, crate::t!("这个会话里没有任何对话内容", "There are no messages in this session")),
+            Some(_) => anyhow::anyhow!("{}", crate::t!("这个会话的对话记录文件不见了，hibernut 读不出里面的文字", "The file with this session's messages is missing, so hibernut can't read its text")),
+            None => anyhow::anyhow!("{}", crate::t!("这个会话里没有任何对话内容", "There are no messages in this session")),
+        };
+        let agy = row.agent == AgentKind::Agy;
+        let mut steps = None;
         let mut here = false;
         if row.state == State::Local && snapshot.is_none() {
             if let Some(root) = self.root(&row.root) {
@@ -1989,6 +1997,7 @@ impl Engine {
                         return Ok((row, parsed.finish()));
                     }
                     readable_format(row.agent, &row.session_id, &rels)?;
+                    steps = agy.then(|| agents::agy::steps(&root.path, &row.session_id)).flatten();
                     here = true;
                 }
             }
@@ -1998,7 +2007,7 @@ impl Engine {
             None if !row.snapshot.is_empty() => row.snapshot.clone(),
             None => match self.index.latest_snapshot(&row.root, &row.session_id)? {
                 Some(s) => s.id,
-                None if here => bail!("{}", empty()),
+                None if here => return Err(no_text(steps)),
                 None => {
                     let root = self.root(&row.root).filter(|_| row.state == State::Local);
                     let unread = root.and_then(|r| first_unread(&r, agents::look(&r).unread));
@@ -2010,7 +2019,10 @@ impl Engine {
         self.find_packs_of(&m)?;
         let rels = m.rels();
         readable_format(row.agent, &row.session_id, &rels)?;
-        let p = agents::primary_file(row.agent, &row.session_id, &rels).with_context(empty)?;
+        // Of a version in the backup, its steps were noted as its turns
+        // (`agy::describe`), if there was a database to count them in.
+        let steps = || if here { steps } else { (agy && rels.contains(&format!("conversations/{}.db", row.session_id))).then_some(m.meta.turns) };
+        let p = agents::primary_file(row.agent, &row.session_id, &rels).ok_or_else(|| no_text(steps()))?;
         // The parser takes an error for the end. A copy that can't be read
         // mustn't pass for a conversation without messages.
         let open = |rel: &String| Watched { inner: self.file_reader(m.files.iter().find(|f| f.stat.rel == *rel).unwrap()), error: None };
@@ -5349,11 +5361,11 @@ impl Engine {
     }
 
     pub fn memory_backfill(&mut self, max_sessions: Option<usize>, progress: Progress) -> Result<crate::memory::BackfillReport> {
-        crate::memory::backfill(self, max_sessions, true, progress)
+        crate::memory::backfill(self, max_sessions, progress)
     }
 
     pub fn memory_rebuild(&mut self, progress: Progress) -> Result<crate::memory::BackfillReport> {
-        crate::memory::rebuild(self, progress)
+        crate::memory::rebuild(self, true, progress)
     }
 
     pub fn recall(&self, query: &crate::memory::RecallQuery) -> Result<crate::memory::RecallResult> {

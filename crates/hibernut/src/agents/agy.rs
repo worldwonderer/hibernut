@@ -212,15 +212,28 @@ pub struct Summary {
     pub workspace: String,
 }
 
-/// conversation_summaries.db, without taking any lock.
 fn open_summaries(root: &Path) -> Option<rusqlite::Connection> {
-    let db = root.join("conversation_summaries.db");
+    open_read_only(&root.join("conversation_summaries.db"))
+}
+
+/// One of Antigravity's databases, without taking any lock.
+fn open_read_only(db: &Path) -> Option<rusqlite::Connection> {
     if !db.exists() {
         return None;
     }
     let uri = format!("file:{}?mode=ro&immutable=1", db.display());
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
     rusqlite::Connection::open_with_flags(uri, flags).ok()
+}
+
+/// How many steps a conversation has, by Antigravity's list and by its own
+/// database; the greater, as either may lag behind. None if neither says.
+pub fn steps(root: &Path, id: &str) -> Option<u32> {
+    let listed = open_summaries(root)
+        .and_then(|c| c.query_row("SELECT step_count FROM conversation_summaries WHERE conversation_id=?", [id], |r| r.get::<_, i64>(0)).ok());
+    let own = open_read_only(&root.join(format!("conversations/{id}.db")))
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM steps", [], |r| r.get::<_, i64>(0)).ok());
+    listed.max(own).map(|n| n.clamp(0, u32::MAX as i64) as u32)
 }
 
 /// Read titles from conversation_summaries.db.
@@ -253,7 +266,9 @@ pub fn summaries(root: &Path) -> HashMap<String, Summary> {
 pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>) -> Result<(Meta, String)> {
     let mut meta = Meta::default();
     let mut text = String::new();
-    if let Some(t) = super::primary_file(root.agent, &found.id, &found.rels()) {
+    let main = super::primary_file(root.agent, &found.id, &found.rels());
+    let has_text = main.is_some();
+    if let Some(t) = main {
         let parsed = crate::transcript::parse_file(root.agent, &root.path.join(&t), crate::transcript::FULL_BUDGET)?;
         text = crate::transcript::search_text(&parsed.turns);
         meta = parsed.meta;
@@ -272,6 +287,11 @@ pub fn describe(root: &Root, found: &Found, summaries: &HashMap<String, Summary>
         if meta.turns == 0 {
             meta.turns = s.steps;
         }
+    }
+    if !has_text {
+        // Tells an empty conversation from one whose text is missing, also once
+        // it is only in a backup.
+        meta.turns = steps(&root.path, &found.id).unwrap_or(0);
     }
     meta.origin = if root.label == "agy-ide" { crate::t!("Antigravity 应用", "Antigravity app") } else { "agy".into() };
     if meta.title.is_empty() {
