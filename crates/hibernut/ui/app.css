@@ -1078,7 +1078,12 @@ input[type=checkbox]:indeterminate {
 .held { padding: 16px 20px; }
 .held h3 { margin: 0 0 6px; font: 600 12.5px/18px var(--font); }
 .held ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; line-height: 18px; }
-.held li { display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.held .fine { margin: 0 0 10px; }
+/* A time goes beside the title; a reason in words goes below it. */
+.held li { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 16px; overflow-wrap: anywhere; }
+.held li > * { flex: 1 1 100%; }
+.held li.until > .t { flex: 1 1 0; }
+.held li.until > .muted { flex: none; }
 .sheet-foot {
   flex: none;
   display: flex;

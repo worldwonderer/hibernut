@@ -559,7 +559,7 @@ where
     {
         let mut j = app.job.lock().unwrap();
         if j.running {
-            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label(&j.kind)), None));
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("hibernut 正在{}，请等它结束后再试。", "hibernut is {}. Try again when that is done.", job_label(&j.kind)), None));
         }
         *j = Job { running: true, kind: kind.into(), started: now_ms(), ..Default::default() };
     }
@@ -613,7 +613,7 @@ fn job_label(k: &str) -> &'static str {
         "prune" => s("清理", "cleaning up"),
         "verify" => s("校验", "verifying"),
         "update" => s("更新", "updating"),
-        "memory-enable" => s("启用语义检索", "enabling semantic search"),
+        "memory-enable" => s("启用语义搜索", "enabling semantic search"),
         "memory-backfill" => s("建立语义索引", "indexing sessions"),
         "memory-rebuild" => s("重建搜索索引", "rebuilding the search index"),
         "request" => s("处理 AI 的请求", "carrying out an AI request"),
@@ -1364,7 +1364,7 @@ async fn decide_request(AxState(app): AxState<Shared>, AxPath((id, action)): AxP
     if action == "deny" {
         // One that is being carried out can't be taken back any more.
         if app.job.lock().is_ok_and(|j| j.running && j.kind == "request") {
-            return Err(ApiError(StatusCode::CONFLICT, crate::t!("正在{}，请稍等", "Busy: {}. Please wait", job_label("request")), None));
+            return Err(ApiError(StatusCode::CONFLICT, crate::t!("hibernut 正在{}，请等它结束后再试。", "hibernut is {}. Try again when that is done.", job_label("request")), None));
         }
         return read(&app, move |e| {
             crate::mcp::deny_request(e, &id)?;
