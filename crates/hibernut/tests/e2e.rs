@@ -3002,7 +3002,10 @@ fn removing_a_location_while_others_are_away() {
     std::fs::rename(&usb, w.base.join("away2")).unwrap();
     let e = a.remove_destination("usb").unwrap_err().to_string();
     assert!(e.contains("delete") || e.contains("删除"), "{e}");
-    a.delete(&[key], &no_progress).unwrap();
+    // And the report says where copies are still to go.
+    let mut late = a.delete(&[key], &no_progress).unwrap().not_synced;
+    late.sort();
+    assert_eq!(late, ["nas", "usb"]);
     a.remove_destination("usb").unwrap();
     a.remove_destination("nas").unwrap();
 }

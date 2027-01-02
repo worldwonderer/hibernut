@@ -1027,6 +1027,9 @@ fn run(cli: Cli) -> Result<()> {
             for (k, why) in &rep.skipped_other {
                 println!("{}", t!("  跳过 {}：{why}", "  Skipped {}: {why}", name(k)));
             }
+            for d in &rep.not_synced {
+                println!("{}", t!("  同步「{d}」失败，那里的副本会在下次同步成功时删除。", "  Couldn't sync with “{d}”: copies there are deleted at the next sync that works."));
+            }
             // They were asked for by name, so a script has to know.
             if dn < rows.len() {
                 return Err(Partly(String::new()).into());

@@ -192,6 +192,9 @@ pub struct DeleteReport {
     pub freed: u64,
     pub skipped_in_use: Vec<String>,
     pub skipped_other: Vec<(String, String)>,
+    /// Backup locations that couldn't be synced: what is there of these goes at
+    /// the next sync that works.
+    pub not_synced: Vec<String>,
 }
 
 /// Largest batch of originals handled at once by 收起 / 移走, so the extra
@@ -2911,8 +2914,11 @@ impl Engine {
             let _ = std::fs::remove_file(self.paths.folders_file());
             // Reclaim the backup space now; sync then removes it from destinations.
             self.reclaim(freed, false, progress)?;
-            if !self.store.remotes.is_empty() {
-                let _ = self.sync(progress);
+            if !self.cfg.destinations.is_empty() {
+                rep.not_synced = match self.sync(progress) {
+                    Ok(done) => done.into_iter().filter(|r| r.error.is_some()).map(|r| r.destination).collect(),
+                    Err(_) => self.cfg.destinations.iter().map(|d| d.name.clone()).collect(),
+                };
             }
         }
         let after = self.store.local.usage().unwrap_or(0);
