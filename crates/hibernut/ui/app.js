@@ -1502,7 +1502,7 @@ function butlerReportCard(o) {
         backupLine(o)),
       policy),
     syncProblems(o),
-    schedulerNotice(o),
+    schedulerNotices(o),
     cleanupGap(o.claude_cleanup),
     unreadNotices(o.unread),
     ready);
@@ -1511,16 +1511,12 @@ function butlerReportCard(o) {
 /** What went wrong in the last check, without what a location says for itself or what a sync since then has put right. */
 function checkProblem(o) {
   const sc = o.scheduler || {};
-  let rest = sc.last_error || "";
-  for (const d of o.destinations || []) {
-    if (d.error) rest = rest.split(`${d.name}: ${d.error}`).join("");
-    else if (d.last_sync > (sc.last_error_at || 0)) rest = rest.split(/；|; /).filter((x) => !x.startsWith(d.name + ": ")).join(L("；", "; "));
-  }
-  return rest.replace(/^[；;\s]+|[；;\s]+$/g, "");
+  const settled = (o.destinations || []).filter((d) => d.error || d.last_sync > (sc.last_error_at || 0));
+  return (sc.last_problems || []).filter((x) => !settled.some((d) => x.startsWith(d.name + ": "))).join(L("；", "; "));
 }
 
-/** What keeps automatic work from happening, with the way out. Null if nothing does. */
-function schedulerNotice(o) {
+/** What keeps automatic work from happening, with the way out. */
+function schedulerNotices(o) {
   const sc = o.scheduler || {};
   const m = overviewMetrics(o);
   const cleanup = o.claude_cleanup;
@@ -1532,22 +1528,22 @@ function schedulerNotice(o) {
       h("span", {}, L("hibernut 已暂停，不会自动备份或归档。", "hibernut is paused, so nothing is backed up or archived automatically.")),
       h("button", { type: "button", class: "btn ghost sm", id: "resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume")));
   }
-  if (m.autoOn && m.needsKey) {
-    if (said) return null;
-    return h("div", { class: "notice" }, IC.warn(),
+  // Backups don't wait for the key, so what stops those is said as well.
+  const out = [];
+  if (m.autoOn && m.needsKey && !said) {
+    out.push(h("div", { class: "notice" }, IC.warn(),
       h("span", {}, L("自动归档要等你保存恢复密钥后才会开始。", "Auto-archive starts once you have saved your recovery key.")),
-      h("button", { type: "button", class: "btn ghost sm", id: "save-key-now", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…")));
-  }
-  if (wanted && !sc.running) {
-    return h("div", { class: "notice" }, IC.warn(), h("span", {}, schedulerStart()));
+      h("button", { type: "button", class: "btn ghost sm", id: "save-key-now", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…"))));
   }
   const problem = checkProblem(o);
-  if (problem) {
-    return h("div", { class: "notice" }, IC.warn(),
+  if (wanted && !sc.running) {
+    out.push(h("div", { class: "notice" }, IC.warn(), h("span", {}, schedulerStart())));
+  } else if (problem) {
+    out.push(h("div", { class: "notice" }, IC.warn(),
       h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）出错：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), problem),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => go("settings") }, L("去设置", "Settings")));
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => go("settings") }, L("去设置", "Settings"))));
   }
-  return null;
+  return out;
 }
 
 const schedulerStart = () => [
@@ -3191,8 +3187,7 @@ function hitReason(hit, find) {
   if (at.length) return "similar";
   if (find(hit.title || "").length) return "title";
   if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) return "around";
-  // Very common words are looked up, but not among the ones reported.
-  return hit.semantic_score == null || hit.lexical_score > 0.02 ? "" : "meaning";
+  return hit.semantic_score == null ? "" : "meaning";
 }
 const onlyAlike = (hits) => hits.every((x) => hitReason(x, matcher(x.match)) === "meaning");
 
@@ -3288,8 +3283,8 @@ function memoryHitCard(group, idx, alike) {
                 // A very long message goes on in the passages beside this one.
                 : near.length ? fold(ctx, false, L("显示更多内容", "Show more of it"))
                   : cut ? fold(ctx, false, L("显示完整内容", "Show all of it")) : null,
-            more.length ? fold(others, moreOpen, L(`再看这个会话里的 ${n(more.length)} 处`, `Show ${n(more.length)} more from this session`)
-              + (!alike && onlyAlike(more) ? L("，只是意思相近", ", similar in meaning") : "")) : null)
+            more.length ? fold(others, moreOpen, (moreOpen ? L(`收起另外 ${n(more.length)} 处`, `Hide ${n(more.length)} more`) : L(`再看这个会话里的 ${n(more.length)} 处`, `Show ${n(more.length)} more from this session`))
+              + (!moreOpen && !alike && onlyAlike(more) ? L("，只是意思相近", ", similar in meaning") : "")) : null)
         : null,
       moreOpen
         ? more.map((x) => {
@@ -3321,12 +3316,12 @@ const foundText = (hits, limit) => {
   // No more than three are sent for a session, so this isn't how many there are.
   return (k >= limit
     ? L(`最相关的 ${n(k)} 处，来自 ${n(s)} 个会话`, `Top ${n(k)} matches in ${enPl(s, "session")}`)
-    : L(`找到 ${n(s)} 个会话，显示其中 ${n(k)} 处相关内容`, `Showing ${enPl(k, "match", "matches")} in ${enPl(s, "session")}`))
+    : L(`找到 ${n(s)} 个会话，显示 ${n(k)} 处相关内容`, `Showing ${enPl(k, "match", "matches")} in ${enPl(s, "session")}`))
     + (alike ? L(`，其中 ${n(alike)} 处只是意思相近`, `, ${n(alike)} only similar in meaning`) : "");
 };
 const noExactText = (q) => {
   // Nothing in it that could be looked up.
-  if (!/\p{Lo}|\p{N}|[\p{L}\p{N}]{2}/u.test(q)) return L("这些符号不能按原文搜索", "These characters can’t be searched for as such");
+  if (!/\p{Lo}|\p{N}|\p{L}[.:_-]*[\p{L}+#]|[+#]\p{L}/u.test(q)) return L("这些符号不能按原文搜索", "These characters can’t be searched for exactly");
   const short = q.length > 80 ? q.slice(0, 80) + "…" : q;
   return L(`没有找到包含「${short}」的内容`, `No exact matches for “${short}”`);
 };

@@ -772,6 +772,9 @@ fn new_sessions_count_and_pausing_holds_everywhere() {
 fn coverage_says_what_is_left_and_always_completes() {
     let w = World::new(true);
     let files: Vec<_> = (0..4).map(|i| w.claude(&numbered(i), "/w/lib", &[user(format!("question about module{i}")), ai(format!("module{i} is fine"))])).collect();
+    // The most recent come first, so the one that will be gone comes last.
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options().append(true).open(&files[0]).unwrap().set_modified(hour_ago).unwrap();
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
     let c = |e: &Engine| memory::engine_coverage(e).unwrap();
@@ -1470,6 +1473,23 @@ fn asking_hibernut_leaves_no_trace_in_recall() {
         let shown = w.cli(&["show", id, "--tools"]);
         assert!(shown.contains("Recalled 1 verbatim"), "{shown}");
     }
+}
+
+/// Found and reported only if there is nothing else to look for: `match` is
+/// what the page goes by when it says that nothing has the words.
+#[test]
+fn very_common_words_count_when_they_are_all_there_is() {
+    let w = World::new(false);
+    for (i, text) in ["我想知道为什么会这样", "请求超时了，重试三次", "The parser is done."].into_iter().enumerate() {
+        w.claude(&numbered(i), "/w/common", &[user(text), ai("ok")]);
+    }
+    let mut e = w.engine(|_| ());
+    e.scan(&no_progress).unwrap();
+    e.memory_backfill(None, &no_progress).unwrap();
+    let matched = |q: &str, i: usize| ask(&e, q).hits.into_iter().find(|h| h.session_id == numbered(i)).map(|h| h.matched.exact);
+    assert_eq!(matched("为什么", 0), Some(vec!["为什么".to_string()]));
+    assert_eq!(matched("为什么会超时", 1), Some(vec!["超时".to_string()]));
+    assert!(matched("为什么会超时", 0).is_none_or(|m| m.is_empty()), "only the filler is there");
 }
 
 /// `C++`, `C#` and the like aren't the letter, in words and in Chinese.
