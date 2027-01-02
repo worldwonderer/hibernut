@@ -1433,8 +1433,8 @@ fn parse_query(typed: &str) -> Vec<Term> {
     }
     let mut seen = HashSet::new();
     out.retain(|t| seen.insert(t.text.clone()));
-    if out.iter().all(|t| t.weight == 0.0) {
-        // Nothing but small words: then they are what is searched for.
+    if out.iter().all(|t| t.weight < 0.1) {
+        // Nothing but small words (`how to`, 为什么): then they are what is searched for.
         out.iter_mut().for_each(|t| t.weight = 1.0);
     }
     out.truncate(48);
