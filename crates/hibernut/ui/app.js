@@ -5286,8 +5286,10 @@ async function loadUsage() {
       u.reqs = reqs;
     }
     u.error = "";
+    // Drawing again would close a list someone has open. One that only has the focus, as after
+    // a click on a name in a table, isn't open.
     const ae = document.activeElement;
-    if (auto && ae && ae.tagName === "SELECT" && $("main").contains(ae) && $("main").querySelector(".usage")) {
+    if (auto && ae && ae.tagName === "SELECT" && ae === lastUsed && $("main").contains(ae) && $("main").querySelector(".usage")) {
       loadUsage.shown = "";
       return;
     }
@@ -5389,10 +5391,10 @@ function usagePage() {
   const tokenTile = tile(fmtTok(t.input + t.output), L("Token", "Tokens"), L(`输入 ${fmtTok(t.input)} · 输出 ${fmtTok(t.output)}`, `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`));
   // Not every tool and version says how much of it was thinking.
   if (t.reasoning) tokenTile.dataset.tip = L(`输出中至少有 ${n(t.reasoning)} 是思考`, `At least ${n(t.reasoning)} of the output is thinking`);
-  // Antigravity has neither, and a background run is in no other session and no known project.
-  const counted = r.agents.every((a) => a.agent === "agy") ? null
-    : u.session || u.project ? L("包括子代理", "Sub-agents included")
-      : L("包括子代理和后台任务", "Sub-agents and background runs included");
+  // Only Codex records background runs, and they belong to no other session and no known project.
+  const counted = r.agents.some((a) => a.agent === "codex") && !u.session && !u.project
+    ? L("包括子代理和后台任务", "Sub-agents and background runs included")
+    : L("包括子代理", "Sub-agents included");
   const body = h("div", { class: "usage" + (u.stale ? " stale" : "") },
     h("section", { class: "card tiles four" },
       tokenTile,
@@ -5402,8 +5404,8 @@ function usagePage() {
     usageChart(r),
     usageTable(r),
     h("p", { class: "note", id: "usage-note" }, L(
-      "统计本机会话里的请求；会话归档或删除后，用量仍会保留。费用按公开的 API 标价估算，不是账单；未计价的请求没有已知的公开标价，不计入。",
-      "Counts the requests in sessions on this computer. Usage stays after sessions are archived or deleted. Costs are estimated from public API prices and are not a bill. Unpriced requests have no known public price and are left out.",
+      "统计本机会话里的请求；会话归档或删除后，用量仍会保留。费用按公开的 API 标价估算，不是账单；未计价的请求没有已知的公开标价，不计入费用。",
+      "Counts the requests in sessions on this computer. Usage stays after sessions are archived or deleted. Costs are estimated from public API prices and are not a bill. Unpriced requests have no known public price and are left out of the cost.",
     )));
   out.push(body);
   return out;
@@ -5643,7 +5645,7 @@ function projectRows() {
         tip: u.project ? tilde(p.project) : L(`只看这个项目：${tilde(p.project)}`, `Only this project: ${tilde(p.project)}`),
         s: p,
       }
-    : { name: L("未知项目", "Unknown project"), sub: L("不在会话列表里，或没有记录项目", "Not in the session list, or no project recorded"), last: true, s: p }));
+    : { name: L("未知项目", "Unknown project"), sub: L("会话不在列表里，或没有记录项目", "Session not in the list, or no project recorded"), last: true, s: p }));
 }
 
 function rowName({ id, name, sub, agentKey, pick, tip: about }) {
@@ -5699,8 +5701,8 @@ function requestTable(r, head) {
     ["newest:desc", L("最新优先", "Newest first")],
     ["newest:asc", L("最早优先", "Oldest first")],
     ["tokens:desc", L("Token 最多", "Most tokens")],
-    ["cost:desc", L("金额最高", "Highest cost")],
-    ["cost:asc", L("金额最低", "Lowest cost")],
+    ["cost:desc", L("估算费用最高", "Highest est. cost")],
+    ["cost:asc", L("估算费用最低", "Lowest est. cost")],
     ["slowest:desc", L("耗时最长", "Slowest")],
   ];
   head.append(h("span", { class: "fsel" },
@@ -6611,6 +6613,10 @@ document.addEventListener("keydown", (e) => {
   if (!e.metaKey && !e.ctrlKey && !e.altKey && /^(Tab|Arrow\w+|Home|End|PageUp|PageDown)$/.test(e.key)) ROOT.dataset.kbd = "";
 }, true);
 document.addEventListener("pointerdown", () => { delete ROOT.dataset.kbd; }, true);
+/** What was last clicked or typed into. A shortcut, such as the one to another app, isn't typing. */
+let lastUsed = null;
+document.addEventListener("pointerdown", (e) => { lastUsed = e.target; }, true);
+document.addEventListener("keydown", (e) => { if (!e.metaKey && !e.ctrlKey && !/^(Alt|Shift)$/.test(e.key)) lastUsed = e.target; }, true);
 
 const setActive = () => { if (document.hasFocus()) ROOT.dataset.active = ""; else delete ROOT.dataset.active; };
 window.addEventListener("focus", setActive);

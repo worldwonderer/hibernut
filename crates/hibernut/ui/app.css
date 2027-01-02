@@ -1714,7 +1714,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .usage.stale { opacity: 0.55; }
 .tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .chart { padding: 16px; overflow: visible; }
-.chart-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.chart-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
 .chart-head .t { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; font-size: 13.5px; font-weight: 600; }
 .chart-head .dates { white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--fg-3); }
 .legend { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--fg-3); }
@@ -1743,6 +1743,9 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
     linear-gradient(var(--line), var(--line)) 0 0 / 100% 1px no-repeat,
     linear-gradient(var(--line), var(--line)) 0 50% / 100% 1px no-repeat;
 }
+/* Around the label of the highest column too, which may stand above the axis. */
+.plot:focus-visible { outline: none; }
+.plot:focus-visible::after { content: ""; position: absolute; inset: -20px -4px -5px; border: 2px solid var(--ring); border-radius: var(--r-tag); pointer-events: none; }
 .cols { display: flex; height: 100%; }
 .col { flex: 1; min-width: 0; display: flex; justify-content: center; }
 .col .stack { position: relative; width: 62%; max-width: 36px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; }
@@ -1843,9 +1846,8 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .utable.projects thead th:first-child { width: auto; }
 .utable.projects thead th:nth-child(2) { width: 42%; }
 .utable.projects tbody th { max-width: none; }
-.utable.projects .meter { width: calc(100% - 42px); }
 .utable:not(.reqs) thead th:nth-child(2) { text-align: left; }
-.share .meter { display: inline-block; vertical-align: middle; width: 56px; height: 4px; border-radius: 999px; background: var(--fill); overflow: hidden; }
+.share .meter { display: inline-block; vertical-align: middle; width: calc(100% - 38px); min-width: 58px; height: 4px; border-radius: 999px; background: var(--fill); overflow: hidden; }
 .share .meter span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .share .pc { display: inline-block; width: 38px; color: var(--fg-3); }
 
