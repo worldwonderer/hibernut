@@ -403,6 +403,7 @@ pub struct Overview {
     /// Onboarding & automatic Butler policy summary.
     pub onboarding_done: bool,
     pub onboarding_needed: bool,
+    pub auto_backup: bool,
     pub auto_put_away_enabled: bool,
     pub auto_put_away_days: u32,
     pub put_away_mode: PutAwayMode,
@@ -1277,6 +1278,10 @@ impl Engine {
     pub fn claude_cleanup(&self) -> Option<ClaudeCleanup> {
         let root = self.roots().into_iter().find(|r| r.agent == AgentKind::Claude && r.path.exists())?;
         let (days, settings) = agents::claude::cleanup(&root.path);
+        // Who chose to keep them for years has dealt with it.
+        if days >= 365 {
+            return None;
+        }
         let backed_up = self.cfg.auto_backup && !self.cfg.destinations.is_empty();
         let archived = !self.cfg.onboarding_pending() && self.cfg.auto_archive_days.is_some_and(|d| d < days);
         let held_by = match (backed_up, archived) {
@@ -5228,6 +5233,7 @@ impl Engine {
             free_bytes: crate::util::free_space(&self.paths.data_dir).unwrap_or(0),
             onboarding_done: self.cfg.onboarding_done,
             onboarding_needed: self.cfg.onboarding_pending(),
+            auto_backup: self.cfg.auto_backup,
             auto_put_away_enabled: self.cfg.auto_archive_days.is_some(),
             auto_put_away_days: self.cfg.auto_archive_days.unwrap_or(days),
             put_away_mode: self.cfg.put_away_mode,

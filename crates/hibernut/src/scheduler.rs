@@ -37,6 +37,8 @@ pub struct Heartbeat {
     pub next_check: i64,
     pub last_success: i64,
     pub last_error: String,
+    /// The same one by one: a problem may have any separator in it.
+    pub last_problems: Vec<String>,
     pub last_error_at: i64,
 }
 
@@ -71,6 +73,7 @@ impl Heartbeat {
         if problems.is_empty() {
             self.last_success = now_ms();
             self.last_error.clear();
+            self.last_problems.clear();
             self.last_error_at = 0;
             let did = |step: &str, field: &str| result[step][field].as_u64().unwrap_or(0) > 0;
             let archived = result["archive"]["archived"].as_array().is_some_and(|a| !a.is_empty());
@@ -81,6 +84,7 @@ impl Heartbeat {
             }
         } else {
             self.last_error = problems.join(crate::i18n::s("；", "; "));
+            self.last_problems = problems;
             self.last_error_at = now_ms();
         }
     }
@@ -130,6 +134,7 @@ pub struct SchedulerStatus {
     pub working: bool,
     pub last_success: Option<i64>,
     pub last_error: Option<String>,
+    pub last_problems: Vec<String>,
     pub last_error_at: Option<i64>,
     pub next_check: Option<i64>,
     /// Why nothing happens, if so: one of the constants above.
@@ -163,6 +168,7 @@ pub fn status(paths: &Paths, cfg: &Config) -> SchedulerStatus {
         working: running && hb.working,
         last_success: some(hb.last_success),
         last_error: Some(hb.last_error).filter(|e| !e.is_empty()),
+        last_problems: hb.last_problems,
         last_error_at: some(hb.last_error_at),
         next_check: some(hb.next_check).filter(|_| running && !cfg.paused && has_work(cfg)),
         reason: Some(reason.to_string()).filter(|r| !r.is_empty()),
@@ -244,10 +250,12 @@ mod tests {
         assert_eq!(hb.last_error, "full", "each problem once");
         hb.finished(&json!({"archive": {"archived": [], "failed": [{"reason": "Sync to nas failed: gone"}]}, "sync": [{"destination": "nas", "error": "gone"}]}), "");
         assert_eq!(hb.last_error, "nas: gone", "the same problem in other words");
+        hb.finished(&json!({"errors": [{"step": "backup", "error": "full; really"}], "sync": [{"destination": "nas", "error": "gone; look"}]}), "");
+        assert_eq!(hb.last_problems, ["full; really", "nas: gone; look"]);
         hb.finished(&json!(null), "boom");
         assert_eq!(hb.last_error, "boom");
         hb.finished(&json!({"backup": {"snapshots": 0, "failed": []}, "sync": [{"destination": "nas", "error": null}]}), "");
-        assert!(hb.last_success > 0 && hb.last_error.is_empty() && hb.reason == NOTHING_TO_DO);
+        assert!(hb.last_success > 0 && hb.last_error.is_empty() && hb.last_problems.is_empty() && hb.reason == NOTHING_TO_DO);
         hb.finished(&json!({"archive": {"archived": ["a"], "failed": []}}), "");
         assert!(hb.reason.is_empty());
         hb.finished(&json!({"backup": {"snapshots": 1, "failed": []}, "archive_skipped": "recovery_key_unconfirmed"}), "");

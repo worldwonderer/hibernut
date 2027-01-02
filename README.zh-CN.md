@@ -4,7 +4,7 @@
 
 # hibernut
 
-**面向 Claude Code、Codex 与 Antigravity 的本地会话加密归档、原文检索、MCP 记忆与 Token 用量统计工具**
+**面向 Claude Code、Codex 与 Antigravity 的本地会话加密归档、原文搜索、MCP 记忆与 Token 用量统计工具**
 
 释放数十 GB 历史会话占用的磁盘空间，完整留存每一次排障过程与架构决策。<br>
 100% 本机离线可查，无需注册账号、云端服务或外置硬盘。
@@ -19,7 +19,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-zh-dark.png">
-  <img src="assets/readme/overview-zh-light.png" width="880" alt="hibernut 概览界面：展示已归档会话数与释放空间、跨工具会话记忆检索、近 30 天 Token 用量及各工具会话分布">
+  <img src="assets/readme/overview-zh-light.png" width="880" alt="hibernut 概览界面：展示已归档会话数与释放空间、跨工具会话搜索、近 30 天 Token 用量及各工具会话分布">
 </picture>
 
 </div>
@@ -35,16 +35,16 @@
 **hibernut** 将所有会话统一收敛为 **活跃** 与 **已归档** 两种状态，兼顾空间清理与历史回溯：
 
 - **先校验后清理的加密归档**：支持手动勾选或按闲置天数（默认 30 天）自动将旧会话切块去重、`zstd` 压缩并以 `age` 加密存储；归档副本完整读回并通过 `BLAKE3` 哈希校验后，才会清理原文件。
-- **跨工具毫秒级离线检索**：把三款工具的活跃与已归档会话纳入同一套本地索引，既支持 SQLite `FTS5` 精确全文检索，也支持可选本地多语言模型的语义检索。
+- **跨工具毫秒级离线搜索**：把三款工具的活跃与已归档会话纳入同一套本地索引，既支持 SQLite `FTS5` 精确全文搜索，也支持可选本地多语言模型的语义搜索。
 - **逐字节无损恢复与跨工具续接**：一键将会话还原回原工具目录并生成续聊命令（`claude --resume`、`codex resume`、`agy --resume`），或导出脱敏精简摘要直接粘贴到另一款 AI 工具继续推进。
-- **MCP 记忆接入与人机权限隔离**：通过本地 MCP 服务与 Agent Skill 让 AI 编程工具主动检索过往排障方案和 Token 开销；归档、删除、密钥与审批操作严格限制由用户本人执行。
+- **MCP 记忆接入与人机权限隔离**：通过本地 MCP 服务与 Agent Skill 让 AI 编程工具主动搜索过往排障方案和 Token 开销；归档、删除、密钥与审批操作严格限制由用户本人执行。
 - **去重 Token 统计与本地分享卡**：对主会话、子代理与 `codex exec` 的每次模型请求精确去重计数，归档后历史统计依然保留，并可在本机渲染 2400×1350 高清 PNG 用量分享卡。
 
 ## 工作流程
 
 1. **设定归档策略**：首次启动时明确选择 **仅手动归档** 或 **自动归档超过 30 天未修改的会话**（可在 7 / 14 / 30 / 90 天间调整）。在你做出选择前不会改动任何文件；也可按需绑定移动硬盘、NAS、WebDAV、S3 兼容对象存储或 Google Drive 作为备份位置。
 2. **预览并安全归档**：hibernut 列出待归档会话，取消勾选即可保留在原处。其余会话经压缩加密写入目标位置、读回并完成 `BLAKE3` 校验后，才移除原始文件。
-3. **统一检索与阅读**：按 `⌘K`（或 `/`）即可跨工具、跨状态统一搜索，支持按工具、项目路径与时间段过滤。点开结果直达匹配消息，对话内支持 `⌘F` / `Ctrl+F` 全文查找与 **提问列表** 快速跳转，并直接渲染 Claude Code 与 Codex 会话中的内嵌图片。
+3. **统一搜索与阅读**：按 `⌘K`（或 `/`）即可跨工具、跨状态搜索，支持按工具、项目路径与时间段过滤。点开结果直达匹配消息，对话内支持 `⌘F` / `Ctrl+F` 全文查找与 **提问列表** 快速跳转，并直接渲染 Claude Code 与 Codex 会话中的内嵌图片。
 4. **原地恢复或跨工具接力**：点击 **恢复** 将全部会话文件还原至原目录，展示逐字节校验回执与完整续聊命令；若想切换到其他 AI 工具继续开发，点击 **复制给其他工具** 即可获取自动遮盖密钥的上下文摘要。
 
 ## 快速开始
@@ -73,7 +73,7 @@ Windows 安装包会自动将 `hibernut` 加入当前用户的 `PATH`；macOS �
 
 在引导页选择 **仅手动归档** 或 **自动归档闲置会话**，并可按需添加备份位置。未配置外部备份位置时，归档包会加密压缩保存在本机磁盘，断网也可随时恢复（仅省出磁盘空间，无异地冗余副本）。
 
-如果你重度使用 **Claude Code**，建议在引导页直接选择 **14 天自动归档** 或添加备份位置，确保在 Claude Code 默认 30 天自动清理前留好加密副本。全文检索安装即用；可选的 **语义搜索** 仅需一次性下载 223 MB 本地向量模型。
+如果你重度使用 **Claude Code**，建议在引导页直接选择 **14 天自动归档** 或添加备份位置，确保在 Claude Code 默认 30 天自动清理前留好加密副本。全文搜索安装即用；可选的 **语义搜索** 仅需一次性下载 223 MB 本地向量模型。
 
 ### 3 · 命令行常用操作
 
@@ -88,7 +88,7 @@ hibernut key export ~/hibernut-key.txt       # 导出恢复密钥，请妥善转
 hibernut archive --dry-run                   # 预览本次归档将处理的会话与预计释放空间
 hibernut archive                             # 交互式确认后归档；个人脚本可加 --yes
 
-# 检索、阅读与恢复
+# 搜索、阅读与恢复
 hibernut recall "打包后页面白屏怎么修的"
 hibernut recall "跨域带不上 Cookie" --agent codex --since 30d
 hibernut search 跨域 Cookie                  # 列出同时包含全部关键词的会话
@@ -100,7 +100,7 @@ hibernut export 4b9e1c2a --brief             # 导出脱敏精简版上下文，
 hibernut usage                               # 近 30 天按模型汇总用量与标价折算
 hibernut usage --range today --by request    # 按单次请求查看今日明细
 
-# 可选扩展：备份存储、语义检索、AI 工具连接与后台服务
+# 可选扩展：备份存储、语义搜索、AI 工具连接与后台服务
 hibernut dest add folder /Volumes/Backup     # 添加备份位置（首次添加将引导设置备份密码）
 hibernut backup                              # 立即执行一次增量备份
 hibernut memory enable                       # 下载 223 MB 向量模型并建立本地语义索引
@@ -108,7 +108,7 @@ hibernut mcp install claude codex            # 将本地 MCP 服务注册至 Cla
 hibernut service install                     # 安装登录自启服务，后台执行备份与自动归档
 ```
 
-- **`recall` 与 `search` 的区别**：`recall` 面向具体段落召回（支持部分词命中与语义相似匹配，检索范围涵盖对话正文以及工具调用和输出——长输出保留开头 300 字符与末尾报错集中的 600 字符）。`search` 面向整篇会话筛选，要求所有关键词同时出现在标题或你与 AI 的对话中；如需精确匹配短语，请在单引号内嵌套英文双引号：`hibernut search '"跨域带不上 Cookie"'`。`archive --query` 沿用与 `search` 相同的匹配规则。
+- **`recall` 与 `search` 的区别**：`recall` 面向具体段落召回（支持部分词命中与语义相似匹配，搜索范围涵盖对话正文以及工具调用和输出——长输出保留开头 300 字符与末尾报错集中的 600 字符）。`search` 面向整篇会话筛选，要求所有关键词同时出现在标题或你与 AI 的对话中；如需精确匹配短语，请在单引号内嵌套英文双引号：`hibernut search '"跨域带不上 Cookie"'`。`archive --query` 沿用与 `search` 相同的匹配规则。
 - **阅读与导出**：单条消息超过 2,000 字符时，`show` 仅打印开头并提示截断；`export` 可导出完整 Markdown 对话记录。`export --brief` 与界面中的 **复制给其他工具** 输出一致：提取首轮提问与近期对话（上限 16,000 字符，剔除工具原始输出并自动遮盖密钥）。
 - **会话 ID 与后台常驻**：所有接受会话 ID 的命令均支持唯一前缀（如 `hibernut sessions` 列出的 `4b9e1c2a`）。自动归档需桌面端保持运行（含驻留菜单栏 / 托盘）或通过 `hibernut service install` 启动后台服务，并在你确认保存恢复密钥后才会生效。首次运行 `hibernut init` 会在列出会话的同时启用 30 天自动归档（若此前已显式配置过 `auto-archive` 则保持原设置）。
 
@@ -136,10 +136,10 @@ hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.f
 
 hibernut 直接对原始对话建索引，不依赖大模型二次摘要，确保报错码、命令行参数、文件路径与当时的取舍依据原样保留。
 
-- **全文 + 语义混合检索**：基于自定义分词的 SQLite `FTS5` 引擎原生支持简繁中文互搜、代码标识符切分及 `C++`、`C#`、`.env` 等带符号词元；开启语义搜索后叠加 `int8` 多语言向量检索，每条结果清晰标注命中关键词或语义匹配得分。
-- **精确溯源**：每条检索片段均附带所属工具、项目路径、日期、会话 ID、消息序号及上下文相邻段落。
-- **透明索引进度**：后台建索引期间，界面与命令输出始终如实展示已可检索的会话比例。
-- **纯本机推理**：多语言向量模型（`ibm-granite/granite-embedding-107m-multilingual`，223 MB，Apache-2.0）在本地 CPU 低优先级线程运行，支持随时暂停；检索过程零网络请求。
+- **全文 + 语义混合搜索**：基于自定义分词的 SQLite `FTS5` 引擎原生支持简繁中文互搜、代码标识符切分及 `C++`、`C#`、`.env` 等带符号词元；开启语义搜索后叠加 `int8` 多语言向量搜索，每条结果清晰标注命中关键词或语义匹配得分。
+- **精确溯源**：每条搜索结果均附带所属工具、项目路径、日期、会话 ID、消息序号及上下文相邻段落。
+- **透明索引进度**：后台建索引期间，界面与命令输出始终如实展示已可搜索的会话比例。
+- **纯本机推理**：多语言向量模型（`ibm-granite/granite-embedding-107m-multilingual`，223 MB，Apache-2.0）在本地 CPU 低优先级线程运行，支持随时暂停；搜索过程零网络请求。
 
 ### 2 · 接入 AI 工具（MCP 与 Agent Skill）
 
@@ -164,14 +164,14 @@ hibernut mcp install claude codex
 
 | MCP 工具名称 | 权限与执行机制 |
 | :-- | :-- |
-| `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | **只读直查** —— 立即返回脱敏后的检索或统计结果 |
+| `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | **只读直查** —— 立即返回脱敏后的搜索或统计结果 |
 | `restore_session`、`archive_sessions` | **人工审批** —— 仅登记待办请求，必须由你在 hibernut 窗口或个人终端运行 `hibernut approve` 批准后才真正执行 |
 
 `recall_memory` 与 `read_session` 单次调用上限约为 8,000 Token；超过 4,000 字符的长消息会自动分段并提示 AI 按偏移量续读。
 
 **人机权限隔离**：在设置中关闭 **AI 访问** 后，MCP 服务与命令行都会同时拒绝 AI 工具调用。即使开启了 AI 访问，只要检测到命令由 Claude Code、Codex 或 Antigravity 等 AI 环境发起（基于 `CLAUDECODE`、`CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID`、`AI_AGENT` 环境变量识别），`archive`、`delete`、`prune`、`approve`、`key`、`settings` 与 `init` 等涉及清理、配置与密钥的操作都会直接拒绝执行，从源头杜绝 AI 误删或越权自批（该机制用于防范代理误操作，不针对同系统用户下的恶意程序绕过）。
 
-**安装 Agent Skill**：为 Claude Code、Codex 与 Antigravity 装上配套 Skill 后，当你问及「上次类似报错怎么解决的」「为什么当时选了这个方案」「这个月烧了多少 Token」或「历史会话占了多少空间」时，AI 会自动调用 hibernut 检索，同时把归档和清理留给你本人决策。先安装 hibernut，再全局安装 Skill（需 Node.js）：
+**安装 Agent Skill**：为 Claude Code、Codex 与 Antigravity 装上配套 Skill 后，当你问及「上次类似报错怎么解决的」「为什么当时选了这个方案」「这个月烧了多少 Token」或「历史会话占了多少空间」时，AI 会自动调用 hibernut 搜索，同时把归档和清理留给你本人决策。先安装 hibernut，再全局安装 Skill（需 Node.js）：
 
 ```sh
 npx skills add worldwonderer/hibernut -g
@@ -198,7 +198,7 @@ claude plugin install hibernut --marketplace worldwonderer/hibernut
 - **灵活存储策略**：配置备份位置后，已归档数据默认仅保存在备份位置以彻底释放本机空间（恢复或阅读全文时需连接该存储；也可在 **设置 → 归档后存在哪里** 勾选在本机同时保留压缩副本）。未配置备份位置时，加密压缩包保存在本机。
 - **活跃会话保护**：最近 30 分钟内有修改的会话、仍处于打开状态的 Claude Code 会话（无论空闲多久）、刚恢复未满 30 分钟的会话，以及仍被较新未归档分叉（fork）引用的 Codex 基础会话均自动跳过，绝不打断正在进行的工作。
 - **完整还原**：恢复操作会将对话正文、工具输出、子代理文件、Codex 分叉依赖链以及 Antigravity 的 `brain` 目录按原结构写回对应位置，并逐文件核对 `BLAKE3` 哈希。若项目目录已迁移，可通过 `--project-dir 目录` 或 `--map 旧路径=新路径` 重新映射。
-- **多台电脑协同**：将多台电脑连接到同一个备份位置，即可跨设备检索和恢复彼此的会话。第二台电脑必须在首次本地归档或备份**之前**先接入该备份位置——两套独立初始化的备份库无法事后合并。
+- **多台电脑协同**：将多台电脑连接到同一个备份位置，即可跨设备搜索和恢复彼此的会话。第二台电脑必须在首次本地归档或备份**之前**先接入该备份位置——两套独立初始化的备份库无法事后合并。
 
 ### 5 · 备份密码与恢复密钥
 
@@ -217,13 +217,13 @@ claude plugin install hibernut --marketplace worldwonderer/hibernut
 
 基于 **Apple M4** 运行 `0.3.1` 正式构建，测试集为包含 **600 个会话**（含内嵌截图共 **1.1 GB**、**7,826 个中英文对话片段**）的合成基准测试库，耗时取中位数：
 
-| 测试场景 | 全文检索（`FTS5`） | 全文 + 语义混合检索 |
+| 测试场景 | 全文搜索（`FTS5`） | 全文 + 语义混合搜索 |
 | :-- | :-- | :-- |
 | 桌面应用已打开时站内搜索 | 约 14 ms | 约 24 ms |
 | 终端运行 `hibernut recall`（每次冷启动独立进程） | 约 23 ms | 约 250 ms |
 | AI 工具拉起 `hibernut` 后的首次 MCP 查询 | 约 24 ms | 约 240 ms |
 
-冷启动进程包含打开 SQLite 索引、增量扫描新变动会话以及（开启语义检索时）加载本地向量模型的完整耗时。该 600 会话测试库首次全量建立全文索引仅耗时 **约 3 秒**，后续仅增量处理变动文件。Apple 芯片命令行程序体积为 **16 MB**；可选语义模型为独立按需下载（**223 MB**）。
+冷启动进程包含打开 SQLite 索引、增量扫描新变动会话以及（开启语义搜索时）加载本地向量模型的完整耗时。该 600 会话测试库首次全量建立全文索引仅耗时 **约 3 秒**，后续仅增量处理变动文件。Apple 芯片命令行程序体积为 **16 MB**；可选语义模型为独立按需下载（**223 MB**）。
 
 ## 支持的 AI 编程工具
 
@@ -241,10 +241,10 @@ claude plugin install hibernut --marketplace worldwonderer/hibernut
 
 ## 隐私与安全边界
 
-- **扫描全程只读**：列出会话、检索内容与统计 Token 用量绝不修改原始会话文件；仅在执行归档且新副本通过 `BLAKE3` 校验后才移除原文件。
+- **扫描全程只读**：列出会话、搜索内容与统计 Token 用量绝不修改原始会话文件；仅在执行归档且新副本通过 `BLAKE3` 校验后才移除原文件。
 - **隔离登录凭据**：绝不读取或备份 `~/.codex/auth.json`、`~/.claude.json` 及任何 OAuth 登录令牌。
 - **静态加密范围**：所有已归档会话包与跨设备同步记忆包（无论存放在本机还是远程备份位置）均采用 `age`（X25519）加密。
-- **本机明文索引（`index.db`）**：为保证毫秒级离线检索，本机搜索索引 `index.db` 与文件名缓存 `folders` 未加密，文件权限严格限制为当前系统账户可读（`0600`/`0700`）。如需防范整机或硬盘物理遗失风险，请开启系统级全盘加密（FileVault、BitLocker 或 LUKS）。
+- **本机明文索引（`index.db`）**：为保证毫秒级离线搜索，本机搜索索引 `index.db` 与文件名缓存 `folders` 未加密，文件权限严格限制为当前系统账户可读（`0600`/`0700`）。如需防范整机或硬盘物理遗失风险，请开启系统级全盘加密（FileVault、BitLocker 或 LUKS）。
 - **多层敏感信息遮盖**：常见密码、API Key、访问令牌、私钥、恢复密钥、URL 内嵌凭据及账号密码配对行在写入索引前统一替换为 `***`，并在界面展示与 MCP 返回前再次脱敏。由于规则匹配无法穷举自然语言句子中的口令（如 `"my password is correcthorsebattery"`），请知悉本地索引边界；加密归档包本身不做篡改，确保恢复后与原始文件逐字节一致。
 - **最小化联网**：无任何遥测上报。程序仅在访问你配置的备份存储、每日检查一次 GitHub 版本更新（可关闭，更新包强制核对 SHA-256 校验和）以及启用语义搜索下载 Hugging Face（或镜像站）模型时发起网络连接。自动遵循 `HTTPS_PROXY` 环境变量或 macOS / Windows 系统 HTTPS 代理（局域网地址直连，暂不支持 SOCKS 代理）。
 
@@ -253,7 +253,7 @@ claude plugin install hibernut --marketplace worldwonderer/hibernut
 <details>
 <summary><strong>会话归档之后还能搜索和阅读吗？</strong></summary>
 
-可以。脱敏后的对话文本保留在本机搜索索引中，「查找」页、`hibernut recall` 以及接入了 MCP / Skill 的 AI 工具都会同时检索活跃与已归档会话。只要存放归档包的备份位置处于连接状态，还可以在 hibernut 内直接展开阅读完整对话；只有需要回到原工具继续追问时才需执行 **恢复**。
+可以。脱敏后的对话文本保留在本机搜索索引中，「搜索」页、`hibernut recall` 以及接入了 MCP / Skill 的 AI 工具都会同时搜索活跃与已归档会话。只要存放归档包的备份位置处于连接状态，还可以在 hibernut 内直接展开阅读完整对话；只有需要回到原工具继续追问时才需执行 **恢复**。
 
 </details>
 
@@ -294,7 +294,7 @@ Claude Code 默认会在无提示情况下删除超过 30 天未修改的命令�
 <details>
 <summary><strong>更换新电脑或多台电脑共用时如何接入？</strong></summary>
 
-在新电脑安装 hibernut 后，**在执行任何本地归档之前**先添加同一个备份位置并输入备份密码（若忘记密码，可先运行 `hibernut key recover` 输入恢复密钥）。首次同步完成后即可检索所有设备上的历史会话，并按需恢复继续工作。
+在新电脑安装 hibernut 后，**在执行任何本地归档之前**先添加同一个备份位置并输入备份密码（若忘记密码，可先运行 `hibernut key recover` 输入恢复密钥）。首次同步完成后即可搜索所有设备上的历史会话，并按需恢复继续工作。
 
 </details>
 

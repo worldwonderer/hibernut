@@ -64,7 +64,6 @@ const S = {
     error: "",
     ctxOpen: {}, // what is unfolded on the result cards
     asked: "", // the query `res` is for, or will be
-    examples: [], // searches to try, see loadExamples()
   },
   mem: {
     status: null, // see fetchMemory()
@@ -137,11 +136,10 @@ const rootLabel = (r) => ({
 const n = (x) => Number(x || 0).toLocaleString(S.lang === "zh" ? "zh-CN" : "en-US");
 const enPl = (x, sing, plur) => `${n(x)} ${Number(x) === 1 ? sing : (plur || sing + "s")}`;
 const sessionsN = (x) => L(`${n(x)} 个会话`, enPl(x, "session"));
-const passagesN = (x) => L(`${n(x)} 段对话`, enPl(x, "passage"));
 
 const SEARCH_PLACEHOLDER = () => L(
-  "搜上次修好的报错、配通的环境变量、忘掉的命令…",
-  "Search a bug you fixed, an env var that worked, or a forgotten command…",
+  "搜索报错、命令，或描述你记得的内容…",
+  "Search an error, a command, or describe what you remember…",
 );
 
 // ---------------------------------------------------------------- DOM & SVG helpers
@@ -344,7 +342,6 @@ const IC = {
   list: () => svg(18, [["path", { d: "M3.5 5h11M3.5 9h11M3.5 13h7" }]], "0 0 18 18"),
   search: () => svg(18, [["circle", { cx: 8, cy: 8, r: 4.75 }], ["path", { d: "m11.6 11.6 3.2 3.2" }]], "0 0 18 18"),
   plug: () => svg(18, [["path", { d: "M6.5 2.5v3.5M11.5 2.5v3.5M4.5 6h9v2.8a4.5 4.5 0 0 1-9 0V6Z" }], ["path", { d: "M9 13.3v2.2" }]], "0 0 18 18"),
-  memory: () => svg(16, [["path", { d: "M3.5 2.25h9A1.25 1.25 0 0 1 13.75 3.5v9a1.25 1.25 0 0 1-1.25 1.25h-9A1.25 1.25 0 0 1 2.25 12.5v-9A1.25 1.25 0 0 1 3.5 2.25Z" }], ["path", { d: "M6 2.25v5L8 5.8l2 1.45v-5" }]]),
   card: () => svg(16, [["rect", { x: 2, y: 3, width: 12, height: 10, rx: 1.75 }], ["path", { d: "M5 7h2.5M5 9.8h6M10.5 6.2h.5" }]]),
   drive: () => svg(15, [["rect", { x: 2, y: 3.5, width: 11, height: 8, rx: 1.5 }], ["path", { d: "M2 8.5h11M10.5 10h.01" }]], "0 0 15 15"),
   folder: () => svg(16, [["path", { d: "M2.25 4.5A1.25 1.25 0 0 1 3.5 3.25h2.9l1.4 1.6h4.7a1.25 1.25 0 0 1 1.25 1.25v5.9a1.25 1.25 0 0 1-1.25 1.25h-9a1.25 1.25 0 0 1-1.25-1.25V4.5Z" }]]),
@@ -784,13 +781,7 @@ function coverageChanged(c) {
   const now = c.complete ? `${c.discovered_sessions}/${c.fts_indexed_sessions}` : "";
   const before = S.mem.seen;
   S.mem.seen = now;
-  // Searches to try found something before; while sessions are missing they may not.
-  if (!now && S.find.examples.length) {
-    S.find.examples = [];
-    if (S.page === "find" && !S.find.q.trim()) paintFindResults();
-  }
   if (!now || now === before) return;
-  loadExamples();
   if (before !== null) loadProjects();
   if (S.page === "find" && S.find.q.trim() && S.find.res && !S.find.res.coverage.complete) runRecall();
 }
@@ -838,7 +829,6 @@ function memView() {
   };
 }
 
-const modeName = (hybrid) => (hybrid ? L("全文 + 语义", "Full-text + semantic") : L("全文搜索", "Full-text"));
 
 /** The state in words: {text, note, warn, pct (null: no telling how far), button: [label, action]}. */
 function memParts(v) {
@@ -877,15 +867,15 @@ function memParts(v) {
     );
     p.button = [enableLabel(v), enableMemoryModel];
   } else if (v.kind === "vectors-running") {
-    p.text = L(`正在建立语义索引，已完成 ${vec} 段对话`, `Building the semantic index: ${vec} passages done`);
+    p.text = L(`正在建立语义索引，已完成 ${vec} 段内容`, `Building the semantic index: ${vec} passages done`);
     p.note = byText + L("。", ".");
     p.pct = pct(v.embeddedChunks, v.chunks);
   } else if (v.kind === "vectors-paused") {
-    p.text = L(`语义索引已暂停，已完成 ${vec} 段对话`, `The semantic index is paused: ${vec} passages done`);
+    p.text = L(`语义索引已暂停，已完成 ${vec} 段内容`, `The semantic index is paused: ${vec} passages done`);
     p.note = byText + L("。", ".");
     p.button = resume;
   } else if (v.kind === "vectors-waiting") {
-    p.text = L(`语义索引已完成 ${vec} 段对话`, `The semantic index covers ${vec} passages`);
+    p.text = L(`语义索引已完成 ${vec} 段内容`, `The semantic index covers ${vec} passages`);
     p.note = byText + L("，稍后会自动补上。", " and will be added later.");
     p.button = [L("现在补上", "Add them now"), startMemoryBackfill];
   } else {
@@ -963,7 +953,7 @@ function paintChrome() {
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
   const names = {
     home: L("概览", "Overview"),
-    find: L("查找", "Find"),
+    find: L("搜索", "Search"),
     usage: L("用量", "Usage"),
     settings: L("设置", "Settings"),
   };
@@ -1000,10 +990,6 @@ function paintChrome() {
     pill.onclick = openUpdate;
   }
 
-  const bn = $("backup-now");
-  bn.hidden = !hasDest();
-  bn.dataset.tip = L("立即备份同步", "Back up & sync now");
-  bn.setAttribute("aria-label", bn.dataset.tip);
   $("drawer-close").setAttribute("aria-label", L("关闭", "Close"));
   $("drawer-tools-label").textContent = L("显示工具调用", "Show tool calls");
 
@@ -1017,22 +1003,28 @@ function placeNavMark() {
   if (on) $("tabs").querySelector(".nav-ind").style.setProperty("--y", on.offsetTop + "px");
 }
 
+/** The status line: a name, which may be cut off, and a figure, which never is. Changed in place, so that it can be clicked meanwhile. */
+function setRun(tone, label, num = "", tip = "") {
+  $("run-dot").className = "dot " + tone;
+  const [l, f] = $("run-text").children;
+  l.textContent = label;
+  f.textContent = num;
+  $("run-line").dataset.tip = tip || [label, num].filter(Boolean).join(" ");
+}
+
 function paintRun() {
   const j = S.job;
   const o = S.ov;
-  const dot = $("run-dot");
-  const txt = $("run-text");
+  const of = (x) => (x.total > 0 ? `${n(x.done)} / ${n(x.total)}` : "");
+  const percent = (x) => (x.total > 0 ? Math.round((x.done / x.total) * 100) + "%" : "");
+  const indexing = L("建立语义索引", "Semantic index");
+  const reading = L("读取会话", "Reading sessions");
+  const counting = L("统计用量", "Counting usage");
+  const scanning = L("扫描会话", "Scanning sessions");
   if (j && j.running) {
-    dot.className = "dot orange";
-    if (j.kind === "update") {
-      txt.textContent = L("正在下载更新", "Downloading update") + (j.total > 0 ? ` ${Math.round((j.done / j.total) * 100)}%` : "…");
-      return;
-    }
+    if (j.kind === "update") return setRun("orange", L("正在下载更新", "Downloading update"), percent(j));
     if (j.stage === "download" || j.stage === "model" || (j.kind === "memory-enable" && !(S.mem.status && S.mem.status.model_ready) && j.stage !== "embed")) {
-      txt.textContent = j.total > 10000
-        ? L(`下载模型 ${bytes(j.done).replace(/ [A-Z]+$/, "")} / ${bytes(j.total)}`, `Model ${bytes(j.done).replace(/ [A-Z]+$/, "")} / ${bytes(j.total)}`)
-        : L("正在下载语义模型…", "Downloading model…");
-      return;
+      return setRun("orange", L("正在下载语义模型", "Downloading model"), j.total > 10000 ? percent(j) : "");
     }
     const names = {
       backup: L("正在备份", "Backing up"),
@@ -1040,60 +1032,47 @@ function paintRun() {
       wake: L("正在恢复", "Restoring"),
       restore: L("正在恢复", "Restoring"),
       sync: L("正在同步", "Syncing"),
-      prune: L("正在清理", "Pruning"),
+      prune: L("正在清理", "Cleaning up"),
       verify: L("正在校验", "Verifying"),
       request: L("正在执行", "Working"),
-      scan: L("正在扫描", "Scanning"),
-      usage: L("正在统计用量", "Counting tokens"),
+      scan: scanning,
+      usage: counting,
       upload: L("正在上传", "Uploading"),
       download: L("正在下载", "Downloading"),
       delete: L("正在删除", "Deleting"),
-      embed: L("正在建立语义索引", "Building semantic index"),
-      index: L("正在建立全文索引", "Indexing sessions"),
-      "memory-enable": L("正在建立语义索引", "Building semantic index"),
-      "memory-backfill": L("正在读取会话", "Reading sessions"),
-      "memory-rebuild": L("正在重建搜索索引", "Rebuilding the search index"),
-      memory: L("正在读取会话", "Reading sessions"),
-      backfill: L("正在读取会话", "Reading sessions"),
+      embed: indexing,
+      index: reading,
+      "memory-enable": indexing,
+      "memory-backfill": reading,
+      "memory-rebuild": L("重建索引", "Rebuilding index"),
+      memory: reading,
+      backfill: reading,
     };
-    const label = (["delete", "restore", "wake"].includes(j.kind) ? names[j.kind] : names[j.stage] || names[j.kind]) || L("正在处理", "Working");
-    txt.textContent = j.total > 0 ? `${label} ${j.done} / ${j.total}` : label + "…";
-  } else if (o && o.scanning && o.scanning.running) {
-    dot.className = "dot orange";
-    if (o.scanning.stage === "usage") {
-      txt.textContent = L("正在统计用量", "Counting tokens") + (o.scanning.total > 0 ? ` ${o.scanning.done} / ${o.scanning.total}` : "…");
-    } else {
-      txt.textContent = o.scanning.total > 0
-        ? L(`正在扫描会话 ${o.scanning.done} / ${o.scanning.total}`, `Scanning sessions ${o.scanning.done} / ${o.scanning.total}`)
-        : L("正在扫描会话…", "Scanning sessions…");
-    }
-  } else if (memView() && /-running$/.test(memView().kind)) {
-    const v = memView();
-    dot.className = "dot orange";
-    txt.textContent = v.kind === "text-running"
-      ? L(`正在读取会话 ${v.searchable} / ${v.total}`, `Reading sessions ${v.searchable} / ${v.total}`)
-      : L(`正在建立语义索引 ${v.embeddedChunks} / ${v.chunks}`, `Building semantic index ${v.embeddedChunks} / ${v.chunks}`);
-  } else if (o && o.paused) {
-    dot.className = "dot gray";
-    txt.textContent = L("自动归档已暂停", "Auto-archive paused");
-  } else if (o && o.destinations && o.destinations.length) {
-    const err = o.destinations.find((d) => d.error);
-    dot.className = err ? "dot red" : o.last_backup ? "dot" : "dot gray";
-    txt.textContent = err
-      ? L(`${err.name} 同步出错`, `${err.name} sync error`)
-      : o.last_backup
-        ? L(`已备份 · ${ago(o.last_backup)}`, `Backed up · ${ago(o.last_backup)}`)
-        : L("备份已就绪", "Backup ready");
-  } else if (o) {
-    const { autoOn, needsKey } = overviewMetrics(o);
-    const runs = Boolean(o.scheduler && o.scheduler.running) && !needsKey;
-    dot.className = autoOn ? (runs ? "dot" : "dot orange") : "dot gray";
-    txt.textContent = isOnboardingNeeded(o)
-      ? L("等你选择如何归档", "Waiting for your choice")
-      : autoOn
-        ? (runs ? L("自动归档已开启", "Auto-archive on") : needsKey ? L("自动归档还没有开始", "Auto-archive hasn't started") : L("自动归档没有在运行", "Auto-archive isn't running"))
-        : L("只手动归档", "Manual archive only");
+    return setRun("orange", (["delete", "restore", "wake"].includes(j.kind) ? names[j.kind] : names[j.stage] || names[j.kind]) || L("正在处理", "Working"), of(j));
   }
+  if (o && o.scanning && o.scanning.running) return setRun("orange", o.scanning.stage === "usage" ? counting : scanning, of(o.scanning));
+  const v = memView();
+  if (v && /-running$/.test(v.kind)) {
+    return v.kind === "text-running"
+      ? setRun("orange", reading, `${n(v.searchable)} / ${n(v.total)}`)
+      : setRun("orange", indexing, `${n(v.embeddedChunks)} / ${n(v.chunks)}`);
+  }
+  if (!o) return;
+  if (o.paused) return setRun("gray", L("自动备份和归档已暂停", "Backup and archiving paused"));
+  if (o.destinations && o.destinations.length) {
+    const err = o.destinations.find((d) => d.error);
+    if (err) {
+      const failed = L(`同步到「${err.name}」失败`, `Couldn’t sync to “${err.name}”`);
+      return setRun("red", failed, "", failed + L("：", ": ") + err.error);
+    }
+    return o.last_backup ? setRun(backsUp(o) ? "" : "gray", L("已备份", "Backed up"), ago(o.last_backup)) : setRun("gray", L("还没有备份", "Not backed up yet"));
+  }
+  const { autoOn, needsKey } = overviewMetrics(o);
+  if (isOnboardingNeeded(o)) return setRun("gray", L("等待设置", "Setup not finished"));
+  if (!autoOn) return setRun("gray", L("自动归档已关闭", "Auto-archive off"));
+  if (needsKey) return setRun("orange", L("自动归档：等待保存恢复密钥", "Auto-archive: waiting for recovery key"));
+  if (!(o.scheduler && o.scheduler.running)) return setRun("orange", L("自动归档未运行", "Auto-archive not running"));
+  return setRun("", L("自动归档已开启", "Auto-archive on"));
 }
 
 // --------------------------------------------------------------- Overview
@@ -1197,8 +1176,8 @@ function cleanupNotice(c, sooner) {
         ? L("hibernut 已暂停，不会自动备份或归档。", "hibernut is paused, so nothing is backed up or archived automatically.")
         : L("自动归档要等你保存恢复密钥后才会开始。", "Auto-archive starts once you have saved your recovery key.")),
       paused
-        ? h("button", { type: "button", class: "btn sm", id: "cleanup-resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume"))
-        : h("button", { type: "button", class: "btn sm", id: "cleanup-key", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…")));
+        ? h("button", { type: "button", class: "btn ghost sm", id: "cleanup-resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume"))
+        : h("button", { type: "button", class: "btn ghost sm", id: "cleanup-key", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…")));
   }
   return h("div", { class: "notice", id: "claude-cleanup" }, IC.warn(),
     h("span", {}, what, L(
@@ -1208,6 +1187,18 @@ function cleanupNotice(c, sooner) {
       L("。", " in Claude Code's settings.")),
     sooner);
 }
+
+/** The same on Overview and in Settings, where the earlier age is one click away. */
+const cleanupGap = (c) => (c && c.gap
+  ? cleanupNotice(c, c.archive_days
+    ? h("button", { type: "button", class: "btn ghost sm", id: "archive-sooner", onclick: () => setKey("auto_archive_days", c.archive_days) }, L(`${c.archive_days} 天就自动归档`, `Auto-archive after ${enPl(c.archive_days, "day")}`))
+    : null)
+  : null);
+
+const unreadNotices = (list) => (list || []).map((u) => h("div", { class: "notice" }, IC.warn(),
+  h("span", { class: "selectable" }, L(
+    `${(AG[u.agent] || AG.claude).name}：无法读取文件夹（${u.error || "没有读取权限"}）：${tilde(u.path)}。它的会话仍按上次读到的显示。`,
+    `${(AG[u.agent] || AG.claude).name}: folder can't be read (${u.error || "permission denied"}): ${tilde(u.path)}. Its sessions are shown as they were last seen.`))));
 
 const REBUILT_SEEN = "hibernut.rebuilt";
 /** Said for a day after the search index had to be made again, or until it is dismissed. */
@@ -1268,11 +1259,11 @@ function onboardingPage(o) {
       option("manual", L("只手动归档", "Manual archive only"),
         L("hibernut 不会自己归档会话，由你挑选。", "hibernut never archives by itself. You pick the sessions.")),
       option("auto", L(`自动归档超过 ${w.days} 天未修改的会话`, `Auto-archive sessions not modified for ${w.days}+ days`),
-        L("每个会话先备份并校验，再移除原文件。归档后仍能搜索，随时可以恢复。", "Each one is backed up and checked before its original is removed. It stays searchable, and you can restore it anytime.")),
+        L("每个会话先备份并校验，再移除原文件。归档后仍可搜索和恢复。", "Each one is backed up and checked before its original is removed. You can still search and restore it.")),
       h("p", { class: "onboard-note" }, AGE_RULE()),
       early ? cleanupNotice(cl, cl.archive_days ? h("button", {
         type: "button",
-        class: "btn sm",
+        class: "btn ghost sm",
         id: "archive-sooner",
         disabled: w.busy,
         onclick: () => { w.choice = "auto"; w.days = cl.archive_days; w.error = ""; paint(); },
@@ -1319,82 +1310,155 @@ function overviewMetrics(o) {
 }
 
 /** Old sessions there are, but none to archive now. */
-const heldText = (m) => L(
-  `${n(m.held)} 个会话超过 ${m.oldDays} 天未修改，但暂时不会归档：刚刚恢复过、还在工具里打开着，或有较新的分叉会话还要用到。`,
-  `${sessionsN(m.held)} not modified for ${m.oldDays}+ days, but left alone for now: just restored, still open in its tool, or needed by a newer fork. `);
+const heldWhy = () => L("暂时不会归档：刚刚恢复过、还在工具里打开着，或有较新的分叉会话还要用到。", "Left alone for now: just restored, still open in its tool, or needed by a newer fork.");
+const heldText = (m) => L(`${n(m.held)} 个会话超过 ${m.oldDays} 天未修改，`, `${sessionsN(m.held)} not modified for ${m.oldDays}+ days. `) + heldWhy();
+
+/** Sync every backup location, and say what came of it. */
+const syncNow = () => runJob("/api/sync", {}, (j) => {
+  const most = (what) => Math.max(0, ...(j.result || []).map((r) => r[what] || 0));
+  const damaged = most("damaged");
+  const newer = most("newer");
+  const err = j.error || syncErrors(j.result)
+    || (damaged ? L(`已同步，但有 ${damaged} 个版本记录损坏。请再同步其他电脑自动修复`, `Synced, but ${enPl(damaged, "version")} need repair from your other computer`) : "")
+    || (newer ? L(`已同步，但有 ${newer} 个版本来自新版 hibernut，请先升级`, `Synced, but ${enPl(newer, "version")} require a newer hibernut`) : "");
+  toast(err || L("已同步", "Synced"), err ? "err" : "ok");
+});
+
+/** To the form for a backup location, which is further down in Settings. */
+async function openDestForm() {
+  try { S.settings ||= await api("/api/settings"); } catch (e) { return toast(e.message, "err"); }
+  go("settings", { addDest: "folder" });
+  const field = $("dest-path");
+  field.focus({ preventScroll: true });
+  field.scrollIntoView({ block: "center" });
+}
+
+/** Whether new copies are made without being asked. A green dot says no less. */
+const backsUp = (o) => Boolean(o.auto_backup && o.scheduler && o.scheduler.running && !o.paused);
+
+/** Where copies are and how recent, with the button to make them so. A location that failed has a notice of its own. */
+function backupLine(o) {
+  const all = o.destinations || [];
+  const good = all.filter((d) => !d.error);
+  const never = good.filter((d) => !d.last_sync);
+  const names = (list) => list.map((d) => L(`「${d.name}」`, `“${d.name}”`)).join(L("、", ", "));
+  const live = good.length && !never.length && backsUp(o);
+  const since = ago(Math.min(...good.map((d) => d.last_sync)));
+  return h("div", { class: "butler-where" },
+    h("span", { class: live ? "dot" : "dot gray" }),
+    h("span", {}, !all.length
+      ? L("没有备份位置，会话只保存在这台电脑上", "No backup location. Your sessions are only on this computer")
+      : !good.length
+        ? (o.last_backup ? L(`上次在本机备份：${ago(o.last_backup)}`, `Last backed up on this computer ${ago(o.last_backup)}`) : L("还没有备份", "Not backed up yet"))
+        : never.length
+          ? L(`还没有同步到${names(never)}`, `Not synced to ${names(never)} yet`)
+          : L(`${since}同步到${names(good)}`, `Last synced to ${names(good)} ${since}`)),
+    all.length
+      ? h("button", { type: "button", class: "btn quiet sm", id: "backup-now", disabled: working(), onclick: () => runJob("/api/backup", {}, (j) => backupDone(j)) }, L("立即备份", "Back up now"))
+      : h("button", { type: "button", class: "btn quiet sm", id: "add-location", onclick: openDestForm }, L("添加…", "Add…")));
+}
+
+const syncProblems = (o) => (o.destinations || []).filter((d) => d.error).map((d) => h("div", { class: "notice" }, IC.warn(),
+  h("span", {},
+    L(`同步到「${d.name}」失败。`, `Couldn’t sync to “${d.name}”. `),
+    d.last_sync ? L(`上次成功同步：${ago(d.last_sync)}。`, `Last synced ${ago(d.last_sync)}.`) : L("还没有同步成功过。", "Never synced."),
+    h("span", { class: "why-detail selectable" }, d.error)),
+  h("button", { type: "button", class: "btn ghost sm sync-retry", "data-f": "sync:" + d.name, disabled: working(), onclick: syncNow }, L("重试", "Try again"))));
 
 function butlerReportCard(o) {
   const m = overviewMetrics(o);
   const sc = o.scheduler || {};
-  const here = L(`本机现有 ${n(m.onHand)} 个活跃会话（${bytes(o.local_bytes || 0)}）`, `${sessionsN(m.onHand)} active on this computer (${bytes(o.local_bytes || 0)})`);
   const scanning = o.scanning && o.scanning.running;
+  const size = bytes(o.local_bytes || 0);
 
   const headline = m.putAway > 0
-    ? L(`当前已归档 ${n(m.putAway)} 个会话`, `${enPl(m.putAway, "archived session")}`) + (m.freed > 0 ? L(`，释放 ${bytes(m.freed)}`, `, ${bytes(m.freed)} freed`) : "")
+    ? L(`已归档 ${n(m.putAway)} 个会话`, `${sessionsN(m.putAway)} archived`) + (m.freed > 0 ? L(`，释放 ${bytes(m.freed)}`, `, ${bytes(m.freed)} freed`) : "")
     : m.onHand > 0
-      ? L("还没有归档会话", "No archived sessions yet")
+      ? L("还没有归档会话", "Nothing archived yet")
       : scanning ? L("正在查找会话…", "Looking for sessions…") : L("这台电脑上还没有会话", "No sessions on this computer yet");
-  const subline = [
-    m.onHand > 0 ? here : null,
-    m.putAway > 0
-      ? L("已归档的仍可搜索，随时可以恢复", "archived ones stay searchable and can be restored anytime")
-      : m.onHand > 0 ? null : L("用过 Claude Code、Codex 或 Antigravity 之后会自动出现", "They show up once you use Claude Code, Codex, or Antigravity"),
-    hasDest() ? L(`备份到 ${destName()}`, `backed up to ${destName()}`) : null,
-  ].filter(Boolean).join(" · ");
+  const subline = m.onHand > 0
+    ? L(`本机还有 ${n(m.onHand)} 个活跃会话，占用 ${size}`, `${enPl(m.onHand, "active session")} on this computer, ${size}`)
+    : m.putAway > 0
+      ? L("本机没有活跃会话", "No active sessions on this computer")
+      : L("用过 Claude Code、Codex 或 Antigravity 之后会自动出现", "They show up once you use Claude Code, Codex, or Antigravity");
 
   const stopped = o.paused || !sc.running || m.needsKey;
-  const policy = h("button", { type: "button", class: "policy-pill", onclick: () => go("settings") },
+  const policy = h("button", { type: "button", class: "policy-pill", id: "policy", onclick: () => go("settings") },
     h("span", { class: m.autoOn && !stopped ? "dot" : m.autoOn ? "dot orange" : "dot gray" }),
     !m.autoOn
-      ? L("只手动归档", "Manual archive only")
+      ? L("自动归档：已关闭", "Auto-archive: off")
       : o.paused
-        ? L("自动归档已暂停", "Auto-archive paused")
+        ? L("自动归档：已暂停", "Auto-archive: paused")
         : m.needsKey
-          ? L("自动归档还没有开始", "Auto-archive hasn't started")
+          ? L("自动归档：等待保存恢复密钥", "Auto-archive: waiting for recovery key")
           : stopped
-            ? L("自动归档没有在运行", "Auto-archive isn't running")
-            : L(`自动归档已开启 · ${m.autoDays} 天未修改`, `Auto-archive on · not modified for ${m.autoDays}+ days`));
+            ? L("自动归档：未运行", "Auto-archive: not running")
+            : L(`自动归档：超过 ${m.autoDays} 天`, `Auto-archive: after ${m.autoDays} days`),
+    chev());
 
   const ready = m.ready > 0 || m.held > 0
     ? h("div", { class: "butler-ready" },
         h("span", { class: "butler-ready-info" },
-          m.ready > 0 ? L(`${n(m.ready)} 个会话超过 ${m.oldDays} 天未修改`, `${sessionsN(m.ready)} not modified for ${m.oldDays}+ days`) : heldText(m),
-          m.readyFreed > 0 ? L(`，归档约可释放 ${bytes(m.readyFreed)}`, `, archiving frees about ${bytes(m.readyFreed)}`) : "",
-          h("span", { class: "sub" }, AGE_RULE())),
-        h("button", { type: "button", class: "btn", id: "put-away-now", disabled: working(), onclick: () => putAwayOldNow() },
+          L(`${n(m.ready || m.held)} 个会话超过 ${m.oldDays} 天未修改`, `${sessionsN(m.ready || m.held)} not modified for ${m.oldDays}+ days`),
+          m.ready > 0
+            ? m.readyFreed > 0 ? h("span", { class: "sub" }, L(`归档约可释放 ${bytes(m.readyFreed)}`, `Archiving frees about ${bytes(m.readyFreed)}`)) : null
+            : h("span", { class: "sub" }, heldWhy())),
+        h("button", { type: "button", class: m.ready > 0 ? "btn" : "btn ghost", id: "put-away-now", disabled: working(), onclick: () => putAwayOldNow() },
           L("挑选并归档…", "Review and archive…")))
     : m.onHand > 0
-      ? h("p", { class: "butler-note" }, L(`没有超过 ${m.oldDays} 天未修改的会话。`, `No sessions have gone ${m.oldDays}+ days without changes. `), AGE_RULE())
+      ? h("p", { class: "butler-note" }, L(`没有超过 ${m.oldDays} 天未修改的会话。`, `No sessions have gone ${m.oldDays}+ days without changes.`))
       : null;
 
   return h("section", { class: "card butler-card", id: "butler-report" },
     h("div", { class: "butler-top" },
       h("div", { class: "grow" },
-        h("div", { class: "butler-headline" }, headline),
-        h("div", { class: "butler-sub" }, subline)),
+        h("h2", { class: "butler-headline" }, headline),
+        h("div", { class: "butler-sub" }, subline),
+        backupLine(o)),
       policy),
-    schedulerNotice(o),
+    syncProblems(o),
+    schedulerNotices(o),
+    cleanupGap(o.claude_cleanup),
+    unreadNotices(o.unread),
     ready);
 }
 
-/** What keeps automatic work from happening, with the way out. Null if nothing does. */
-function schedulerNotice(o) {
+/** What went wrong in the last check, without what a location says for itself or what a sync since then has put right. */
+function checkProblem(o) {
+  const sc = o.scheduler || {};
+  const settled = (o.destinations || []).filter((d) => d.error || d.last_sync > (sc.last_error_at || 0));
+  return (sc.last_problems || []).filter((x) => !settled.some((d) => x.startsWith(d.name + ": "))).join(L("；", "; "));
+}
+
+/** What keeps automatic work from happening, with the way out. */
+function schedulerNotices(o) {
   const sc = o.scheduler || {};
   const m = overviewMetrics(o);
-  if (m.autoOn && !o.paused && m.needsKey) {
-    return h("div", { class: "notice" }, IC.warn(),
+  const cleanup = o.claude_cleanup;
+  // That notice says it too.
+  const said = cleanup && cleanup.gap && cleanup.held_by;
+  const wanted = m.autoOn || (hasDest() && !o.onboarding_needed);
+  if (wanted && o.paused) {
+    return said ? null : h("div", { class: "notice" }, IC.warn(),
+      h("span", {}, L("hibernut 已暂停，不会自动备份或归档。", "hibernut is paused, so nothing is backed up or archived automatically.")),
+      h("button", { type: "button", class: "btn ghost sm", id: "resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume")));
+  }
+  // Backups don't wait for the key, so what stops those is said as well.
+  const out = [];
+  if (m.autoOn && m.needsKey && !said) {
+    out.push(h("div", { class: "notice" }, IC.warn(),
       h("span", {}, L("自动归档要等你保存恢复密钥后才会开始。", "Auto-archive starts once you have saved your recovery key.")),
-      h("button", { type: "button", class: "btn sm", id: "save-key-now", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…")));
+      h("button", { type: "button", class: "btn ghost sm", id: "save-key-now", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…"))));
   }
-  if ((m.autoOn || (hasDest() && !o.onboarding_needed)) && !sc.running) {
-    return h("div", { class: "notice" }, IC.info(), h("span", {}, schedulerStart()));
+  const problem = checkProblem(o);
+  if (wanted && !sc.running) {
+    out.push(h("div", { class: "notice" }, IC.warn(), h("span", {}, schedulerStart())));
+  } else if (problem) {
+    out.push(h("div", { class: "notice" }, IC.warn(),
+      h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）出错：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), problem),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => go("settings") }, L("去设置", "Settings"))));
   }
-  if (sc.last_error) {
-    return h("div", { class: "notice" }, IC.warn(),
-      h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）出错：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), sc.last_error),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => go("settings") }, L("去设置", "Settings")));
-  }
-  return null;
+  return out;
 }
 
 const schedulerStart = () => [
@@ -1617,7 +1681,7 @@ function archiveRunHost() {
 function paintArchiveRun(find) {
   const host = $("archive-run");
   if (host) host.replaceChildren(...[archiveRunCard()].filter(Boolean));
-  for (const id of ["put-away-now", "archive-now", "move-out-now"]) if ($(id)) $(id).disabled = working();
+  for (const b of document.querySelectorAll("#put-away-now, #archive-now, #move-out-now, #backup-now, .sync-retry")) b.disabled = working();
   if (find && S.page === "find") paintFindResults();
 }
 
@@ -1792,34 +1856,33 @@ function jumpToFindWithQuery(raw) {
   S.heroQ = "";
   if (findSearchInput.el) findSearchInput.el.value = q;
   go("find");
+  // It looks like the same field, so go on typing in it.
+  findSearchInput().focus({ preventScroll: true });
 }
 
+/** On Overview, only while indexing is going on or didn't work. */
 function heroMemory() {
   const v = memView();
-  const head = (badge) => h("div", { class: "hero-head" },
-    h("span", { class: "hero-label" }, IC.memory(), L("会话记忆", "Session memory")),
-    badge ? h("span", { class: "mem-pill" }, badge) : null);
-  if (!v) return [head(""), h("div", { class: "hero-metric" }, h("div", { class: "hero-sub" }, L("正在读取…", "Loading…")))];
-  const sub = v.searchable === v.total
-    ? passagesN(v.chunks)
-    : L(`共 ${n(v.total)} 个会话 · ${passagesN(v.chunks)}`, `of ${enPl(v.total, "session")} · ${passagesN(v.chunks)}`);
-  return [
-    head(modeName(v.modelReady && v.embedded > 0)),
-    h("div", { class: "hero-metric" },
-      h("div", { class: "hero-figure" },
-        h("span", { class: "hero-num" }, n(v.searchable)),
-        h("span", { class: "hero-unit" }, L("个可搜索的会话", v.searchable === 1 ? "searchable session" : "searchable sessions"))),
-      h("div", { class: "hero-sub" }, sub),
-      h("div", { class: "hero-meta" }, L("Claude Code、Codex、Antigravity 一起搜，活跃和已归档的都在内", "Claude Code, Codex and Antigravity together, active and archived"))),
-    v.kind === "done" && !v.unreadable ? null : h("div", { class: "hero-strip" }, memBlock(memParts(v))),
-  ];
+  if (!v || v.kind === "empty" || v.kind === "no-model" || (v.kind === "done" && !v.unreadable)) return [];
+  return [h("div", { class: "card mem-status" }, memBlock(memParts(v)))];
 }
+
+/** Empties a search field from inside it; Esc does the same. */
+const fieldClear = (clear) => h("button", { type: "button", class: "field-clear", "aria-label": L("清除搜索", "Clear search"), "data-tip": L("清除 Esc", "Clear Esc"), onclick: clear }, IC.close());
+const clearOnEsc = (inp, clear) => inp.addEventListener("keydown", (e) => {
+  // In an empty field Esc leaves it, and while composing it belongs to the input method.
+  if (e.key !== "Escape" || !inp.value || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  e.stopPropagation();
+  clear();
+});
 
 /** Kept between repaints, so that a repaint doesn't interrupt typing. */
 function heroSearchInput() {
-  if (!heroSearchInput.el) {
-    const inp = h("input", { type: "search", id: "hero-mem-q", autocomplete: "off", spellcheck: "false" });
-    const wrap = h("div", { class: "search-field" }, inp, kbdHint());
+  const clear = () => { const inp = heroSearchInput.el; S.heroQ = inp.value = ""; heroSearchInput.wrap.classList.remove("has-val"); inp.focus({ preventScroll: true }); };
+  if (!heroSearchInput.el || heroSearchInput.lang !== S.lang) {
+    const inp = h("input", { type: "search", id: "hero-mem-q", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
+    const wrap = h("div", { class: "search-field" });
     const keep = () => { S.heroQ = inp.value; wrap.classList.toggle("has-val", Boolean(inp.value.trim())); };
     inp.addEventListener("input", keep);
     inp.addEventListener("keydown", (e) => {
@@ -1827,49 +1890,73 @@ function heroSearchInput() {
       e.preventDefault();
       jumpToFindWithQuery(inp.value);
     });
+    clearOnEsc(inp, clear);
+    wrap.append(inp, kbdHint(), fieldClear(clear));
     heroSearchInput.el = inp;
+    heroSearchInput.lang = S.lang;
     heroSearchInput.wrap = wrap;
   }
   const inp = heroSearchInput.el;
   if (inp.value !== S.heroQ && document.activeElement !== inp) inp.value = S.heroQ;
   inp.placeholder = SEARCH_PLACEHOLDER();
-  inp.setAttribute("aria-label", L("搜索历史对话", "Search past conversations"));
+  inp.setAttribute("aria-label", L("搜索会话", "Search sessions"));
   heroSearchInput.wrap.classList.toggle("has-val", Boolean(inp.value.trim()));
   return heroSearchInput.wrap;
 }
 
-function heroMemoryCard() {
-  const field = heroSearchInput();
-  return h("section", { class: "card hero-card", id: "hero-memory" },
-    h("div", { id: "hero-mem-live", class: "hero-live" }, heroMemory()),
-    h("div", { class: "hero-search" },
-      field,
-      h("button", { type: "button", class: "btn ghost", onclick: () => jumpToFindWithQuery(heroSearchInput.el.value) }, L("查找", "Find"))));
-}
-
 function heroLedgerCard(o) {
   const mu = o.month_usage || {};
-  const dates = periodText(mu);
-  const cost = mu.calls
-    ? h("div", { class: "hero-sub" }, h("span", { "data-tip": costTip(mu) }, L(`API 标价折算 ${costText(mu)}`, `API list-price equiv. ${costText(mu)}`)))
-    // While counting, nobody knows yet.
-    : mu.ready ? h("div", { class: "hero-sub" }, L("这段时间没有请求", "No requests in this period")) : null;
+  const counting = mu.ready === false;
+  const cost = tile(costAmount(mu), L("API 估算费用", "Est. API cost"), unpricedNote(mu) || L("估算值，不是账单", "An estimate, not a bill"));
+  if (costTip(mu)) cost.dataset.tip = costTip(mu);
 
-  return h("section", { class: "card hero-card", id: "hero-ledger" },
-    h("div", { class: "hero-head" },
-      h("span", { class: "hero-label" }, IC.chart(), L("近 30 天用量", "Last 30 days usage")),
-      dates ? h("span", { class: "mem-pill" }, dates) : null),
-    h("div", { class: "hero-metric" },
-      h("div", { class: "hero-figure" },
-        h("span", { class: "hero-num" }, fmtTok(mu.tokens)),
-        h("span", { class: "hero-unit" }, "Tokens")),
-      cost,
-      h("div", { class: "hero-meta" }, mu.ready === false
-        ? L("正在后台统计会话 Token 用量…", "Counting local token usage in background…")
-        : L(`${n(mu.calls)} 次模型请求 · 缓存命中率 ${hitRate(mu)}`, `${enPl(mu.calls || 0, "request")} · ${hitRate(mu)} cache hit rate`))),
-    h("div", { class: "hero-foot" },
-      h("button", { type: "button", class: "btn", id: "hero-share-card", onclick: () => openShareModal({ range: "30d" }) }, IC.card(), L("生成分享卡", "Share card")),
-      h("button", { type: "button", class: "btn ghost", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看用量", "View usage"))));
+  return h("section", { class: "card", id: "hero-ledger", "aria-labelledby": "ledger-title" },
+    h("div", { class: "usage-head" },
+      h("h2", { id: "ledger-title" }, L("近 30 天用量", "Last 30 days")),
+      h("span", { class: "dates" }, periodText(mu)),
+      mu.calls && !counting ? h("button", { type: "button", class: "btn quiet sm muted", id: "hero-share-card", onclick: () => openShareModal({ range: "30d" }) }, L("生成分享卡…", "Share card…")) : null,
+      h("button", { type: "button", class: "btn quiet sm", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看用量", "View usage"), chev())),
+    counting
+      ? h("p", { class: "usage-none" }, h("span", { class: "spin" }), L("正在统计用量…", "Counting usage…"))
+      : mu.calls
+        ? h("div", { class: "tiles four" },
+            tile(fmtTok(mu.tokens), L("Token", "Tokens"), L(`输入 ${fmtTok(mu.input)} · 输出 ${fmtTok(mu.output)}`, `${fmtTok(mu.input)} in · ${fmtTok(mu.output)} out`)),
+            cost,
+            tile(n(mu.calls), L("请求", "Requests")),
+            tile(hitRate(mu), L("缓存命中率", "Cache hit rate"), L(`缓存读取 ${fmtTok(mu.cache_read)}`, `${fmtTok(mu.cache_read)} cache read`)))
+        : h("p", { class: "usage-none" }, L("这段时间没有请求", "No requests in this period")));
+}
+
+/** One tool: its numbers stand in columns, so that they can be compared. */
+function toolRow(a) {
+  const here = n(a.here);
+  const away = n(a.archived);
+  const size = bytes(a.here_bytes);
+  const open = () => {
+    resetFilters();
+    S.find.agent = a.agent;
+    S.find.q = "";
+    if (findSearchInput.el) findSearchInput.el.value = "";
+    go("find");
+  };
+  return h("div", {
+    class: "row click tool-row",
+    role: "button",
+    tabindex: "0",
+    "data-f": "tool:" + a.agent,
+    "aria-label": L(`查看 ${a.name} 的会话：${here} 个活跃，占用 ${size}，${away} 个已归档`, `Show ${a.name} sessions: ${here} active, ${size}, ${away} archived`),
+    onclick: open,
+    onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } },
+  },
+  brandMark(a.agent, false, false),
+  h("span", { class: "t" }, a.name),
+  h("span", { class: "tool-nums" }, a.here || a.archived
+    ? [h("span", {}, h("b", {}, here), L(" 活跃", " active")),
+       h("span", {}, h("b", {}, away), L(" 已归档", " archived")),
+       h("span", {}, size)]
+    // Listed because another computer has some.
+    : h("span", { class: "none" }, L("这台电脑上没有会话", "None on this computer"))),
+  chev());
 }
 
 function home() {
@@ -1891,41 +1978,15 @@ function home() {
 
   if (isOnboardingNeeded(o)) return [requestsBanner(), rebuiltNotice(o), onboardingPage(o)];
 
+  // Its state is next to it, not in it: typing goes on while that changes.
+  out.push(h("section", { class: "home-search", id: "hero-memory" }, heroSearchInput(), h("div", { id: "hero-mem-live" }, heroMemory())));
   out.push(archiveRunHost());
   out.push(butlerReportCard(o));
-  out.push(h("div", { class: "hero-grid" }, heroMemoryCard(), heroLedgerCard(o)));
+  out.push(heroLedgerCard(o));
 
   if (Array.isArray(o.agents) && o.agents.length) {
-    out.push(h("span", { class: "label" }, L("各工具会话", "Tools")));
-    out.push(h("section", { class: "card" },
-      o.agents.map((a) => {
-        const onHand = a.here || 0;
-        const putAway = a.archived || 0;
-        const parts = [];
-        if (onHand > 0) parts.push(L(`活跃 ${n(onHand)}（${bytes(a.here_bytes || 0)}）`, `${n(onHand)} active (${bytes(a.here_bytes || 0)})`));
-        if (putAway > 0) parts.push(L(`已归档 ${n(putAway)}`, `${n(putAway)} archived`));
-        if (!parts.length) parts.push(L("暂无会话", "No sessions yet"));
-        return h("div", {
-          class: "row click",
-          role: "button",
-          tabindex: "0",
-          onclick: () => { resetFilters(); S.find.agent = a.agent; S.find.q = ""; if (findSearchInput.el) findSearchInput.el.value = ""; go("find"); },
-          onkeydown: (e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              resetFilters();
-              S.find.agent = a.agent; S.find.q = "";
-              if (findSearchInput.el) findSearchInput.el.value = "";
-              go("find");
-            }
-          },
-        },
-        brandMark(a.agent, false, false),
-        h("span", { class: "grow" },
-          h("span", { class: "t" }, a.name),
-          h("span", { class: "sub" }, parts.join(" · "))),
-        h("span", { class: "btn quiet sm" }, L("查看", "View"), chev()));
-      })));
+    out.push(h("span", { class: "label" }, L("按工具", "By tool")));
+    out.push(h("section", { class: "card" }, o.agents.map(toolRow)));
   }
 
   return out;
@@ -1971,6 +2032,7 @@ function findSearchInput() {
       id: "find-q",
       autocomplete: "off",
       spellcheck: "false",
+      enterkeyhint: "search",
       value: S.find.q,
     });
     const syncWrap = () => {
@@ -1990,14 +2052,7 @@ function findSearchInput() {
       S.find.q = inp.value;
       syncWrap();
       clearTimeout(inp.t);
-      if (!inp.value.trim()) {
-        S.find.res = null;
-        S.find.error = "";
-        S.find.loading = false;
-        loadRows();
-        paintFindResults();
-        return;
-      }
+      if (!inp.value.trim()) { stopSearching(); return; }
       if (!inp.composing) {
         inp.t = setTimeout(() => triggerFindSearch(), 260);
       }
@@ -2010,25 +2065,41 @@ function findSearchInput() {
         triggerFindSearch();
       }
     });
+    clearOnEsc(inp, clearFind);
     findSearchInput.el = inp;
   }
   findSearchInput.el.placeholder = SEARCH_PLACEHOLDER();
-  findSearchInput.el.setAttribute("aria-label", findSearchInput.el.placeholder);
+  findSearchInput.el.setAttribute("aria-label", L("搜索会话", "Search sessions"));
   return findSearchInput.el;
 }
 
 function triggerFindSearch() {
   if (S.find.q.trim()) runRecall();
-  else {
-    S.find.res = null;
-    S.find.error = "";
-    S.find.loading = false;
-    loadRows();
-    paintFindResults();
-  }
+  else stopSearching();
 }
 
-const daysText = (d) => (d ? L(`最近 ${d} 天`, `Last ${d} days`) : L("任何时间", "Any time"));
+/** Back to the list of sessions. An answer still on its way is dropped. */
+function stopSearching() {
+  const f = S.find;
+  runRecall.seq = (runRecall.seq || 0) + 1;
+  f.res = null;
+  f.error = "";
+  f.loading = false;
+  loadRows();
+  paintFindResults();
+  $("pane").scrollTop = 0;
+}
+
+function clearFind() {
+  const inp = findSearchInput();
+  clearTimeout(inp.t);
+  S.find.q = inp.value = "";
+  inp.parentElement.classList.remove("has-val");
+  stopSearching();
+  inp.focus({ preventScroll: true });
+}
+
+const daysText = (d) => (d ? L(`最近 ${d} 天`, `Last ${d} days`) : L("全部时间", "Any time"));
 
 /** Which filters are on, as shown on screen. They all count for searching and for the list. */
 function filterWords() {
@@ -2058,6 +2129,7 @@ function applyFilters() {
   S.open = "";
   S.limit = 80;
   paint();
+  $("pane").scrollTop = 0;
   if (S.find.q.trim()) runRecall();
   else loadRows();
 }
@@ -2138,17 +2210,6 @@ function projectSelect() {
     p.sessions ? L(`${projLabel(p.project)} · ${n(p.sessions)} 个会话`, `${projLabel(p.project)} · ${enPl(p.sessions, "session")}`) : projLabel(p.project))));
 }
 
-/** Searches that are known to find something here. None until everything is read. */
-async function loadExamples() {
-  const seq = (loadExamples.seq = (loadExamples.seq || 0) + 1);
-  let r;
-  // They are only an extra: without them the page is complete.
-  try { r = await api("/api/memory/suggestions"); } catch { return; }
-  if (seq !== loadExamples.seq || !r.coverage.complete) return;
-  S.find.examples = r.suggestions.map((s) => s.query);
-  if (S.page === "find" && !S.find.q.trim()) paintFindResults();
-}
-
 async function loadRows() {
   const f = S.find;
   const p = new URLSearchParams();
@@ -2220,6 +2281,7 @@ async function runRecall(more) {
   f.stale = key !== f.resFor;
   f.error = "";
   paintFindResults();
+  if (f.stale) $("pane").scrollTop = 0;
 
   const p = new URLSearchParams({
     query: q,
@@ -2246,7 +2308,7 @@ async function runRecall(more) {
   f.loading = false;
   if (S.page === "find") {
     paintFindResults();
-    announce(f.error ? L("搜索出错", "The search failed") : f.res.hits.length ? foundText(f.res.hits) : L("没有找到", "Nothing found"));
+    announce(f.error ? L("搜索出错", "The search failed") : !f.res.hits.length ? L("没有找到", "Nothing found") : onlyAlike(f.res.hits) ? noExactText(f.res.query) : foundText(f.res.hits, f.limit));
   }
 }
 
@@ -2580,31 +2642,18 @@ function wakeBannerCard() {
     w.cmd ? null : h("p", { class: "muted" }, L(`打开 ${agName} 就能继续这个会话。`, `Open ${agName} to continue this session.`)),
     h("div", { class: "actions" },
       w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
-      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open transcript"))));
+      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open conversation"))));
 }
 
 function sessionRow(r) {
   const open = S.open === r.key;
   const putAway = isPutAway(r.state, r);
-  const busy = working();
-
-  const primaryBtn = putAway
-    ? h("button", {
-        type: "button",
-        class: "btn sm",
-        "data-f": `act:${r.key}`,
-        disabled: busy,
-        onclick: stop(() => wakeSession(r)),
-      }, L("恢复", "Restore"))
-    : (r.here !== false
-        ? h("button", {
-            type: "button",
-            class: "btn ghost sm",
-            "data-f": `act:${r.key}`,
-            disabled: busy,
-            onclick: stop(() => putAwaySession(r)),
-          }, L("归档", "Archive"))
-        : null);
+  // Archiving is among the actions of an open row.
+  const act = putAway
+    ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${r.key}`, disabled: working(), onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
+    : r.resume
+      ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${r.key}`, onclick: stop(() => copy(r.resume, resumeCopied())) }, L("复制续聊命令", "Copy resume command"))
+      : null;
 
   const row = h("div", {
     class: "row click" + (open ? " open" : ""),
@@ -2623,10 +2672,9 @@ function sessionRow(r) {
   brandMark(r.agent, true, true),
   h("span", { class: "grow" },
     h("span", { class: "t" }, (r.meta && r.meta.title) || L("(无标题)", "(untitled)")),
-    h("span", { class: "sub" }, [(r.meta && r.meta.project && projLabel(r.meta.project)) || L("无项目", "no project"), r.here === false ? r.device_label : null, ago(r.mtime)].filter(Boolean).join(" · "))),
+    h("span", { class: "sub" }, [(r.meta && r.meta.project && projLabel(r.meta.project)) || L("无项目", "no project"), r.here === false ? r.device_label : null, bytes(r.size)].filter(Boolean).join(" · "))),
   archivedPill(r.state, r),
-  h("span", { class: "right size" }, bytes(r.size)),
-  primaryBtn);
+  h("span", { class: "row-end" + (act ? " has-act" : "") }, h("span", { class: "when", "data-tip": fullTime(r.mtime) }, ago(r.mtime)), act));
 
   const out = [row];
   if (open) out.push(detail(r));
@@ -2665,7 +2713,7 @@ function usageLine(u) {
     `${L("Token：", "Tokens: ")}${L("输入", "in")} ${fmtTok(t.input)}`,
     `${L("输出", "out")} ${fmtTok(t.output)}`,
     `${L("缓存读取", "cache")} ${fmtTok(t.cache_read)}`,
-  ].filter(Boolean).join(" · "), " · ", h("span", { "data-tip": costTip(t) }, L(`标价折算 ${costText(t)}`, `list equiv. ${costText(t)}`))];
+  ].filter(Boolean).join(" · "), " · ", h("span", { "data-tip": costTip(t) }, L(`估算费用 ${costText(t)}`, `est. cost ${costText(t)}`))];
 }
 
 function detail(r) {
@@ -2681,7 +2729,7 @@ function detail(r) {
       ? L(`已归档 · 本地压缩（${tilde(S.ov && S.ov.store_dir)}）并加密同步至 ${destName()}`, `Archived · Compressed locally (${tilde(S.ov && S.ov.store_dir)}) & encrypted to ${destName()}`)
       : L(`已归档 · 本地压缩（${tilde(S.ov && S.ov.store_dir)}）`, `Archived · Compressed locally (${tilde(S.ov && S.ov.store_dir)})`),
     moved: L(`已归档 · 加密存放在 ${destName() || L("备份盘", "backup drive")}（不占本机空间）`, `Archived · Encrypted on ${destName() || "backup drive"} (0 B local)`),
-    gone: L("已归档 · 原文件已清理，加密副本可随时恢复", "Archived · Original file removed, encrypted copy ready to restore"),
+    gone: L("已归档 · 原文件已移除，可从加密副本恢复", "Archived · Original removed, restorable from the encrypted copy"),
     remote: L(`已归档 · 来自 ${r.device_label || L("另一台电脑", "another Mac")} 的加密同步副本`, `Archived · Encrypted copy from ${r.device_label || "another Mac"}`),
   }[st] || stateLabel(st, r);
 
@@ -2690,6 +2738,7 @@ function detail(r) {
     r.meta && r.meta.model,
     r.account_label,
     r.meta && r.meta.turns ? L(`${r.meta.turns} 轮对话`, `${r.meta.turns} turn${r.meta.turns === 1 ? "" : "s"}`) : null,
+    r.mtime ? L(`修改于 ${fullTime(r.mtime)}`, `modified ${fullTime(r.mtime)}`) : null,
     storageWhere,
   ].filter(Boolean).join(" · ")));
 
@@ -2716,7 +2765,7 @@ function detail(r) {
 
   if (!putAway && resumeCmd) {
     box.append(h("div", { class: "okline" },
-      onPowerShell() ? L(`继续对话，${pasteIntoPS()}：`, `${pasteIntoPS()} to resume:`) : L("继续对话命令：", "Resume command:"),
+      onPowerShell() ? L(`继续对话，${pasteIntoPS()}：`, `${pasteIntoPS()} to resume:`) : L("续聊命令：", "Resume command:"),
       h("code", { class: "cmd" }, resumeCmd)));
   }
 
@@ -2755,7 +2804,7 @@ function detail(r) {
           resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd, resumeCopied())) }, L("复制续聊命令", "Copy resume command")) : null,
           r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
         ],
-    h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open transcript")),
+    h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open conversation")),
     h("a", {
       class: "btn ghost",
       href: "/api/session/" + encodeURIComponent(r.key) + "/export",
@@ -2827,14 +2876,7 @@ function doVersion(r, asNew) {
   restoreJob(r, "/api/restore", { key: r.key, version, as_new: asNew, force: !asNew });
 }
 
-function fmtDay(ms) {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const lang = S.lang === "zh" ? "zh-CN" : "en-US";
-  return d.toLocaleDateString(lang, { year: "numeric", month: "short", day: "numeric" });
-}
-
-const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
+const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("你", "You") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
 const roleBadge = (role) => h("span", { class: "role " + role }, roleName(role));
 const segBadge = (seg) => roleBadge(seg.automatic ? "auto" : seg.role);
 
@@ -2941,17 +2983,19 @@ function bestSpot(text, find, span) {
   return best;
 }
 
-/** A part of a long text around its best spot: {text, before, after} (whether something was left out there). */
-function excerpt(text, find) {
-  const MAX = 460;
-  const LINES = 11;
-  if (text.length <= MAX * 1.25 && text.split("\n").length <= LINES + 3) return { text, before: false, after: false };
-  const spot = bestSpot(text, find, 300);
+/** The part of a message around its best spot, short enough for a result: {text, cut (whether something was left out)}. */
+function excerpt(seg, find) {
+  const MAX = 240;
+  const LINES = 4;
+  // Blank lines would take the place of what can be read.
+  const text = (seg.tool ? toolLine(seg.text) : seg.text).replace(/\n\s*\n/g, "\n").trim();
+  if (text.length <= MAX * 1.25 && text.split("\n").length <= LINES + 1) return { text, cut: false };
+  const spot = bestSpot(text, find, MAX - 120);
   let from = 0;
-  if (spot && spot.a > 160) {
+  if (spot && spot.a > 120) {
     const line = text.lastIndexOf("\n", spot.a - 1) + 1;
     // From the start of the line if that is near, else from a word or clause.
-    from = spot.a - line <= 160 ? line : spot.a - 120 + Math.max(0, text.slice(spot.a - 120, spot.a).search(/[\s，。；：！？、]/) + 1);
+    from = spot.a - line <= 120 ? line : spot.a - 80 + Math.max(0, text.slice(spot.a - 80, spot.a).search(/[\s，。；：！？、]/) + 1);
   }
   let to = Math.min(text.length, from + MAX);
   for (let i = from, k = 0; (i = text.indexOf("\n", i)) >= 0 && i < to; i++) if (++k === LINES) { to = i; break; }
@@ -2963,11 +3007,21 @@ function excerpt(text, find) {
   // Not in the middle of a character.
   if (/[\uDC00-\uDFFF]/.test(text[from] || "")) from--;
   if (/[\uDC00-\uDFFF]/.test(text[to] || "")) to++;
-  const inCode = text.slice(0, from).split("```").length % 2 === 0;
-  return { text: (inCode ? "```\n" : "") + text.slice(from, to).replace(/^\n+|\s+$/g, ""), before: from > 0, after: to < text.length };
+  let part = text.slice(from, to).replace(/^\n+|\s+$/g, "");
+  if (seg.tool) return { text: (from ? "…" : "") + part + (to < text.length ? "…" : ""), cut: true };
+  const fences = (t) => t.split("```").length - 1;
+  const inCode = fences(text.slice(0, from)) % 2 === 1;
+  // A code block that only just begins shows nothing of itself.
+  if ((fences(part) + inCode) % 2 === 1) part = part.replace(/\n?```[\w+-]*$/, "");
+  if (from) part = inCode ? "```\n…" + part : /^```[\w+-]*\n/.test(part) ? part.replace(/^```[\w+-]*\n/, "```\n…") : "…" + part.replace(/^\s*(?:[-*]|#{1,6}) /, "");
+  return { text: part + (to < text.length ? "…" : ""), cut: true };
 }
 
 const toolLine = (t) => t.replace(/^(?:调用|call) (\S+)/, "$1").replace(/^→ /, "");
+
+const msgNo = (first, last = first) => h("span", { class: "msg-no" },
+  h("span", { class: "sr" }, messageText(first, last)),
+  h("span", { "aria-hidden": "true" }, "#" + n(first + 1) + (last > first ? "–" + n(last + 1) : "")));
 
 /** One line of a text, beginning near what matched. */
 function oneLine(text, find, tool) {
@@ -2995,153 +3049,202 @@ function foldLine(id, open, ...kids) {
   }, ...kids, chev());
 }
 
-/** For `segmentRows`: no message stands out, show each of them. */
-const ALL = -1;
-
-/**
- * The messages of a passage. The one that matched best is shown at once, around
- * the match; tool output and the others take one line each until opened.
- */
-function segmentRows(segs, id, find, mainIndex) {
+/** The messages of a passage. Those in `full` (without it, all that isn't tool output) are shown, the others take one line each until opened. */
+function segmentRows(segs, id, find, full) {
   const out = [];
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     const key = `${id}:${seg.message_index}:${i}`;
-    const open = !!S.find.ctxOpen[key];
     if (seg.tool) {
       const run = [seg];
       while (segs[i + 1] && segs[i + 1].tool) run.push(segs[++i]);
-      const main = run.find((s) => s.message_index === mainIndex) || run.find((s) => find(toolLine(s.text)).length) || run[0];
+      const best = full && run.find((s) => full.has(s));
+      const main = best || run.find((s) => find(toolLine(s.text)).length) || run[0];
+      const open = S.find.ctxOpen[key] ?? Boolean(best);
       const many = run.length > 1;
       out.push(h("div", { class: "msg tool" },
         foldLine(key, open,
           roleBadge("tool"),
-          h("span", { class: "msg-no" }, messageText(run[0].message_index, run[run.length - 1].message_index)),
+          msgNo(run[0].message_index, run[run.length - 1].message_index),
           open ? h("span", { class: "msg-text" }) : oneLine(main.text, find, true)),
         open
-          ? run.map((s) => [many ? h("div", { class: "msg-no" }, messageText(s.message_index)) : null, segBody(s, find)])
+          ? run.map((s) => [many ? msgNo(s.message_index) : null, segBody(s, find)])
           : null));
       continue;
     }
-    if (seg.message_index !== mainIndex && mainIndex !== ALL) {
+    if (full && !full.has(seg)) {
+      const open = !!S.find.ctxOpen[key];
       out.push(h("div", { class: "msg" },
         foldLine(key, open,
           segBadge(seg),
-          h("span", { class: "msg-no" }, messageText(seg.message_index)),
+          msgNo(seg.message_index),
           open ? h("span", { class: "msg-text" }) : oneLine(seg.text, find)),
         open ? segBody(seg, find) : null));
       continue;
     }
-    const cut = excerpt(seg.text, find);
-    const more = cut.before || cut.after;
-    out.push(h("div", { class: "msg main" },
-      h("div", { class: "msg-head" }, segBadge(seg), h("span", { class: "msg-no" }, messageText(seg.message_index))),
-      !open && cut.before ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
-      segBody(seg, find, open ? seg.text : cut.text),
-      !open && cut.after ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
-      more
-        ? h("button", {
-            type: "button",
-            class: "btn quiet sm msg-more",
-            "aria-expanded": String(open),
-            "data-f": key,
-            onclick: () => { S.find.ctxOpen[key] = !open; paintFindResults(); },
-          }, open ? L("收起", "Show less") : L("展开这一段", "Show the whole passage"))
-        : null));
+    out.push(h("div", { class: "msg hit-line" }, segBadge(seg), segBody(seg, find), msgNo(seg.message_index)));
   }
   return out;
 }
 
 /** What comes before or after the passage. */
-function neighborRow(nb, dir, id, find) {
-  const open = !!S.find.ctxOpen[id];
-  const said = nb.segments.find((s) => !s.tool) || nb.segments[0];
+function neighborRow(nb, dir, id, find, full) {
+  const open = S.find.ctxOpen[id] ?? nb.segments.some((s) => full.has(s));
+  const said = nb.segments.find((s) => find(s.text).length) || nb.segments.find((s) => !s.tool) || nb.segments[0];
   return h("div", { class: "msg near" },
     foldLine(id, open,
       h("span", { class: "msg-dir" }, dir === "before" ? L("上文", "Before") : L("下文", "After")),
-      h("span", { class: "msg-no" }, messageText(nb.message_start, nb.message_end)),
-      open || !said ? h("span", { class: "msg-text" }) : oneLine(said.text, () => [], said.tool)),
+      msgNo(nb.message_start, nb.message_end),
+      open || !said ? h("span", { class: "msg-text" }) : oneLine(said.text, find, said.tool)),
     open
-      ? h("div", { class: "msg-inner" }, segmentRows(nb.segments, id, find, ALL))
+      ? h("div", { class: "msg-inner" }, segmentRows(nb.segments, id, find))
       : null);
 }
 
-/** Why this was found, where the text itself doesn't show it. */
+/** How the words asked for are in a hit: "" as such, "similar" in another form, "title" or "around" only there, "meaning" not at all. */
 function hitReason(hit, find) {
   const at = hit.segments.flatMap((s) => find(s.text));
   if (at.some((r) => r.strong)) return "";
-  if (at.length) return L("没有完全相同的词，浅色标出的是相近的写法。", "Your exact words aren't here. Similar ones are marked lightly.");
-  if (find(hit.title || "").length) return L("你输入的词出现在标题里，下面是最相关的一段。", "Your words are in the title. This is the most relevant part.");
-  if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) {
-    return L("你输入的词出现在前后的消息里，下面是最相关的一段。", "Your words are in the messages around it. This is the most relevant part.");
+  if (at.length) return "similar";
+  if (find(hit.title || "").length) return "title";
+  if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) return "around";
+  return hit.semantic_score == null ? "" : "meaning";
+}
+const onlyAlike = (hits) => hits.every((x) => hitReason(x, matcher(x.match)) === "meaning");
+
+/**
+ * What a card shows at first, two messages at most: the one that matched and, if
+ * you wrote it, the answer. Where those don't have the words, another one that
+ * does takes the second place, as a single line (`brief`).
+ */
+function hitLines(hit, find) {
+  const segs = hit.segments;
+  const has = (s) => find(s.text).length > 0;
+  const main = segs.find((s) => s.message_index === hit.message_index) || segs.find((s) => !s.tool) || segs[0];
+  let out = [main];
+  let brief = null;
+  if (main.role === "user" && !main.automatic) {
+    const answer = [...segs.slice(segs.indexOf(main) + 1), ...hit.after.flatMap((nb) => nb.segments)].find((s) => s.role === "assistant");
+    // Often it is the title, which cuts off what is long.
+    const bare = (t) => plainMd(t).replace(/\s+/g, "");
+    const title = bare(hit.title);
+    const whole = bare(main.text);
+    const said = title === whole || (title.endsWith("…") && whole.length < title.length + 10 && whole.startsWith(title.slice(0, -1)));
+    if (answer) out = said ? [answer] : [main, answer];
   }
-  if (hit.semantic_score == null) return "";
-  return L("按意思找到：这里没有你输入的词，但内容相近。", "Found by meaning: your words aren't here, but it is about something similar.");
+  if (!out.some(has)) {
+    const inTitle = find(hit.title || "").length > 0;
+    brief = segs.find((s) => !out.includes(s) && !(s === main && inTitle) && has(s)) || null;
+    if (brief) out = [out[0], brief].sort((a, b) => a.message_index - b.message_index);
+  }
+  return { lines: out, brief };
 }
 
-function memoryHitCard(hit, idx) {
+const hitNote = {
+  similar: () => L("没有完全相同的词，已标出相近的写法", "No exact match. Similar words are marked"),
+  around: () => L("你搜的词在前后的消息里", "Your words are in the messages around it"),
+  meaning: () => L("意思相近，不含你搜的词", "Similar in meaning, without your words"),
+};
+
+/** One session: its best match, and below it where else the words are. alike: the page says already that nothing has them. */
+function memoryHitCard(group, idx, alike) {
+  const hit = group[0];
+  const more = group.slice(1);
   const agentKey = AG[hit.agent] ? hit.agent : "claude";
-  const ag = AG[agentKey];
-  const shortId = hit.short_id || String(hit.session_id || "").slice(0, 8);
   const hitKey = `${hit.key}:${hit.chunk_idx}`;
-  const putAway = isPutAway(hit.state, hit);
-  const busy = working();
   const find = matcher(hit.match);
   const reason = hitReason(hit, find);
-  const main = hit.segments.find((s) => s.message_index === hit.message_index);
-  const title = hit.title || L("(无标题)", "(untitled)");
+  const title = hit.title || untitled();
+  const { lines, brief } = hitLines(hit, find);
+  const parts = lines.map((s) => excerpt(s, find));
+  const cut = Boolean(brief) || parts.some((p) => p.cut);
+  // What was shown stays so when the rest appears around it.
+  const full = new Set(lines.filter((s) => s !== brief));
+  const near = [...hit.before, ...hit.after];
+  const shown = new Set(lines.map((s) => s.message_index));
+  const rest = new Set([...hit.segments, ...near.flatMap((nb) => nb.segments)].map((s) => s.message_index).filter((i) => !shown.has(i))).size;
+  const ctx = hitKey + ":ctx";
+  const others = hitKey + ":more";
+  const open = Boolean(S.find.ctxOpen[ctx]);
+  const moreOpen = Boolean(S.find.ctxOpen[others]);
+  const openAt = (x, seg, at) => openTranscript({ key: x.key, meta: { title } }, { at, tools: Boolean(seg && seg.tool), match: x.match, passage: seg && seg.text });
+  const show = () => openAt(hit, hit.segments.find((s) => s.message_index === hit.message_index), hit.message_index);
+  const fold = (id, on, text) => h("button", { type: "button", class: "btn quiet sm muted", "aria-expanded": String(on), "data-f": id, onclick: () => foldHit(id, on) }, text);
 
   return h("article", { class: "card mem-hit", "data-key": hit.key, "aria-labelledby": `hit-${idx}` },
     h("div", { class: "mem-hit-head" },
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
         h("div", { class: "mem-hit-title-row" },
-          markIn(h("span", { class: "t", id: `hit-${idx}` }, title), find),
+          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, title), find),
           archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
-          h("span", {}, ag.name),
-          hit.project ? ["·", projectLink(hit.project, "", projLabel(hit.project))] : null,
-          hit.ts ? ["·", h("span", { "data-tip": new Date(hit.ts).toLocaleString() }, fmtDay(hit.ts))] : null,
-          shortId ? ["·", h("span", { class: "mono" }, shortId)] : null)),
+          hit.project ? projectLink(hit.project, "", projLabel(hit.project)) : L("无项目", "no project"),
+          hit.ts ? [" · ", h("span", { "data-tip": fullTime(hit.ts) }, ago(hit.ts))] : null)),
       h("div", { class: "mem-hit-acts" },
-        hit.key
-          ? (putAway
-              ? h("button", {
-                  type: "button",
-                  class: "btn sm",
-                  "data-f": `act:${hitKey}`,
-                  disabled: busy,
-                  onclick: () => wakeSession(hit),
-                }, L("恢复", "Restore"))
-              : hit.resume
-                ? h("button", {
-                    type: "button",
-                    class: "btn ghost sm",
-                    onclick: () => copy(hit.resume, resumeCopied()),
-                  }, L("复制续聊命令", "Copy resume command"))
-                : null)
-          : null,
-        hit.key
-          ? h("button", {
-              type: "button",
-              class: "btn ghost sm",
-              "data-f": `open:${hitKey}`,
-              onclick: () => openTranscript(
-                { key: hit.key, meta: { title } },
-                { at: hit.message_index, tools: hit.kind === "tool", match: hit.match, passage: main && main.text },
-              ),
-            }, L("查看对话", "Open transcript"))
-          : null)),
+        isPutAway(hit.state, hit)
+          ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${hitKey}`, disabled: working(), onclick: () => wakeSession(hit) }, L("恢复", "Restore"))
+          : hit.resume
+            ? h("button", { type: "button", class: "btn quiet sm muted", "data-f": `act:${hitKey}`, onclick: () => copy(hit.resume, resumeCopied()) }, L("复制续聊命令", "Copy resume command"))
+            : null,
+        h("button", { type: "button", class: "btn ghost sm", "data-f": `open:${hitKey}`, onclick: show }, L("查看对话", "Open conversation")))),
     h("div", { class: "mem-hit-body" },
-      reason ? h("p", { class: "mem-note" }, reason) : null,
-      hit.before.map((nb, i) => neighborRow(nb, "before", `${hitKey}:b${i}`, find)),
-      segmentRows(hit.segments, hitKey, find, hit.message_index),
-      hit.after.map((nb, i) => neighborRow(nb, "after", `${hitKey}:a${i}`, find))));
+      hitNote[reason] && !alike ? h("p", { class: "mem-note" }, hitNote[reason]()) : null,
+      open
+        ? [
+            hit.before.map((nb, i) => neighborRow(nb, "before", `${hitKey}:b${i}`, find, full)),
+            segmentRows(hit.segments, hitKey, find, full),
+            hit.after.map((nb, i) => neighborRow(nb, "after", `${hitKey}:a${i}`, find, full)),
+          ]
+        : lines.map((s, i) => h("div", { class: "hit-line" }, segBadge(s), s === brief ? oneLine(s.text, find, s.tool) : segBody(s, find, parts[i].text))),
+      near.length || rest || more.length || cut
+        ? h("div", { class: "hit-foot" },
+            open ? fold(ctx, true, L("收起", "Show less"))
+              : rest ? fold(ctx, false, L(`显示前后 ${n(rest)} 条消息`, `Show ${enPl(rest, "message")} around it`))
+                // A very long message goes on in the passages beside this one.
+                : near.length ? fold(ctx, false, L("显示更多内容", "Show more of it"))
+                  : cut ? fold(ctx, false, L("显示完整内容", "Show all of it")) : null,
+            more.length ? fold(others, moreOpen, (moreOpen ? L(`收起另外 ${n(more.length)} 处`, `Hide ${n(more.length)} more`) : L(`再看这个会话里的 ${n(more.length)} 处`, `Show ${n(more.length)} more from this session`))
+              + (!moreOpen && !alike && onlyAlike(more) ? L("，只是意思相近", ", similar in meaning") : "")) : null)
+        : null,
+      moreOpen
+        ? more.map((x) => {
+            const at = matcher(x.match);
+            const l = hitLines(x, at).lines;
+            const s = l.find((y) => at(y.text).length) || l[0];
+            return h("button", { type: "button", class: "msg-line" + (s.tool ? " tool" : ""), "data-f": `hit:${x.key}:${x.chunk_idx}`, onclick: () => openAt(x, s, s.message_index) },
+              segBadge(s),
+              h("span", { class: "msg-no" }, hitReason(x, at) === "meaning" && !alike ? L("意思相近 · ", "similar in meaning · ") : null, msgNo(s.message_index)),
+              oneLine(s.text, at, s.tool),
+              chev());
+          })
+        : null));
 }
 
-const foundText = (hits) => {
-  const in_ = new Set(hits.map((x) => x.key)).size;
-  return L(`找到 ${n(hits.length)} 段对话，来自 ${n(in_)} 个会话`, `${enPl(hits.length, "passage")} in ${enPl(in_, "session")}`);
+/** Folding away what stands above the button leaves the button where it is. */
+function foldHit(id, on) {
+  const top = () => { const b = [...$("find-results").querySelectorAll("[data-f]")].find((x) => x.dataset.f === id); return b ? b.getBoundingClientRect().top : 0; };
+  const was = top();
+  S.find.ctxOpen[id] = !on;
+  paintFindResults();
+  if (on) $("pane").scrollTop += top() - was;
+}
+
+const foundText = (hits, limit) => {
+  const k = hits.length;
+  const s = new Set(hits.map((x) => x.key)).size;
+  const alike = hits.filter((x) => hitReason(x, matcher(x.match)) === "meaning").length;
+  // No more than three are sent for a session, so this isn't how many there are.
+  return (k >= limit
+    ? L(`最相关的 ${n(k)} 处，来自 ${n(s)} 个会话`, `Top ${n(k)} matches in ${enPl(s, "session")}`)
+    : L(`找到 ${n(s)} 个会话，显示 ${n(k)} 处相关内容`, `Showing ${enPl(k, "match", "matches")} in ${enPl(s, "session")}`))
+    + (alike ? L(`，其中 ${n(alike)} 处只是意思相近`, `, ${n(alike)} only similar in meaning`) : "");
+};
+const noExactText = (q) => {
+  // Nothing in it that could be looked up.
+  if (!/\p{Lo}|\p{N}|\p{L}[.:_-]*[\p{L}+#]|[+#]\p{L}/u.test(q)) return L("这些符号不能按原文搜索", "These characters can’t be searched for exactly");
+  const short = q.length > 80 ? q.slice(0, 80) + "…" : q;
+  return L(`没有找到包含「${short}」的内容`, `No exact matches for “${short}”`);
 };
 
 /** Paint the results again, with the focus where it was. */
@@ -3187,53 +3290,47 @@ function recallResults() {
     return [emptyCard(h("span", { class: "ic" }, IC.search()),
       res.searched_sessions === 0 && filtered && c.discovered_sessions > 0
         ? L("没有符合筛选条件的会话", "No sessions match these filters")
-        : filtered ? L("在筛选出的会话里没有找到", "Nothing found in the sessions these filters leave") : L("没有找到相关的对话", "Nothing found"),
+        : filtered ? L("当前筛选下没有相关内容", "Nothing found with these filters") : L("没有找到相关内容", "Nothing found"),
       filtered ? h("span", {}, filterText()) : null,
       missing
         ? h("span", {}, missing)
-        : res.mode === "bm25" && res.searched_sessions > 0
-          ? h("span", {}, L("这次只按全文搜索，换个更具体的词试试，比如报错信息、文件名或命令。", "This was a full-text search. Try a more specific word, such as an error message, a file name or a command."))
-          : res.searched_sessions > 0 ? h("span", {}, L("换个说法，或者用报错信息、文件名、命令试试。", "Try other words, an error message, a file name or a command.")) : null,
+        : res.searched_sessions > 0 ? h("span", {}, L("换个说法，或者试试报错信息、文件名、命令。", "Try other words, an error message, a file name, or a command.")) : null,
       filtered ? clearFiltersButton("btn ghost sm") : null)];
   }
 
   const partly = res.mode === "hybrid" && res.searched_embedded_sessions < res.searched_sessions;
   const more = res.hits.length >= f.limit;
+  const alike = onlyAlike(res.hits);
+  const groups = new Map();
+  for (const x of res.hits) groups.set(x.key, [...(groups.get(x.key) || []), x]);
+  const searching = L("正在搜索…", "Searching…");
   return [
-    h("div", { class: "mem-meta-bar" },
-      h("span", {}, stale ? L("正在搜索…", "Searching…") : [
-        (more ? L("最相关的结果：", "Best results: ") : "") + foundText(res.hits),
-        modeName(res.mode === "hybrid"),
-        partly ? L(`其中 ${n(res.searched_embedded_sessions)} / ${n(res.searched_sessions)} 个会话按语义搜索`, `semantic for ${n(res.searched_embedded_sessions)} of ${n(res.searched_sessions)} sessions`) : null,
-        filtered ? filterText() : null,
-      ].filter(Boolean).join(" · ")),
-      f.loading ? h("span", { class: "spin" }) : null,
-      missing && !stale ? h("span", { class: "mem-missing" }, missing) : null),
-    ...res.hits.map((hit, idx) => memoryHitCard(hit, idx)),
+    alike
+      ? h("div", { class: "mem-none" },
+          h("p", { class: "h selectable" }, noExactText(res.query), f.loading ? h("span", { class: "spin" }) : null),
+          h("p", {}, stale ? searching : [
+            L("以下会话意思相近，可能并不相关。", "These sessions are close in meaning and may be unrelated."),
+            missing,
+            filtered ? filterText() : null,
+          ].filter(Boolean).join(L("", " "))))
+      : h("div", { class: "mem-meta-bar" },
+          h("span", {}, stale ? searching : [
+            foundText(res.hits, f.limit),
+            res.mode === "hybrid" ? null : L("仅全文搜索", "Full-text only"),
+            partly ? L(`其中 ${n(res.searched_embedded_sessions)} / ${n(res.searched_sessions)} 个会话按语义搜索`, `semantic for ${n(res.searched_embedded_sessions)} of ${n(res.searched_sessions)} sessions`) : null,
+            filtered ? filterText() : null,
+          ].filter(Boolean).join(" · ")),
+          f.loading ? h("span", { class: "spin" }) : null,
+          missing && !stale ? h("span", { class: "mem-missing" }, missing) : null),
+    ...[...groups.values()].map((g, idx) => memoryHitCard(g, idx, alike)),
     more && f.limit < 50 ? h("div", { class: "mem-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", disabled: f.loading, onclick: () => runRecall(true) }, L("显示更多", "Show more"))) : null,
   ];
 }
 
-/** Nothing typed: things to search for, and all sessions. */
+/** Nothing typed: all sessions. */
 function sessionList() {
   const f = S.find;
   const filtered = filterWords().length > 0;
-  // They were tried without filters.
-  const chips = f.examples.length && !filtered
-    ? h("div", { class: "mem-chips-bar" },
-        h("span", {}, L("试着搜：", "Try:")),
-        f.examples.map((ex) => h("button", {
-          type: "button",
-          class: "mem-chip",
-          onclick: () => {
-            f.q = ex;
-            findSearchInput().value = ex;
-            paint();
-            runRecall();
-          },
-        }, ex)))
-    : null;
-
   const card = h("section", { class: "card", id: "rows" });
   const items = rowsCache.items || [];
   const stale = rowsCache.for !== filterKey();
@@ -3268,23 +3365,29 @@ function sessionList() {
         h("button", { type: "button", class: "btn quiet sm", "data-f": "more", onclick: () => { S.limit += 100; loadRows(); } }, L("加载更多", "Show more"))));
     }
   }
-  return [chips, card];
+  return [card];
 }
 
 function findPage() {
   const f = S.find;
   const qEl = findSearchInput();
   const agentTabs = [
-    ["", null, L("全部", "All")],
+    ["", null, L("全部工具", "All tools")],
     ["claude", "claude", "Claude Code"],
     ["codex", "codex", "Codex"],
     ["agy", "agy", "Antigravity"],
   ];
-  const stateTabs = [
-    ["all", L("全部", "All")],
+
+  const stateSel = h("select", {
+    class: "pick",
+    id: "find-state",
+    "aria-label": L("按状态筛选", "Filter by state"),
+    onchange: (e) => { f.state = e.target.value; applyFilters(); },
+  }, [
+    ["all", L("全部状态", "Any state")],
     ["on_hand", L("活跃", "Active")],
     ["put_away", L("已归档", "Archived")],
-  ];
+  ].map(([id, label]) => h("option", { value: id, selected: f.state === id }, label)));
 
   const devSel = S.devices.length > 1
     ? h("select", {
@@ -3301,35 +3404,14 @@ function findPage() {
     class: "pick",
     id: "find-days",
     "aria-label": L("按时间筛选", "Filter by time"),
-    title: L("搜索时看消息的时间，浏览列表时看会话最后修改的时间", "When searching, the time of the message; in the list, when the session last changed"),
+    "data-tip": L("搜索时按消息时间筛选，浏览时按会话最后修改时间筛选", "Searching filters by the time of the message, browsing by when the session last changed"),
     onchange: (e) => { f.days = e.target.value; applyFilters(); },
   }, ["", "7", "30", "90"].map((d) => h("option", { value: d, selected: f.days === d }, daysText(d))));
 
-  const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint());
+  const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint(), fieldClear(clearFind));
 
-  const searchCard = h("section", { class: "card mem-bar", id: "find-bar" },
-    h("div", { class: "mem-search-row" },
-      qWrap,
-      h("button", {
-        type: "button",
-        class: "btn ghost find-clear",
-        onclick: () => {
-          f.q = "";
-          qEl.value = "";
-          f.res = null;
-          f.error = "";
-          f.loading = false;
-          runRecall.seq = (runRecall.seq || 0) + 1;
-          paint();
-          loadRows();
-          qEl.focus({ preventScroll: true });
-        },
-      }, L("清除", "Clear")),
-      h("button", {
-        type: "button",
-        class: "btn",
-        onclick: () => { f.q = qEl.value; triggerFindSearch(); },
-      }, L("查找", "Find"))),
+  const searchBar = h("div", { class: "filters find-bar", id: "find-bar", role: "search" },
+    h("div", { class: "mem-search-row" }, qWrap),
     h("div", { class: "mem-filter-row" },
       h("div", { class: "seg segs", "data-seg": "find-agent", role: "group", "aria-label": L("按工具筛选", "Filter by tool") },
         agentTabs.map(([id, iconKey, label]) => h("button", {
@@ -3339,24 +3421,18 @@ function findPage() {
           "aria-pressed": String(f.agent === id),
           onclick: () => { f.agent = id; applyFilters(); },
         }, iconKey ? brandSvg(iconKey, 13) : null, label))),
-      h("div", { class: "seg segs", "data-seg": "find-state", role: "group", "aria-label": L("按状态筛选", "Filter by state") },
-        stateTabs.map(([id, label]) => h("button", {
-          type: "button",
-          id: `find-state-${id}`,
-          class: f.state === id ? "on" : "",
-          "aria-pressed": String(f.state === id),
-          onclick: () => { f.state = id; applyFilters(); },
-        }, label))),
-      projectSelect(),
-      daysSel,
-      devSel,
-      filterWords().length ? clearFiltersButton("btn quiet sm") : null));
+      h("div", { class: "find-sel" },
+        stateSel,
+        projectSelect(),
+        daysSel,
+        devSel,
+        filterWords().length ? clearFiltersButton("btn quiet sm") : null)));
 
   const statusHost = h("div", { id: "mem-status-host", style: "display:contents" }, findMemory());
   const resultsHost = h("div", { id: "find-results", class: "mem-results" });
   paintFindResults(resultsHost);
 
-  return [requestsBanner(), searchCard, statusHost, resultsHost];
+  return [requestsBanner(), searchBar, statusHost, resultsHost];
 }
 
 // --------------------------------------------------------------- Transcript & Markdown Helpers
@@ -4128,17 +4204,11 @@ function drawerTab(e) {
 function settings() {
   const c = S.settings;
   if (!c) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
-  const cl = c.claude_cleanup;
   const out = [
     requestsBanner(),
     archiveRunHost(),
-    (c.unread || []).map((u) => h("div", { class: "notice" }, IC.warn(),
-      h("span", { class: "selectable" }, L(
-        `${(AG[u.agent] || AG.claude).name}：无法读取文件夹（${u.error || "没有读取权限"}）：${tilde(u.path)}。它的会话仍按上次读到的显示。`,
-        `${(AG[u.agent] || AG.claude).name}: folder can't be read (${u.error || "permission denied"}): ${tilde(u.path)}. Its sessions are shown as they were last seen.`)))),
-    cl && cl.gap ? cleanupNotice(cl, cl.archive_days
-      ? h("button", { type: "button", class: "btn sm", id: "archive-sooner", onclick: () => setKey("auto_archive_days", cl.archive_days) }, L(`${cl.archive_days} 天就自动归档`, `Auto-archive after ${enPl(cl.archive_days, "day")}`))
-      : null) : null,
+    unreadNotices(c.unread),
+    cleanupGap(c.claude_cleanup),
   ];
   const group = (label, rows) => [h("span", { class: "label" }, label), h("section", { class: "card" }, rows)];
   const row = (title, sub, right) => {
@@ -4182,13 +4252,13 @@ function settings() {
       c.onboarding_needed
         ? L("还没有选择。选好之前不会自动归档。", "Not chosen yet. Nothing is archived automatically until you do.")
         : autoEnabled
-          ? L(`超过 ${oldDays} 天未修改的会话会自动归档。归档后仍能搜索，随时可以恢复。`, `Sessions not modified for ${oldDays}+ days are archived automatically. They stay searchable, and you can restore them anytime.`)
+          ? L(`超过 ${oldDays} 天未修改的会话会自动归档，归档后仍可搜索和恢复。`, `Sessions not modified for ${oldDays}+ days are archived automatically. You can still search and restore them.`)
           : L("已关闭，只在你手动操作时归档。", "Off. Sessions are archived only when you do it."),
       toggle("auto_archive_days", autoEnabled, false, () => setKey("auto_archive_days", autoEnabled ? null : Number(oldDays))),
     ),
     row(
       L("多久算旧", "What counts as old"),
-      AGE_RULE() + L("正在使用的会话不会被动。", " Sessions in use are left alone."),
+      AGE_RULE() + L("刚修改过的会话，以及在 Claude Code 里打开着的会话，不会归档。", " Sessions modified just now, or open in Claude Code, are not archived."),
       select(
         autoEnabled ? "auto_archive_days" : "old_after_days",
         oldDays,
@@ -4234,15 +4304,7 @@ function settings() {
         h("button", {
           type: "button",
           class: "btn ghost sm",
-          onclick: () => runJob("/api/sync", {}, (j) => {
-            const most = (what) => Math.max(0, ...(j.result || []).map((r) => r[what] || 0));
-            const damaged = most("damaged");
-            const newer = most("newer");
-            const err = j.error || syncErrors(j.result)
-              || (damaged ? L(`已同步，但有 ${damaged} 个版本记录损坏。请再同步其他电脑自动修复`, `Synced, but ${damaged} version(s) need repair from your other Mac`) : "")
-              || (newer ? L(`已同步，但有 ${newer} 个版本来自新版 hibernut，请先升级`, `Synced, but ${newer} version(s) require a newer hibernut`) : "");
-            toast(err || L("已同步", "Synced"), err ? "err" : "ok");
-          }),
+          onclick: syncNow,
         }, L("同步", "Sync")),
         h("button", { type: "button", class: "btn ghost sm", onclick: () => removeDest(d.name) }, L("移除", "Remove"))),
     ));
@@ -4902,7 +4964,7 @@ function tile(v, l, s, good, small, onclick) {
   return h("div", attrs,
     h("span", { class: "v" + (good ? " good" : "") + (small ? " small" : "") }, v),
     h("span", { class: "l" }, l),
-    h("span", { class: "s" }, s));
+    s ? h("span", { class: "s" }, s) : null);
 }
 
 const requestsEn = (v) => `${n(v)} request${v === 1 ? "" : "s"}`;
@@ -5116,19 +5178,19 @@ function usagePage() {
     return out;
   }
 
-  const costTile = tile(costAmount(t), L("API 标价折算", "API list-price equiv."), unpricedNote(t) || L("折算参考，非实际账单", "Reference value, not a bill"));
+  const costTile = tile(costAmount(t), L("API 估算费用", "Est. API cost"), unpricedNote(t) || L("估算值，不是账单", "An estimate, not a bill"));
   costTile.dataset.tip = [costTip(t), roundingTip()].filter(Boolean).join(L("", " "));
   const body = h("div", { class: "usage" + (u.stale ? " stale" : "") },
     h("section", { class: "card tiles four" },
-      tile(fmtTok(t.input + t.output), "Tokens", L(`输入 ${fmtTok(t.input)} · 输出 ${fmtTok(t.output)}`, `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`)),
+      tile(fmtTok(t.input + t.output), L("Token", "Tokens"), L(`输入 ${fmtTok(t.input)} · 输出 ${fmtTok(t.output)}`, `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`)),
       tile(fmtTok(t.cache_read), L("缓存读取", "Cache read"), L(`命中率 ${hitRate(t)}`, `${hitRate(t)} hit rate`)),
       tile(n(t.calls), L("请求次数", "Requests"), requestsNote(t)),
       costTile),
     usageChart(r),
     usageTable(r),
     h("p", { class: "note", id: "usage-note" }, L(
-      "仅统计本机用量（含子代理与后台任务），会话归档或清理后仍保留。金额按各厂商公开 API 标价折算，不是账单；“未计价”表示暂无公开标价。每行单独四舍五入，相加可能与总计相差几分钱。",
-      "Counts usage on this computer, including sub-agents and background runs; it stays after sessions are archived. Amounts use public API list prices and are not a bill. “Unpriced” means no public API pricing. Rows are rounded one by one, so they may not add up to the total to the cent.",
+      "仅统计本机用量（含子代理与后台任务），会话归档或清理后仍保留。金额按各厂商公开的 API 标价估算，不是账单；“未计价”表示暂无公开标价。每行单独四舍五入，相加可能与总计相差几分钱。",
+      "Counts usage on this computer, including sub-agents and background runs; it stays after sessions are archived. Amounts are estimated from public API prices and are not a bill. “Unpriced” means no public API pricing. Rows are rounded one by one, so they may not add up to the total to the cent.",
     )));
   out.push(body);
   return out;
@@ -5195,7 +5257,7 @@ function usageChart(r) {
       line("out", fmtTok(b.output), L("输出", "output")),
       line("in", fmtTok(b.input), L("输入", "input")),
       line("", fmtTok(b.cache_read), L("缓存读取", "cache read")),
-      b.calls ? line("", costAmount(b), [L("标价折算", "list equiv."), unpricedNote(b)].filter(Boolean).join(" · ")) : null);
+      b.calls ? line("", costAmount(b), [L("估算费用", "est. cost"), unpricedNote(b)].filter(Boolean).join(" · ")) : null);
     plot.append(tipEl);
     const c = cols[i];
     const w = tipEl.offsetWidth;
@@ -5256,7 +5318,7 @@ function usageTable(r) {
     ["cache", L("缓存读取", "Cache read"), (x) => x.s.cache_read],
     ["hit", L("命中率", "Hit rate"), (x) => (x.s.input + x.s.cache_read ? x.s.cache_read / (x.s.input + x.s.cache_read) : null)],
     ["calls", L("请求", "Requests"), (x) => x.s.calls],
-    ["cost", L("标价折算", "List equiv."), (x) => (x.s.cost_state === "unpriced" ? null : x.s.cost)],
+    ["cost", L("估算费用", "Est. cost"), (x) => (x.s.cost_state === "unpriced" ? null : x.s.cost)],
   ];
   const order = u.order[u.by];
   const value = cols.find((c) => c[0] === order.key)[2];
@@ -5368,7 +5430,7 @@ function requestTable(r, head) {
         : L("没有符合条件的请求", "No matching requests")),
       h("button", { type: "button", id: "req-clear", class: "btn ghost sm", onclick: () => pickUsage({ model: "", unpriced: false }) }, L("显示全部请求", "Show all requests"))));
   }
-  const cols = [L("模型", "Model"), L("时间", "Time"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("耗时", "Duration"), L("标价折算", "List equiv.")];
+  const cols = [L("模型", "Model"), L("时间", "Time"), L("输入", "Input"), L("输出", "Output"), L("缓存读取", "Cache read"), L("耗时", "Duration"), L("估算费用", "Est. cost")];
   const rows = items.flatMap((q) => {
     const open = u.open === q.id;
     const flip = () => { u.open = open ? "" : q.id; paint(); };
@@ -5422,7 +5484,7 @@ function requestDetail(q) {
     [L("缓存读取", "Cache read"), n(q.cache_read)],
     [L("输出", "Output"), n(q.output) + (q.reasoning ? L(`（思考 ${n(q.reasoning)}）`, ` (${n(q.reasoning)} thinking)`) : "")],
     [L("耗时", "Duration"), q.ms == null ? "" : took(q.ms)],
-    [L("标价折算", "List equiv."), reqCost(q)],
+    [L("估算费用", "Est. cost"), reqCost(q)],
     [L("请求 ID", "Request ID"), q.request],
   ].filter(([, v]) => v);
   return h("div", { class: "rq-box" },
@@ -5719,9 +5781,9 @@ function drawShareCard(canvas, report, { theme, scope, named, hidden }) {
     write(L(`输入 ${fmtTok(tot.input)}  ·  输出 ${fmtTok(tot.output)}`, `${fmtTok(tot.input)} in  ·  ${fmtTok(tot.output)} out`), 64, 286, { max: 390 });
 
     vRule(476, 180, 296);
-    write(L("API 标价折算", "API list-price equiv."), 502, 190, label);
+    write(L("API 估算费用", "Est. API cost"), 502, 190, label);
     figure(costAmount(tot), 502, 240, 34, 222);
-    write(unpricedNote(tot) || L("折算参考，非实际账单", "Reference value, not a bill"), 502, 286, { max: 222 });
+    write(unpricedNote(tot) || L("估算值，不是账单", "An estimate, not a bill"), 502, 286, { max: 222 });
 
     vRule(738, 180, 296);
     write(L("请求次数", "Requests"), 764, 190, label);
@@ -6040,7 +6102,6 @@ function go(page, patch) {
 function openedFind() {
   loadMemoryStatus();
   loadProjects();
-  loadExamples();
   if (S.find.q.trim()) runRecall();
   else loadRows();
 }
@@ -6144,8 +6205,7 @@ async function refresh(auto) {
   } catch (e) {
     if (S.restarting) return waitForRestart();
     paintChrome();
-    $("run-dot").className = "dot red";
-    $("run-text").textContent = L("未连接", "Not connected");
+    setRun("red", L("未连接", "Not connected"));
     $("page-tools").replaceChildren();
     if (!S.lost) {
       S.lost = true;
@@ -6210,7 +6270,7 @@ $("tabs").addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (b) go(b.dataset.tab);
 });
-$("backup-now").addEventListener("click", () => runJob("/api/backup", {}, (j) => backupDone(j)));
+$("run-line").addEventListener("click", () => { go("home"); $("pane").scrollTop = 0; });
 
 window.addEventListener("hashchange", () => {
   const p = hashPage();
