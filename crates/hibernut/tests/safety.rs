@@ -295,11 +295,12 @@ fn a_session_whose_folder_is_a_link_stays() {
     let log = away.join(".system_generated/logs/transcript.jsonl");
 
     assert!(e.transcript(&key, None).unwrap().1.iter().any(|t| t.text.contains("question of")));
-    let stored = e.store.local.usage().unwrap();
+    // Not by size: encryption adds a random number of bytes to each file.
+    let stored = |e: &Engine| ["packs", "index", "snapshots"].map(|p| e.store.local.list(p).unwrap());
+    let before = stored(&e);
     let r = e.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress).unwrap();
     assert!(r.failed.len() == 1 && r.failed[0].reason.contains("is a link to a folder somewhere else"), "{r:?}");
-    // One more note of who this computer is, but no copy of the session.
-    assert!(e.store.local.usage().unwrap() < stored + 100, "no copy is left behind");
+    assert_eq!(stored(&e), before, "no copy is left behind");
     let r = e.delete(std::slice::from_ref(&key), &no_progress).unwrap();
     assert!(r.deleted.is_empty() && r.skipped_other[0].1.contains("is a link to a folder"), "{:?}", r.skipped_other);
     assert!(log.exists() && away.join("later.md").exists());

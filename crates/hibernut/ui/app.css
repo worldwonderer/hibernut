@@ -397,6 +397,8 @@ html:not(.mac) .nav button:hover:not(.on) { background: var(--fill); }
 .btn.lg { height: var(--h-ctl-lg); padding: 0 14px; }
 .btn.wide { min-width: 120px; }
 .btn:disabled, .btn[aria-disabled] { opacity: 0.45; pointer-events: none; }
+/* It is doing what it was clicked for and says so: that has to be read. */
+.btn.working { opacity: 1; pointer-events: none; }
 .btn .spin { border-color: color-mix(in srgb, currentColor 35%, transparent); border-top-color: currentColor; }
 .btn.quiet, .link {
   background: transparent;

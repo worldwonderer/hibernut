@@ -353,20 +353,21 @@ const chev = () => { const c = IC.chev(); c.classList.add("ch"); return c; };
 const stop = (f) => (e) => { e.stopPropagation(); f(e); };
 
 /**
- * A button with a menu of what is done less often. Items: { label, run } or
- * { label, href }, with tip, danger and disabled; null is a line between them.
+ * A button with a menu of what is done less often. Items: { id, label, run } or
+ * { id, label, href }, with tip, danger and disabled; null is a line between them.
  * `id` is in S.moreOpen while the menu is open, so that it stays open when the
- * page around it is painted anew.
+ * page around it is painted anew. An item's own id keeps the focus on it when
+ * others come in before it.
  */
 function moreMenu(id, items) {
   const label = L("更多操作", "More actions");
-  const list = () => h("div", { class: "more-menu" + (moreMenu.up ? " up" : ""), role: "menu", "aria-label": label }, items.map((x, i) => (x
+  const list = () => h("div", { class: "more-menu" + (moreMenu.up ? " up" : ""), role: "menu", "aria-label": label }, items.map((x) => (x
     ? h(x.href ? "a" : "button", {
         ...(x.href ? { href: x.href, download: true } : { type: "button", disabled: x.disabled }),
         role: "menuitem",
         tabindex: "-1",
         class: "more-item" + (x.danger ? " danger" : ""),
-        "data-f": `${id}:${i}`,
+        "data-f": `${id}:${x.id}`,
         "data-tip": x.tip,
         // A link that is gone by then may not be followed.
         onclick: () => { if (x.href) setTimeout(() => close(true)); else { close(true); x.run(); } },
@@ -432,8 +433,8 @@ function closeMore() {
 
 /** The two ways to take a conversation somewhere else, for a menu. */
 const takeItems = (key) => [
-  { label: L("复制给其他工具", "Copy for another tool"), tip: L("最早的提问加上最近的消息，长度适合贴到别的工具里", "The first request and the latest messages, short enough to paste"), run: () => copyBrief({ key }) },
-  { label: L("导出 Markdown", "Export Markdown"), href: "/api/session/" + encodeURIComponent(key) + "/export" },
+  { id: "copy", label: L("复制给其他工具", "Copy for another tool"), tip: L("最早的提问加上最近的消息，长度适合贴到别的工具里", "The first request and the latest messages, short enough to paste"), run: () => copyBrief({ key }) },
+  { id: "export", label: L("导出 Markdown", "Export Markdown"), href: "/api/session/" + encodeURIComponent(key) + "/export" },
 ];
 
 function toast(msg, kind) {
@@ -2819,27 +2820,28 @@ function toggleRow(r) {
  */
 function storedText(r, c) {
   if (!isPutAway(r.state, r)) return L("在本机", "On this computer");
-  if (r.state === "remote") {
-    const from = r.device_label || L("另一台电脑", "another computer");
-    return L(`来自「${from}」的加密副本`, `Encrypted copy from ${from}`);
+  const lead = r.state === "remote"
+    ? (r.device_label ? L(`来自「${r.device_label}」：`, `From ${r.device_label}: `) : L("来自另一台电脑：", "From another computer: "))
+    // hibernut didn't remove the original of these: their tool did, or someone else.
+    : r.state === "gone" ? L("原文件已经不在：", "Original is gone: ") : L("已归档：", "Archived: ");
+  if (!c) return lead + L("查不到加密副本在哪里", "couldn’t check where the encrypted copy is");
+  const names = (list, and) => list.map((x, i) => (i ? L("、", i === list.length - 1 ? ` ${and} ` : ", ") : "") + L(`「${x}」`, `“${x}”`)).join("");
+  const at = names(c.confirmed, "and");
+  const rest = names(c.unconfirmed, "or");
+  const noPlace = L("，也没有设置备份位置", ", and no backup location is set up");
+  if (!c.complete) {
+    return lead + L("没有找到完整的加密副本", "no complete encrypted copy found")
+      + (rest ? L(`，请检查备份位置${rest}`, `; check ${names(c.unconfirmed, "and")}`) : noPlace);
   }
-  // hibernut didn't remove the original of these: their tool did, or someone else.
-  const lead = r.state === "gone" ? L("原文件已经不在：", "Original is gone: ") : L("已归档：", "Archived: ");
-  const names = (list) => list.map((x) => L(`「${x}」`, `“${x}”`)).join(L("、", " and "));
-  const places = ((S.ov && S.ov.destinations) || []).map((d) => d.name);
-  if (!c) return lead + L("有加密副本", "kept as an encrypted copy");
-  const at = names(c.synced);
-  // What is here of a session moved out is left over, and goes with a later sync.
-  if (c.here && r.state !== "moved") {
-    return lead + (at
-      ? L(`本机有一份加密副本，并同步到${at}`, `an encrypted copy here, synced to ${at}`)
-      : places.length
-        ? L(`加密副本在本机，还要同步到${names(places)}`, `an encrypted copy here, still to be synced to ${names(places)}`)
-        : L("加密副本在本机，还没有备份位置", "an encrypted copy here, with no backup location set up"));
+  // Only an archived session keeps its copy here. That of others is left over,
+  // and goes once it is in every location.
+  if (c.here && (r.state === "archived" || !at)) {
+    return lead + (at ? L(`本机有一份加密副本，并同步到${at}`, `an encrypted copy here, synced to ${at}`) : L("加密副本在本机", "an encrypted copy here"))
+      + (rest ? L(`，还没确认${rest}里也有`, `, not yet confirmed in ${rest}`) : at ? "" : L("，没有设置备份位置", ", with no backup location set up"));
   }
-  if (!at) return lead + L("加密副本在备份位置里", "the encrypted copy is in a backup location");
-  if (c.here) return lead + L(`加密副本在${at}`, `encrypted copy in ${at}`);
-  return lead + L(`加密副本在${at}，本机没有`, `encrypted copy in ${at}, none on this computer`);
+  if (!at) return lead + L("本机没有完整的加密副本", "no complete encrypted copy here") + (rest ? L(`，也还没确认${rest}里有`, `, and none confirmed in ${rest} yet`) : noPlace);
+  return lead + (c.unsure ? L(`加密副本上次同步时在${at}里`, `encrypted copy last seen in ${at}`) : L(`加密副本在${at}里`, `encrypted copy in ${at}`)) + (c.here ? "" : L("，不在本机", ", not on this computer"))
+    + (rest ? L(`，还没确认${rest}里也有`, `; not yet confirmed in ${rest}`) : "");
 }
 
 /** What an open row says about a session. Every line is there from the start, so nothing moves when the rest comes in. */
@@ -2915,15 +2917,15 @@ function detail(r) {
       ? versionPicker(r, versions)
       : h("div", { class: "actions" },
           putAway
-            ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, disabled: busy, onclick: () => wakeSession(r) }, restoreLabel(r.key))
+            ? h("button", { type: "button", class: "btn" + (waking(r.key) ? " working" : ""), "data-f": `act-open:${r.key}`, disabled: busy, onclick: () => wakeSession(r) }, restoreLabel(r.key))
             : resumeCmd ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, onclick: () => copy(resumeCmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
           h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: () => openTranscript(r) }, L("查看对话", "Open conversation")),
           !putAway && r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `archive:${r.key}`, disabled: busy, onclick: () => putAwaySession(r) }, L("归档…", "Archive…")) : null,
           moreMenu(`more:${r.key}`, [
             ...takeItems(r.key),
-            ...(versions.length > 1 ? [{ label: L("历史版本…", "Versions…"), run: () => { S.mode = "versions"; S.ver = ""; paintFindResults(); focusIn("find-results", `ver:${S.ver}`); } }] : []),
+            ...(versions.length > 1 ? [{ id: "versions", label: L("历史版本…", "Versions…"), run: () => { S.mode = "versions"; S.ver = ""; paintFindResults(); focusIn("find-results", `ver:${S.ver}`); } }] : []),
             // One of another computer's can only be deleted there.
-            ...(r.state === "remote" ? [] : [null, { label: L("永久删除…", "Delete permanently…"), danger: true, disabled: busy, run: () => confirmPermanentDelete(r) }]),
+            ...(r.state === "remote" ? [] : [null, { id: "delete", label: L("永久删除…", "Delete permanently…"), danger: true, disabled: busy, run: () => confirmPermanentDelete(r) }]),
           ])),
     sessionData(r, d, resumeCmd));
 }
@@ -3321,7 +3323,7 @@ const foundText = (hits, limit) => {
 };
 const noExactText = (q) => {
   // Nothing in it that could be looked up.
-  if (!/\p{Lo}|\p{N}|\p{L}[.:_-]*[\p{L}+#]|[+#]\p{L}/u.test(q)) return L("这些符号不能按原文搜索", "These characters can’t be searched for exactly");
+  if (!/\p{Lo}|\p{N}|[^\P{L}a-zA-Z]|[a-z][.:_-]*[a-z]|[a-z](\+\+|#)(?![a-z_+#])|(^|[^\w.:)\]}-])\.[a-z]/iu.test(q)) return L("这些符号不能按原文搜索", "These characters can’t be searched for exactly");
   const short = q.length > 80 ? q.slice(0, 80) + "…" : q;
   return L(`没有找到包含「${short}」的内容`, `No exact matches for “${short}”`);
 };
@@ -3677,7 +3679,7 @@ function trHead(t) {
   acts.replaceChildren(...[
     act === "restore"
       // Not `disabled`, which would lose the focus to the page behind.
-      ? h("button", { type: "button", class: "btn", "data-f": "drawer-act", "aria-disabled": off ? "true" : null, onclick: () => { if (!working()) wakeSession({ ...r, key: t.key }); } }, restoreLabel(t.key))
+      ? h("button", { type: "button", class: "btn" + (waking(t.key) ? " working" : ""), "data-f": "drawer-act", "aria-disabled": off ? "true" : null, onclick: () => { if (!working()) wakeSession({ ...r, key: t.key }); } }, restoreLabel(t.key))
       : act === "resume"
         ? h("button", { type: "button", class: "btn ghost", "data-f": "drawer-act", onclick: () => copy(r.resume, resumeCopied()) }, L("复制续聊命令", "Copy resume command"))
         : null,
@@ -3695,6 +3697,8 @@ function trWoken(t, now) {
   trHead(t);
   trInfo(t);
   trDetails(t);
+  // What couldn't be read from the copy can be now.
+  if (t.failed) trLoad(t, Boolean(t.tools), null);
 }
 
 /** Another conversation is opened, or none. */
@@ -4277,7 +4281,8 @@ function trInfo(t) {
   const f = info.contains(document.activeElement) ? document.activeElement.dataset.f : null;
   const note = (...kids) => h("p", { class: "drawer-note" }, kids);
   const problem = t.problem ? h("p", { class: "drawer-note bad", role: "alert" }, L("恢复失败：", "Couldn’t restore: "), t.problem) : null;
-  if (!d) { info.replaceChildren(...(problem ? [problem] : [])); return; }
+  const notes = t.notes.map((x) => note(x));
+  if (!d) { info.replaceChildren(...[problem, ...notes].filter(Boolean)); return; }
   const toolsN = t.tools ? d.turns.filter((x) => x.role === "tool").length : d.messages_total - d.turns.length;
   const button = (id, label, attrs) => h("button", { type: "button", class: "btn quiet sm", "data-f": id, ...attrs }, label);
   const jump = (id, label, go) => button(id, label, { onclick: () => { go(); $("drawer-body").focus({ preventScroll: true }); } });
@@ -4296,15 +4301,15 @@ function trInfo(t) {
         goto && !targetHidden ? jump("drawer-back", L(`回到 #${n(t.at + 1)}`, `Back to #${n(t.at + 1)}`), () => trShow(t, t.at, null)) : null,
         long ? jump("drawer-start", L("开头", "Start"), () => trShow(t, 0, "start")) : null,
         long ? jump("drawer-end", L("末尾", "End"), toEnd) : null,
-        toolsN ? h("label", { class: "check" }, h("input", { type: "checkbox", id: "drawer-tools", "data-f": "drawer-tools", checked: t.tools, onchange: (e) => trLoad(t, e.target.checked, trPlace(t)) }), L(`显示工具消息（${n(toolsN)}）`, `Show tool messages (${n(toolsN)})`)) : null,
+        toolsN ? h("label", { class: "check" }, h("input", { type: "checkbox", id: "drawer-tools", "data-f": "drawer-tools", checked: t.tools, onchange: (e) => trLoad(t, e.target.checked, trPlace(t)) }), L(`显示工具消息（${n(toolsN)}）`, `Tool messages (${n(toolsN)})`)) : null,
         button("drawer-find-open", L("查找", "Find"), { onclick: () => trFindOpen(t) }),
         button("drawer-asked-open", L("提问列表", "Your questions"), { id: "drawer-asked-open", "aria-expanded": String(!$("drawer-asked").hidden), "aria-controls": "drawer-asked", onclick: () => trAsked(t) }))),
     problem,
-    t.switched ? note(L("定位到的是一条工具消息，已打开「显示工具消息」。", "This is a tool message, so “Show tool messages” was turned on.")) : null,
+    t.switched ? note(L("定位到的是一条工具消息，已打开「显示工具消息」。", "This is a tool message, so “Tool messages” was turned on.")) : null,
     d.continues_from
       ? note(L("前面的内容在另一个会话里，这里接着往下聊：", "Continues from "), jump("drawer-from", d.continues_from.title || untitled(), () => openTranscript(d.continues_from)))
       : null,
-    ...t.notes.map((x) => note(x)),
+    ...notes,
     targetHidden
       ? note(L(`定位的第 ${n(t.at + 1)} 条是工具消息，现在没有显示。`, `Message ${n(t.at + 1)} is a tool message and hidden now.`),
           jump("drawer-show-it", L("显示它", "Show it"), () => trLoad(t, true, null)))

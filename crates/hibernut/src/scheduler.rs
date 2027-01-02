@@ -162,14 +162,17 @@ pub fn status(paths: &Paths, cfg: &Config) -> SchedulerStatus {
         Some(hb.reason.as_str()).filter(|r| matches!(*r, WAITING_FOR_JOB | NOTHING_TO_DO) || *r == RECOVERY_KEY && !cfg.recovery_key_saved).unwrap_or_default()
     };
     let some = |t: i64| Some(t).filter(|t| *t > 0);
+    // Without work no check clears what the last one ran into, e.g. with a
+    // location that has been removed since.
+    let failed = has_work(cfg) && !hb.last_error.is_empty();
     SchedulerStatus {
         configured_interval_min: cfg.backup_interval_min.max(1),
         running,
         working: running && hb.working,
         last_success: some(hb.last_success),
-        last_error: Some(hb.last_error).filter(|e| !e.is_empty()),
-        last_problems: hb.last_problems,
-        last_error_at: some(hb.last_error_at),
+        last_error: Some(hb.last_error).filter(|_| failed),
+        last_problems: if failed { hb.last_problems } else { vec![] },
+        last_error_at: some(hb.last_error_at).filter(|_| failed),
         next_check: some(hb.next_check).filter(|_| running && !cfg.paused && has_work(cfg)),
         reason: Some(reason.to_string()).filter(|r| !r.is_empty()),
     }
@@ -224,6 +227,14 @@ mod tests {
         hb.beat(&paths);
         let st = status(&paths, &cfg);
         assert!(st.running && st.reason.is_none() && st.next_check.is_some());
+
+        // The location it complains about was the only one and is removed.
+        hb.finished(&json!({"sync": [{"destination": "nas", "error": "gone"}]}), "");
+        hb.beat(&paths);
+        let st = status(&paths, &cfg);
+        assert!(st.last_error.as_deref() == Some("nas: gone") && st.last_problems == ["nas: gone"] && st.last_error_at.is_some());
+        let st = status(&paths, &Config { auto_archive_days: None, ..cfg.clone() });
+        assert!(st.last_error.is_none() && st.last_problems.is_empty() && st.last_error_at.is_none());
 
         cfg.paused = true;
         let st = status(&paths, &cfg);

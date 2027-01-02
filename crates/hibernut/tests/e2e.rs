@@ -1679,6 +1679,115 @@ fn wake(w: &World, e: &mut Engine, who: &str, id: &str) -> String {
     std::fs::read_to_string(w.agent_dirs(who).0.join(format!("p/{id}.jsonl"))).unwrap()
 }
 
+/// What the page says about where a session's copy is: whether all of it is
+/// known, whether it is here, and who has it and who may not.
+fn copies(e: &Engine, id: &str) -> (bool, bool, String, String) {
+    let c = e.copies(&e.index.session(&format!("claude:{id}")).unwrap().unwrap()).unwrap();
+    (c.complete, c.here, c.confirmed.join(" "), c.unconfirmed.join(" "))
+}
+
+fn is(complete: bool, here: bool, confirmed: &str, unconfirmed: &str) -> (bool, bool, String, String) {
+    (complete, here, confirmed.into(), unconfirmed.into())
+}
+
+/// Removing the only location is allowed for those a tool deleted. Nobody has
+/// them then.
+#[test]
+fn copies_after_the_only_location_is_removed() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    round(&mut a);
+    std::fs::remove_file(w.agent_dirs("a").0.join(format!("p/{OLD}.jsonl"))).unwrap();
+    round(&mut a);
+    assert_eq!(state(&a, &format!("claude:{OLD}")), Some(State::Gone));
+    assert_eq!(copies(&a, OLD), is(true, false, "nas", ""));
+    a.remove_destination("nas").unwrap();
+    assert_eq!(copies(&w.engine("a"), OLD), is(true, false, "", ""));
+    // Another one under the same name has nothing yet.
+    let a = with_places(&w, a, "a", &["nas"]);
+    assert_eq!(copies(&a, OLD), is(true, false, "", "nas"));
+}
+
+/// The content of a moved-out session disappears from where it was.
+#[test]
+fn copies_that_vanished_from_a_location() {
+    for with_usb in [false, true] {
+        let w = World::new();
+        let mut a = with_destination(&w, OLD);
+        round(&mut a);
+        if with_usb {
+            a = with_places(&w, a, "a", &["nas", "usb"]);
+            round(&mut a);
+        }
+        hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+        assert_eq!(copies(&a, OLD), is(true, false, if with_usb { "nas usb" } else { "nas" }, ""));
+        let (usb, away) = (w.base.join("usb"), w.base.join("unplugged"));
+        if with_usb {
+            std::fs::rename(&usb, &away).unwrap();
+        }
+        let packs = w.base.join("nas/hibernut-store/packs");
+        std::fs::rename(&packs, w.base.join("kept")).unwrap();
+        let r = w.engine("a").sync(&no_progress).unwrap();
+        let a = w.engine("a");
+        if with_usb {
+            // The sync can't finish, but it has seen that much.
+            assert!(r.iter().all(|r| r.error.is_some()), "{r:?}");
+            assert_eq!(copies(&a, OLD), is(true, false, "usb", "nas"));
+            assert!(a.copies(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap()).unwrap().unsure);
+            std::fs::rename(&away, &usb).unwrap();
+            round(&mut w.engine("a"));
+            let a = w.engine("a");
+            assert_eq!(copies(&a, OLD), is(true, false, "nas usb", ""));
+            assert!(!a.copies(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap()).unwrap().unsure);
+        } else {
+            assert_eq!(copies(&a, OLD), is(false, false, "", "nas"));
+        }
+    }
+}
+
+/// A location that was added later lacks what was moved out before.
+#[test]
+fn copies_when_a_second_location_lacks_it() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+    let mut a = with_places(&w, a, "a", &["nas", "usb"]);
+    assert_eq!(copies(&a, OLD), is(true, false, "nas", "usb"));
+    round(&mut a);
+    assert_eq!(copies(&a, OLD), is(true, false, "nas usb", ""));
+    // That is known of another computer's as well.
+    let mut b = joined(&w, &a, "b");
+    b.sync(&no_progress).unwrap();
+    assert_eq!(copies(&b, OLD), is(true, false, "nas usb", ""));
+}
+
+/// A version is begun, another process syncs, and only then is it stored: by
+/// its id it is older than that sync, which didn't know of it.
+#[test]
+fn copies_of_a_version_made_while_a_sync_runs() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    session(&w, "a", NEW, "the second one", 9);
+    let other = std::sync::Mutex::new(w.engine("a"));
+    let synced = std::sync::atomic::AtomicUsize::new(0);
+    a.backup(None, "archive", &|step: &str, i: usize, _: usize, _: &str| {
+        if step == "backup" && i == 1 {
+            let r = other.lock().unwrap().sync(&no_progress).unwrap();
+            assert_eq!(r[0].error, None);
+            synced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert_eq!(synced.into_inner(), 1);
+    for id in [OLD, NEW] {
+        assert_eq!(copies(&a, id), is(true, true, "", "nas"));
+    }
+    round(&mut a);
+    for id in [OLD, NEW] {
+        assert_eq!(copies(&a, id), is(true, false, "nas", ""));
+    }
+}
+
 /// An empty folder where the drive was isn't the drive; nor is one that an
 /// older version already started over in.
 #[test]
