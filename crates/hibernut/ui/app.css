@@ -121,7 +121,7 @@
     --fg-4: #8A8A94;
 
     --accent: #3566D6;
-    --accent-hover: #4374E2;
+    --accent-hover: #3D6DDC;
     --accent-fg: #FFFFFF;
     --accent-text: #8FB2FF;
     --accent-soft: rgba(77, 130, 243, 0.15);
@@ -389,16 +389,20 @@ html:not(.mac) .nav button:hover:not(.on) { background: var(--fill); }
 }
 .btn.ghost:hover { background: var(--fill); }
 .btn.ghost:active { background: var(--fill-press); transform: scale(0.985); }
-.btn.danger { background: var(--red); color: #FFFFFF; }
+/* The same red in both themes: the lighter one of the dark theme is too light for white text. */
+.btn.danger { background: #DC2626; color: #FFFFFF; }
 .btn.danger:hover { background: #B91C1C; }
 .btn.ghost.danger { background: var(--bg-group); color: var(--red-text); }
 .btn.ghost.danger:hover { background: var(--red-soft); }
 .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; line-height: 18px; }
 .btn.lg { height: var(--h-ctl-lg); padding: 0 14px; }
 .btn.wide { min-width: 120px; }
-.btn:disabled, .btn[aria-disabled] { opacity: 0.45; pointer-events: none; }
+.btn:disabled { opacity: 0.45; pointer-events: none; }
+/* Waiting for a job. It can still be pointed at, to learn why. */
+.btn[aria-disabled] { opacity: 0.45; }
+.btn[aria-disabled]:active { transform: none; }
 /* It is doing what it was clicked for and says so: that has to be read. */
-.btn.working { opacity: 1; pointer-events: none; }
+.btn.working { opacity: 1; }
 .btn .spin { border-color: color-mix(in srgb, currentColor 35%, transparent); border-top-color: currentColor; }
 .btn.quiet, .link {
   background: transparent;
@@ -650,7 +654,7 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
   gap: 12px;
   padding: 14px 16px;
 }
-.row + .row::before, .detail + .row::before, .row + .fold > .row::before, .fold + .fold > .row::before, .fold-body > .row::before {
+.row + .row::before, .detail + .row::before, .wake-banner + .row::before, .row + .fold > .row::before, .fold + .fold > .row::before, .fold-body > .row::before {
   content: "";
   position: absolute;
   top: 0;
@@ -675,13 +679,16 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
 /* Above the time, which takes the click otherwise: a faded element is painted over its plain neighbours. */
 .row-end .btn { position: relative; z-index: 1; opacity: 0; }
 .row:not(.open):is(:hover, :focus-visible) .row-end .btn, .row:not(.open) .row-end .btn:focus { opacity: 1; }
-.row:not(.open):is(:hover, :focus-visible) .row-end .btn:disabled { opacity: 0.45; }
+.row:not(.open):is(:hover, :focus-visible) .row-end .btn[aria-disabled]:not(.working) { opacity: 0.45; }
 .row:not(.open):is(:hover, :focus-visible) .row-end.has-act .when, .row:not(.open) .row-end.has-act:focus-within .when { opacity: 0; }
 .row.open .row-end .btn { visibility: hidden; }
 @media (hover: none), (max-width: 720px) {
   .row-end .btn { display: none; }
   .row-end.has-act .when { opacity: 1 !important; }
 }
+/* What is being done to the session of this row shows without pointing at it. */
+.row:not(.open) .row-end.busy .btn { display: inline-flex; opacity: 1; }
+.row:not(.open) .row-end.busy .when { opacity: 0 !important; }
 .row.click { transition: background-color var(--t-fast) var(--ease); }
 .row.click:hover { background: color-mix(in srgb, var(--fg-1) 3.5%, transparent); }
 .row.click:active { background: color-mix(in srgb, var(--fg-1) 6.5%, transparent); }
@@ -891,7 +898,7 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
 .more-item:hover, .more-item:focus-visible { background: var(--fill); outline: none; }
 .more-item.danger { color: var(--red-text); }
 .more-item.danger:hover, .more-item.danger:focus-visible { background: var(--red-soft); }
-.more-item:disabled { opacity: 0.45; }
+.more-item[aria-disabled] { opacity: 0.45; }
 .more-sep { height: 0.5px; margin: 3px 10px; background: var(--line-strong); }
 
 /* ------------------------------------------------------------- First screen, archiving, restore receipt */
@@ -1002,10 +1009,12 @@ input[type=checkbox]:indeterminate {
 .why .mono { font-size: 11.5px; color: var(--fg-3); }
 
 .dialog h2.with-ic { display: flex; align-items: flex-start; gap: 8px; }
+.with-ic .tone { height: 24px; }
 .dialog .actions.start { justify-content: flex-start; margin-top: 0; }
 .dialog .outcome { overflow-y: auto; }
 .dialog .plain { font-size: 13px; line-height: 20px; }
 .dialog .facts { gap: 4px; }
+.nb { white-space: nowrap; }
 .facts .t { font-weight: 600; overflow-wrap: anywhere; }
 .facts .sub { font-size: 12px; line-height: 17px; color: var(--fg-3); overflow-wrap: anywhere; }
 .dialog .dlg-err, .dlg-err { margin: 0; font-size: 12.5px; line-height: 19px; color: var(--red-text); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
@@ -1029,9 +1038,10 @@ input[type=checkbox]:indeterminate {
 }
 .modal.closing .dialog.sheet { animation: sheet-out var(--t-fast) var(--ease) forwards; }
 .sheet-head { flex: none; min-height: var(--bar-h); display: flex; align-items: center; gap: 12px; padding: 0 14px 0 20px; border-bottom: 0.5px solid var(--line-strong); }
-.sheet-head h2 { flex: 1; min-width: 0; }
+.sheet-head h2 { flex: 1; min-width: 0; font: 600 15px/22px var(--font); }
 .sheet-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.sheet-intro { padding: 16px 20px 12px; display: flex; flex-direction: column; gap: 10px; }
+.sheet-intro { padding: 16px 20px; display: flex; flex-direction: column; gap: 6px; }
+.sheet-intro .notice { margin-top: 6px; }
 .pick-all {
   position: sticky;
   top: 0;
@@ -1047,22 +1057,24 @@ input[type=checkbox]:indeterminate {
   color: var(--fg-2);
 }
 .pick-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  min-height: 56px;
-  padding: 10px 20px;
   border-bottom: 0.5px solid var(--line);
   content-visibility: auto;
   contain-intrinsic-size: auto 60px;
 }
-.pick-row:hover { background: color-mix(in srgb, var(--fg-1) 3.5%, transparent); }
-.pick-row > input { margin-top: 5px; }
-.pick-row:has(input:not(:checked)) .t { color: var(--fg-3); }
+.pick-line { display: flex; align-items: center; gap: 8px; padding-right: 12px; }
+.pick-line:hover { background: color-mix(in srgb, var(--fg-1) 3.5%, transparent); }
+.pick-line label { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 12px; min-height: 56px; padding: 10px 0 10px 20px; }
+.pick-line label > input { margin-top: 5px; }
+.pick-row.off .t { color: var(--fg-3); }
 .pick-row .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.pick-row .t { font-size: 13px; line-height: 19px; font-weight: 500; overflow-wrap: anywhere; }
-.pick-row .sub { display: flex; flex-wrap: wrap; gap: 0 12px; font-size: 12px; line-height: 18px; color: var(--fg-3); overflow-wrap: anywhere; }
-.pick-row .size { flex: none; font-size: 12px; line-height: 19px; color: var(--fg-2); }
+.pick-row .t { align-self: flex-start; font-size: 13px; line-height: 19px; font-weight: 500; overflow-wrap: anywhere; }
+.pick-row .sub { font-size: 12px; line-height: 18px; color: var(--fg-3); overflow-wrap: anywhere; }
+.pick-row .size { align-self: center; flex: none; min-width: 64px; text-align: right; font-size: 12px; line-height: 19px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.pick-line .btn { min-width: 48px; }
+.pick-more { padding: 0 20px 12px 82px; font-size: 12.5px; line-height: 19px; }
+.pick-more[hidden] { display: none; }
+.pick-more .quote { padding: 0; background: none; }
+.pick-more .muted { display: flex; align-items: center; gap: 8px; }
 .held { padding: 16px 20px; }
 .held h3 { margin: 0 0 6px; font: 600 12.5px/18px var(--font); }
 .held ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; line-height: 18px; }
@@ -1080,19 +1092,32 @@ input[type=checkbox]:indeterminate {
 .sheet-foot .actions { margin: 0 0 0 auto; }
 .sheet-total { font-size: 12.5px; line-height: 18px; color: var(--fg-2); font-variant-numeric: tabular-nums; }
 
-.wake-banner { padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; scroll-margin: calc(var(--bar-h) + 16px); }
-.wake-banner p { margin: 0; }
+.wake-banner { padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; scroll-margin: calc(var(--bar-h) + 16px); }
+.wake-banner p { margin: 0; max-width: 76ch; font-size: 13px; line-height: 20px; color: var(--fg-2); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.woken-go { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.woken-go .muted { width: 100%; font-size: 12px; line-height: 18px; }
+.woken-go .cmd { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.woken-notes { display: flex; flex-direction: column; gap: 2px; }
+.proof summary { width: fit-content; font-size: 12.5px; line-height: 19px; color: var(--accent-text); }
+.proof .receipt { margin-top: 8px; }
+.proof .hash { display: block; color: var(--fg-3); }
+/* Under its row, in an open one, or in the card of a search result: part of that, not a card of its own. */
+#rows > .wake-banner { padding: 12px 16px 14px 52px; background: var(--bg-sunken); outline-offset: -2px; }
+.detail > .wake-banner { padding: 12px 14px; border-radius: var(--r-panel); background: var(--bg-group); }
+.mem-hit > .wake-banner { margin: 12px 16px 4px 52px; padding: 12px 14px; border-radius: var(--r-panel); background: var(--bg-sunken); }
+.mem-results > .wake-banner { background: var(--bg-group); border-radius: var(--r-group); box-shadow: 0 0 0 0.5px var(--line-strong), var(--shadow-sm); }
 .receipt { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; font-size: 12.5px; line-height: 19px; }
 .receipt dt { color: var(--fg-3); }
 .receipt dd { margin: 0; color: var(--fg-1); overflow-wrap: anywhere; }
 .receipt .good { color: var(--green-text); }
-.receipt .cmd, .about .cmd { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
-.receipt .cmd { background: var(--bg-sunken); }
+.about .cmd { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 
 .with-dot { display: flex; align-items: center; gap: 8px; }
 .row .sub.wrap { overflow-wrap: anywhere; }
 @media (pointer: coarse) {
-  .choice, .pick-row, .pick-all { min-height: 44px; }
+  .choice, .pick-all { min-height: 44px; }
+  .pick-line .btn { min-height: 40px; }
+  .toast .icon-btn { width: 40px; height: 40px; margin: -10px -12px -10px 0; }
   .policy-pill, .dialog .btn, .onboard-card .btn, .onboard-card .seg button, .run-card .btn, .wake-banner .btn, .notice .btn, .butler-ready .btn { min-height: 40px; }
   .sheet-head .icon-btn, .run-head .icon-btn { width: 40px; height: 40px; }
   .dialog .check, .why summary { min-height: 40px; align-items: center; }
@@ -1462,14 +1487,18 @@ html.native.mac .modal-drag { display: block; position: absolute; top: 0; left: 
   background: var(--bg-content);
   border-radius: var(--r-dialog);
   box-shadow: var(--shadow-lg);
-  padding: 20px;
+  padding: 24px;
   animation: dlg-in var(--t-slide) var(--ease-out);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
-.dialog h2 { margin: 0; font: 600 15px/22px var(--font); }
+.dialog h2 { margin: 0; font: 600 17px/24px var(--font); }
 .dialog p { margin: 0; font-size: 13px; line-height: 20px; color: var(--fg-2); user-select: text; -webkit-user-select: text; overflow-wrap: anywhere; }
+/* What a decision rests on. */
+.dialog .final { font-weight: 600; color: var(--red-text); }
+.dialog .place-line { font-weight: 500; color: var(--fg-1); }
+.dialog .fine { font-size: 12px; line-height: 18px; color: var(--fg-3); }
 .dialog .dlg-box {
   padding: 12px;
   border-radius: var(--r-panel);
@@ -1514,11 +1543,12 @@ html.native.mac .modal-drag { display: block; position: absolute; top: 0; left: 
   user-select: text;
   -webkit-user-select: text;
 }
-.toast svg { flex: none; width: 16px; height: 16px; margin-top: 2px; }
-.toast > span { min-width: 0; overflow-wrap: anywhere; }
-.toast.ok svg { color: var(--green); }
-.toast.err svg { color: var(--red); }
-.toast.info svg { color: var(--fg-3); }
+.toast > svg { flex: none; width: 16px; height: 16px; margin-top: 2px; }
+.toast > span { flex: 1; min-width: 0; max-height: 200px; overflow-y: auto; overflow-wrap: anywhere; }
+.toast .icon-btn { margin: -4px -8px -4px -2px; }
+.toast.ok > svg { color: var(--green); }
+.toast.err > svg { color: var(--red); }
+.toast.info > svg { color: var(--fg-3); }
 .toast.out { animation: toast-out var(--t-fast) var(--ease) forwards; }
 
 .tip {
@@ -2121,6 +2151,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   .drawer-go { margin-left: -6px; }
   .toasts { left: 12px; right: 12px; bottom: 12px; align-items: stretch; }
   .toast { max-width: none; }
+  .toast .icon-btn, .run-head .icon-btn { margin: -10px -12px -10px 0; }
 }
 /* A mouse-driven window has a 10px scrollbar inside the pane. */
 @media (max-width: 720px) and (pointer: fine) {
