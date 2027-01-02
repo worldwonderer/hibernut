@@ -768,8 +768,13 @@ async function fetchMemory() {
   const st = await api("/api/memory/status");
   if (seq > (fetchMemory.shown || 0)) {
     fetchMemory.shown = seq;
+    const lacked = S.mem.status && (S.mem.status.unembedded_sessions > 0 || !S.mem.status.model_ready);
     S.mem.status = st;
     coverageChanged(st.coverage);
+    // What was found by text alone may be found by meaning now.
+    const r = S.find.res;
+    if (lacked && st.model_ready && !st.unembedded_sessions && S.page === "find" && S.find.q.trim() && r
+      && (r.mode !== "hybrid" || r.searched_embedded_sessions < r.searched_sessions)) runRecall();
   }
   return S.mem.status;
 }
@@ -814,12 +819,13 @@ function memView() {
             : "done";
   return {
     kind,
-    working,
+    jobOn,
     total: c.discovered_sessions,
     // One that couldn't be read counts as indexed, but there is nothing of it to find.
     searchable: c.fts_indexed_sessions - c.unreadable_sessions,
     pending: c.pending_sessions,
     embedded: c.embedded_sessions,
+    embeddedChunks: Math.min(st.embedded_chunks, st.total_chunks),
     unreadable: c.unreadable_sessions,
     chunks: st.total_chunks,
     modelReady: st.model_ready,
@@ -838,7 +844,9 @@ const modeName = (hybrid) => (hybrid ? L("全文 + 语义", "Full-text + semanti
 function memParts(v) {
   const of = `${n(v.searchable)} / ${n(v.total)}`;
   const all = v.searchable === v.total;
-  const vec = `${n(v.embedded)} / ${n(v.total)}`;
+  // In passages: a session may have thousands of them, and would seem stuck.
+  const vec = `${n(v.embeddedChunks)} / ${n(v.chunks)}`;
+  const byText = L(`${n(v.embedded)} / ${n(v.total)} 个会话已支持语义搜索，其余目前按全文搜索`, `Semantic search covers ${n(v.embedded)} of ${enPl(v.total, "session")} so far. The rest are searched by full text`);
   const p = {};
   const pct = (a, b) => (b > 0 ? Math.min(100, (a / b) * 100) : null);
   const resume = [L("继续", "Resume"), resumeMemory];
@@ -869,16 +877,16 @@ function memParts(v) {
     );
     p.button = [enableLabel(v), enableMemoryModel];
   } else if (v.kind === "vectors-running") {
-    p.text = L(`正在建立语义索引，已完成 ${vec} 个会话`, `Building the semantic index: ${vec} sessions done`);
-    p.note = L("其余会话目前按全文搜索。", "The rest are searched by full text for now.");
-    p.pct = pct(v.embedded, v.total);
+    p.text = L(`正在建立语义索引，已完成 ${vec} 段对话`, `Building the semantic index: ${vec} passages done`);
+    p.note = byText + L("。", ".");
+    p.pct = pct(v.embeddedChunks, v.chunks);
   } else if (v.kind === "vectors-paused") {
-    p.text = L(`语义索引已暂停，已完成 ${vec} 个会话`, `The semantic index is paused: ${vec} sessions done`);
-    p.note = L("其余会话目前按全文搜索。", "The rest are searched by full text for now.");
+    p.text = L(`语义索引已暂停，已完成 ${vec} 段对话`, `The semantic index is paused: ${vec} passages done`);
+    p.note = byText + L("。", ".");
     p.button = resume;
   } else if (v.kind === "vectors-waiting") {
-    p.text = L(`语义索引已完成 ${vec} 个会话`, `The semantic index covers ${vec} sessions`);
-    p.note = L("其余会话目前按全文搜索，稍后会自动补上。", "The rest are searched by full text for now and will be added later.");
+    p.text = L(`语义索引已完成 ${vec} 段对话`, `The semantic index covers ${vec} passages`);
+    p.note = byText + L("，稍后会自动补上。", " and will be added later.");
     p.button = [L("现在补上", "Add them now"), startMemoryBackfill];
   } else {
     p.text = all
@@ -1064,7 +1072,7 @@ function paintRun() {
     dot.className = "dot orange";
     txt.textContent = v.kind === "text-running"
       ? L(`正在读取会话 ${v.searchable} / ${v.total}`, `Reading sessions ${v.searchable} / ${v.total}`)
-      : L(`正在建立语义索引 ${v.embedded} / ${v.total}`, `Building semantic index ${v.embedded} / ${v.total}`);
+      : L(`正在建立语义索引 ${v.embeddedChunks} / ${v.chunks}`, `Building semantic index ${v.embeddedChunks} / ${v.chunks}`);
   } else if (o && o.paused) {
     dot.className = "dot gray";
     txt.textContent = L("自动归档已暂停", "Auto-archive paused");
@@ -2177,6 +2185,21 @@ async function loadMemoryStatus() {
   paintMem();
 }
 
+/** Vectors may take hours, and change nothing but their own numbers: ask only for those, also while a job holds them up. */
+function followVectors() {
+  const kind = () => (memView() || {}).kind || "";
+  const text = () => kind().startsWith("text-");
+  if (followVectors.timer || !(/^vectors-(running|waiting)$/.test(kind()) || (text() && working()))) return;
+  followVectors.timer = setTimeout(async () => {
+    // A job for the index is followed by pollJob.
+    const mine = working() && String((S.job || {}).kind || "").startsWith("memory-");
+    if (document.visibilityState === "visible" && !mine) await loadMemoryStatus();
+    followVectors.timer = null;
+    if (text() && !working()) refresh(true);
+    else followVectors();
+  }, 2500);
+}
+
 async function runRecall(more) {
   const f = S.find;
   const q = f.q.trim();
@@ -2239,7 +2262,7 @@ function enableMemoryModel() {
 }
 
 function startMemoryBackfill() {
-  return runJob("/api/memory/backfill", { limit: 1000000 }, (j) => {
+  return runJob("/api/memory/backfill", {}, (j) => {
     const err = jobError(j);
     if (err) { toast(L("索引没有完成：", "Indexing didn't finish: ") + (err.msg || ""), "err"); return; }
     indexingDone(j.result, L("索引已是最新", "The index is up to date"));
@@ -2249,8 +2272,12 @@ function startMemoryBackfill() {
 /** What an indexing job really got done. */
 function indexingDone(r, ok) {
   if (r && r.paused) toast(L("hibernut 已暂停，索引没有继续。点「继续」可以取消暂停。", "hibernut is paused, so indexing stopped. Press Resume to go on."), "info");
-  else if (r && r.failed && r.failed.length) toast(L(`${ok}，但有 ${n(r.failed.length)} 个会话没能处理`, `${ok}, but ${enPl(r.failed.length, "session")} couldn't be processed`), "info");
-  else toast(ok, "ok");
+  else {
+    const failed = r && r.failed ? r.failed.length : 0;
+    const but = failed ? L(`，但有 ${n(failed)} 个会话没能处理`, `, but ${enPl(failed, "session")} couldn't be processed`) : "";
+    const more = r && r.remaining_sessions > 0 ? L("。语义索引会在后台继续建立", ". The semantic index is being built in the background") : "";
+    toast((more ? L("会话已读取", "Sessions are read") : ok) + but + more, failed ? "info" : "ok");
+  }
   if (S.find.q.trim()) runRecall();
 }
 
@@ -4416,7 +4443,7 @@ function searchRows() {
     settingsRow(
       L("重建搜索索引", "Rebuild the search index"),
       L("重新读取所有会话。会话和备份不受影响，但完成之前会搜不全", "Reads every conversation again. Sessions and backups stay as they are, but searches are incomplete until it is done"),
-      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.working, onclick: confirmMemoryRebuild }, L("重建", "Rebuild")),
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.jobOn, onclick: confirmMemoryRebuild }, L("重建", "Rebuild")),
     ),
   ];
 }
@@ -6136,9 +6163,10 @@ async function refresh(auto) {
   if (S.ov.lang) S.lang = S.ov.lang;
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 1500);
-  } else if (memView() && (/-running$/.test(memView().kind) || memView().kind === "text-waiting") && !S.scanTimer) {
+  } else if (memView() && /^text-(running|waiting)$/.test(memView().kind) && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 2500);
   }
+  followVectors();
 
   if (back) {
     paint();

@@ -33,6 +33,8 @@ pub const OTHER: &str = "other";
 pub const FILTER_CONFLICT: &str = "filter_conflict";
 /// Not of archiving but of reading: the text is in a format only the tool knows.
 pub const OLD_FORMAT: &str = "old_format";
+/// Nor this one: nothing was said in it.
+pub const NO_MESSAGES: &str = "no_messages";
 
 /// An error that knows which of the codes above it is.
 #[derive(Debug)]

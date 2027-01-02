@@ -121,7 +121,7 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             }
             e.scan(&progress)?;
             // Search can start on the sessions while their usage is counted.
-            kick_memory(&app, 8);
+            kick_memory(&app);
             e.index.kv_set("last_scan", &now_ms().to_string())?;
             e.scan_usage(&progress)?;
             Ok(())
@@ -142,7 +142,7 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             }
         }
         crate::util::release_memory();
-        kick_memory(&app, 8);
+        kick_memory(&app);
     });
 }
 
@@ -171,28 +171,44 @@ fn being_rebuilt() -> anyhow::Error {
 
 /// Make what is new searchable, unless paused: the text of every session right
 /// away, on one thread and in small writes so requests aren't held up; then
-/// the vectors of up to `batch` sessions, when nothing else is going on.
-fn kick_memory(app: &Shared, batch: usize) {
-    if app.backfill_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return;
+/// the vectors, for as long as no job is running. That may take hours, so it
+/// isn't a job itself: it would be in the way of every other one.
+fn kick_memory(app: &Shared) {
+    if app.backfill_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        memory_round(app.clone());
     }
-    let app = app.clone();
+}
+
+/// How long vectors are worked on before looking for new text again.
+const MEMORY_ROUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// One round of `kick_memory`, and the next one if there is more to do. Each on
+/// a thread of its own, as the one that makes vectors has its priority lowered.
+fn memory_round(app: Shared) {
     std::thread::spawn(move || {
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
+        let job = || app.job.lock().unwrap().running;
+        let mut more = false;
         let res = no_panic(|| {
             let mut e = Engine::open_at(paths)?;
             if crate::memory::paused(&e)? {
                 return Ok(());
             }
             crate::memory::catch_up(&e, std::time::Duration::MAX, || !crate::memory::paused(&e).unwrap_or(true))?;
-            let busy = app.job.lock().unwrap().running || app.scan.lock().unwrap().running;
+            let busy = job() || app.scan.lock().unwrap().running;
             if !busy && !crate::memory::paused(&e)? && lacks_vectors(&e)? {
-                e.memory_backfill(Some(batch), &crate::engine::no_progress)?;
+                let t0 = std::time::Instant::now();
+                let rep = crate::memory::embed(&mut e, &|| t0.elapsed() < MEMORY_ROUND && !job())?;
+                // What fails is tried again later, not at once.
+                more = !rep.paused && rep.chunks_embedded + rep.indexed_sessions > 0 && !job();
             }
             Ok(())
         });
         if let Err(e) = check_index(&app, res) {
             eprintln!("[{}] memory backfill skipped: {e:#}", chrono::Local::now().format("%F %T"));
+        }
+        if more {
+            return memory_round(app);
         }
         app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
@@ -565,6 +581,8 @@ where
         let mut j = app2.job.lock().unwrap();
         j.running = false;
         j.finished = now_ms();
+        // Vectors gave way to this job. Before anyone can see that it is over.
+        kick_memory(&app2);
         match res {
             Ok(v) => {
                 // Automatic work goes on after a step that failed.
@@ -1517,7 +1535,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         };
         let res = e.recall(&rq)?;
         if !res.coverage.complete {
-            kick_memory(&app2, 8);
+            kick_memory(&app2);
         }
         let mut v = serde_json::to_value(&res)?;
         v["took_ms"] = json!(res.elapsed_ms);
@@ -1539,16 +1557,7 @@ async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
         let _ = e.index.kv_remove("memory_paused");
         let dl = e.memory_download_model(p)?;
         let _ = e.scan(p);
-        let mut bf = e.memory_backfill(None, p)?;
-        if !bf.paused && bf.failed.is_empty() && e.memory_status().map(|s| s.pending_sessions + s.unembedded_sessions > 0).unwrap_or(false) {
-            let extra = e.memory_backfill(None, p)?;
-            bf.indexed_sessions += extra.indexed_sessions;
-            bf.chunks_written += extra.chunks_written;
-            bf.chunks_embedded += extra.chunks_embedded;
-            bf.packs_written += extra.packs_written;
-            bf.remaining_sessions = extra.remaining_sessions;
-            bf.failed.extend(extra.failed);
-        }
+        let bf = crate::memory::read_texts(e, p)?;
         if !e.cfg.destinations.is_empty() {
             let _ = e.sync(p);
         }
@@ -1556,20 +1565,11 @@ async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
     })
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct MemoryBackfillReq {
-    limit: Option<usize>,
-}
-
-async fn start_memory_backfill(
-    AxState(app): AxState<Shared>,
-    body: std::result::Result<Json<MemoryBackfillReq>, axum::extract::rejection::JsonRejection>,
-) -> ApiResult {
-    let limit = body.ok().and_then(|Json(b)| b.limit).or(Some(100));
+async fn start_memory_backfill(AxState(app): AxState<Shared>) -> ApiResult {
     start_job(&app, "memory-backfill", move |e, p| {
         let _ = e.index.kv_remove("memory_paused");
         let _ = e.scan(p);
-        let rep = e.memory_backfill(limit, p)?;
+        let rep = crate::memory::read_texts(e, p)?;
         if !e.cfg.destinations.is_empty() && rep.packs_written > 0 {
             let _ = e.sync(p);
         }
@@ -1581,7 +1581,7 @@ async fn start_memory_rebuild(AxState(app): AxState<Shared>) -> ApiResult {
     start_job(&app, "memory-rebuild", |e, p| {
         let _ = e.index.kv_remove("memory_paused");
         let _ = e.scan(p);
-        let rep = e.memory_rebuild(p)?;
+        let rep = crate::memory::rebuild(e, false, p)?;
         if !e.cfg.destinations.is_empty() && rep.packs_written > 0 {
             let _ = e.sync(p);
         }
@@ -1602,7 +1602,7 @@ async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPau
         } else {
             e.index.kv_remove("memory_paused")?;
             // Go on now, not at the next scan.
-            kick_memory(&app2, 8);
+            kick_memory(&app2);
         }
         Ok(json!({"ok": true, "paused": r.paused}))
     })
@@ -1630,7 +1630,7 @@ fn scheduler_loop(app: Shared) {
             crate::update::check(&paths);
         }
         if !cfg.paused {
-            kick_memory(&app, 12);
+            kick_memory(&app);
         }
         hb.next_check = (last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000).max(soon());
         let has_backup_work = cfg.auto_backup && !cfg.destinations.is_empty();
@@ -2345,6 +2345,13 @@ mod tests {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
+                // The vectors are made in the background.
+                for _ in 0..4000 {
+                    if !app.backfill_running.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
                 let (_, _, after) = http_call(port, &app.token, "GET", "/api/memory/status", None);
                 (before, after, fin)
             }
@@ -2357,9 +2364,7 @@ mod tests {
         assert_eq!(st_before["model_ready"], false);
 
         assert!(job_done.error.is_empty(), "memory-enable failed: {}", job_done.error);
-        assert_eq!(job_done.stage, "embed");
-        assert_eq!(job_done.done, 70);
-        assert_eq!(job_done.total, 70);
+        assert_eq!(job_done.result["backfill"]["remaining_sessions"], 70, "they don't keep other jobs waiting");
 
         assert_eq!(st_after["model_ready"], true);
         assert_eq!(st_after["indexed_sessions"], 70);
@@ -2368,6 +2373,56 @@ mod tests {
         assert!(st_after["embedded_chunks"].as_u64().unwrap() >= 70);
 
         srv.abort();
+    }
+
+    /// A job comes first: no vectors are made while one runs, and it can start
+    /// while they are made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vectors_are_in_nobodys_way() {
+        let (tmp, app) = test_app(0);
+        let _memory = crate::memory::ScopedTestMemory::new(tmp.path(), true, tmp.path().join("no-models"));
+        let file = tmp.path().join("claude/projects/-w-app/5b0c2d11-1111-4222-8333-944455556666.jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, json!({"type":"user","cwd":"/w/app","message":{"role":"user","content":"Where does the lantern hang?"}}).to_string() + "\n").unwrap();
+        app.reader.lock().unwrap().scan(&crate::engine::no_progress).unwrap();
+        let embedded = || app.reader.lock().unwrap().memory_status().unwrap().embedded_sessions;
+        let idle = || async {
+            for _ in 0..3000 {
+                if !app.backfill_running.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("still making vectors");
+        };
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(start_job(&app, "verify", move |_, _| Ok(json!(wait.recv().is_ok()))).is_ok());
+        kick_memory(&app);
+        idle().await;
+        let c = app.reader.lock().unwrap().memory_status().unwrap().coverage;
+        assert_eq!((c.complete, c.embedded_sessions), (true, 0), "its text can be searched already");
+        // They are made once it is over.
+        go.send(()).unwrap();
+        wait_job(&app).await;
+        idle().await;
+        assert_eq!(embedded(), 1);
+
+        // As if vectors were being made right now.
+        app.backfill_running.store(true, Ordering::SeqCst);
+        assert!(start_job(&app, "verify", |_, _| Ok(json!(1))).is_ok());
+        assert_eq!(wait_job(&app).await.error, "");
+        app.backfill_running.store(false, Ordering::SeqCst);
+
+        // Also after a job for the index, and not while that is paused.
+        app.reader.lock().unwrap().index.conn.execute_batch("DELETE FROM memory_vectors; UPDATE memory_sources SET model_id=''; INSERT OR REPLACE INTO kv(k, v) VALUES('memory_paused', '1')").unwrap();
+        kick_memory(&app);
+        idle().await;
+        assert_eq!(embedded(), 0);
+        assert!(start_memory_backfill(AxState(app.clone())).await.is_ok());
+        assert_eq!(wait_job(&app).await.error, "");
+        idle().await;
+        assert_eq!(embedded(), 1);
     }
 
     /// Otherwise everything would be "busy" until hibernut is started again.

@@ -818,7 +818,7 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         "prune" => s("清理", "Cleaning up"),
         "verify" => s("校验", "Verifying"),
         "reindex" => s("重建索引", "Rebuilding index"),
-        "embed" => s("建立语义索引", "Embedding sessions"),
+        "embed" => s("建立语义索引", "Embedding passages"),
         "index" | "memory" | "backfill" => s("建立记忆索引", "Indexing memory"),
         "model" => s("下载语义模型", "Downloading model"),
         _ => stage,
@@ -2160,7 +2160,7 @@ fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
         }
         let label = match stage {
             "download" | "model" => s("下载语义模型", "Downloading semantic model"),
-            "embed" => s("建立语义索引", "Embedding sessions"),
+            "embed" => s("建立语义索引", "Embedding passages"),
             "index" | "memory" | "backfill" => s("建立全文索引", "Indexing sessions"),
             "rebuild" => s("重建记忆索引", "Rebuilding memory"),
             "scan" => s("扫描会话", "Scanning"),
