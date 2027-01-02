@@ -960,7 +960,7 @@ function passphraseDialog({ code, place, change, send }) {
     let twice = code !== "passphrase_existing" && code !== "passphrase_wrong";
     const kind = () => (change ? "new-password" : twice ? "new-password" : "current-password");
     const show = h("input", { type: "checkbox", id: "pass-show", onchange: () => { for (const i of [one, two]) i.type = show.checked ? "text" : "password"; } });
-    const enter = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } };
+    const enter = (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); } };
     const one = h("input", { type: "password", id: "pass-1", autocomplete: kind(), "aria-describedby": "pass-err", onkeydown: enter });
     const two = h("input", { type: "password", id: "pass-2", autocomplete: "new-password", "aria-describedby": "pass-err", onkeydown: enter });
     const title = h("h2", { id: "dlg-title" });
@@ -2289,7 +2289,12 @@ function jumpToFindWithQuery(raw) {
   const q = String(raw || "").trim();
   // Asked from Overview it is about everything, whatever was filtered before.
   resetFilters();
-  S.find.q = q;
+  const f = S.find;
+  f.q = q;
+  // The page just opened must not start with the answer to another question, or with an old failure.
+  if (f.resFor !== q + filterKey()) f.res = null;
+  f.error = "";
+  f.slow = false;
   S.heroQ = "";
   if (findSearchInput.el) findSearchInput.el.value = q;
   go("find");
@@ -2844,7 +2849,7 @@ function askPathGoneRecovery(oldPath, go, dir = "", problem = "") {
     autocomplete: "off",
     "aria-label": L("现在的项目文件夹", "Current project folder"),
     "aria-describedby": "folder-err",
-    onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } },
+    onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); } },
   });
   const chooseBtn = h("button", {
     type: "button",
@@ -3699,7 +3704,7 @@ function memoryHitCard(group, idx, alike) {
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
         h("div", { class: "mem-hit-title-row" },
-          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, title), find),
+          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, h("span", { class: "clamp" }, title)), find),
           archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
           hit.project ? projectLink(hit.project, "", projLabel(hit.project)) : L("无项目", "no project"),
@@ -5847,7 +5852,7 @@ function usagePage() {
 
   if (u.session) {
     out.push(h("section", { class: "card" }, h("div", { class: "free" },
-      h("span", { class: "grow t" }, L("仅查看会话：", "Filtered to session: "), u.session.title || L("(无标题)", "(untitled)")),
+      h("span", { class: "grow" }, h("span", { class: "t clamp" }, L("仅查看会话：", "Filtered to session: "), u.session.title || L("(无标题)", "(untitled)"))),
       h("button", { type: "button", class: "btn ghost", onclick: () => pick({ session: null }) }, L("查看全部会话", "All sessions")))));
   }
   if (!r && u.error) {
@@ -7227,10 +7232,11 @@ function isCut(x) {
   const s = getComputedStyle(x);
   return (s.textOverflow === "ellipsis" && x.scrollWidth > x.clientWidth) || (Number(s.webkitLineClamp) > 0 && x.scrollHeight > x.clientHeight + 1);
 }
-/** What there is to say about an element: all of a title or path that is cut off, and its own tip. */
+/** What there is to say about an element: all of a title or path that is cut off, and its own tip or that of the button it is in. */
 function tipText(x) {
-  const said = (x.dataset && x.dataset.tip) || "";
   const whole = isCut(x) ? x.textContent.trim().slice(0, 400) : "";
+  const from = whole ? x.closest("[data-tip]") : x;
+  const said = (from && from.dataset && from.dataset.tip) || "";
   return whole && !said.includes(whole) ? [whole, said].filter(Boolean).join("\n") : said;
 }
 
@@ -7264,29 +7270,41 @@ function showTip() {
   tip.el = node;
 }
 
-let mouseAt = "";
-document.addEventListener("mousemove", (e) => { mouseAt = `${e.screenX},${e.screenY}`; }, { capture: true, passive: true });
-document.addEventListener("mouseover", (e) => {
-  // The page moved under the mouse, not the mouse.
-  if (mouseAt === `${e.screenX},${e.screenY}`) {
-    if (tip.at && !document.contains(tip.at)) hideTip();
-    return;
-  }
-  for (let x = e.target; x && x !== document.body && x.matches; x = x.parentElement) {
+/** The mouse came to rest on something, or went on from it. */
+function pointAt(t) {
+  for (let x = t; x && x !== document.body && x.matches; x = x.parentElement) {
     const text = tipText(x);
     if (!text) continue;
     if (x !== tip.at || tip.focus) armTip(x, text);
     return;
   }
   hideTip();
+}
+let mouseAt = "";
+// Something else came under the mouse while it rested: it counts from the next move on.
+let cameUnder = false;
+document.addEventListener("mousemove", (e) => {
+  const at = `${e.screenX},${e.screenY}`;
+  if (at === mouseAt) return;
+  mouseAt = at;
+  if (!cameUnder) return;
+  cameUnder = false;
+  pointAt(e.target);
+}, { capture: true, passive: true });
+document.addEventListener("mouseover", (e) => {
+  // The page moved under the mouse, not the mouse.
+  cameUnder = mouseAt === `${e.screenX},${e.screenY}`;
+  if (!cameUnder) pointAt(e.target);
+  else if (tip.at && !document.contains(tip.at)) hideTip();
 });
 document.addEventListener("focusin", (e) => {
   const t = e.target;
   if (ROOT.dataset.kbd === undefined || !t.matches) return;
-  const own = tipText(t);
-  // A row has the focus, its title is what is cut off.
-  const at = own ? t : t.matches("button, a, summary, [role=button]") ? [...t.querySelectorAll("*")].find((x) => x instanceof HTMLElement && isCut(x)) : null;
-  if (at) armTip(at, tipText(at), t);
+  // A row or a button has the focus, the title in it is what is cut off.
+  const cut = t.matches("button, a, summary, [role=button]") && [...t.querySelectorAll("*")].find((x) => x instanceof HTMLElement && isCut(x));
+  const at = cut || t;
+  const text = tipText(at);
+  if (text) armTip(at, text, t);
   else hideTip();
 });
 document.addEventListener("focusout", () => setTimeout(() => { if (tip.focus && tip.focus !== document.activeElement) hideTip(); }));

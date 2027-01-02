@@ -93,6 +93,8 @@
   --knob: #FFFFFF;
   --scrim: rgba(15, 15, 18, 0.28);
   --sel-bg: #FFFFFF;
+  /* The same in a window that is not in front */
+  --sel-idle: #EFEFED;
   --sel-edge: 0 1px 2px rgba(0, 0, 0, 0.08), 0 0 0 var(--hair) rgba(0, 0, 0, 0.08);
   --shadow-sm: 0 1px 2px rgba(15, 18, 24, 0.05);
   --shadow-md: 0 4px 12px rgba(15, 18, 24, 0.07), 0 1px 2px rgba(15, 18, 24, 0.04);
@@ -148,6 +150,7 @@
 
     --scrim: rgba(0, 0, 0, 0.56);
     --sel-bg: #28282D;
+    --sel-idle: #1D1D20;
     --sel-edge: inset 0 var(--hair) 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.32);
     --shadow-sm: 0 0 0 var(--hair) rgba(255, 255, 255, 0.07);
     --shadow-md: 0 6px 16px rgba(0, 0, 0, 0.42), 0 0 0 var(--hair) rgba(255, 255, 255, 0.07);
@@ -644,8 +647,13 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
 }
 @media (prefers-color-scheme: dark) {
   .card { box-shadow: inset 0 0 0 var(--hair) var(--line-strong); }
+  /* Outside, or the background of an open row covers it. */
+  #rows { box-shadow: 0 0 0 var(--hair) var(--line-strong); }
 }
+/* A menu may hang out of it, so it doesn't clip: what is first and last in it has the card's corners. */
 #rows { overflow: visible; }
+#rows > :first-child { border-top-left-radius: var(--r-group); border-top-right-radius: var(--r-group); }
+#rows > :last-child { border-bottom-left-radius: var(--r-group); border-bottom-right-radius: var(--r-group); }
 .label {
   margin: 8px 0 -8px 4px;
   font: 500 12px/16px var(--font);
@@ -690,8 +698,11 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
 /* The time, and in its place what one can do once the row is pointed at. */
 .row-end { flex: none; display: grid; justify-items: end; align-items: center; }
 .row-end > * { grid-area: 1 / 1; }
-/* Room for a date, so that what stands before it stays in line. */
-@media (min-width: 721px) { .row-end { min-width: 84px; } }
+/* Room for a date with its year, so that what stands before it stays in line. */
+@media (min-width: 721px) {
+  .row-end { min-width: 84px; }
+  .row-end:lang(zh) { min-width: 100px; }
+}
 .row-end .when { font-size: 12px; line-height: 17px; color: var(--fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* Above the time, which takes the click otherwise: a faded element is painted over its plain neighbours. */
 .row-end .btn { position: relative; z-index: 1; opacity: 0; }
@@ -1664,6 +1675,8 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
 .mem-hit-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .mem-hit-title-row .t { font-size: 14px; line-height: 20px; font-weight: 600; min-width: 0; text-align: left; overflow-wrap: anywhere; }
 .mem-hit-title-row .t:hover { text-decoration: underline; text-underline-offset: 3px; }
+/* Titles may have 120 characters. All of it is in the tip. */
+.clamp { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .mem-prov { font-size: 12px; line-height: 17px; color: var(--fg-3); }
 .mem-prov .link.proj { display: inline; padding: 0; margin: 0; color: inherit; }
 .mem-prov .link.proj:hover { background: none; color: var(--fg-1); text-decoration: underline; text-underline-offset: 2px; }
@@ -2019,7 +2032,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 
 /* ------------------------------------------------------------- as an app of its own */
 /* Another window is in front. */
-html.native:not([data-active]) .nav-ind { background: var(--fill); box-shadow: none; }
+html.native:not([data-active]) .nav-ind { background: var(--sel-idle); box-shadow: none; }
 html.native:not([data-active]) .nav button.on, html.native:not([data-active]) .nav button.on svg { color: var(--fg-2); }
 /* Titles, labels and counts are part of the window. What one may want to quote or paste is not. */
 html.native body { user-select: none; -webkit-user-select: none; }
@@ -2079,6 +2092,7 @@ html.native body { user-select: none; -webkit-user-select: none; }
   .nav-ind { display: none; }
   .nav button { flex: 1 1 auto; min-width: 0; justify-content: center; gap: 6px; padding: 0 8px; }
   .nav button.on { background: var(--sel-bg); box-shadow: var(--sel-edge); }
+  html.native:not([data-active]) .nav button.on { background: var(--sel-idle); box-shadow: none; }
   .side-foot { grid-column: 1 / -1; margin: 0; min-height: 40px; padding: 0 16px; }
   /* Below the status line. */
   .update-pill { order: 1; grid-column: 1 / -1; margin: 0 12px 8px; flex-flow: row wrap; align-items: center; gap: 2px 8px; }
