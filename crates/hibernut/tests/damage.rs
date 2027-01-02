@@ -802,6 +802,9 @@ fn a_gap_before_claudes_cleanup() {
     std::fs::write(&settings, r#"{"cleanupPeriodDays": 10}"#).unwrap();
     assert_eq!(gap(&e), (10, true, Some(7)));
     e.cfg.set_key("auto-archive", "off").unwrap();
+    std::fs::write(&settings, r#"{"cleanupPeriodDays": 99999}"#).unwrap();
+    assert!(e.claude_cleanup().is_none(), "the user has raised it");
+    std::fs::write(&settings, r#"{"cleanupPeriodDays": 10}"#).unwrap();
     // Backed up every few minutes: that is a copy too.
     e.save_config().unwrap();
     let kind = DestinationKind::Folder { path: pc.dir("nas") };

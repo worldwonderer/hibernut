@@ -1065,7 +1065,7 @@ function paintRun() {
       const failed = L(`同步到「${err.name}」失败`, `Couldn’t sync to “${err.name}”`);
       return setRun("red", failed, "", failed + L("：", ": ") + err.error);
     }
-    return o.last_backup ? setRun("", L("已备份", "Backed up"), ago(o.last_backup)) : setRun("gray", L("还没有备份", "Not backed up yet"));
+    return o.last_backup ? setRun(backsUp(o) ? "" : "gray", L("已备份", "Backed up"), ago(o.last_backup)) : setRun("gray", L("还没有备份", "Not backed up yet"));
   }
   const { autoOn, needsKey } = overviewMetrics(o);
   if (isOnboardingNeeded(o)) return setRun("gray", L("等待设置", "Setup not finished"));
@@ -1333,13 +1333,16 @@ async function openDestForm() {
   field.scrollIntoView({ block: "center" });
 }
 
+/** Whether new copies are made without being asked. A green dot says no less. */
+const backsUp = (o) => Boolean(o.auto_backup && o.scheduler && o.scheduler.running && !o.paused);
+
 /** Where copies are and how recent, with the button to make them so. A location that failed has a notice of its own. */
 function backupLine(o) {
   const all = o.destinations || [];
   const good = all.filter((d) => !d.error);
   const never = good.filter((d) => !d.last_sync);
-  const names = (list) => list.map((d) => d.name).join(L("、", ", "));
-  const live = good.length && !never.length && o.scheduler && o.scheduler.running && !o.paused;
+  const names = (list) => list.map((d) => L(`「${d.name}」`, `“${d.name}”`)).join(L("、", ", "));
+  const live = good.length && !never.length && backsUp(o);
   const since = ago(Math.min(...good.map((d) => d.last_sync)));
   return h("div", { class: "butler-where" },
     h("span", { class: live ? "dot" : "dot gray" }),
@@ -1348,8 +1351,8 @@ function backupLine(o) {
       : !good.length
         ? (o.last_backup ? L(`上次在本机备份：${ago(o.last_backup)}`, `Last backed up on this computer ${ago(o.last_backup)}`) : L("还没有备份", "Not backed up yet"))
         : never.length
-          ? L(`还没有同步到「${names(never)}」`, `Not synced to “${names(never)}” yet`)
-          : L(`${since}同步到「${names(good)}」`, `Last synced to “${names(good)}” ${since}`)),
+          ? L(`还没有同步到${names(never)}`, `Not synced to ${names(never)} yet`)
+          : L(`${since}同步到${names(good)}`, `Last synced to ${names(good)} ${since}`)),
     all.length
       ? h("button", { type: "button", class: "btn quiet sm", id: "backup-now", disabled: working(), onclick: () => runJob("/api/backup", {}, (j) => backupDone(j)) }, L("立即备份", "Back up now"))
       : h("button", { type: "button", class: "btn quiet sm", id: "add-location", onclick: openDestForm }, L("添加…", "Add…")));
@@ -1406,7 +1409,6 @@ function butlerReportCard(o) {
       ? h("p", { class: "butler-note" }, L(`没有超过 ${m.oldDays} 天未修改的会话。`, `No sessions have gone ${m.oldDays}+ days without changes.`))
       : null;
 
-  const cleanup = o.claude_cleanup;
   return h("section", { class: "card butler-card", id: "butler-report" },
     h("div", { class: "butler-top" },
       h("div", { class: "grow" },
@@ -1415,28 +1417,49 @@ function butlerReportCard(o) {
         backupLine(o)),
       policy),
     syncProblems(o),
-    // Then the one about Claude Code says it too.
-    cleanup && cleanup.gap && cleanup.held_by === "recovery_key" ? null : schedulerNotice(o),
-    cleanupGap(cleanup),
+    schedulerNotice(o),
+    cleanupGap(o.claude_cleanup),
     unreadNotices(o.unread),
     ready);
+}
+
+/** What went wrong in the last check, without what a location says for itself or what a sync since then has put right. */
+function checkProblem(o) {
+  const sc = o.scheduler || {};
+  let rest = sc.last_error || "";
+  for (const d of o.destinations || []) {
+    if (d.error) rest = rest.split(`${d.name}: ${d.error}`).join("");
+    else if (d.last_sync > (sc.last_error_at || 0)) rest = rest.split(/；|; /).filter((x) => !x.startsWith(d.name + ": ")).join(L("；", "; "));
+  }
+  return rest.replace(/^[；;\s]+|[；;\s]+$/g, "");
 }
 
 /** What keeps automatic work from happening, with the way out. Null if nothing does. */
 function schedulerNotice(o) {
   const sc = o.scheduler || {};
   const m = overviewMetrics(o);
-  if (m.autoOn && !o.paused && m.needsKey) {
+  const cleanup = o.claude_cleanup;
+  // That notice says it too.
+  const said = cleanup && cleanup.gap && cleanup.held_by;
+  const wanted = m.autoOn || (hasDest() && !o.onboarding_needed);
+  if (wanted && o.paused) {
+    return said ? null : h("div", { class: "notice" }, IC.warn(),
+      h("span", {}, L("hibernut 已暂停，不会自动备份或归档。", "hibernut is paused, so nothing is backed up or archived automatically.")),
+      h("button", { type: "button", class: "btn ghost sm", id: "resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume")));
+  }
+  if (m.autoOn && m.needsKey) {
+    if (said) return null;
     return h("div", { class: "notice" }, IC.warn(),
       h("span", {}, L("自动归档要等你保存恢复密钥后才会开始。", "Auto-archive starts once you have saved your recovery key.")),
       h("button", { type: "button", class: "btn ghost sm", id: "save-key-now", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…")));
   }
-  if ((m.autoOn || (hasDest() && !o.onboarding_needed)) && !sc.running) {
+  if (wanted && !sc.running) {
     return h("div", { class: "notice" }, IC.warn(), h("span", {}, schedulerStart()));
   }
-  if (sc.last_error) {
+  const problem = checkProblem(o);
+  if (problem) {
     return h("div", { class: "notice" }, IC.warn(),
-      h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）出错：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), sc.last_error),
+      h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）出错：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), problem),
       h("button", { type: "button", class: "btn ghost sm", onclick: () => go("settings") }, L("去设置", "Settings")));
   }
   return null;
@@ -1837,6 +1860,8 @@ function jumpToFindWithQuery(raw) {
   S.heroQ = "";
   if (findSearchInput.el) findSearchInput.el.value = q;
   go("find");
+  // It looks like the same field, so go on typing in it.
+  findSearchInput().focus({ preventScroll: true });
 }
 
 /** On Overview, only while indexing is going on or didn't work. */
@@ -2717,6 +2742,7 @@ function detail(r) {
     r.meta && r.meta.model,
     r.account_label,
     r.meta && r.meta.turns ? L(`${r.meta.turns} 轮对话`, `${r.meta.turns} turn${r.meta.turns === 1 ? "" : "s"}`) : null,
+    r.mtime ? L(`修改于 ${fullTime(r.mtime)}`, `modified ${fullTime(r.mtime)}`) : null,
     storageWhere,
   ].filter(Boolean).join(" · ")));
 
@@ -3086,7 +3112,8 @@ function hitReason(hit, find) {
   if (at.length) return "similar";
   if (find(hit.title || "").length) return "title";
   if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) return "around";
-  return hit.semantic_score == null ? "" : "meaning";
+  // Very common words are looked up, but not among the ones reported.
+  return hit.semantic_score == null || hit.lexical_score > 0.02 ? "" : "meaning";
 }
 const onlyAlike = (hits) => hits.every((x) => hitReason(x, matcher(x.match)) === "meaning");
 
@@ -3154,7 +3181,7 @@ function memoryHitCard(group, idx, alike) {
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
         h("div", { class: "mem-hit-title-row" },
-          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${shortId(hit.session_id)}`, `Session ${shortId(hit.session_id)}`), onclick: show }, title), find),
+          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, title), find),
           archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
           hit.project ? projectLink(hit.project, "", projLabel(hit.project)) : L("无项目", "no project"),
@@ -3182,7 +3209,7 @@ function memoryHitCard(group, idx, alike) {
                 // A very long message goes on in the passages beside this one.
                 : near.length ? fold(ctx, false, L("显示更多内容", "Show more of it"))
                   : cut ? fold(ctx, false, L("显示完整内容", "Show all of it")) : null,
-            more.length ? fold(others, moreOpen, L(`这个会话里还有 ${n(more.length)} 处`, `${n(more.length)} more in this session`)
+            more.length ? fold(others, moreOpen, L(`再看这个会话里的 ${n(more.length)} 处`, `Show ${n(more.length)} more from this session`)
               + (!alike && onlyAlike(more) ? L("，只是意思相近", ", similar in meaning") : "")) : null)
         : null,
       moreOpen
@@ -3212,12 +3239,15 @@ const foundText = (hits, limit) => {
   const k = hits.length;
   const s = new Set(hits.map((x) => x.key)).size;
   const alike = hits.filter((x) => hitReason(x, matcher(x.match)) === "meaning").length;
+  // No more than three are sent for a session, so this isn't how many there are.
   return (k >= limit
     ? L(`最相关的 ${n(k)} 处，来自 ${n(s)} 个会话`, `Top ${n(k)} matches in ${enPl(s, "session")}`)
-    : L(`${n(s)} 个会话，${n(k)} 处相关内容`, `${enPl(k, "match", "matches")} in ${enPl(s, "session")}`))
+    : L(`找到 ${n(s)} 个会话，显示其中 ${n(k)} 处相关内容`, `Showing ${enPl(k, "match", "matches")} in ${enPl(s, "session")}`))
     + (alike ? L(`，其中 ${n(alike)} 处只是意思相近`, `, ${n(alike)} only similar in meaning`) : "");
 };
 const noExactText = (q) => {
+  // Nothing in it that could be looked up.
+  if (!/\p{Lo}|\p{N}|[\p{L}\p{N}]{2}/u.test(q)) return L("这些符号不能按原文搜索", "These characters can’t be searched for as such");
   const short = q.length > 80 ? q.slice(0, 80) + "…" : q;
   return L(`没有找到包含「${short}」的内容`, `No exact matches for “${short}”`);
 };
@@ -4233,7 +4263,7 @@ function settings() {
     ),
     row(
       L("多久算旧", "What counts as old"),
-      AGE_RULE() + L("正在使用的会话不会归档。", " Sessions in use are never archived."),
+      AGE_RULE() + L("刚修改过的会话，以及在 Claude Code 里打开着的会话，不会归档。", " Sessions modified just now, or open in Claude Code, are not archived."),
       select(
         autoEnabled ? "auto_archive_days" : "old_after_days",
         oldDays,
