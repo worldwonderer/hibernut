@@ -64,7 +64,6 @@ const S = {
     error: "",
     ctxOpen: {}, // what is unfolded on the result cards
     asked: "", // the query `res` is for, or will be
-    examples: [], // searches to try, see loadExamples()
   },
   mem: {
     status: null, // see fetchMemory()
@@ -139,8 +138,8 @@ const enPl = (x, sing, plur) => `${n(x)} ${Number(x) === 1 ? sing : (plur || sin
 const sessionsN = (x) => L(`${n(x)} 个会话`, enPl(x, "session"));
 
 const SEARCH_PLACEHOLDER = () => L(
-  "搜上次修好的报错、配通的环境变量、忘掉的命令…",
-  "Search a bug you fixed, an env var that worked, or a forgotten command…",
+  "搜索报错、命令，或描述你记得的内容…",
+  "Search an error, a command, or describe what you remember…",
 );
 
 // ---------------------------------------------------------------- DOM & SVG helpers
@@ -782,13 +781,7 @@ function coverageChanged(c) {
   const now = c.complete ? `${c.discovered_sessions}/${c.fts_indexed_sessions}` : "";
   const before = S.mem.seen;
   S.mem.seen = now;
-  // Searches to try found something before; while sessions are missing they may not.
-  if (!now && S.find.examples.length) {
-    S.find.examples = [];
-    if (S.page === "find" && !S.find.q.trim()) paintFindResults();
-  }
   if (!now || now === before) return;
-  loadExamples();
   if (before !== null) loadProjects();
   if (S.page === "find" && S.find.q.trim() && S.find.res && !S.find.res.coverage.complete) runRecall();
 }
@@ -836,7 +829,6 @@ function memView() {
   };
 }
 
-const modeName = (hybrid) => (hybrid ? L("全文 + 语义", "Full-text + semantic") : L("全文搜索", "Full-text"));
 
 /** The state in words: {text, note, warn, pct (null: no telling how far), button: [label, action]}. */
 function memParts(v) {
@@ -961,7 +953,7 @@ function paintChrome() {
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
   const names = {
     home: L("概览", "Overview"),
-    find: L("查找", "Find"),
+    find: L("搜索", "Search"),
     usage: L("用量", "Usage"),
     settings: L("设置", "Settings"),
   };
@@ -1854,11 +1846,22 @@ function heroMemory() {
   return [h("div", { class: "card mem-status" }, memBlock(memParts(v)))];
 }
 
+/** Empties a search field from inside it; Esc does the same. */
+const fieldClear = (clear) => h("button", { type: "button", class: "field-clear", "aria-label": L("清除搜索", "Clear search"), "data-tip": L("清除 Esc", "Clear Esc"), onclick: clear }, IC.close());
+const clearOnEsc = (inp, clear) => inp.addEventListener("keydown", (e) => {
+  // In an empty field Esc leaves it, and while composing it belongs to the input method.
+  if (e.key !== "Escape" || !inp.value || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  e.stopPropagation();
+  clear();
+});
+
 /** Kept between repaints, so that a repaint doesn't interrupt typing. */
 function heroSearchInput() {
-  if (!heroSearchInput.el) {
-    const inp = h("input", { type: "search", id: "hero-mem-q", autocomplete: "off", spellcheck: "false" });
-    const wrap = h("div", { class: "search-field" }, inp, kbdHint());
+  const clear = () => { const inp = heroSearchInput.el; S.heroQ = inp.value = ""; heroSearchInput.wrap.classList.remove("has-val"); inp.focus({ preventScroll: true }); };
+  if (!heroSearchInput.el || heroSearchInput.lang !== S.lang) {
+    const inp = h("input", { type: "search", id: "hero-mem-q", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
+    const wrap = h("div", { class: "search-field" });
     const keep = () => { S.heroQ = inp.value; wrap.classList.toggle("has-val", Boolean(inp.value.trim())); };
     inp.addEventListener("input", keep);
     inp.addEventListener("keydown", (e) => {
@@ -1866,13 +1869,16 @@ function heroSearchInput() {
       e.preventDefault();
       jumpToFindWithQuery(inp.value);
     });
+    clearOnEsc(inp, clear);
+    wrap.append(inp, kbdHint(), fieldClear(clear));
     heroSearchInput.el = inp;
+    heroSearchInput.lang = S.lang;
     heroSearchInput.wrap = wrap;
   }
   const inp = heroSearchInput.el;
   if (inp.value !== S.heroQ && document.activeElement !== inp) inp.value = S.heroQ;
   inp.placeholder = SEARCH_PLACEHOLDER();
-  inp.setAttribute("aria-label", L("搜索历史对话", "Search past conversations"));
+  inp.setAttribute("aria-label", L("搜索会话", "Search sessions"));
   heroSearchInput.wrap.classList.toggle("has-val", Boolean(inp.value.trim()));
   return heroSearchInput.wrap;
 }
@@ -2005,6 +2011,7 @@ function findSearchInput() {
       id: "find-q",
       autocomplete: "off",
       spellcheck: "false",
+      enterkeyhint: "search",
       value: S.find.q,
     });
     const syncWrap = () => {
@@ -2024,14 +2031,7 @@ function findSearchInput() {
       S.find.q = inp.value;
       syncWrap();
       clearTimeout(inp.t);
-      if (!inp.value.trim()) {
-        S.find.res = null;
-        S.find.error = "";
-        S.find.loading = false;
-        loadRows();
-        paintFindResults();
-        return;
-      }
+      if (!inp.value.trim()) { stopSearching(); return; }
       if (!inp.composing) {
         inp.t = setTimeout(() => triggerFindSearch(), 260);
       }
@@ -2044,25 +2044,41 @@ function findSearchInput() {
         triggerFindSearch();
       }
     });
+    clearOnEsc(inp, clearFind);
     findSearchInput.el = inp;
   }
   findSearchInput.el.placeholder = SEARCH_PLACEHOLDER();
-  findSearchInput.el.setAttribute("aria-label", findSearchInput.el.placeholder);
+  findSearchInput.el.setAttribute("aria-label", L("搜索会话", "Search sessions"));
   return findSearchInput.el;
 }
 
 function triggerFindSearch() {
   if (S.find.q.trim()) runRecall();
-  else {
-    S.find.res = null;
-    S.find.error = "";
-    S.find.loading = false;
-    loadRows();
-    paintFindResults();
-  }
+  else stopSearching();
 }
 
-const daysText = (d) => (d ? L(`最近 ${d} 天`, `Last ${d} days`) : L("任何时间", "Any time"));
+/** Back to the list of sessions. An answer still on its way is dropped. */
+function stopSearching() {
+  const f = S.find;
+  runRecall.seq = (runRecall.seq || 0) + 1;
+  f.res = null;
+  f.error = "";
+  f.loading = false;
+  loadRows();
+  paintFindResults();
+  $("pane").scrollTop = 0;
+}
+
+function clearFind() {
+  const inp = findSearchInput();
+  clearTimeout(inp.t);
+  S.find.q = inp.value = "";
+  inp.parentElement.classList.remove("has-val");
+  stopSearching();
+  inp.focus({ preventScroll: true });
+}
+
+const daysText = (d) => (d ? L(`最近 ${d} 天`, `Last ${d} days`) : L("全部时间", "Any time"));
 
 /** Which filters are on, as shown on screen. They all count for searching and for the list. */
 function filterWords() {
@@ -2092,6 +2108,7 @@ function applyFilters() {
   S.open = "";
   S.limit = 80;
   paint();
+  $("pane").scrollTop = 0;
   if (S.find.q.trim()) runRecall();
   else loadRows();
 }
@@ -2172,17 +2189,6 @@ function projectSelect() {
     p.sessions ? L(`${projLabel(p.project)} · ${n(p.sessions)} 个会话`, `${projLabel(p.project)} · ${enPl(p.sessions, "session")}`) : projLabel(p.project))));
 }
 
-/** Searches that are known to find something here. None until everything is read. */
-async function loadExamples() {
-  const seq = (loadExamples.seq = (loadExamples.seq || 0) + 1);
-  let r;
-  // They are only an extra: without them the page is complete.
-  try { r = await api("/api/memory/suggestions"); } catch { return; }
-  if (seq !== loadExamples.seq || !r.coverage.complete) return;
-  S.find.examples = r.suggestions.map((s) => s.query);
-  if (S.page === "find" && !S.find.q.trim()) paintFindResults();
-}
-
 async function loadRows() {
   const f = S.find;
   const p = new URLSearchParams();
@@ -2254,6 +2260,7 @@ async function runRecall(more) {
   f.stale = key !== f.resFor;
   f.error = "";
   paintFindResults();
+  if (f.stale) $("pane").scrollTop = 0;
 
   const p = new URLSearchParams({
     query: q,
@@ -2280,7 +2287,7 @@ async function runRecall(more) {
   f.loading = false;
   if (S.page === "find") {
     paintFindResults();
-    announce(f.error ? L("搜索出错", "The search failed") : f.res.hits.length ? foundText(f.res.hits) : L("没有找到", "Nothing found"));
+    announce(f.error ? L("搜索出错", "The search failed") : !f.res.hits.length ? L("没有找到", "Nothing found") : onlyAlike(f.res.hits) ? noExactText(f.res.query) : foundText(f.res.hits, f.limit));
   }
 }
 
@@ -2614,31 +2621,18 @@ function wakeBannerCard() {
     w.cmd ? null : h("p", { class: "muted" }, L(`打开 ${agName} 就能继续这个会话。`, `Open ${agName} to continue this session.`)),
     h("div", { class: "actions" },
       w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
-      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open transcript"))));
+      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open conversation"))));
 }
 
 function sessionRow(r) {
   const open = S.open === r.key;
   const putAway = isPutAway(r.state, r);
-  const busy = working();
-
-  const primaryBtn = putAway
-    ? h("button", {
-        type: "button",
-        class: "btn sm",
-        "data-f": `act:${r.key}`,
-        disabled: busy,
-        onclick: stop(() => wakeSession(r)),
-      }, L("恢复", "Restore"))
-    : (r.here !== false
-        ? h("button", {
-            type: "button",
-            class: "btn ghost sm",
-            "data-f": `act:${r.key}`,
-            disabled: busy,
-            onclick: stop(() => putAwaySession(r)),
-          }, L("归档", "Archive"))
-        : null);
+  // Archiving is among the actions of an open row.
+  const act = putAway
+    ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${r.key}`, disabled: working(), onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
+    : r.resume
+      ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${r.key}`, onclick: stop(() => copy(r.resume, resumeCopied())) }, L("复制续聊命令", "Copy resume command"))
+      : null;
 
   const row = h("div", {
     class: "row click" + (open ? " open" : ""),
@@ -2657,10 +2651,9 @@ function sessionRow(r) {
   brandMark(r.agent, true, true),
   h("span", { class: "grow" },
     h("span", { class: "t" }, (r.meta && r.meta.title) || L("(无标题)", "(untitled)")),
-    h("span", { class: "sub" }, [(r.meta && r.meta.project && projLabel(r.meta.project)) || L("无项目", "no project"), r.here === false ? r.device_label : null, ago(r.mtime)].filter(Boolean).join(" · "))),
+    h("span", { class: "sub" }, [(r.meta && r.meta.project && projLabel(r.meta.project)) || L("无项目", "no project"), r.here === false ? r.device_label : null, bytes(r.size)].filter(Boolean).join(" · "))),
   archivedPill(r.state, r),
-  h("span", { class: "right size" }, bytes(r.size)),
-  primaryBtn);
+  h("span", { class: "row-end" + (act ? " has-act" : "") }, h("span", { class: "when", "data-tip": fullTime(r.mtime) }, ago(r.mtime)), act));
 
   const out = [row];
   if (open) out.push(detail(r));
@@ -2750,7 +2743,7 @@ function detail(r) {
 
   if (!putAway && resumeCmd) {
     box.append(h("div", { class: "okline" },
-      onPowerShell() ? L(`继续对话，${pasteIntoPS()}：`, `${pasteIntoPS()} to resume:`) : L("继续对话命令：", "Resume command:"),
+      onPowerShell() ? L(`继续对话，${pasteIntoPS()}：`, `${pasteIntoPS()} to resume:`) : L("续聊命令：", "Resume command:"),
       h("code", { class: "cmd" }, resumeCmd)));
   }
 
@@ -2789,7 +2782,7 @@ function detail(r) {
           resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd, resumeCopied())) }, L("复制续聊命令", "Copy resume command")) : null,
           r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
         ],
-    h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open transcript")),
+    h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open conversation")),
     h("a", {
       class: "btn ghost",
       href: "/api/session/" + encodeURIComponent(r.key) + "/export",
@@ -2861,14 +2854,7 @@ function doVersion(r, asNew) {
   restoreJob(r, "/api/restore", { key: r.key, version, as_new: asNew, force: !asNew });
 }
 
-function fmtDay(ms) {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const lang = S.lang === "zh" ? "zh-CN" : "en-US";
-  return d.toLocaleDateString(lang, { year: "numeric", month: "short", day: "numeric" });
-}
-
-const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("用户", "User") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
+const roleName = (role) => (role === "auto" ? L("自动消息", "Automatic") : role === "user" ? L("你", "You") : role === "assistant" ? L("助手", "Assistant") : L("工具", "Tool"));
 const roleBadge = (role) => h("span", { class: "role " + role }, roleName(role));
 const segBadge = (seg) => roleBadge(seg.automatic ? "auto" : seg.role);
 
@@ -2975,17 +2961,19 @@ function bestSpot(text, find, span) {
   return best;
 }
 
-/** A part of a long text around its best spot: {text, before, after} (whether something was left out there). */
-function excerpt(text, find) {
-  const MAX = 460;
-  const LINES = 11;
-  if (text.length <= MAX * 1.25 && text.split("\n").length <= LINES + 3) return { text, before: false, after: false };
-  const spot = bestSpot(text, find, 300);
+/** The part of a message around its best spot, short enough for a result: {text, cut (whether something was left out)}. */
+function excerpt(seg, find) {
+  const MAX = 240;
+  const LINES = 4;
+  // Blank lines would take the place of what can be read.
+  const text = (seg.tool ? toolLine(seg.text) : seg.text).replace(/\n\s*\n/g, "\n").trim();
+  if (text.length <= MAX * 1.25 && text.split("\n").length <= LINES + 1) return { text, cut: false };
+  const spot = bestSpot(text, find, MAX - 120);
   let from = 0;
-  if (spot && spot.a > 160) {
+  if (spot && spot.a > 120) {
     const line = text.lastIndexOf("\n", spot.a - 1) + 1;
     // From the start of the line if that is near, else from a word or clause.
-    from = spot.a - line <= 160 ? line : spot.a - 120 + Math.max(0, text.slice(spot.a - 120, spot.a).search(/[\s，。；：！？、]/) + 1);
+    from = spot.a - line <= 120 ? line : spot.a - 80 + Math.max(0, text.slice(spot.a - 80, spot.a).search(/[\s，。；：！？、]/) + 1);
   }
   let to = Math.min(text.length, from + MAX);
   for (let i = from, k = 0; (i = text.indexOf("\n", i)) >= 0 && i < to; i++) if (++k === LINES) { to = i; break; }
@@ -2997,11 +2985,21 @@ function excerpt(text, find) {
   // Not in the middle of a character.
   if (/[\uDC00-\uDFFF]/.test(text[from] || "")) from--;
   if (/[\uDC00-\uDFFF]/.test(text[to] || "")) to++;
-  const inCode = text.slice(0, from).split("```").length % 2 === 0;
-  return { text: (inCode ? "```\n" : "") + text.slice(from, to).replace(/^\n+|\s+$/g, ""), before: from > 0, after: to < text.length };
+  let part = text.slice(from, to).replace(/^\n+|\s+$/g, "");
+  if (seg.tool) return { text: (from ? "…" : "") + part + (to < text.length ? "…" : ""), cut: true };
+  const fences = (t) => t.split("```").length - 1;
+  const inCode = fences(text.slice(0, from)) % 2 === 1;
+  // A code block that only just begins shows nothing of itself.
+  if ((fences(part) + inCode) % 2 === 1) part = part.replace(/\n?```[\w+-]*$/, "");
+  if (from) part = inCode ? "```\n…" + part : /^```[\w+-]*\n/.test(part) ? part.replace(/^```[\w+-]*\n/, "```\n…") : "…" + part.replace(/^\s*(?:[-*]|#{1,6}) /, "");
+  return { text: part + (to < text.length ? "…" : ""), cut: true };
 }
 
 const toolLine = (t) => t.replace(/^(?:调用|call) (\S+)/, "$1").replace(/^→ /, "");
+
+const msgNo = (first, last = first) => h("span", { class: "msg-no" },
+  h("span", { class: "sr" }, messageText(first, last)),
+  h("span", { "aria-hidden": "true" }, "#" + n(first + 1) + (last > first ? "–" + n(last + 1) : "")));
 
 /** One line of a text, beginning near what matched. */
 function oneLine(text, find, tool) {
@@ -3029,153 +3027,199 @@ function foldLine(id, open, ...kids) {
   }, ...kids, chev());
 }
 
-/** For `segmentRows`: no message stands out, show each of them. */
-const ALL = -1;
-
-/**
- * The messages of a passage. The one that matched best is shown at once, around
- * the match; tool output and the others take one line each until opened.
- */
-function segmentRows(segs, id, find, mainIndex) {
+/** The messages of a passage. Those in `full` (without it, all that isn't tool output) are shown, the others take one line each until opened. */
+function segmentRows(segs, id, find, full) {
   const out = [];
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
     const key = `${id}:${seg.message_index}:${i}`;
-    const open = !!S.find.ctxOpen[key];
     if (seg.tool) {
       const run = [seg];
       while (segs[i + 1] && segs[i + 1].tool) run.push(segs[++i]);
-      const main = run.find((s) => s.message_index === mainIndex) || run.find((s) => find(toolLine(s.text)).length) || run[0];
+      const best = full && run.find((s) => full.has(s));
+      const main = best || run.find((s) => find(toolLine(s.text)).length) || run[0];
+      const open = S.find.ctxOpen[key] ?? Boolean(best);
       const many = run.length > 1;
       out.push(h("div", { class: "msg tool" },
         foldLine(key, open,
           roleBadge("tool"),
-          h("span", { class: "msg-no" }, messageText(run[0].message_index, run[run.length - 1].message_index)),
+          msgNo(run[0].message_index, run[run.length - 1].message_index),
           open ? h("span", { class: "msg-text" }) : oneLine(main.text, find, true)),
         open
-          ? run.map((s) => [many ? h("div", { class: "msg-no" }, messageText(s.message_index)) : null, segBody(s, find)])
+          ? run.map((s) => [many ? msgNo(s.message_index) : null, segBody(s, find)])
           : null));
       continue;
     }
-    if (seg.message_index !== mainIndex && mainIndex !== ALL) {
+    if (full && !full.has(seg)) {
+      const open = !!S.find.ctxOpen[key];
       out.push(h("div", { class: "msg" },
         foldLine(key, open,
           segBadge(seg),
-          h("span", { class: "msg-no" }, messageText(seg.message_index)),
+          msgNo(seg.message_index),
           open ? h("span", { class: "msg-text" }) : oneLine(seg.text, find)),
         open ? segBody(seg, find) : null));
       continue;
     }
-    const cut = excerpt(seg.text, find);
-    const more = cut.before || cut.after;
-    out.push(h("div", { class: "msg main" },
-      h("div", { class: "msg-head" }, segBadge(seg), h("span", { class: "msg-no" }, messageText(seg.message_index))),
-      !open && cut.before ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
-      segBody(seg, find, open ? seg.text : cut.text),
-      !open && cut.after ? h("span", { class: "msg-gap", "aria-hidden": "true" }, "…") : null,
-      more
-        ? h("button", {
-            type: "button",
-            class: "btn quiet sm msg-more",
-            "aria-expanded": String(open),
-            "data-f": key,
-            onclick: () => { S.find.ctxOpen[key] = !open; paintFindResults(); },
-          }, open ? L("收起", "Show less") : L("展开这一段", "Show the whole passage"))
-        : null));
+    out.push(h("div", { class: "msg hit-line" }, segBadge(seg), segBody(seg, find), msgNo(seg.message_index)));
   }
   return out;
 }
 
 /** What comes before or after the passage. */
-function neighborRow(nb, dir, id, find) {
-  const open = !!S.find.ctxOpen[id];
-  const said = nb.segments.find((s) => !s.tool) || nb.segments[0];
+function neighborRow(nb, dir, id, find, full) {
+  const open = S.find.ctxOpen[id] ?? nb.segments.some((s) => full.has(s));
+  const said = nb.segments.find((s) => find(s.text).length) || nb.segments.find((s) => !s.tool) || nb.segments[0];
   return h("div", { class: "msg near" },
     foldLine(id, open,
       h("span", { class: "msg-dir" }, dir === "before" ? L("上文", "Before") : L("下文", "After")),
-      h("span", { class: "msg-no" }, messageText(nb.message_start, nb.message_end)),
-      open || !said ? h("span", { class: "msg-text" }) : oneLine(said.text, () => [], said.tool)),
+      msgNo(nb.message_start, nb.message_end),
+      open || !said ? h("span", { class: "msg-text" }) : oneLine(said.text, find, said.tool)),
     open
-      ? h("div", { class: "msg-inner" }, segmentRows(nb.segments, id, find, ALL))
+      ? h("div", { class: "msg-inner" }, segmentRows(nb.segments, id, find))
       : null);
 }
 
-/** Why this was found, where the text itself doesn't show it. */
+/** How the words asked for are in a hit: "" as such, "similar" in another form, "title" or "around" only there, "meaning" not at all. */
 function hitReason(hit, find) {
   const at = hit.segments.flatMap((s) => find(s.text));
   if (at.some((r) => r.strong)) return "";
-  if (at.length) return L("没有完全相同的词，浅色标出的是相近的写法。", "Your exact words aren't here. Similar ones are marked lightly.");
-  if (find(hit.title || "").length) return L("你输入的词出现在标题里，下面是最相关的一段。", "Your words are in the title. This is the most relevant part.");
-  if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) {
-    return L("你输入的词出现在前后的消息里，下面是最相关的一段。", "Your words are in the messages around it. This is the most relevant part.");
+  if (at.length) return "similar";
+  if (find(hit.title || "").length) return "title";
+  if ([...hit.before, ...hit.after].some((nb) => nb.segments.some((s) => find(s.text).length))) return "around";
+  return hit.semantic_score == null ? "" : "meaning";
+}
+const onlyAlike = (hits) => hits.every((x) => hitReason(x, matcher(x.match)) === "meaning");
+
+/**
+ * What a card shows at first, two messages at most: the one that matched and, if
+ * you wrote it, the answer. Where those don't have the words, another one that
+ * does takes the second place, as a single line (`brief`).
+ */
+function hitLines(hit, find) {
+  const segs = hit.segments;
+  const has = (s) => find(s.text).length > 0;
+  const main = segs.find((s) => s.message_index === hit.message_index) || segs.find((s) => !s.tool) || segs[0];
+  let out = [main];
+  let brief = null;
+  if (main.role === "user" && !main.automatic) {
+    const answer = [...segs.slice(segs.indexOf(main) + 1), ...hit.after.flatMap((nb) => nb.segments)].find((s) => s.role === "assistant");
+    // Often it is the title, which cuts off what is long.
+    const bare = (t) => plainMd(t).replace(/\s+/g, "");
+    const title = bare(hit.title);
+    const whole = bare(main.text);
+    const said = title === whole || (title.endsWith("…") && whole.length < title.length + 10 && whole.startsWith(title.slice(0, -1)));
+    if (answer) out = said ? [answer] : [main, answer];
   }
-  if (hit.semantic_score == null) return "";
-  return L("按意思找到：这里没有你输入的词，但内容相近。", "Found by meaning: your words aren't here, but it is about something similar.");
+  if (!out.some(has)) {
+    const inTitle = find(hit.title || "").length > 0;
+    brief = segs.find((s) => !out.includes(s) && !(s === main && inTitle) && has(s)) || null;
+    if (brief) out = [out[0], brief].sort((a, b) => a.message_index - b.message_index);
+  }
+  return { lines: out, brief };
 }
 
-function memoryHitCard(hit, idx) {
+const hitNote = {
+  similar: () => L("没有完全相同的词，已标出相近的写法", "No exact match. Similar words are marked"),
+  around: () => L("你搜的词在前后的消息里", "Your words are in the messages around it"),
+  meaning: () => L("意思相近，不含你搜的词", "Similar in meaning, without your words"),
+};
+
+/** One session: its best match, and below it where else the words are. alike: the page says already that nothing has them. */
+function memoryHitCard(group, idx, alike) {
+  const hit = group[0];
+  const more = group.slice(1);
   const agentKey = AG[hit.agent] ? hit.agent : "claude";
-  const ag = AG[agentKey];
-  const shortId = hit.short_id || String(hit.session_id || "").slice(0, 8);
   const hitKey = `${hit.key}:${hit.chunk_idx}`;
-  const putAway = isPutAway(hit.state, hit);
-  const busy = working();
   const find = matcher(hit.match);
   const reason = hitReason(hit, find);
-  const main = hit.segments.find((s) => s.message_index === hit.message_index);
-  const title = hit.title || L("(无标题)", "(untitled)");
+  const title = hit.title || untitled();
+  const { lines, brief } = hitLines(hit, find);
+  const parts = lines.map((s) => excerpt(s, find));
+  const cut = Boolean(brief) || parts.some((p) => p.cut);
+  // What was shown stays so when the rest appears around it.
+  const full = new Set(lines.filter((s) => s !== brief));
+  const near = [...hit.before, ...hit.after];
+  const shown = new Set(lines.map((s) => s.message_index));
+  const rest = new Set([...hit.segments, ...near.flatMap((nb) => nb.segments)].map((s) => s.message_index).filter((i) => !shown.has(i))).size;
+  const ctx = hitKey + ":ctx";
+  const others = hitKey + ":more";
+  const open = Boolean(S.find.ctxOpen[ctx]);
+  const moreOpen = Boolean(S.find.ctxOpen[others]);
+  const openAt = (x, seg, at) => openTranscript({ key: x.key, meta: { title } }, { at, tools: Boolean(seg && seg.tool), match: x.match, passage: seg && seg.text });
+  const show = () => openAt(hit, hit.segments.find((s) => s.message_index === hit.message_index), hit.message_index);
+  const fold = (id, on, text) => h("button", { type: "button", class: "btn quiet sm muted", "aria-expanded": String(on), "data-f": id, onclick: () => foldHit(id, on) }, text);
 
   return h("article", { class: "card mem-hit", "data-key": hit.key, "aria-labelledby": `hit-${idx}` },
     h("div", { class: "mem-hit-head" },
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
         h("div", { class: "mem-hit-title-row" },
-          markIn(h("span", { class: "t", id: `hit-${idx}` }, title), find),
+          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${shortId(hit.session_id)}`, `Session ${shortId(hit.session_id)}`), onclick: show }, title), find),
           archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
-          h("span", {}, ag.name),
-          hit.project ? ["·", projectLink(hit.project, "", projLabel(hit.project))] : null,
-          hit.ts ? ["·", h("span", { "data-tip": new Date(hit.ts).toLocaleString() }, fmtDay(hit.ts))] : null,
-          shortId ? ["·", h("span", { class: "mono" }, shortId)] : null)),
+          hit.project ? projectLink(hit.project, "", projLabel(hit.project)) : L("无项目", "no project"),
+          hit.ts ? [" · ", h("span", { "data-tip": fullTime(hit.ts) }, ago(hit.ts))] : null)),
       h("div", { class: "mem-hit-acts" },
-        hit.key
-          ? (putAway
-              ? h("button", {
-                  type: "button",
-                  class: "btn sm",
-                  "data-f": `act:${hitKey}`,
-                  disabled: busy,
-                  onclick: () => wakeSession(hit),
-                }, L("恢复", "Restore"))
-              : hit.resume
-                ? h("button", {
-                    type: "button",
-                    class: "btn ghost sm",
-                    onclick: () => copy(hit.resume, resumeCopied()),
-                  }, L("复制续聊命令", "Copy resume command"))
-                : null)
-          : null,
-        hit.key
-          ? h("button", {
-              type: "button",
-              class: "btn ghost sm",
-              "data-f": `open:${hitKey}`,
-              onclick: () => openTranscript(
-                { key: hit.key, meta: { title } },
-                { at: hit.message_index, tools: hit.kind === "tool", match: hit.match, passage: main && main.text },
-              ),
-            }, L("查看对话", "Open transcript"))
-          : null)),
+        isPutAway(hit.state, hit)
+          ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${hitKey}`, disabled: working(), onclick: () => wakeSession(hit) }, L("恢复", "Restore"))
+          : hit.resume
+            ? h("button", { type: "button", class: "btn quiet sm muted", "data-f": `act:${hitKey}`, onclick: () => copy(hit.resume, resumeCopied()) }, L("复制续聊命令", "Copy resume command"))
+            : null,
+        h("button", { type: "button", class: "btn ghost sm", "data-f": `open:${hitKey}`, onclick: show }, L("查看对话", "Open conversation")))),
     h("div", { class: "mem-hit-body" },
-      reason ? h("p", { class: "mem-note" }, reason) : null,
-      hit.before.map((nb, i) => neighborRow(nb, "before", `${hitKey}:b${i}`, find)),
-      segmentRows(hit.segments, hitKey, find, hit.message_index),
-      hit.after.map((nb, i) => neighborRow(nb, "after", `${hitKey}:a${i}`, find))));
+      hitNote[reason] && !alike ? h("p", { class: "mem-note" }, hitNote[reason]()) : null,
+      open
+        ? [
+            hit.before.map((nb, i) => neighborRow(nb, "before", `${hitKey}:b${i}`, find, full)),
+            segmentRows(hit.segments, hitKey, find, full),
+            hit.after.map((nb, i) => neighborRow(nb, "after", `${hitKey}:a${i}`, find, full)),
+          ]
+        : lines.map((s, i) => h("div", { class: "hit-line" }, segBadge(s), s === brief ? oneLine(s.text, find, s.tool) : segBody(s, find, parts[i].text))),
+      near.length || rest || more.length || cut
+        ? h("div", { class: "hit-foot" },
+            open ? fold(ctx, true, L("收起", "Show less"))
+              : rest ? fold(ctx, false, L(`显示前后 ${n(rest)} 条消息`, `Show ${enPl(rest, "message")} around it`))
+                // A very long message goes on in the passages beside this one.
+                : near.length ? fold(ctx, false, L("显示更多内容", "Show more of it"))
+                  : cut ? fold(ctx, false, L("显示完整内容", "Show all of it")) : null,
+            more.length ? fold(others, moreOpen, L(`这个会话里还有 ${n(more.length)} 处`, `${n(more.length)} more in this session`)
+              + (!alike && onlyAlike(more) ? L("，只是意思相近", ", similar in meaning") : "")) : null)
+        : null,
+      moreOpen
+        ? more.map((x) => {
+            const at = matcher(x.match);
+            const l = hitLines(x, at).lines;
+            const s = l.find((y) => at(y.text).length) || l[0];
+            return h("button", { type: "button", class: "msg-line" + (s.tool ? " tool" : ""), "data-f": `hit:${x.key}:${x.chunk_idx}`, onclick: () => openAt(x, s, s.message_index) },
+              segBadge(s),
+              h("span", { class: "msg-no" }, hitReason(x, at) === "meaning" && !alike ? L("意思相近 · ", "similar in meaning · ") : null, msgNo(s.message_index)),
+              oneLine(s.text, at, s.tool),
+              chev());
+          })
+        : null));
 }
 
-const foundText = (hits) => {
-  const in_ = new Set(hits.map((x) => x.key)).size;
-  return L(`找到 ${n(hits.length)} 段对话，来自 ${n(in_)} 个会话`, `${enPl(hits.length, "passage")} in ${enPl(in_, "session")}`);
+/** Folding away what stands above the button leaves the button where it is. */
+function foldHit(id, on) {
+  const top = () => { const b = [...$("find-results").querySelectorAll("[data-f]")].find((x) => x.dataset.f === id); return b ? b.getBoundingClientRect().top : 0; };
+  const was = top();
+  S.find.ctxOpen[id] = !on;
+  paintFindResults();
+  if (on) $("pane").scrollTop += top() - was;
+}
+
+const foundText = (hits, limit) => {
+  const k = hits.length;
+  const s = new Set(hits.map((x) => x.key)).size;
+  const alike = hits.filter((x) => hitReason(x, matcher(x.match)) === "meaning").length;
+  return (k >= limit
+    ? L(`最相关的 ${n(k)} 处，来自 ${n(s)} 个会话`, `Top ${n(k)} matches in ${enPl(s, "session")}`)
+    : L(`${n(s)} 个会话，${n(k)} 处相关内容`, `${enPl(k, "match", "matches")} in ${enPl(s, "session")}`))
+    + (alike ? L(`，其中 ${n(alike)} 处只是意思相近`, `, ${n(alike)} only similar in meaning`) : "");
+};
+const noExactText = (q) => {
+  const short = q.length > 80 ? q.slice(0, 80) + "…" : q;
+  return L(`没有找到包含「${short}」的内容`, `No exact matches for “${short}”`);
 };
 
 /** Paint the results again, with the focus where it was. */
@@ -3221,53 +3265,47 @@ function recallResults() {
     return [emptyCard(h("span", { class: "ic" }, IC.search()),
       res.searched_sessions === 0 && filtered && c.discovered_sessions > 0
         ? L("没有符合筛选条件的会话", "No sessions match these filters")
-        : filtered ? L("在筛选出的会话里没有找到", "Nothing found in the sessions these filters leave") : L("没有找到相关的对话", "Nothing found"),
+        : filtered ? L("当前筛选下没有相关内容", "Nothing found with these filters") : L("没有找到相关内容", "Nothing found"),
       filtered ? h("span", {}, filterText()) : null,
       missing
         ? h("span", {}, missing)
-        : res.mode === "bm25" && res.searched_sessions > 0
-          ? h("span", {}, L("这次只按全文搜索，换个更具体的词试试，比如报错信息、文件名或命令。", "This was a full-text search. Try a more specific word, such as an error message, a file name or a command."))
-          : res.searched_sessions > 0 ? h("span", {}, L("换个说法，或者用报错信息、文件名、命令试试。", "Try other words, an error message, a file name or a command.")) : null,
+        : res.searched_sessions > 0 ? h("span", {}, L("换个说法，或者试试报错信息、文件名、命令。", "Try other words, an error message, a file name, or a command.")) : null,
       filtered ? clearFiltersButton("btn ghost sm") : null)];
   }
 
   const partly = res.mode === "hybrid" && res.searched_embedded_sessions < res.searched_sessions;
   const more = res.hits.length >= f.limit;
+  const alike = onlyAlike(res.hits);
+  const groups = new Map();
+  for (const x of res.hits) groups.set(x.key, [...(groups.get(x.key) || []), x]);
+  const searching = L("正在搜索…", "Searching…");
   return [
-    h("div", { class: "mem-meta-bar" },
-      h("span", {}, stale ? L("正在搜索…", "Searching…") : [
-        (more ? L("最相关的结果：", "Best results: ") : "") + foundText(res.hits),
-        modeName(res.mode === "hybrid"),
-        partly ? L(`其中 ${n(res.searched_embedded_sessions)} / ${n(res.searched_sessions)} 个会话按语义搜索`, `semantic for ${n(res.searched_embedded_sessions)} of ${n(res.searched_sessions)} sessions`) : null,
-        filtered ? filterText() : null,
-      ].filter(Boolean).join(" · ")),
-      f.loading ? h("span", { class: "spin" }) : null,
-      missing && !stale ? h("span", { class: "mem-missing" }, missing) : null),
-    ...res.hits.map((hit, idx) => memoryHitCard(hit, idx)),
+    alike
+      ? h("div", { class: "mem-none" },
+          h("p", { class: "h selectable" }, noExactText(res.query), f.loading ? h("span", { class: "spin" }) : null),
+          h("p", {}, stale ? searching : [
+            L("以下会话意思相近，可能并不相关。", "These sessions are close in meaning and may be unrelated."),
+            missing,
+            filtered ? filterText() : null,
+          ].filter(Boolean).join(L("", " "))))
+      : h("div", { class: "mem-meta-bar" },
+          h("span", {}, stale ? searching : [
+            foundText(res.hits, f.limit),
+            res.mode === "hybrid" ? null : L("仅全文搜索", "Full-text only"),
+            partly ? L(`其中 ${n(res.searched_embedded_sessions)} / ${n(res.searched_sessions)} 个会话按语义搜索`, `semantic for ${n(res.searched_embedded_sessions)} of ${n(res.searched_sessions)} sessions`) : null,
+            filtered ? filterText() : null,
+          ].filter(Boolean).join(" · ")),
+          f.loading ? h("span", { class: "spin" }) : null,
+          missing && !stale ? h("span", { class: "mem-missing" }, missing) : null),
+    ...[...groups.values()].map((g, idx) => memoryHitCard(g, idx, alike)),
     more && f.limit < 50 ? h("div", { class: "mem-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", disabled: f.loading, onclick: () => runRecall(true) }, L("显示更多", "Show more"))) : null,
   ];
 }
 
-/** Nothing typed: things to search for, and all sessions. */
+/** Nothing typed: all sessions. */
 function sessionList() {
   const f = S.find;
   const filtered = filterWords().length > 0;
-  // They were tried without filters.
-  const chips = f.examples.length && !filtered
-    ? h("div", { class: "mem-chips-bar" },
-        h("span", {}, L("试着搜：", "Try:")),
-        f.examples.map((ex) => h("button", {
-          type: "button",
-          class: "mem-chip",
-          onclick: () => {
-            f.q = ex;
-            findSearchInput().value = ex;
-            paint();
-            runRecall();
-          },
-        }, ex)))
-    : null;
-
   const card = h("section", { class: "card", id: "rows" });
   const items = rowsCache.items || [];
   const stale = rowsCache.for !== filterKey();
@@ -3302,23 +3340,29 @@ function sessionList() {
         h("button", { type: "button", class: "btn quiet sm", "data-f": "more", onclick: () => { S.limit += 100; loadRows(); } }, L("加载更多", "Show more"))));
     }
   }
-  return [chips, card];
+  return [card];
 }
 
 function findPage() {
   const f = S.find;
   const qEl = findSearchInput();
   const agentTabs = [
-    ["", null, L("全部", "All")],
+    ["", null, L("全部工具", "All tools")],
     ["claude", "claude", "Claude Code"],
     ["codex", "codex", "Codex"],
     ["agy", "agy", "Antigravity"],
   ];
-  const stateTabs = [
-    ["all", L("全部", "All")],
+
+  const stateSel = h("select", {
+    class: "pick",
+    id: "find-state",
+    "aria-label": L("按状态筛选", "Filter by state"),
+    onchange: (e) => { f.state = e.target.value; applyFilters(); },
+  }, [
+    ["all", L("全部状态", "Any state")],
     ["on_hand", L("活跃", "Active")],
     ["put_away", L("已归档", "Archived")],
-  ];
+  ].map(([id, label]) => h("option", { value: id, selected: f.state === id }, label)));
 
   const devSel = S.devices.length > 1
     ? h("select", {
@@ -3335,35 +3379,14 @@ function findPage() {
     class: "pick",
     id: "find-days",
     "aria-label": L("按时间筛选", "Filter by time"),
-    title: L("搜索时看消息的时间，浏览列表时看会话最后修改的时间", "When searching, the time of the message; in the list, when the session last changed"),
+    "data-tip": L("搜索时按消息时间筛选，浏览时按会话最后修改时间筛选", "Searching filters by the time of the message, browsing by when the session last changed"),
     onchange: (e) => { f.days = e.target.value; applyFilters(); },
   }, ["", "7", "30", "90"].map((d) => h("option", { value: d, selected: f.days === d }, daysText(d))));
 
-  const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint());
+  const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint(), fieldClear(clearFind));
 
-  const searchCard = h("section", { class: "card mem-bar", id: "find-bar" },
-    h("div", { class: "mem-search-row" },
-      qWrap,
-      h("button", {
-        type: "button",
-        class: "btn ghost find-clear",
-        onclick: () => {
-          f.q = "";
-          qEl.value = "";
-          f.res = null;
-          f.error = "";
-          f.loading = false;
-          runRecall.seq = (runRecall.seq || 0) + 1;
-          paint();
-          loadRows();
-          qEl.focus({ preventScroll: true });
-        },
-      }, L("清除", "Clear")),
-      h("button", {
-        type: "button",
-        class: "btn",
-        onclick: () => { f.q = qEl.value; triggerFindSearch(); },
-      }, L("查找", "Find"))),
+  const searchBar = h("div", { class: "filters find-bar", id: "find-bar", role: "search" },
+    h("div", { class: "mem-search-row" }, qWrap),
     h("div", { class: "mem-filter-row" },
       h("div", { class: "seg segs", "data-seg": "find-agent", role: "group", "aria-label": L("按工具筛选", "Filter by tool") },
         agentTabs.map(([id, iconKey, label]) => h("button", {
@@ -3373,24 +3396,18 @@ function findPage() {
           "aria-pressed": String(f.agent === id),
           onclick: () => { f.agent = id; applyFilters(); },
         }, iconKey ? brandSvg(iconKey, 13) : null, label))),
-      h("div", { class: "seg segs", "data-seg": "find-state", role: "group", "aria-label": L("按状态筛选", "Filter by state") },
-        stateTabs.map(([id, label]) => h("button", {
-          type: "button",
-          id: `find-state-${id}`,
-          class: f.state === id ? "on" : "",
-          "aria-pressed": String(f.state === id),
-          onclick: () => { f.state = id; applyFilters(); },
-        }, label))),
-      projectSelect(),
-      daysSel,
-      devSel,
-      filterWords().length ? clearFiltersButton("btn quiet sm") : null));
+      h("div", { class: "find-sel" },
+        stateSel,
+        projectSelect(),
+        daysSel,
+        devSel,
+        filterWords().length ? clearFiltersButton("btn quiet sm") : null)));
 
   const statusHost = h("div", { id: "mem-status-host", style: "display:contents" }, findMemory());
   const resultsHost = h("div", { id: "find-results", class: "mem-results" });
   paintFindResults(resultsHost);
 
-  return [requestsBanner(), searchCard, statusHost, resultsHost];
+  return [requestsBanner(), searchBar, statusHost, resultsHost];
 }
 
 // --------------------------------------------------------------- Transcript & Markdown Helpers
@@ -6060,7 +6077,6 @@ function go(page, patch) {
 function openedFind() {
   loadMemoryStatus();
   loadProjects();
-  loadExamples();
   if (S.find.q.trim()) runRecall();
   else loadRows();
 }
