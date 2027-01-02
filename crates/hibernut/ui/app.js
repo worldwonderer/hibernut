@@ -1349,7 +1349,7 @@ function backupLine(o) {
         ? (o.last_backup ? L(`上次在本机备份：${ago(o.last_backup)}`, `Last backed up on this computer ${ago(o.last_backup)}`) : L("还没有备份", "Not backed up yet"))
         : never.length
           ? L(`还没有同步到「${names(never)}」`, `Not synced to “${names(never)}” yet`)
-          : L(`上次同步到「${names(good)}」：${since}`, `Last synced to “${names(good)}” ${since}`)),
+          : L(`${since}同步到「${names(good)}」`, `Last synced to “${names(good)}” ${since}`)),
     all.length
       ? h("button", { type: "button", class: "btn quiet sm", id: "backup-now", disabled: working(), onclick: () => runJob("/api/backup", {}, (j) => backupDone(j)) }, L("立即备份", "Back up now"))
       : h("button", { type: "button", class: "btn quiet sm", id: "add-location", onclick: openDestForm }, L("添加…", "Add…")));
