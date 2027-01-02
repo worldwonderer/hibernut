@@ -2790,8 +2790,11 @@ async function loadDetail(key) {
   let d;
   try { d = await api("/api/session/" + encodeURIComponent(key)); } catch { d = { key, failed: true }; }
   const old = S.detail && S.detail.key === key ? S.detail : null;
-  // What was there before is better than nothing.
-  if (S.open !== key || (d.failed && old) || JSON.stringify(d) === JSON.stringify(old)) return;
+  // What was there before is better than nothing, unless it is of before an
+  // archiving or a restore: then it would read "…" as if it was still coming.
+  const row = rowsCache.items.find((r) => r.key === key);
+  const fits = old && !old.failed && (!row || old.state === row.state);
+  if (S.open !== key || (d.failed && fits) || JSON.stringify(d) === JSON.stringify(old)) return;
   S.detail = d;
   paintFindResults();
 }
