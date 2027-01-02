@@ -279,7 +279,7 @@ pub fn sessions(mut pick: Pick, archived: bool, can_archive: bool, all: bool, as
             agent_mark(r.agent),
             crate::util::fit(&r.meta.title, 40),
             human_bytes(r.size),
-            crate::util::fit(&ago(r.mtime), 12),
+            crate::util::fit(&ago(r.mtime), 14),
             state_tag(&e, r)
         );
     }
@@ -313,8 +313,9 @@ pub fn search(words: &[String], limit: usize, as_json: bool) -> Result<()> {
     let total_noun = en_sessions(total);
     println!("{}", t!("找到 {total} 个会话", "Found {total} {total_noun}"));
     let ids = e.short_ids()?;
+    let w = id_width(&ids, &rows);
     for r in &rows {
-        println!("{} {}  {}  {}", ids.of(&r.session_id), agent_mark(r.agent), r.meta.title, ago(r.mtime));
+        println!("{:<w$} {} {} {}", ids.of(&r.session_id), agent_mark(r.agent), crate::util::fit(&r.meta.title, 50), ago(r.mtime));
         let snip = e.index.snippet(&r.key, &q)?;
         if !snip.is_empty() {
             println!("    …{snip}…");
@@ -339,7 +340,7 @@ pub struct ArchiveArgs {
 
 fn print_skipped<'a>(ids: &ShortIds, items: impl Iterator<Item = &'a ArchiveItem>) {
     for i in items {
-        let name = format!("{} {}", ids.of(&i.id), crate::util::one_line(&i.title, 40));
+        let name = format!("{} {}", ids.of(&i.id), crate::util::short(&i.title, 40));
         let name = name.trim_end();
         match i.protected_until {
             Some(until) => {
@@ -449,7 +450,7 @@ pub fn archive(a: ArchiveArgs) -> Result<()> {
         println!("{}", s("  已安全存入备份位置，随时用 hibernut restore <id> 恢复", "  Stored in your backup location; restore anytime with hibernut restore <id>"));
     }
     for f in &rep.failed {
-        let name = format!("{} {}", ids.of(&f.id), crate::util::one_line(&f.title, 40));
+        let name = format!("{} {}", ids.of(&f.id), crate::util::short(&f.title, 40));
         println!("{}", t!("  ✗ {name}：{}", "  ✗ {name}: {}", f.reason));
     }
     print_skipped(&ids, rep.skipped_in_use.iter().chain(&rep.skipped_grace).chain(&rep.skipped));
@@ -536,7 +537,7 @@ fn print_restored(rep: &RestoreReport, as_json: bool) -> Result<()> {
         return print_json(&v);
     }
     let fnoun = if rep.files == 1 { "file" } else { "files" };
-    let (title, size) = (&rep.title, human_bytes(rep.bytes));
+    let (title, size) = (crate::util::short(&rep.title, 60), human_bytes(rep.bytes));
     if rep.dry_run {
         println!(
             "{}",

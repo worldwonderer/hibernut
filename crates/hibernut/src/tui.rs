@@ -190,7 +190,7 @@ impl Ui {
                             self.status = crate::t!(
                                 "归档「{}」（{}）？先压缩校验再释放空间，随时可恢复。按 y 确认",
                                 "Archive \"{}\" ({})? Verified before freeing space, restore anytime. Press y to confirm",
-                                r.meta.title,
+                                crate::util::short(&r.meta.title, 40),
                                 human_bytes(r.size)
                             );
                         } else {
@@ -202,7 +202,7 @@ impl Ui {
                     if let Some(r) = self.selected().cloned() {
                         if r.state != State::Local {
                             self.confirm = Some(('r', r.key.clone()));
-                            self.status = crate::t!("恢复「{}」到 {}？按 y 确认", "Restore \"{}\" into {}? Press y to confirm", r.meta.title, r.agent.name());
+                            self.status = crate::t!("恢复「{}」到 {}？按 y 确认", "Restore \"{}\" into {}? Press y to confirm", crate::util::short(&r.meta.title, 40), r.agent.name());
                         } else {
                             self.status = s("该会话处于活跃状态", "This session is already active").into();
                         }
@@ -225,7 +225,7 @@ impl Ui {
                 let mode = self.engine.effective_put_away_mode();
                 let rep = self.engine.archive(&[key.to_string()], mode, false, &no_progress)?;
                 if let Some(i) = rep.skipped_in_use.first() {
-                    return Ok(crate::t!("「{}」正在使用，请先关闭再归档", "\"{}\" is in use — close it first to archive", i.title));
+                    return Ok(crate::t!("「{}」正在使用，请先关闭再归档", "\"{}\" is in use — close it first to archive", crate::util::short(&i.title, 40)));
                 }
                 if let Some(i) = rep.not_archived().next() {
                     anyhow::bail!("{}", i.reason);
@@ -272,7 +272,7 @@ impl Ui {
         f.render_widget(Paragraph::new(Line::from(tabs)), outer[0]);
 
         if let Some(lines) = &self.reading {
-            let title = self.selected().map(|r| r.meta.title.clone()).unwrap_or_default();
+            let title = crate::util::short(&self.selected().map(|r| r.meta.title.clone()).unwrap_or_default(), (outer[1].width as usize).saturating_sub(4).max(1));
             let p = Paragraph::new(lines.clone())
                 .block(Block::default().borders(Borders::ALL).title(format!(" {title} ")))
                 .wrap(Wrap { trim: false })
@@ -295,7 +295,7 @@ impl Ui {
                     };
                     ListItem::new(Line::from(vec![
                         Span::styled(format!(" {mark} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                        Span::raw(crate::util::clip(&r.meta.title, 60)),
+                        Span::raw(crate::util::short(&r.meta.title, 60)),
                         Span::styled(format!("  {} · {} · {}{}", r.meta.project_name(), human_bytes(r.size), ago(r.mtime), state), gray),
                     ]))
                 })

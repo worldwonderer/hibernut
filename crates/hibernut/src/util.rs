@@ -1,4 +1,5 @@
 use anyhow::Context as _;
+use chrono::{DateTime, Datelike as _, Local};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,36 +17,45 @@ pub fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// Human-readable size, e.g. "38.2 MB".
+/// Human-readable size, e.g. "38.2 MB", the same as `bytes` in app.js.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
     let mut i = 0;
-    while v >= 1000.0 && i < UNITS.len() - 1 {
+    // What is rounded up to 1000 is 1 of the next unit.
+    while v.round() >= 1000.0 && i < UNITS.len() - 1 {
         v /= 1000.0;
         i += 1;
     }
-    if i == 0 {
-        format!("{} B", n)
-    } else {
-        format!("{:.1} {}", v, UNITS[i])
+    match (v * 10.0).round() / 10.0 {
+        r if i > 0 && r < 100.0 => format!("{r:.1} {}", UNITS[i]),
+        _ => format!("{} {}", v.round(), UNITS[i]),
     }
 }
 
-/// "2 小时前" / "2 h ago" style relative time.
+/// "2 小时前" / "2 h ago" style relative time, the same as `ago` in app.js.
+/// Later than 30 days it's the date, which says more than "412 days ago".
 pub fn ago(ms: i64) -> String {
-    let secs = ((now_ms() - ms) / 1000).max(0);
-    let (m, h, d) = (secs / 60, secs / 3600, secs / 86400);
-    if secs < 60 {
-        crate::t!("刚刚", "just now")
-    } else if m < 60 {
-        crate::t!("{} 分钟前", "{} min ago", m)
-    } else if h < 24 {
-        crate::t!("{} 小时前", "{} h ago", h)
-    } else if d == 1 {
-        crate::t!("昨天", "yesterday")
-    } else {
-        crate::t!("{} 天前", "{} days ago", d)
+    ago_from(ms, now_ms(), crate::i18n::zh())
+}
+
+fn ago_from(ms: i64, now: i64, zh: bool) -> String {
+    let local = |ms| DateTime::from_timestamp_millis(ms).unwrap_or_default().with_timezone(&Local);
+    let (at, today) = (local(ms), local(now));
+    // Yesterday is the day before, not 24 to 48 hours ago.
+    let days = (today.date_naive() - at.date_naive()).num_days();
+    let min = (now - ms).div_euclid(60_000);
+    let n = |n: i64, unit: [&str; 2]| format!("{n} {}", unit[usize::from(!zh)]);
+    let s = |text: [&'static str; 2]| text[usize::from(!zh)];
+    match days {
+        // Another computer's clock may be a little ahead.
+        _ if min < 1 && (days == 0 || min > -10) => s(["刚刚", "just now"]).into(),
+        _ if (1..60).contains(&min) => n(min, ["分钟前", "min ago"]),
+        0 => n(min / 60, ["小时前", "h ago"]),
+        1 => s(["昨天", "yesterday"]).into(),
+        2..=30 => n(days, ["天前", "days ago"]),
+        _ if at.year() == today.year() => at.format(s(["%-m月%-d日", "%b %-d"])).to_string(),
+        _ => at.format(s(["%Y年%-m月%-d日", "%b %-d, %Y"])).to_string(),
     }
 }
 
@@ -164,6 +174,11 @@ pub fn width(s: &str) -> usize {
             _ => 1,
         })
         .sum()
+}
+
+/// On one line, clipped to a display width.
+pub fn short(s: &str, w: usize) -> String {
+    fit(s, w).trim_end().to_string()
 }
 
 /// Clip to a display width and pad with spaces to exactly that width.
@@ -573,6 +588,60 @@ mod tests {
     fn bytes() {
         assert_eq!(human_bytes(999), "999 B");
         assert_eq!(human_bytes(38_200_000), "38.2 MB");
+        assert_eq!((human_bytes(0), human_bytes(1000), human_bytes(1_250)), ("0 B".into(), "1.0 KB".into(), "1.3 KB".into()));
+        // Never "1000 KB" nor "100.0 KB", in any unit.
+        for (i, (unit, next)) in [("KB", "MB"), ("MB", "GB"), ("GB", "TB")].into_iter().enumerate() {
+            let k = 1000u64.pow(i as u32 + 1);
+            assert_eq!(human_bytes(k * 999 + k / 10 * 4), format!("999 {unit}"));
+            assert_eq!(human_bytes(k * 999 + k / 2), format!("1.0 {next}"));
+            assert_eq!(human_bytes(k * 1000 - 1), format!("1.0 {next}"));
+            assert_eq!(human_bytes(k * 1000), format!("1.0 {next}"));
+            assert_eq!(human_bytes(k * 99 + k / 100 * 94), format!("99.9 {unit}"));
+            assert_eq!(human_bytes(k * 99 + k / 100 * 95), format!("100 {unit}"));
+        }
+        assert_eq!(human_bytes(999_500_000_000_000), "1000 TB");
+    }
+
+    #[test]
+    fn how_long_ago() {
+        use chrono::TimeZone as _;
+        let at = |y, m, d, h, min| Local.with_ymd_and_hms(y, m, d, h, min, 0).unwrap().timestamp_millis();
+        let now = at(2027, 3, 10, 0, 30);
+        for (ms, zh, en) in [
+            (now, "刚刚", "just now"),
+            (now - 59_999, "刚刚", "just now"),
+            (now - 60_000, "1 分钟前", "1 min ago"),
+            // Across midnight the minutes still say more.
+            (at(2027, 3, 9, 23, 31), "59 分钟前", "59 min ago"),
+            (at(2027, 3, 9, 23, 30), "昨天", "yesterday"),
+            (at(2027, 3, 9, 0, 0), "昨天", "yesterday"),
+            (at(2027, 3, 8, 23, 59), "2 天前", "2 days ago"),
+            (at(2027, 2, 8, 12, 0), "30 天前", "30 days ago"),
+            (at(2027, 2, 7, 23, 59), "2月7日", "Feb 7"),
+            (at(2027, 1, 1, 0, 0), "1月1日", "Jan 1"),
+            (at(2026, 12, 31, 23, 59), "2026年12月31日", "Dec 31, 2026"),
+            // To come: a clock that is ahead, and a date that is wrong.
+            (now + 5_000, "刚刚", "just now"),
+            (at(2027, 3, 10, 9, 0), "刚刚", "just now"),
+            (at(2027, 3, 11, 0, 0), "3月11日", "Mar 11"),
+            (at(2028, 1, 2, 0, 0), "2028年1月2日", "Jan 2, 2028"),
+        ] {
+            assert_eq!((ago_from(ms, now, true).as_str(), ago_from(ms, now, false).as_str()), (zh, en));
+        }
+        let late = at(2027, 3, 10, 23, 30);
+        assert_eq!((ago_from(at(2027, 3, 10, 0, 0), late, false), ago_from(at(2027, 3, 9, 23, 59), late, false)), ("23 h ago".into(), "yesterday".into()));
+        // Within 30 days it stays a number of days, also over new year.
+        assert_eq!(ago_from(at(2026, 12, 20, 12, 0), at(2027, 1, 2, 12, 0), false), "13 days ago");
+    }
+
+    #[test]
+    fn titles_fit_their_column() {
+        let (zh, en) = ("把旧的支付服务换成新的".repeat(11), "Migrate the whole checkout ".repeat(5));
+        for t in [zh.as_str(), en.as_str(), "短", ""] {
+            assert_eq!(width(&fit(t, 40)), 40, "{t}");
+            assert!(width(&short(t, 40)) <= 40 && !short(t, 40).ends_with(' '), "{t}");
+        }
+        assert!(short(&zh, 40).ends_with('…') && short(&en, 40).ends_with('…'));
     }
 
     #[test]

@@ -987,7 +987,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             for r in &rows {
-                println!("  {}  {}", r.session_id, r.meta.title);
+                println!("  {}  {}", r.session_id, crate::util::short(&r.meta.title, 60));
             }
             let prompt = if rows.len() == 1 {
                 s(
@@ -1020,7 +1020,7 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("{}", t!("✓ 已删除 {dn} 个会话", "✓ Deleted {dn} {dnoun}"));
             }
-            let name = |k: &String| rows.iter().find(|r| r.key == *k).map_or(k.clone(), |r| format!("{} {}", r.session_id, crate::util::one_line(&r.meta.title, 40)));
+            let name = |k: &String| rows.iter().find(|r| r.key == *k).map_or(k.clone(), |r| format!("{} {}", r.session_id, crate::util::short(&r.meta.title, 40)));
             for k in &rep.skipped_in_use {
                 println!("{}", t!("  跳过（正在使用）：{}", "  Skipped (in use): {}", name(k)));
             }
@@ -1043,7 +1043,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Versions { id } => {
             let mut e = Engine::open()?;
             let row = e.resolve_new(&id, &progress)?;
-            println!("{}", t!("「{}」的历史版本：", "Versions of “{}”:", row.meta.title));
+            println!("{}", t!("「{}」的历史版本：", "Versions of “{}”:", crate::util::short(&row.meta.title, 60)));
             for (i, s) in e.index.versions_of(&row.root, &row.session_id, &e.cfg.device_id)?.iter().enumerate() {
                 let when = chrono::DateTime::from_timestamp_millis(s.created)
                     .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
@@ -1253,7 +1253,7 @@ fn run(cli: Cli) -> Result<()> {
                     println!("{}", s("没有待确认的请求。", "No requests waiting."));
                 }
                 for r in pending {
-                    println!("{}  {}  {}", r.id, r.summary, ago(r.created));
+                    println!("{}  {}  {}", r.id, crate::util::fit(&ago(r.created), 14), r.summary);
                 }
                 return Ok(());
             };
@@ -1531,17 +1531,20 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
             return Ok(());
         }
         let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
+        // With the year if they aren't all of this one.
+        let this_year = chrono::Local::now().format("%Y").to_string();
+        let time = |ms: i64, f: &str| chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local).format(f).to_string()).unwrap_or_default();
+        let (format, wide) = if list.iter().all(|r| time(r.ts, "%Y") == this_year) { ("%m-%d %H:%M:%S", 14) } else { ("%Y-%m-%d %H:%M:%S", 19) };
         let line = |at: &str, model: &str, cells: [&str; 5], title: &str| {
             let cells: String = cells.iter().zip([10, 10, 10, 10, 13]).map(|(c, w)| right(c, w)).collect();
-            println!("  {} {} {cells}  {}", crate::util::fit(at, 14), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
+            println!("  {} {} {cells}  {}", crate::util::fit(at, wide), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
         };
         line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("估算费用", "Est. cost")], s("会话", "Session"));
         for r in &list {
-            let at = chrono::DateTime::from_timestamp_millis(r.ts).map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
             let model = [r.model.as_str(), r.effort.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
             let took = r.ms.map_or("—".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
             let title = r.title.as_deref().unwrap_or(&r.session);
-            line(&at.unwrap_or_default(), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &r.sum.cost_amount(4)], title);
+            line(&time(r.ts, format), &model, [&count(r.sum.input), &count(r.sum.output), &count(r.sum.cache_read), &took, &r.sum.cost_amount(4)], title);
         }
         println!();
         println!("{}", t!("  共 {total} 个请求，列出 {} 个。", "  Showing {} of {total}.", list.len()));
@@ -2129,7 +2132,7 @@ fn recall_cmd(
             state_note
         );
         if !h.title.is_empty() {
-            println!("    {}", h.title);
+            println!("    {}", crate::util::short(&h.title, 76));
         }
         for nb in &h.before {
             println!("    ┌ [{} · {}]", s("上文", "before"), fmt_messages(nb.message_start, nb.message_end));

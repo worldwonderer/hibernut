@@ -374,7 +374,7 @@ impl Engine {
             match clash {
                 Some(filter) if !sel.batch => return Err(why(
                     FILTER_CONFLICT,
-                    crate::t!("会话 {needle}（{}）不符合 {filter}，没有归档任何会话。请去掉这个会话或这个筛选条件。", "Session {needle} ({}) doesn't match {filter}, so nothing was archived. Drop the session or the filter.", r.meta.title),
+                    crate::t!("会话 {needle}（{}）不符合 {filter}，没有归档任何会话。请去掉这个会话或这个筛选条件。", "Session {needle} ({}) doesn't match {filter}, so nothing was archived. Drop the session or the filter.", crate::util::short(&r.meta.title, 60)),
                 )),
                 Some(_) => out.skip(&r, NOT_OLD, crate::t!("刚刚用过或有变化，不再符合条件", "Used or changed since, so it no longer qualifies")),
                 None => rows.push(r),

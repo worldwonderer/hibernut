@@ -204,6 +204,11 @@ fn tools() -> Value {
     tools
 }
 
+/// A session in a sentence. Long enough to tell which one it is.
+fn called(title: &str) -> String {
+    crate::redact::one_line(&crate::redact::mask(title), 60)
+}
+
 pub fn call(engine: &mut Engine, name: &str, a: &Value) -> Result<String> {
     run(engine, name, a, false)
 }
@@ -229,7 +234,7 @@ fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String
             let opts = RestoreOpts { as_new, project_dir: project_dir.clone(), dry_run: true, ..Default::default() };
             engine.restore(&row.key, &opts).map_err(|e| anyhow::anyhow!(for_ai(&e)))?;
             let payload = json!({"key": row.key, "as_new": as_new, "project_dir": project_dir});
-            let summary = crate::t!("恢复会话「{}」（{}）", "Restore session \"{}\" ({})", crate::redact::mask(&row.meta.title), row.agent.name());
+            let summary = crate::t!("恢复会话「{}」（{}）", "Restore session \"{}\" ({})", called(&row.meta.title), row.agent.name());
             new_request(engine, "restore", &payload, &summary)
         }
         "archive_sessions" => {
@@ -253,7 +258,7 @@ fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String
             }
             // The user should only be asked for what can work.
             let plan = engine.archive_scanned(&keys, engine.effective_put_away_mode(), true, &no_progress)?;
-            let left: Vec<_> = plan.not_archived().filter(|_| ids.is_some()).map(|i| format!("\n- {} {}: {}", i.id, crate::redact::mask(&i.title), i.reason)).collect();
+            let left: Vec<_> = plan.not_archived().filter(|_| ids.is_some()).map(|i| format!("\n- {} {}: {}", i.id, called(&i.title), i.reason)).collect();
             let left = if left.is_empty() { String::new() } else { crate::t!("\n不能归档：{}", "\nCan't be archived: {}", left.concat()) };
             let keys = plan.archived;
             if keys.is_empty() {
@@ -262,7 +267,7 @@ fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String
             let rows: Vec<_> = keys.iter().filter_map(|k| engine.index.session(k).ok().flatten()).collect();
             let bytes: u64 = rows.iter().map(|r| r.size).sum();
             // Whoever approves it has to see which ones it is about.
-            let mut names: Vec<_> = rows.iter().take(3).map(|r| format!("{}{}{}", s("「", "\""), crate::redact::mask(&r.meta.title), s("」", "\""))).collect();
+            let mut names: Vec<_> = rows.iter().take(3).map(|r| format!("{}{}{}", s("「", "\""), called(&r.meta.title), s("」", "\""))).collect();
             if rows.len() > names.len() {
                 names.push(crate::t!("另外 {} 个", "and {} more", rows.len() - names.len()));
             }
@@ -591,7 +596,7 @@ fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<Stri
         let head = format!(
             "\n### [{}] {}\n- session_id: {}\n- agent: {} ({})\n- project: {}\n- date: {}\n- turns: {}..{}\n- messages: {}\n- state: {}\n- score: {:.3}\n",
             i + 1,
-            if h.title.is_empty() { s("(无标题)", "(untitled)") } else { &h.title },
+            if h.title.is_empty() { s("(无标题)", "(untitled)").to_string() } else { crate::redact::one_line(&h.title, 60) },
             h.session_id,
             h.agent.name(),
             h.agent.slug(),

@@ -163,6 +163,51 @@ function el(tag, attrs, ...kids) {
 const h = el;
 const $ = (id) => document.getElementById(id);
 
+/** Turns on from where the one before it was, however often the page is painted. */
+const spin = () => h("span", { class: "spin", style: `animation-delay:-${Math.round(performance.now()) % 1600}ms` });
+
+/** What stands where something is being loaded. app.css shows it after a moment, counted from when the waiting began. */
+function waiting(text, after = 180) {
+  const now = performance.now();
+  if (!(waiting.el && document.contains(waiting.el))) waiting.since = now;
+  return (waiting.el = h("div", { class: "loading", style: `animation-delay:${Math.round(after - now + waiting.since)}ms` }, spin(), text));
+}
+
+/**
+ * Brings what is on the page up to what `kids` say without replacing it: a bar moves on, a
+ * spinner goes on turning, the focus stays. Listeners stay too, so they mustn't depend on
+ * what was true when they were made.
+ */
+function update(host, kids) {
+  const was = [...host.childNodes];
+  kids.forEach((now, i) => {
+    const old = was[i];
+    if (!old) return host.append(now);
+    if (old.nodeName !== now.nodeName || (old.dataset && old.dataset.f !== now.dataset.f)) return old.replaceWith(now);
+    if (old.nodeType === Node.TEXT_NODE) { if (old.data !== now.data) old.data = now.data; return; }
+    for (const a of [...old.attributes]) if (!now.hasAttribute(a.name)) old.removeAttribute(a.name);
+    for (const a of [...now.attributes]) {
+      if (old.getAttribute(a.name) !== a.value && !a.value.startsWith("animation-delay")) old.setAttribute(a.name, a.value);
+    }
+    update(old, [...now.childNodes]);
+  });
+  for (const x of was.slice(kids.length)) x.remove();
+}
+
+/** Puts new content in place; its progress bars go on from where they were. */
+function swap(host, kids) {
+  const was = [...host.querySelectorAll(".bar > span")].map((x) => [x.parentElement.dataset.bar, x.offsetWidth / (x.parentElement.offsetWidth || 1)]);
+  host.replaceChildren(...kids);
+  for (const [id, part] of was) {
+    const x = host.querySelector(`.bar[data-bar="${id}"] > span`);
+    if (!x) continue;
+    const to = x.style.width;
+    x.style.width = part * 100 + "%";
+    void x.offsetWidth;
+    x.style.width = to;
+  }
+}
+
 function brandSvg(agentKey, px = 15) {
   const key = BRAND_PATHS[agentKey] ? agentKey : "claude";
   const NS = "http://www.w3.org/2000/svg";
@@ -235,14 +280,15 @@ async function api(path, opts = {}) {
   return j;
 }
 
+/** The same as `human_bytes` in util.rs. */
 function bytes(v) {
-  const num = Number(v || 0);
-  if (!num || num <= 0) return "0 B";
+  let val = Math.max(0, Number(v) || 0);
   const u = ["B", "KB", "MB", "GB", "TB"];
-  let val = num;
   let i = 0;
-  while (val >= 1000 && i < u.length - 1) { val /= 1000; i++; }
-  return (i === 0 ? Math.round(val) : val.toFixed(val >= 100 ? 0 : 1)) + " " + u[i];
+  // What is rounded up to 1000 is 1 of the next unit.
+  while (Math.round(val) >= 1000 && i < u.length - 1) { val /= 1000; i++; }
+  const tenths = Math.round(val * 10) / 10;
+  return (i > 0 && tenths < 100 ? tenths.toFixed(1) : Math.round(val)) + " " + u[i];
 }
 
 function fmtTok(v) {
@@ -287,27 +333,37 @@ function periodText(p, withYear) {
   const b = localDay(p && p.end_date);
   if (!a || !b) return "";
   const twoYears = a.getFullYear() !== b.getFullYear();
-  const year = withYear || twoYears || b.getFullYear() !== new Date().getFullYear();
-  const day = (d, y) => d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { ...(y ? { year: "numeric" } : {}), month: "short", day: "numeric" });
-  if (p.start_date === p.end_date) return day(b, year);
+  const year = withYear || twoYears || otherYear(b);
+  if (p.start_date === p.end_date) return dayText(b, year);
   // The year stands first in Chinese, last in English.
-  return S.lang === "zh" ? `${day(a, year)} – ${day(b, twoYears)}` : `${day(a, twoYears)} – ${day(b, year)}`;
+  return S.lang === "zh" ? `${dayText(a, year)} – ${dayText(b, twoYears)}` : `${dayText(a, twoYears)} – ${dayText(b, year)}`;
 }
+const otherYear = (d) => d.getFullYear() !== new Date().getFullYear();
+/** "Dec 3" */
+const dayText = (d, year) => d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { ...(year ? { year: "numeric" } : {}), month: "short", day: "numeric" });
+/** How many days on the calendar a time is in the past. Not every day has 24 hours. */
+const daysPast = (d, now = new Date()) => Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 864e5);
 
+/** The same as `ago` in util.rs. Later than 30 days it's the date. */
 function ago(ms) {
   if (!ms) return L("从未", "never");
-  const d = (Date.now() - ms) / 1000;
-  if (d < 60) return L("刚刚", "just now");
-  if (d < 3600) return L(`${Math.floor(d / 60)} 分钟前`, `${Math.floor(d / 60)}m ago`);
-  if (d < 86400) return L(`${Math.floor(d / 3600)} 小时前`, `${Math.floor(d / 3600)}h ago`);
-  if (d < 172800) return L("昨天", "yesterday");
-  return L(`${Math.floor(d / 86400)} 天前`, `${Math.floor(d / 86400)}d ago`);
+  const at = new Date(ms);
+  const days = daysPast(at);
+  const min = Math.floor((Date.now() - ms) / 6e4);
+  // Another computer's clock may be a little ahead.
+  if (min < 1 && (days === 0 || min > -10)) return L("刚刚", "just now");
+  if (min >= 1 && min < 60) return L(`${min} 分钟前`, `${min}m ago`);
+  if (days === 0) return L(`${Math.floor(min / 60)} 小时前`, `${Math.floor(min / 60)}h ago`);
+  if (days === 1) return L("昨天", "yesterday");
+  if (days > 1 && days <= 30) return L(`${days} 天前`, `${days}d ago`);
+  return dayText(at, otherYear(at));
 }
 
-function when(ms) {
+/** "12-03 14:05", with the year if it isn't this one. */
+function when(ms, year = otherYear(new Date(ms))) {
   const d = new Date(ms);
   const p = (x) => String(x).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${year ? d.getFullYear() + "-" : ""}${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 function svg(size, kids, vb, sw) {
@@ -637,7 +693,7 @@ function jobButton(key, what, cls, f, label, run) {
     ...jobWaits(),
     ...(mine ? { "aria-busy": "true", "data-tip": null } : {}),
     onclick: stop(run),
-  }, mine ? [h("span", { class: "spin" }), what === "restore" ? L("正在恢复…", "Restoring…") : L("正在归档…", "Archiving…")] : label);
+  }, mine ? [spin(), what === "restore" ? L("正在恢复…", "Restoring…") : L("正在归档…", "Archiving…")] : label);
 }
 
 /**
@@ -904,7 +960,7 @@ function passphraseDialog({ code, place, change, send }) {
     let twice = code !== "passphrase_existing" && code !== "passphrase_wrong";
     const kind = () => (change ? "new-password" : twice ? "new-password" : "current-password");
     const show = h("input", { type: "checkbox", id: "pass-show", onchange: () => { for (const i of [one, two]) i.type = show.checked ? "text" : "password"; } });
-    const enter = (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } };
+    const enter = (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); } };
     const one = h("input", { type: "password", id: "pass-1", autocomplete: kind(), "aria-describedby": "pass-err", onkeydown: enter });
     const two = h("input", { type: "password", id: "pass-2", autocomplete: "new-password", "aria-describedby": "pass-err", onkeydown: enter });
     const title = h("h2", { id: "dlg-title" });
@@ -1120,6 +1176,7 @@ function memProgress(p) {
   const known = p.pct !== null;
   return h("div", {
     class: "bar" + (known ? "" : " indet"),
+    "data-bar": "mem",
     role: "progressbar",
     "aria-label": p.text,
     "aria-valuemin": known ? "0" : null,
@@ -1128,7 +1185,7 @@ function memProgress(p) {
   }, h("span", { style: known ? `width:${Math.max(2, p.pct)}%` : "" }));
 }
 
-const memButton = (p, cls) => (p.button ? h("button", { type: "button", class: cls, "data-f": "mem-act", onclick: () => memAct(p.button[1]) }, p.button[0]) : null);
+const memButton = (p, cls) => (p.button ? h("button", { type: "button", class: cls, "data-f": "mem-act", onclick: () => { const { button } = memParts(memView()); if (button) memAct(button[1]); } }, p.button[0]) : null);
 
 /** A double click asks once. Not by disabling the button: it would lose the focus. */
 async function memAct(f) {
@@ -1158,7 +1215,8 @@ function paintMem() {
     if (!host || host.dataset.sig === sig) continue;
     const f = host.contains(document.activeElement) ? document.activeElement.dataset.f : null;
     host.dataset.sig = sig;
-    host.replaceChildren(...make().flat(Infinity).filter(Boolean));
+    update(host, make().flat(Infinity).filter(Boolean));
+    if (host.contains(document.activeElement)) continue;
     const again = f && host.querySelector(`[data-f="${f}"]`);
     if (again) again.focus({ preventScroll: true });
   }
@@ -1181,6 +1239,10 @@ function paintChrome() {
     b.setAttribute("role", "tab");
     b.setAttribute("aria-selected", String(on));
     b.querySelector("span").textContent = names[tab] || "";
+    if (ROOT.classList.contains("native")) {
+      const key = (x) => (IS_MAC ? "⌘" : "Ctrl+") + x;
+      b.dataset.tip = key([...PAGES].indexOf(tab) + 1) + (tab === "settings" ? " · " + key(",") : "");
+    }
     if (on) active = b;
   }
   $("tabs").setAttribute("aria-label", L("主导航", "Main"));
@@ -1224,7 +1286,8 @@ function setRun(tone, label, num = "", tip = "") {
   const [l, f] = $("run-text").children;
   l.textContent = label;
   f.textContent = num;
-  $("run-line").dataset.tip = tip || [label, num].filter(Boolean).join(" ");
+  if (tip) $("run-line").dataset.tip = tip;
+  else delete $("run-line").dataset.tip;
 }
 
 function paintRun() {
@@ -1709,16 +1772,13 @@ const schedulerStart = () => [
 // ------------------------------------------------------------- archiving
 /** With the year: these are old. */
 function fullTime(ms) {
-  if (!ms) return "—";
-  return `${new Date(ms).getFullYear()}-${when(ms)}`;
+  return ms ? when(ms, true) : "—";
 }
 /** A time to come: with the day, unless it is today. */
 function clock(ms) {
-  const time = when(ms).slice(6);
-  const on = (d) => when(d).slice(0, 5) === when(ms).slice(0, 5);
-  const now = new Date();
-  if (on(now)) return time;
-  return on(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)) ? L(`明天 ${time}`, `tomorrow ${time}`) : when(ms);
+  const time = when(ms, false).slice(6);
+  const days = -daysPast(ms);
+  return days === 0 ? time : days === 1 ? L(`明天 ${time}`, `tomorrow ${time}`) : when(ms);
 }
 const untitled = () => L("(无标题)", "(untitled)");
 const shortId = (id) => String(id || "").slice(0, 8);
@@ -2019,7 +2079,10 @@ function archiveRunHost() {
 }
 function paintArchiveRun(find) {
   const host = $("archive-run");
-  if (host) host.replaceChildren(...[archiveRunCard()].filter(Boolean));
+  const card = archiveRunCard();
+  const at = $("archive-progress");
+  if (host && at && card && card.id === at.id) update(host, [card]);
+  else if (host) host.replaceChildren(...[card].filter(Boolean));
   // Trying again comes first, and a page has one blue button.
   const review = $("put-away-now");
   if (review) review.classList.toggle("ghost", review.dataset.ready !== "true" || Boolean(canRetry(S.arc.done)));
@@ -2043,11 +2106,11 @@ function archiveRunCard() {
     const exact = j && !S.arc.starting && j.stage === S.arc.step && j.total > 1;
     const share = exact ? Math.min(1, j.done / j.total) : 0;
     const pct = shown.length ? Math.round(((Math.max(0, now) + share) / shown.length) * 100) : 0;
-    return h("section", { class: "card run-card", "aria-label": L("正在归档", "Archiving") },
-      h("div", { class: "run-head" }, h("span", { class: "spin" }), h("span", { class: "t" }, L("正在归档…", "Archiving…"))),
+    return h("section", { class: "card run-card", id: "archive-progress", "aria-label": L("正在归档", "Archiving") },
+      h("div", { class: "run-head" }, spin(), h("span", { class: "t" }, L("正在归档…", "Archiving…"))),
       shown.length ? h("ol", { class: "steps" }, shown.map((s, i) => h("li", { class: i < now ? "done" : i === now ? "now" : "", "aria-current": i === now ? "step" : null },
         names[s] || s, i === now && exact ? ` ${n(j.done)} / ${n(j.total)}` : ""))) : null,
-      h("div", { class: "bar", role: "progressbar", "aria-label": L("归档进度", "Archiving progress"), "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct) }, h("span", { style: `width:${Math.max(3, pct)}%` })));
+      h("div", { class: "bar", "data-bar": "archive", role: "progressbar", "aria-label": L("归档进度", "Archiving progress"), "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(pct) }, h("span", { style: `width:${Math.max(3, pct)}%` })));
   }
   const done = S.arc.done;
   if (!done) return null;
@@ -2090,7 +2153,7 @@ function putAwayOldNow(hibernated) {
   panel.querySelector("#sheet-close").focus({ preventScroll: true });
   const load = async () => {
     foot.replaceChildren();
-    body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在查看有哪些会话…", "Looking through your sessions…")));
+    body.replaceChildren(waiting(L("正在查看有哪些会话…", "Looking through your sessions…")));
     try {
       fillReview(body, foot, await api("/api/archive/preview", { body: move ? { hibernated: true, mode: "move" } : {} }), move, ctl);
     } catch (e) {
@@ -2143,7 +2206,7 @@ function fillReview(body, foot, p, move, ctl) {
   };
   // The first question and the last answer tell a session better than its name.
   const peek = async (it, host) => {
-    host.replaceChildren(h("span", { class: "muted" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+    host.replaceChildren(h("span", { class: "muted late" }, spin(), L("加载中…", "Loading…")));
     try {
       const { meta: m } = await api("/api/session/" + encodeURIComponent(it.key));
       host.replaceChildren(quoteOf(m) || h("span", { class: "muted" }, L("这个会话里没有可以预览的文字。", "There is no text in this session to preview.")));
@@ -2226,7 +2289,12 @@ function jumpToFindWithQuery(raw) {
   const q = String(raw || "").trim();
   // Asked from Overview it is about everything, whatever was filtered before.
   resetFilters();
-  S.find.q = q;
+  const f = S.find;
+  f.q = q;
+  // The page just opened must not start with the answer to another question, or with an old failure.
+  if (f.resFor !== q + filterKey()) f.res = null;
+  f.error = "";
+  f.slow = false;
   S.heroQ = "";
   if (findSearchInput.el) findSearchInput.el.value = q;
   go("find");
@@ -2291,7 +2359,7 @@ function heroLedgerCard(o) {
       mu.calls && !counting ? h("button", { type: "button", class: "btn quiet sm muted", id: "hero-share-card", onclick: () => openShareModal({ range: "30d" }) }, L("生成分享卡…", "Share card…")) : null,
       h("button", { type: "button", class: "btn quiet sm", id: "hero-open-ledger", onclick: () => go("usage") }, L("查看用量", "View usage"), chev())),
     counting
-      ? h("p", { class: "usage-none" }, h("span", { class: "spin" }), L("正在统计用量…", "Counting usage…"))
+      ? h("p", { class: "usage-none" }, spin(), L("正在统计用量…", "Counting usage…"))
       : mu.calls
         ? h("div", { class: "tiles four" },
             tile(fmtTok(mu.tokens), L("Token", "Tokens"), L(`输入 ${fmtTok(mu.input)} · 输出 ${fmtTok(mu.output)}`, `${fmtTok(mu.input)} in · ${fmtTok(mu.output)} out`)),
@@ -2344,10 +2412,10 @@ function home() {
   if (o.sessions === 0 && scanning) {
     const t = o.scanning.total;
     out.push(h("section", { class: "card" }, h("div", { class: "free" },
-      h("span", { class: "spin" }),
+      spin(),
       h("span", { class: "grow" },
         h("span", { class: "t" }, L("正在首次扫描本地会话，找到后会陆续显示。", "Scanning local sessions for the first time — results appear as they are found.")),
-        h("div", { class: "bar" + (t > 0 ? "" : " indet") }, h("span", { style: t > 0 ? `width:${Math.max(3, Math.round((o.scanning.done / t) * 100))}%` : "" }))))));
+        h("div", { class: "bar" + (t > 0 ? "" : " indet"), "data-bar": "scan" }, h("span", { style: t > 0 ? `width:${Math.max(3, Math.round((o.scanning.done / t) * 100))}%` : "" }))))));
   }
 
   if (isOnboardingNeeded(o)) return [requestsBanner(), rebuiltNotice(o), onboardingPage(o)];
@@ -2579,11 +2647,11 @@ function projectSelect() {
     class: "pick project-pick",
     id: "find-project",
     "aria-label": L("按项目筛选", "Filter by project"),
-    title: f.project ? tilde(f.project) : null,
+    "data-tip": f.project ? tilde(f.project) : null,
     onchange: (e) => { f.project = e.target.value; applyFilters(); },
   },
   h("option", { value: "" }, L("全部项目", "All projects")),
-  list.map((p) => h("option", { value: p.project, selected: f.project === p.project, title: tilde(p.project) },
+  list.map((p) => h("option", { value: p.project, selected: f.project === p.project },
     p.sessions ? L(`${projLabel(p.project)} · ${n(p.sessions)} 个会话`, `${projLabel(p.project)} · ${enPl(p.sessions, "session")}`) : projLabel(p.project))));
 }
 
@@ -2652,9 +2720,16 @@ async function runRecall(more) {
   const seq = (runRecall.seq = (runRecall.seq || 0) + 1);
   f.loading = true;
   f.stale = key !== f.resFor;
-  f.error = "";
-  paintFindResults();
-  if (f.stale) $("pane").scrollTop = 0;
+  // The page changes once: to the answer, or to "Searching…" if that takes a moment.
+  f.slow = false;
+  let fresh = f.stale;
+  const show = () => {
+    if (S.page !== "find") return;
+    paintFindResults();
+    if (fresh) $("pane").scrollTop = 0;
+    fresh = false;
+  };
+  setTimeout(() => { if (seq === runRecall.seq && f.loading) { f.slow = true; f.error = ""; show(); } }, 180);
 
   const p = new URLSearchParams({
     query: q,
@@ -2672,6 +2747,7 @@ async function runRecall(more) {
     if (seq !== runRecall.seq) return;
     f.res = res;
     f.resFor = key;
+    f.error = "";
     // The library moved on since the page last asked.
     if (S.mem.status && JSON.stringify(res.coverage) !== JSON.stringify(S.mem.status.coverage)) loadMemoryStatus();
   } catch (e) {
@@ -2679,8 +2755,8 @@ async function runRecall(more) {
     f.error = e.message;
   }
   f.loading = false;
+  show();
   if (S.page === "find") {
-    paintFindResults();
     announce(f.error ? L("搜索失败", "The search didn’t work") : !f.res.hits.length ? L("没有找到", "Nothing found") : onlyAlike(f.res.hits) ? noExactText(f.res.query) : foundText(f.res.hits, f.limit));
   }
 }
@@ -2773,7 +2849,7 @@ function askPathGoneRecovery(oldPath, go, dir = "", problem = "") {
     autocomplete: "off",
     "aria-label": L("现在的项目文件夹", "Current project folder"),
     "aria-describedby": "folder-err",
-    onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); submit(); } },
+    onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); submit(); } },
   });
   const chooseBtn = h("button", {
     type: "button",
@@ -3043,8 +3119,8 @@ const wokenNotes = (w) => [
   w.cleanup_days ? L(`请尽快继续：Claude Code 会删除超过 ${n(w.cleanup_days)} 天未修改的会话。已归档的副本会保留。`, `Continue it soon: Claude Code deletes sessions not modified for ${n(w.cleanup_days)}+ days. The archived copy stays.`) : null,
   w.protected_until ? L(`${clock(w.protected_until)} 之前不会自动归档。`, `Not auto-archived before ${clock(w.protected_until)}.`) : null,
   (w.also_restored || []).length ? L(
-    `它接着${w.also_restored.map((a) => `「${a.title || untitled()}」`).join("")}往下聊，所以也一起恢复了。`,
-    `${quoted(w.also_restored.map((a) => a.title || untitled()), "and")} ${w.also_restored.length === 1 ? "was" : "were"} restored too, because this session continues from there.`) : null,
+    `它接着${w.also_restored.map((a) => `「${short(a.title) || untitled()}」`).join("")}往下聊，所以也一起恢复了。`,
+    `${quoted(w.also_restored.map((a) => short(a.title) || untitled()), "and")} ${w.also_restored.length === 1 ? "was" : "were"} restored too, because this session continues from there.`) : null,
   w.verified ? null : L("没有和现在内容一致的备份可以核对。", "There is no backup of the present content to check it against."),
 ].filter(Boolean);
 
@@ -3628,7 +3704,7 @@ function memoryHitCard(group, idx, alike) {
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
         h("div", { class: "mem-hit-title-row" },
-          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, title), find),
+          markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, h("span", { class: "clamp" }, title)), find),
           archivedPill(hit.state, hit)),
         h("div", { class: "mem-prov" },
           hit.project ? projectLink(hit.project, "", projLabel(hit.project)) : L("无项目", "no project"),
@@ -3709,19 +3785,66 @@ function paintFindResults(hostEl) {
   const f = ae && host.contains(ae) ? ae.dataset.f : null;
   const row = ae && host.contains(ae) ? ae.dataset.key : null;
   const id = ae && host.contains(ae) ? ae.id : "";
+  const at = ae && host.contains(ae) ? findStops().indexOf(ae) : -1;
   if (S.woken && S.woken.context !== findContext()) S.woken = null;
   const found = (S.find.q.trim() ? recallResults() : sessionList()).flat(Infinity).filter(Boolean);
   const shown = found.some((x) => x.matches("#wake-banner") || x.querySelector("#wake-banner"));
   // What it belongs to isn't in the list.
   host.replaceChildren(...(shown ? [] : [wakeBannerCard()].filter(Boolean)), ...found);
   paintMem();
-  host.setAttribute("aria-busy", String(Boolean(S.find.q.trim() && S.find.loading)));
+  host.setAttribute("aria-busy", String(Boolean(S.find.q.trim() && S.find.loading && S.find.slow)));
   const again = f
     ? [...host.querySelectorAll("[data-f]")].find((x) => x.dataset.f === f)
     : row
       ? [...host.querySelectorAll(".row[data-key]")].find((x) => x.dataset.key === row)
       : id ? $(id) : null;
-  if (again) again.focus({ preventScroll: true });
+  // What the arrow keys were at is gone: go on at what took its place.
+  const next = again || (at < 0 ? null : [...findStops().slice(0, at + 1)].pop() || findSearchInput());
+  if (next) next.focus({ preventScroll: true });
+}
+
+/** What the arrow keys go to on Find, from top to bottom. */
+const findStops = () => [...($("find-results") || $("main")).querySelectorAll('#rows > .row, .mem-hit-title-row button.t, .msg-line[data-f^="hit:"], [data-f=more]')];
+
+/** ↑ and ↓ between the search field and what is below it. Fields and lists to choose from keep them. */
+function findArrow(e) {
+  const a = document.activeElement;
+  const field = findSearchInput.el;
+  const host = $("find-results");
+  const down = e.key === "ArrowDown";
+  if (S.page !== "find" || !host || S.moreOpen || openTranscript.now || e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+  if (a !== field && (!host.contains(a) || /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName))) return;
+  if (a === field && !down) return;
+  const all = findStops();
+  // From a button inside a result it goes up to that result, and down to the next one.
+  const i = all.filter((x) => x === a || x.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING).length - 1;
+  const to = a === field ? 0 : down ? i + 1 : all[i] === a ? i - 1 : i;
+  if (to >= all.length) return;
+  e.preventDefault();
+  if (to < 0) return focusFindField();
+  all[to].focus({ preventScroll: true });
+  if (!to) $("pane").scrollTop = 0;
+  // As much of the result as there is room for, and its title in any case.
+  (all[to].closest(".mem-hit") || all[to]).scrollIntoView({ block: "nearest" });
+  all[to].scrollIntoView({ block: "nearest" });
+}
+
+/** Back to the search field, with what is in it as it is. */
+function focusFindField() {
+  const field = findSearchInput();
+  field.focus({ preventScroll: true });
+  field.scrollIntoView({ block: "nearest" });
+}
+
+/** "Show more", and then on to the first one it brought: the button is further down by then, or gone. */
+async function goOnAfter(b, load) {
+  const name = (x) => (x.closest("[data-key]") || x).dataset.key;
+  const had = new Set(findStops().map(name));
+  setTimeout(() => { if (b.isConnected && !b.querySelector(".spin")) b.prepend(spin()); }, 180);
+  await load();
+  const a = document.activeElement;
+  const next = findStops().find((x) => !had.has(name(x)));
+  if (next && (a === document.body || a.dataset.f === "more")) next.focus({ preventScroll: true });
 }
 
 const emptyCard = (icon, title, ...rest) => h("section", { class: "card" }, h("div", { class: "empty" }, icon, h("span", { class: "h selectable" }, title), ...rest));
@@ -3735,10 +3858,13 @@ function recallResults() {
   }
   const res = f.res;
   // An empty answer to the last question says nothing about this one.
-  const stale = f.loading && f.stale;
-  if (!res || (stale && !res.hits.length)) return [h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("正在搜索…", "Searching…")))];
+  const slow = f.loading && f.slow;
+  const stale = slow && f.stale;
+  // What is shown may still be the answer to the last one, which had other filters.
+  const current = f.resFor === f.asked + filterKey();
+  if (!res || (!current && !res.hits.length)) return [h("section", { class: "card" }, waiting(L("正在搜索…", "Searching…"), slow ? 0 : 180))];
   const c = res.coverage;
-  const filtered = filterWords().length > 0;
+  const filtered = current && filterWords().length > 0;
   const paused = Boolean(S.mem.status && S.mem.status.paused);
   // Said wherever there may be more than is shown.
   const missing = c.complete ? "" : paused
@@ -3766,7 +3892,7 @@ function recallResults() {
   return [
     alike
       ? h("div", { class: "mem-none" },
-          h("p", { class: "h selectable" }, noExactText(res.query), f.loading ? h("span", { class: "spin" }) : null),
+          h("p", { class: "h selectable" }, noExactText(res.query), slow ? spin() : null),
           h("p", {}, stale ? searching : [
             L("以下会话意思相近，可能并不相关。", "These sessions are close in meaning and may be unrelated."),
             missing,
@@ -3779,10 +3905,10 @@ function recallResults() {
             partly ? L(`其中 ${n(res.searched_embedded_sessions)} / ${n(res.searched_sessions)} 个会话按语义搜索`, `semantic for ${n(res.searched_embedded_sessions)} of ${n(res.searched_sessions)} sessions`) : null,
             filtered ? filterText() : null,
           ].filter(Boolean).join(" · ")),
-          f.loading ? h("span", { class: "spin" }) : null,
+          slow ? spin() : null,
           missing && !stale ? h("span", { class: "mem-missing" }, missing) : null),
     ...[...groups.values()].map((g, idx) => memoryHitCard(g, idx, alike)),
-    more && f.limit < 50 ? h("div", { class: "mem-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", disabled: f.loading, onclick: () => runRecall(true) }, L("显示更多", "Show more"))) : null,
+    more && f.limit < 50 ? h("div", { class: "mem-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", onclick: (e) => { if (!f.loading) goOnAfter(e.currentTarget, () => runRecall(true)); } }, slow && !stale ? spin() : null, L("显示更多", "Show more"))) : null,
   ];
 }
 
@@ -3800,7 +3926,7 @@ function sessionList() {
       h("span", { class: "h selectable" }, L("读取会话失败：", "Couldn’t load the sessions: ") + rowsCache.error),
       h("button", { type: "button", class: "btn ghost sm", "data-f": "retry", onclick: () => loadRows() }, L("重试", "Try again"))));
   } else if (rowsCache.loading || (!items.length && (stale || (scanning && !filtered)))) {
-    card.append(h("div", { class: "loading" }, h("span", { class: "spin" }), rowsCache.loading || stale ? L("加载中…", "Loading…") : L("正在扫描会话…", "Scanning sessions…")));
+    card.append(waiting(rowsCache.loading || stale ? L("加载中…", "Loading…") : L("正在扫描会话…", "Scanning sessions…")));
   } else if (!items.length) {
     card.append(h("div", { class: "empty" }, filtered
       ? [
@@ -3816,7 +3942,7 @@ function sessionList() {
         ]));
   } else {
     card.setAttribute("aria-busy", String(stale));
-    if (filtered) card.append(h("div", { class: "rows-count" }, stale ? L("加载中…", "Loading…") : `${sessionsN(rowsCache.total)} · ${filterText()}`));
+    if (filtered) card.append(h("div", { class: "rows-count" }, stale ? h("span", { class: "late" }, L("加载中…", "Loading…")) : `${sessionsN(rowsCache.total)} · ${filterText()}`));
     // With a filter, what was restored may be gone from the list. Its receipt stays where it was.
     const spot = S.woken && !items.some((r) => wokenAt(r.key)) ? S.woken.spot : -1;
     items.forEach((r, i) => {
@@ -3827,7 +3953,7 @@ function sessionList() {
     if (rowsCache.total > items.length) {
       card.append(h("div", { class: "more" },
         L(`已显示 ${n(items.length)} / ${n(rowsCache.total)}`, `Showing ${n(items.length)} of ${n(rowsCache.total)}`),
-        h("button", { type: "button", class: "btn quiet sm", "data-f": "more", onclick: () => { S.limit += 100; loadRows(); } }, L("加载更多", "Show more"))));
+        h("button", { type: "button", class: "btn quiet sm", "data-f": "more", onclick: (e) => goOnAfter(e.currentTarget, () => { S.limit = items.length + 100; return loadRows(); }) }, L("加载更多", "Show more"))));
     }
   }
   return [card];
@@ -4018,7 +4144,7 @@ function openTranscript(r, opts = {}) {
     }
   }, { root: body, rootMargin: "400px 0px" });
   openTranscript.now = t;
-  body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+  body.replaceChildren(waiting(L("加载中…", "Loading…")));
   body.onscroll = () => trScroll(t);
   trHead(t);
   trDetails(t);
@@ -4051,10 +4177,9 @@ function trHead(t) {
   if (trHead.sig === sig) return;
   trHead.sig = sig;
   $("drawer-title").textContent = title;
-  $("drawer-title").title = title;
   $("drawer-mark").replaceChildren(brandMark(r ? r.agent : t.key.startsWith("agy") ? "agy" : t.key.split(":")[0], true, true));
   $("drawer-sub").replaceChildren(...(sub ? [
-    h("span", { class: "name", title: r.meta.project || null }, sub[0]),
+    h("span", { class: "name", "data-tip": r.meta.project ? tilde(r.meta.project) : null }, sub[0]),
     sub[1] ? h("span", { class: "rest", "data-tip": fullTime(r.mtime) }, sub.slice(1).map((x) => " · " + x).join("")) : null,
   ].filter(Boolean) : []));
   const acts = $("drawer-acts");
@@ -4261,7 +4386,7 @@ function trPicture(t, index, k) {
 function trPicturePaint(t, box) {
   const p = t.pics.get(box.dataset.pic);
   box.classList.toggle("off", !(p && p.url));
-  if (!p) box.replaceChildren(h("span", { class: "spin" }), L("图片加载中…", "Loading the picture…"));
+  if (!p) box.replaceChildren(h("span", { class: "late" }, spin(), L("图片加载中…", "Loading the picture…")));
   else if (p.url) {
     box.replaceChildren(h("button", {
       type: "button",
@@ -4329,6 +4454,11 @@ function findCommand() {
   if (S.dlg) return;
   if ($("drawer").hidden || !openTranscript.now) focusFindInput();
   else trFindOpen(openTranscript.now);
+}
+
+/** ⌘, from the keyboard or the app's menu. */
+function settingsCommand() {
+  if (!S.dlg) go("settings");
 }
 
 /** A text as it is searched (`plain` in transcript.rs), and where in `text` each part of it is. */
@@ -4731,7 +4861,7 @@ function drawerTab(e) {
 // --------------------------------------------------------------- Settings
 function settings() {
   const c = S.settings;
-  if (!c) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
+  if (!c) return [waiting(L("加载中…", "Loading…"))];
   const group = (label, rows) => [h("span", { class: "label" }, label), h("section", { class: "card" }, rows)];
   return [
     requestsBanner(),
@@ -5031,7 +5161,7 @@ const sentence = (t) => (t && !/[。.!?…]$/.test(t) ? t + L("。", ".") : t);
 /** The rows of "Search"; painted again by paintMem() while something goes on. */
 function searchRows() {
   const v = memView();
-  if (!v) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
+  if (!v) return [waiting(L("加载中…", "Loading…"))];
   const p = memParts(v);
   const st = S.mem.status;
   // Getting the model has a row of its own.
@@ -5115,7 +5245,7 @@ function mcpCard() {
   const text = (...kids) => h("p", { class: "fold-text" }, kids);
   // Both folds show what the server says of itself.
   const loaded = (make) => (i.loading
-    ? h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))
+    ? waiting(L("加载中…", "Loading…"))
     : i.error
       ? [text(L("加载失败：", "Couldn’t load this: "), i.error), h("button", { type: "button", class: "btn ghost sm", "data-f": "mcp-again", onclick: loadMcpInfo }, L("重试", "Try again"))]
       : make());
@@ -5283,7 +5413,7 @@ async function openUpdate() {
 async function waitForRestart() {
   if (S.waiting) return;
   S.waiting = true;
-  document.body.append(h("div", { class: "restarting" }, h("span", { class: "spin" }), L(`正在打开 hibernut ${S.restarting}…`, `Opening hibernut ${S.restarting}…`)));
+  document.body.append(h("div", { class: "restarting" }, spin(), L(`正在打开 hibernut ${S.restarting}…`, `Opening hibernut ${S.restarting}…`)));
   await new Promise((r) => setTimeout(r, 2500));
   for (let i = 0; i < 120; i++) {
     try {
@@ -5677,9 +5807,9 @@ function usageProjectSelect() {
   const u = S.use;
   const names = usageProjectNames();
   if (!names.size) return null;
-  return h("select", { id: "usage-project", class: "pick", "aria-label": L("项目", "Project"), title: u.project ? tilde(u.project) : null, onchange: (e) => pickUsage({ project: e.target.value }) },
+  return h("select", { id: "usage-project", class: "pick", "aria-label": L("项目", "Project"), "data-tip": u.project ? tilde(u.project) : null, onchange: (e) => pickUsage({ project: e.target.value }) },
     h("option", { value: "" }, L("全部项目", "All projects")),
-    [...names].map(([p, name]) => h("option", { value: p, selected: u.project === p, title: tilde(p) }, name)));
+    [...names].map(([p, name]) => h("option", { value: p, selected: u.project === p }, name)));
 }
 
 /** Path → name of every project here, and of the chosen one even if nothing of it is. */
@@ -5722,7 +5852,7 @@ function usagePage() {
 
   if (u.session) {
     out.push(h("section", { class: "card" }, h("div", { class: "free" },
-      h("span", { class: "grow t" }, L("仅查看会话：", "Filtered to session: "), u.session.title || L("(无标题)", "(untitled)")),
+      h("span", { class: "grow" }, h("span", { class: "t clamp" }, L("仅查看会话：", "Filtered to session: "), u.session.title || L("(无标题)", "(untitled)"))),
       h("button", { type: "button", class: "btn ghost", onclick: () => pick({ session: null }) }, L("查看全部会话", "All sessions")))));
   }
   if (!r && u.error) {
@@ -5731,15 +5861,15 @@ function usagePage() {
       h("span", { class: "h selectable" }, L("读取用量失败：", "Couldn’t load usage: ") + u.error),
       h("button", { type: "button", id: "usage-retry", class: "btn", onclick: () => pickUsage({ limit: u.limit }) }, L("重试", "Try again"))))];
   }
-  if (!r) return [...out, h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")))];
+  if (!r) return [...out, h("section", { class: "card" }, waiting(L("加载中…", "Loading…")))];
 
   const sc = S.ov && S.ov.scanning;
   if (!r.ready) {
     const done = sc && sc.stage === "usage" && sc.total > 0 ? Math.round((sc.done / sc.total) * 100) : 0;
-    out.push(h("section", { class: "card" }, h("div", { class: "free" }, h("span", { class: "spin" }),
+    out.push(h("section", { class: "card" }, h("div", { class: "free" }, spin(),
       h("span", { class: "grow" },
         h("span", { class: "t" }, L("正在首次统计所有会话的 Token 用量，数字会陆续更新。", "Counting tokens across all sessions for the first time — numbers update automatically.")),
-        h("div", { class: "bar" + (done ? "" : " indet") }, h("span", { style: `width:${Math.max(3, done)}%` }))))));
+        h("div", { class: "bar" + (done ? "" : " indet"), "data-bar": "usage" }, h("span", { style: `width:${Math.max(3, done)}%` }))))));
   }
   const t = r.total;
   if (!t.calls) {
@@ -6040,9 +6170,7 @@ const reqCost = (q) => (q.cost_state === "unpriced"
 function reqTime(ms) {
   const d = new Date(ms);
   const time = d.toLocaleTimeString("en-GB");
-  return d.toDateString() === new Date().toDateString()
-    ? time
-    : `${d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" })} ${time}`;
+  return daysPast(d) === 0 ? time : `${dayText(d, otherYear(d))} ${time}`;
 }
 
 /** The conversation a request belongs to, at the message it wrote. */
@@ -6086,7 +6214,7 @@ function requestTable(r, head) {
         h("option", { value: m, selected: u.model === m }, m === NO_MODEL ? modelLabel("") : m))),
     h("select", { id: "req-sort", class: "pick", "aria-label": L("排序", "Sort"), onchange: (e) => pickUsage({ sort: e.target.value }) },
       sorts.map(([v, l]) => h("option", { value: v, selected: u.sort === v }, l)))));
-  if (!u.reqs) return h("section", { class: "card" }, head, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+  if (!u.reqs) return h("section", { class: "card" }, head, waiting(L("加载中…", "Loading…")));
   const { items, total } = u.reqs;
   if (!items.length) {
     return h("section", { class: "card" }, head, h("div", { class: "empty" },
@@ -6656,7 +6784,7 @@ function openShareModal(scope) {
         ? h("div", { class: "empty" },
             h("span", { class: "h selectable" }, L("读取用量失败：", "Couldn’t load usage: ") + sh.error),
             h("button", { type: "button", id: "share-retry", class: "btn", onclick: load }, L("重试", "Try again")))
-        : h("div", { class: "loading" }, h("span", { class: "spin" }), counting ? L("正在统计…", "Counting…") : L("加载中…", "Loading…")));
+        : waiting(counting ? L("正在统计…", "Counting…") : L("加载中…", "Loading…")));
 
     const { project, session } = sh.scope;
     const named = [
@@ -6802,8 +6930,9 @@ function paint() {
       : S.page === "usage"
         ? usagePage()
         : home();
-  main.replaceChildren(...view.flat().filter(Boolean));
+  swap(main, view.flat().filter(Boolean));
   placeSegs(main);
+  roomForFilters();
   if (same) pane.scrollTop = y;
   else {
     pane.scrollTop = 0;
@@ -6814,6 +6943,12 @@ function paint() {
   if (fid && $(fid) && document.activeElement !== $(fid)) $(fid).focus({ preventScroll: true });
   refocus();
   S.lastPage = S.page;
+}
+
+/** What the focus goes to isn't under the filters that stay at the top. */
+function roomForFilters() {
+  const f = $("main").querySelector(".filters");
+  $("pane").style.scrollPaddingTop = f && getComputedStyle(f).position === "sticky" ? f.offsetHeight + 4 + "px" : "";
 }
 
 function placeSegs(root) {
@@ -6954,6 +7089,7 @@ let chartTimer = 0;
 window.addEventListener("resize", () => {
   placeSegs($("main"));
   placeNavMark();
+  roomForFilters();
   // The chart has as many dates under it as fit; draw it again once the width stays put.
   clearTimeout(chartTimer);
   if (S.page === "usage" && S.use.data) {
@@ -6969,10 +7105,7 @@ $("drawer-close").addEventListener("click", closeDrawer);
 $("drawer").addEventListener("keydown", drawerTab);
 $("pane").addEventListener("scroll", () => {
   const f = $("main").querySelector(".filters");
-  if (f) {
-    f.classList.toggle("stuck", $("pane").scrollTop > 12);
-    $("main").style.setProperty("--filters-h", f.offsetHeight + "px");
-  }
+  if (f) f.classList.toggle("stuck", $("pane").scrollTop > 12);
 }, { passive: true });
 $("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") closeDrawer(); });
 document.addEventListener("click", (e) => {
@@ -7007,6 +7140,8 @@ document.addEventListener("dragover", (e) => e.preventDefault());
 document.addEventListener("drop", (e) => e.preventDefault());
 
 document.addEventListener("keydown", (e) => {
+  // These belong to the input method.
+  if (e.isComposing || e.keyCode === 229) return;
   if (S.dlg) {
     if (e.key === "Escape") {
       e.preventDefault();
@@ -7042,6 +7177,22 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
+  // In a browser these switch its own tabs.
+  if (ROOT.classList.contains("native") && (IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) && !e.altKey && !e.shiftKey) {
+    // By place as well: a French keyboard has digits only with Shift.
+    const k = "1234".includes(e.key) ? Number(e.key) : /^Digit[1-4]$/.test(e.code) ? Number(e.code.slice(5)) : 0;
+    const to = k ? [...PAGES][k - 1] : /^[,，]$/.test(e.key) ? "settings" : "";
+    if (to) {
+      e.preventDefault();
+      if (to === "find") focusFindInput();
+      else if (to === "settings") settingsCommand();
+      else go(to);
+      return;
+    }
+  }
+
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { findArrow(e); return; }
+
   // Global "/" shortcut when outside editable controls
   if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const a = document.activeElement;
@@ -7054,7 +7205,6 @@ document.addEventListener("keydown", (e) => {
   }
 
   if (e.key === "Escape") {
-    if (e.isComposing) return;
     if (S.moreOpen) { closeMore(); return; }
     if (!$("drawer").hidden) {
       if (!$("drawer-find").hidden) trFindClose(openTranscript.now);
@@ -7063,39 +7213,113 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     const a = document.activeElement;
-    if (a && a.tagName === "INPUT") a.blur();
+    if (S.page === "find" && $("find-results").contains(a)) focusFindField();
+    else if (a && a.tagName === "INPUT") a.blur();
   }
 });
 
-const tip = { el: null, timer: 0, target: null };
-const hideTip = () => { clearTimeout(tip.timer); tip.target = null; if (tip.el) { tip.el.remove(); tip.el = null; } };
-document.addEventListener("mouseover", (e) => {
-  const t = e.target.closest && e.target.closest("[data-tip]");
-  if (t === tip.target) return;
+// ---- Tooltips: half a second after the mouse or, used with the keyboard, the focus came to rest
+const tip = { el: null, timer: 0, at: null, text: "", focus: null };
+const hideTip = () => {
+  clearTimeout(tip.timer);
+  if (tip.el) tip.el.remove();
+  Object.assign(tip, { el: null, at: null, text: "", focus: null });
+};
+
+/** Whether its text is cut off. Parts of messages are meant to be. */
+function isCut(x) {
+  if (x.matches(".msg-text, .quote > span, input, select")) return false;
+  const s = getComputedStyle(x);
+  return (s.textOverflow === "ellipsis" && x.scrollWidth > x.clientWidth) || (Number(s.webkitLineClamp) > 0 && x.scrollHeight > x.clientHeight + 1);
+}
+/** What there is to say about an element: all of a title or path that is cut off, and its own tip or that of the button it is in. */
+function tipText(x) {
+  const whole = isCut(x) ? x.textContent.trim().slice(0, 400) : "";
+  const from = whole ? x.closest("[data-tip]") : x;
+  const said = (from && from.dataset && from.dataset.tip) || "";
+  return whole && !said.includes(whole) ? [whole, said].filter(Boolean).join("\n") : said;
+}
+
+/** focus: what has the focus, if that is why. */
+function armTip(at, text, focus = null) {
+  // Painted anew with the focus on it: the tip stays.
+  if (focus && tip.focus && tip.text === text) { Object.assign(tip, { at, focus }); return; }
   hideTip();
-  if (!t) return;
-  tip.target = t;
-  tip.timer = setTimeout(() => {
-    // Not on top of the menu of the button itself.
-    if (!document.contains(t) || t.getAttribute("aria-expanded") === "true" && t.matches(".more-btn")) return;
-    const node = h("div", { class: "tip", role: "tooltip" }, t.dataset.tip);
-    document.body.append(node);
-    const r = t.getBoundingClientRect();
-    const w = node.offsetWidth;
-    const ht = node.offsetHeight;
-    const inRow = !!t.closest(".row");
-    let x = inRow ? r.left - 4 : r.left + r.width / 2 - w / 2;
-    let y = inRow ? r.top - ht - 6 : r.bottom + 6;
-    x = Math.max(8, Math.min(x, innerWidth - w - 8));
-    if (inRow && y < 8) y = r.bottom + 6;
-    if (!inRow && y + ht > innerHeight - 8) y = r.top - ht - 6;
-    node.style.left = x + "px";
-    node.style.top = y + "px";
-    tip.el = node;
-  }, 500);
+  Object.assign(tip, { at, text, focus, timer: setTimeout(showTip, 500) });
+}
+
+function showTip() {
+  const t = tip.at;
+  // Not on top of the menu of the button itself.
+  if (!document.contains(t) || (t.getAttribute("aria-expanded") === "true" && t.matches(".more-btn"))) return;
+  const node = h("div", { class: "tip", role: "tooltip" }, tip.text);
+  document.body.append(node);
+  const r = t.getBoundingClientRect();
+  const w = node.offsetWidth;
+  const ht = node.offsetHeight;
+  const inRow = !!t.closest(".row, .mem-hit-title-row");
+  // Beside the sidebar, not on the next page's button.
+  const beside = !!t.closest(".nav") && innerWidth > 720;
+  let x = beside ? r.right + 8 : inRow ? r.left - 4 : r.left + r.width / 2 - w / 2;
+  let y = beside ? r.top + (r.height - ht) / 2 : inRow ? r.top - ht - 6 : r.bottom + 6;
+  x = Math.max(8, Math.min(x, innerWidth - w - 8));
+  if (inRow && y < 8) y = r.bottom + 6;
+  if (!inRow && y + ht > innerHeight - 8) y = r.top - ht - 6;
+  node.style.left = x + "px";
+  node.style.top = y + "px";
+  tip.el = node;
+}
+
+/** The mouse came to rest on something, or went on from it. */
+function pointAt(t) {
+  for (let x = t; x && x !== document.body && x.matches; x = x.parentElement) {
+    const text = tipText(x);
+    if (!text) continue;
+    if (x !== tip.at || tip.focus) armTip(x, text);
+    return;
+  }
+  hideTip();
+}
+let mouseAt = "";
+// Something else came under the mouse while it rested: it counts from the next move on.
+let cameUnder = false;
+document.addEventListener("mousemove", (e) => {
+  const at = `${e.screenX},${e.screenY}`;
+  if (at === mouseAt) return;
+  mouseAt = at;
+  if (!cameUnder) return;
+  cameUnder = false;
+  pointAt(e.target);
+}, { capture: true, passive: true });
+document.addEventListener("mouseover", (e) => {
+  // The page moved under the mouse, not the mouse.
+  cameUnder = mouseAt === `${e.screenX},${e.screenY}`;
+  if (!cameUnder) pointAt(e.target);
+  else if (tip.at && !document.contains(tip.at)) hideTip();
 });
+document.addEventListener("focusin", (e) => {
+  const t = e.target;
+  if (ROOT.dataset.kbd === undefined || !t.matches) return;
+  // A row or a button has the focus, the title in it is what is cut off.
+  const cut = t.matches("button, a, summary, [role=button]") && [...t.querySelectorAll("*")].find((x) => x instanceof HTMLElement && isCut(x));
+  const at = cut || t;
+  const text = tipText(at);
+  if (text) armTip(at, text, t);
+  else hideTip();
+});
+document.addEventListener("focusout", () => setTimeout(() => { if (tip.focus && tip.focus !== document.activeElement) hideTip(); }));
+document.addEventListener("keydown", (e) => {
+  if (/^(Shift|Control|Alt|Meta)$/.test(e.key)) return;
+  // Esc takes one thing away at a time where there is something below the tip to lose.
+  if (e.key === "Escape" && tip.el && tip.focus && (S.dlg || S.moreOpen || openTranscript.now)) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  hideTip();
+}, true);
 document.addEventListener("mousedown", hideTip, true);
-document.addEventListener("scroll", hideTip, true);
+// Going to a row scrolls, too: that doesn't count before its tip is there.
+document.addEventListener("scroll", () => { if (tip.el || !tip.focus) hideTip(); }, true);
 
 (async () => {
   paint();
