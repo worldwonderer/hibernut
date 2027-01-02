@@ -1768,6 +1768,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .chart i, .col .in, .col .out, .meter span { forced-color-adjust: none; }
 .xaxis { display: flex; margin: 8px 0 0 44px; height: 16px; font-size: 11px; line-height: 16px; color: var(--fg-3); }
 .xaxis span { flex: 1; min-width: 0; display: flex; justify-content: center; }
+.xaxis .end { justify-content: flex-end; }
 .xaxis em { font-style: normal; white-space: nowrap; flex: none; }
 .chart-tip {
   position: absolute;

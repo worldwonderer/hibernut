@@ -5510,7 +5510,9 @@ function usageChart(r) {
     h("div", { class: "chart-body" },
       h("div", { class: "yaxis", "aria-hidden": "true" }, [top, top / 2, 0].map((v) => h("span", {}, axisLabel(v, top)))),
       plot),
-    h("div", { class: "xaxis", "aria-hidden": "true" }, dates.map((d) => h("span", {}, d))),
+    h("div", { class: "xaxis", "aria-hidden": "true" },
+      // The last one stays below the plot where its column is narrower than it.
+      dates.map((d, i) => h("span", { class: i === bs.length - 1 && (wHint - 110) / bs.length < 56 ? "end" : null }, d))),
     live);
 }
 
