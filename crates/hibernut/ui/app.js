@@ -37,8 +37,8 @@ const S = {
   mode: "idle",
   detail: null,
   ver: "",
-  waking: "", // the session being restored
-  woken: null, // what a restore answered, with title, cmd and the search it belongs to
+  doing: null, // what the running job does, if it is about one session: { key, what }, what: "restore" or "archive"
+  woken: null, // what a restore answered, with title, cmd, the search it belongs to and the row it was asked for in
   settings: null,
   devices: [],
   requests: [],
@@ -355,7 +355,8 @@ const stop = (f) => (e) => { e.stopPropagation(); f(e); };
 
 /**
  * A button with a menu of what is done less often. Items: { id, label, run } or
- * { id, label, href }, with tip, danger and disabled; null is a line between them.
+ * { id, label, href }, with tip, danger and job (it starts one, so it waits for
+ * the one that runs); null is a line between them.
  * `id` is in S.moreOpen while the menu is open, so that it stays open when the
  * page around it is painted anew. An item's own id keeps the focus on it when
  * others come in before it.
@@ -364,12 +365,12 @@ function moreMenu(id, items) {
   const label = L("更多操作", "More actions");
   const list = () => h("div", { class: "more-menu" + (moreMenu.up ? " up" : ""), role: "menu", "aria-label": label }, items.map((x) => (x
     ? h(x.href ? "a" : "button", {
-        ...(x.href ? { href: x.href, download: true } : { type: "button", disabled: x.disabled }),
+        ...(x.href ? { href: x.href, download: true } : { type: "button", ...(x.job ? jobWaits() : {}) }),
         role: "menuitem",
         tabindex: "-1",
         class: "more-item" + (x.danger ? " danger" : ""),
         "data-f": `${id}:${x.id}`,
-        "data-tip": x.tip,
+        ...(x.tip ? { "data-tip": x.tip } : {}),
         // A link that is gone by then may not be followed.
         onclick: () => { if (x.href) setTimeout(() => close(true)); else { close(true); x.run(); } },
       }, x.label)
@@ -386,7 +387,7 @@ function moreMenu(id, items) {
     const menu = wrap.appendChild(list());
     moreMenu.up = menu.getBoundingClientRect().bottom > innerHeight - 8;
     menu.classList.toggle("up", moreMenu.up);
-    const all = menu.querySelectorAll(".more-item:not(:disabled)");
+    const all = menu.querySelectorAll(".more-item");
     if (all.length) all[last ? all.length - 1 : 0].focus({ preventScroll: true });
   };
   const btn = h("button", {
@@ -410,7 +411,7 @@ function moreMenu(id, items) {
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); return; }
       // On to what comes after the button.
       if (e.key === "Tab") { close(true); return; }
-      const all = [...wrap.querySelectorAll(".more-item:not(:disabled)")];
+      const all = [...wrap.querySelectorAll(".more-item")];
       const i = all.indexOf(document.activeElement);
       // A link only knows Enter.
       if (e.key === " " && i >= 0) { e.preventDefault(); all[i].click(); return; }
@@ -438,17 +439,60 @@ const takeItems = (key) => [
   { id: "export", label: L("导出 Markdown", "Export Markdown"), href: "/api/session/" + encodeURIComponent(key) + "/export" },
 ];
 
-function toast(msg, kind) {
-  kind = kind || (/^(失败|Failed|备份出错|Backup failed)/.test(String(msg)) ? "err" : "ok");
-  const host = $("toasts");
-  const t = h("div", { class: "toast " + kind, role: kind === "err" ? "alert" : "status" }, IC[kind](), h("span", {}, msg));
-  clearTimeout(toast.timer);
-  host.replaceChildren(t);
-  toast.timer = setTimeout(() => {
+/** What was said about these is over. */
+function unsay(...topics) {
+  for (const t of [...$("toasts").children]) if (topics.some((x) => t.topics.includes(x))) dropToast(t);
+}
+
+/** Takes a message away, now or fading. If it had the focus, that goes back to where it came from. */
+function dropToast(t, fade) {
+  const had = t.contains(document.activeElement);
+  clearTimeout(t.timer);
+  if (fade) {
     t.classList.add("out");
     setTimeout(() => t.remove(), 150);
-  }, kind === "err" ? 9000 : 4500);
+  } else t.remove();
+  if (!had) return;
+  const { from } = dropToast;
+  if (S.dlg) (S.dlg.el.contains(from) ? from : S.dlg.el.querySelector("button:not([disabled])")).focus({ preventScroll: true });
+  else if (from && from.isConnected) from.focus({ preventScroll: true });
+  else {
+    document.activeElement.blur();
+    refocus();
+  }
 }
+
+/**
+ * A message in the corner. kind: "ok", "info" or "err". An error stays until it
+ * is closed, and with it up to two more; any other goes by itself, or when the
+ * next one comes. topics: what it is about. It takes the place of what was said
+ * about the same before, so an error goes once the thing has worked.
+ */
+function toast(msg, kind, ...topics) {
+  const host = $("toasts");
+  const text = String(msg);
+  unsay(...topics);
+  const errors = [];
+  for (const t of [...host.children]) {
+    if (t.kind !== "err" || t.text === text) dropToast(t);
+    else if (!t.classList.contains("out")) errors.push(t);
+  }
+  if (kind === "err") errors.slice(0, -2).forEach((t) => dropToast(t));
+  const t = h("div", { class: "toast " + kind, role: kind === "err" ? "alert" : "status" }, IC[kind](), h("span", {}, text),
+    kind === "err" ? h("button", { type: "button", class: "icon-btn", "aria-label": L("关闭", "Close"), onclick: () => dropToast(t, true) }, IC.close()) : null);
+  Object.assign(t, { kind, text, topics, at: Date.now() });
+  host.append(t);
+  if (kind === "err") return;
+  // Not while someone reads it or takes something from it.
+  const rest = () => clearTimeout(t.timer);
+  const go = () => { rest(); t.timer = setTimeout(() => dropToast(t, true), 4500); };
+  t.addEventListener("mouseenter", rest);
+  t.addEventListener("mouseleave", go);
+  go();
+}
+$("toasts").addEventListener("focusin", (e) => {
+  if (e.relatedTarget && !$("toasts").contains(e.relatedTarget)) dropToast.from = e.relatedTarget;
+});
 
 /**
  * What had the focus on the page, by name: painting puts new elements in place
@@ -514,11 +558,16 @@ function openModal(dialogEl, onCancel) {
   return { modal, close };
 }
 
+/**
+ * A question with two answers. With danger or ghostDanger, Cancel has the focus
+ * and Enter never stands for the other button.
+ */
 function ask({ title, body, extra = null, ok, cancel = L("取消", "Cancel"), danger = false, ghostDanger = false }) {
   return new Promise((resolve) => {
     let ctl;
+    const careful = danger || ghostDanger;
     const okCls = "btn" + (danger ? " danger" : ghostDanger ? " ghost danger" : "");
-    const okB = h("button", { type: "button", class: okCls, "data-dlg-ok": "1", onclick: () => ctl.close(true) }, ok);
+    const okB = h("button", { type: "button", class: okCls, "data-dlg-ok": careful ? null : "1", onclick: () => ctl.close(true) }, ok);
     const noB = cancel === null ? null : h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, cancel);
     const dlg = h("div", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
       h("h2", { id: "dlg-title" }, title),
@@ -526,7 +575,7 @@ function ask({ title, body, extra = null, ok, cancel = L("取消", "Cancel"), da
       extra,
       h("div", { class: "actions" }, noB, okB));
     ctl = openModal(dlg, (v) => resolve(Boolean(v)));
-    okB.focus({ preventScroll: true });
+    (careful ? noB : okB).focus({ preventScroll: true });
   });
 }
 
@@ -534,11 +583,11 @@ function copy(text, msg) {
   if (!text) return;
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(
-      () => toast(msg || L("已复制到剪贴板", "Copied to clipboard"), "ok"),
-      () => toast(L("没能复制，请选中文字手动复制", "Couldn't copy it. Select the text and copy it by hand"), "err"),
+      () => toast(msg || L("已复制到剪贴板", "Copied to clipboard"), "ok", "copy"),
+      () => toast(L("复制失败，请选中文字手动复制", "Couldn’t copy it. Select the text and copy it by hand"), "err", "copy"),
     );
   } else {
-    toast(L("这里不能直接复制，请选中文字手动复制", "Copying isn't possible here. Select the text and copy it by hand"), "err");
+    toast(L("这里不能直接复制，请选中文字手动复制", "Copying isn’t possible here. Select the text and copy it by hand"), "err", "copy");
   }
 }
 
@@ -558,34 +607,69 @@ const hasDest = () => !!(S.ov && S.ov.destinations && S.ov.destinations.length);
 const quoted = (list, and) => list.map((x, i) => (i ? L("、", i === list.length - 1 ? ` ${and} ` : ", ") : "") + L(`「${x}」`, `“${x}”`)).join("");
 /** Backup locations the last sync couldn't get to. With one of them, nothing is archived that is to be kept only there. */
 const failing = () => ((S.ov && S.ov.destinations) || []).filter((d) => d.error).map((d) => d.name);
-const destName = () => (hasDest() ? S.ov.destinations.map((d) => d.name).join(L("、", ", ")) : "");
+const destNames = () => (hasDest() ? S.ov.destinations.map((d) => d.name) : []);
 
 // -------------------------------------------------------------- job runner
 const KEY_UNSAVED = "recovery_key_unconfirmed";
 const working = () => !!(S.arc.starting || runJob.sending || (S.job && S.job.running));
+/** What is being done to this session right now, or "". */
+const doing = (key) => (S.doing && S.doing.key === key && working() ? S.doing.what : "");
 
-/** wait: if something else is running, start when that is over instead of giving up. */
-async function runJob(path, body, onDone, wait) {
-  if (runJob.sending) return; // a double click
-  const again = () => runJob(path, body, onDone, wait);
+/**
+ * For a button that starts a job: while one runs it can't be used, and says why
+ * when pointed at. Not `disabled`, which would lose the focus and the tooltip;
+ * the listener below is what stops the click.
+ */
+const jobWaits = () => (working() ? { "aria-disabled": "true", "data-tip": L("等当前任务结束", "Waiting for the current task") } : {});
+document.addEventListener("click", (e) => {
+  if (!(e.target.closest && e.target.closest("[aria-disabled=true]"))) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+
+/** The same for what is done to one session. Its button goes on saying what is happening. */
+function jobButton(key, what, cls, f, label, run) {
+  const mine = doing(key) === what;
+  return h("button", {
+    type: "button",
+    class: "btn" + (cls && " " + cls) + (mine ? " working" : ""),
+    "data-f": f,
+    ...jobWaits(),
+    ...(mine ? { "aria-busy": "true", "data-tip": null } : {}),
+    onclick: stop(run),
+  }, mine ? [h("span", { class: "spin" }), what === "restore" ? L("正在恢复…", "Restoring…") : L("正在归档…", "Archiving…")] : label);
+}
+
+/**
+ * Starts a job. Resolves to whether that worked; if not, it says so until it
+ * does. failed: what that message begins with. about: its topic, the same as of
+ * what comes of the job. wait: if something else is running, start when that is
+ * over instead of giving up.
+ */
+async function runJob(path, body, onDone, { failed, about, wait }) {
+  if (runJob.sending) return false; // a double click
+  const again = () => runJob(path, body, onDone, { failed, about, wait });
   runJob.sending = true;
   try {
     await api(path, { body: body || {} });
+    unsay("start:" + about);
     S.job = { running: true, kind: "", stage: "", done: 0, total: 0 };
   } catch (e) {
     runJob.sending = false;
-    if (e.code === KEY_UNSAVED) { recoveryKeyDialog(again); return; }
+    if (e.code === KEY_UNSAVED) { recoveryKeyDialog(again); return false; }
     if (e.status === 409 && wait) pollJob.next = again;
-    else toast(e.message, "err");
-    // Something else is running. Show it, so there is a reason to wait.
+    // Also if something else was running: that ends, but this won't start by itself.
+    else toast(failed + e.message, "err", about, "start:" + about);
+    // Show what is running, so there is a reason to wait.
     if (e.status === 409) pollJob();
-    return;
+    return false;
   }
   runJob.sending = false;
   pollJob((j) => {
     if (j.code === KEY_UNSAVED) recoveryKeyDialog(again);
     else if (onDone) onDone(j);
   });
+  return true;
 }
 
 async function pollJob(onDone) {
@@ -631,7 +715,7 @@ async function pollJob(onDone) {
     await new Promise((r) => setTimeout(r, 550));
   }
   if (pollJob.on === me) pollJob.on = null;
-  if (!working()) S.waking = "";
+  if (!working()) S.doing = null;
   await refresh();
   refocus();
   const { next } = pollJob;
@@ -646,7 +730,9 @@ function resumeJob(j) {
   if (note && note.req && !note.over && !j.kind) {
     // Nothing is known of it any more: hibernut was closed in the middle.
     archiveDone({
-      error: L("归档时 hibernut 停止了。已经归档的会话不受影响，其余会话的原文件还在原处。", "hibernut stopped while archiving. Sessions that were archived already are fine, and the others still have their original files."),
+      error: note.req.mode === "move"
+        ? L("移动时 hibernut 停止了。已经移动的会话不受影响，其余会话的加密副本仍在本机。", "hibernut stopped while moving sessions. Those already moved are fine, and the encrypted copies of the others are still on this computer.")
+        : L("归档时 hibernut 停止了。已经归档的会话不受影响，其余会话的原文件没有移除。", "hibernut stopped while archiving. Sessions already archived are fine, and the originals of the others were not removed."),
       result: {},
     }, note.req, note.single);
     paint();
@@ -658,10 +744,16 @@ function resumeJob(j) {
   const done = mine
     ? (x) => archiveDone(x, kept && kept.req, kept && kept.single)
     : j.kind === "wake" || j.kind === "restore"
-      ? (x) => { const err = jobError(x); if (err) toast(err.msg || L("恢复失败", "Restore failed"), "err"); else surfaceWokenResult({}, x.result || {}); }
+      ? (x) => {
+          const err = jobError(x);
+          // The detail of these jobs is the key of the session.
+          if (err) toast(err.pathGone ? L("恢复失败：找不到原来的项目文件夹", "Couldn’t restore: the project folder is gone") : L("恢复失败：", "Couldn’t restore: ") + err.msg, "err", "restore:" + x.detail);
+          else surfaceWokenResult({}, x.result || {});
+        }
       : null;
   if (j.running) {
     S.job = j;
+    if (kept && kept.single) S.doing = { key: kept.req.keys[0], what: "archive" };
     pollJob(done);
   } else if (mine && j.finished && kept && !kept.seen) {
     // Said before, but not dismissed yet: only put it back in its place.
@@ -683,13 +775,36 @@ function jobError(j) {
 /** Backup locations that failed in a sync, as text. "" if none did. */
 const syncErrors = (reps) => (reps || []).filter((r) => r.error).map((r) => `${r.destination}: ${r.error}`).join(L("；", "; "));
 
+/** Versions in a backup location that this computer can't use, as text. "" if there are none. */
+function unusable(reps) {
+  const most = (what) => Math.max(0, ...(reps || []).map((r) => r[what] || 0));
+  const damaged = most("damaged");
+  const newer = most("newer");
+  return damaged ? L(`已同步，但有 ${damaged} 个版本记录损坏。请再同步其他电脑自动修复`, `Synced, but ${enPl(damaged, "version")} need repair from your other computer`)
+    : newer ? L(`已同步，但有 ${newer} 个版本来自新版 hibernut，请先升级`, `Synced, but ${enPl(newer, "version")} require a newer hibernut`) : "";
+}
+
+/** Messages that are over once every backup location is synced: that it failed, and that copies are still to be deleted there. */
+const untilSynced = () => [...$("toasts").children].filter((t) => t.topics.some((x) => x === "sync" || x.startsWith("copies:")));
+
+/** Every backup location was synced. Versions that can't be used are another matter: only a report without any ends that message. */
+function synced(reps) {
+  for (const t of untilSynced()) dropToast(t);
+  if (reps && reps.length && !unusable(reps)) unsay("versions");
+}
+
+const backupFailed = () => ({ failed: L("备份失败：", "Couldn’t back up: "), about: "backup" });
+
 function backupDone(j, first) {
-  if (j.error) return toast(L("备份出错：", "Backup failed: ") + j.error, "err");
+  if (j.error) return toast(L("备份失败：", "Couldn’t back up: ") + j.error, "err", "backup");
   const { backup: b = {}, sync } = j.result || {};
-  const bad = syncErrors(sync);
-  if (bad) return toast(L("已在本机备份，但没能同步：", "Backed up on this computer, but not synced: ") + bad, "err");
   const failed = b.failed || [];
-  if (failed.length) return toast(L(`${n(failed.length)} 个会话没能备份：${failed[0][1]}`, `${sessionsN(failed.length)} could not be backed up: ${failed[0][1]}`), "err");
+  const bad = syncErrors(sync);
+  if (failed.length) toast(L(`${n(failed.length)} 个会话备份失败：${failed[0][1]}`, `Couldn’t back up ${sessionsN(failed.length)}: ${failed[0][1]}`), "err", "backup");
+  else unsay("backup");
+  if (bad) return toast(L("已在本机备份，但同步失败：", "Backed up on this computer, but couldn’t sync: ") + bad, "err", "sync");
+  synced(sync);
+  if (failed.length) return;
   if (first) return toast(L("第一次加密备份完成", "First encrypted backup done"), "ok");
   toast(b.snapshots
     ? (b.new_bytes > 0
@@ -713,11 +828,12 @@ function announce(text) {
 async function recoveryKeyDialog(then) {
   let k;
   try {
-    k = await api("/api/key");
+    [k, S.passSet] = await Promise.all([api("/api/key"), api("/api/key/passphrase").then((r) => r.set, () => S.passSet)]);
   } catch (e) {
-    toast(L("读不到恢复密钥：", "Couldn’t get the recovery key: ") + e.message, "err");
+    toast(L("读取恢复密钥失败：", "Couldn’t get the recovery key: ") + e.message, "err", "key");
     return;
   }
+  unsay("key");
   const unsaved = !k.saved;
   let ctl;
   const err = h("p", { class: "dlg-err", role: "alert", hidden: true });
@@ -747,8 +863,16 @@ async function recoveryKeyDialog(then) {
   const dlg = h("div", { class: "dialog key-dlg", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
     h("h2", { id: "dlg-title" }, then ? L("先保存恢复密钥", "Save your recovery key first") : unsaved ? L("保存恢复密钥", "Save your recovery key") : L("恢复密钥", "Recovery key")),
     h("p", {}, then
-      ? L("归档会移除原文件，之后只剩加密副本。万一这台电脑坏了或丢了，要靠这把密钥打开它们。请把它存到别处，比如密码管理器。",
-          "Archiving removes the original files and leaves encrypted copies. If this computer breaks or gets lost, this key is what opens them. Keep it somewhere else, such as a password manager.")
+      ? [!hasDest()
+          // A key is no help when the copies are gone as well.
+          ? L("归档会移除原文件，只留加密副本，这把密钥能打开它们。现在没有设置备份位置：如果这台电脑损坏或丢失，副本也会一起丢失。",
+              "Archiving removes the originals and keeps encrypted copies, which this key opens. No backup location is set up: if this computer breaks or is lost, the copies are lost with it.")
+          : S.passSet
+            ? L("归档会移除原文件，只留加密副本。如果这台电脑损坏或丢失，需要这把密钥或备份密码才能打开它们。",
+                "Archiving removes the originals and keeps encrypted copies. If this computer breaks or is lost, you need this key or your backup passphrase to open them.")
+            : L("归档会移除原文件，只留加密副本。如果这台电脑损坏或丢失，需要这把密钥才能打开它们。",
+                "Archiving removes the originals and keeps encrypted copies. If this computer breaks or is lost, you need this key to open them."),
+        L("请把密钥存到别处，比如密码管理器。", " Keep the key somewhere else, such as a password manager.")]
       : [L("有了它，就能在任何电脑上打开你的加密备份。请存到这台电脑以外的地方，也不要给别人看。",
           "It opens your encrypted backups on any computer. Keep it somewhere other than this computer, and don’t share it."),
         unsaved ? L("确认保存之前，不会归档任何会话。", " Nothing is archived until you confirm that it is saved.") : null]),
@@ -756,7 +880,7 @@ async function recoveryKeyDialog(then) {
     h("div", { class: "actions start" },
       copyB,
       h("a", { class: "btn ghost", id: "key-file", href: "/api/key/file", download: "hibernut-recovery-key.txt" }, L("存为文件", "Save to a file"))),
-    unsaved ? h("label", { class: "check wrap" }, tick, h("span", {}, L("我已保存", "I’ve saved it"))) : null,
+    unsaved ? h("label", { class: "check wrap" }, tick, h("span", {}, L("我已把密钥保存到这台电脑以外的地方", "I’ve saved this key somewhere other than this computer"))) : null,
     err,
     h("div", { class: "actions" },
       unsaved ? h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, then ? L("取消", "Cancel") : L("以后再说", "Not now")) : null,
@@ -982,7 +1106,7 @@ function memParts(v) {
     );
   }
   if (v.failed) {
-    p.warn = (v.failedDownload ? L("语义模型没有下载成功：", "The semantic model wasn't downloaded: ") : L("上次建立索引没有完成：", "Indexing didn't finish last time: ")) + v.failed;
+    p.warn = (v.failedDownload ? L("下载语义模型失败：", "Couldn’t download the semantic model: ") : L("上次建立索引失败：", "Couldn’t finish indexing last time: ")) + v.failed;
     p.bad = true;
     if (p.button) p.button = [v.failedDownload ? L("重新下载", "Try the download again") : L("重试", "Try again"), p.button[1]];
   }
@@ -1187,9 +1311,10 @@ function languageSeg(id) {
       await api("/api/settings", { body: { key: "language", value: lang } });
       S.lang = lang;
       if (S.settings) S.settings.language = lang;
+      unsay("save");
       paint();
       refresh();
-    } catch (e) { toast(e.message, "err"); }
+    } catch (e) { toast(L("保存失败：", "Couldn’t save: ") + e.message, "err", "save"); }
   };
   return h("div", { class: "seg segs", id, "data-seg": id, role: "group", "aria-label": "语言 / Language" },
     [["zh", "中文"], ["en", "English"]].map(([v, l]) => h("button", {
@@ -1307,7 +1432,7 @@ function rebuiltNotice(o) {
     ? L(`但有 ${n(r.unreadable)} 个已保存的版本读不出来，请${verifyWhere()}。`, ` But ${enPl(r.unreadable, "saved version")} can’t be read: ${verifyWhere()}.`)
     : r.stored && !r.unchecked ? L("已归档的会话都完好。", " Your archived sessions are intact.") : "";
   const away = r.unchecked > 0
-    ? L(`有 ${n(r.unchecked)} 个已归档的会话没能检查，因为有备份位置没有连接。`, ` ${enPl(r.unchecked, "archived session")} couldn't be checked, because a backup location isn't connected.`)
+    ? L(`有 ${n(r.unchecked)} 个已归档的会话无法检查，因为有备份位置没有连接。`, ` ${enPl(r.unchecked, "archived session")} couldn’t be checked, because a backup location isn’t connected.`)
     : "";
   return h("div", { class: "notice", id: "index-rebuilt" }, r.unreadable > 0 ? IC.warn() : IC.info(),
     h("span", {}, what + bad + away),
@@ -1425,19 +1550,22 @@ function overviewMetrics(o) {
 const heldWhy = () => L("暂时不会归档：刚刚恢复过、还在工具里打开着，或有较新的分叉会话还要用到。", "Left alone for now: just restored, still open in its tool, or needed by a newer fork.");
 
 /** Sync every backup location, and say what came of it. */
-const syncNow = () => runJob("/api/sync", {}, (j) => {
-  const most = (what) => Math.max(0, ...(j.result || []).map((r) => r[what] || 0));
-  const damaged = most("damaged");
-  const newer = most("newer");
-  const err = j.error || syncErrors(j.result)
-    || (damaged ? L(`已同步，但有 ${damaged} 个版本记录损坏。请再同步其他电脑自动修复`, `Synced, but ${enPl(damaged, "version")} need repair from your other computer`) : "")
-    || (newer ? L(`已同步，但有 ${newer} 个版本来自新版 hibernut，请先升级`, `Synced, but ${enPl(newer, "version")} require a newer hibernut`) : "");
-  toast(err || L("已同步", "Synced"), err ? "err" : "ok");
-});
+const syncNow = (then) => {
+  const failed = L("同步失败：", "Couldn’t sync: ");
+  return runJob("/api/sync", {}, (j) => {
+    const bad = j.error || syncErrors(j.result);
+    if (bad) { toast(failed + bad, "err", "sync"); return; }
+    if (then) then();
+    synced(j.result);
+    const left = unusable(j.result);
+    if (left) toast(left, "err", "versions");
+    else toast(L("已同步", "Synced"), "ok", "sync");
+  }, { failed, about: "sync" });
+};
 
 /** To the form for a backup location, which is further down in Settings. */
 async function openDestForm() {
-  try { S.settings ||= await api("/api/settings"); } catch (e) { return toast(e.message, "err"); }
+  try { S.settings ||= await api("/api/settings"); } catch (e) { return toast(e.message, "err", "load"); }
   go("settings", { addDest: "folder" });
   const field = $("dest-path");
   field.focus({ preventScroll: true });
@@ -1465,7 +1593,7 @@ function backupLine(o) {
           ? L(`还没有同步到${names(never)}`, `Not synced to ${names(never)} yet`)
           : L(`${since}同步到${names(good)}`, `Last synced to ${names(good)} ${since}`)),
     all.length
-      ? h("button", { type: "button", class: "btn quiet sm", id: "backup-now", disabled: working(), onclick: () => runJob("/api/backup", {}, (j) => backupDone(j)) }, L("立即备份", "Back up now"))
+      ? h("button", { type: "button", class: "btn quiet sm", id: "backup-now", ...jobWaits(), onclick: () => runJob("/api/backup", {}, (j) => backupDone(j), backupFailed()) }, L("立即备份", "Back up now"))
       : h("button", { type: "button", class: "btn quiet sm", id: "add-location", onclick: openDestForm }, L("添加…", "Add…")));
 }
 
@@ -1474,7 +1602,7 @@ const syncProblems = (o) => (o.destinations || []).filter((d) => d.error).map((d
     L(`同步到「${d.name}」失败。`, `Couldn’t sync to “${d.name}”. `),
     d.last_sync ? L(`上次成功同步：${ago(d.last_sync)}。`, `Last synced ${ago(d.last_sync)}.`) : L("还没有同步成功过。", "Never synced."),
     h("span", { class: "why-detail selectable" }, d.error)),
-  h("button", { type: "button", class: "btn ghost sm sync-retry", "data-f": "sync:" + d.name, disabled: working(), onclick: syncNow }, L("重试", "Try again"))));
+  h("button", { type: "button", class: "btn ghost sm sync-retry", "data-f": "sync:" + d.name, ...jobWaits(), onclick: () => syncNow() }, L("重试", "Try again"))));
 
 function butlerReportCard(o) {
   const m = overviewMetrics(o);
@@ -1514,7 +1642,7 @@ function butlerReportCard(o) {
           m.ready > 0
             ? m.readyFreed > 0 ? h("span", { class: "sub" }, L(`归档约可释放 ${bytes(m.readyFreed)}`, `Archiving frees about ${bytes(m.readyFreed)}`)) : null
             : h("span", { class: "sub" }, heldWhy())),
-        h("button", { type: "button", class: m.ready > 0 ? "btn" : "btn ghost", id: "put-away-now", disabled: working(), onclick: () => putAwayOldNow() },
+        h("button", { type: "button", class: m.ready > 0 && !canRetry(S.arc.done) ? "btn" : "btn ghost", id: "put-away-now", "data-ready": String(m.ready > 0), ...jobWaits(), onclick: () => putAwayOldNow() },
           L("挑选并归档…", "Review and archive…")))
     : m.onHand > 0
       ? h("p", { class: "butler-note" }, L(`没有超过 ${m.oldDays} 天未修改的会话。`, `No sessions have gone ${m.oldDays}+ days without changes.`))
@@ -1566,7 +1694,7 @@ function schedulerNotices(o) {
     out.push(h("div", { class: "notice" }, IC.warn(), h("span", {}, schedulerStart())));
   } else if (problem) {
     out.push(h("div", { class: "notice" }, IC.warn(),
-      h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）出错：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), problem),
+      h("span", { class: "selectable" }, L(`上次后台检查（${ago(sc.last_error_at)}）有问题：`, `The last background check (${ago(sc.last_error_at)}) had a problem: `), problem),
       h("button", { type: "button", class: "btn ghost sm", onclick: () => go("settings") }, L("去设置", "Settings"))));
   }
   return out;
@@ -1584,9 +1712,18 @@ function fullTime(ms) {
   if (!ms) return "—";
   return `${new Date(ms).getFullYear()}-${when(ms)}`;
 }
-const clock = (ms) => when(ms).slice(6);
+/** A time to come: with the day, unless it is today. */
+function clock(ms) {
+  const time = when(ms).slice(6);
+  const on = (d) => when(d).slice(0, 5) === when(ms).slice(0, 5);
+  const now = new Date();
+  if (on(now)) return time;
+  return on(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)) ? L(`明天 ${time}`, `tomorrow ${time}`) : when(ms);
+}
 const untitled = () => L("(无标题)", "(untitled)");
 const shortId = (id) => String(id || "").slice(0, 8);
+/** A session in a message. Two without a title are told apart by their ID. */
+const nameOf = (x) => short((x.meta && x.meta.title) || x.title) || `${untitled()} ${shortId(x.session_id || x.id)}`.trim();
 
 const ARCHIVE_NOTE = "hibernut.archive";
 /** What was asked for, so that a reload can still offer to retry it. */
@@ -1597,23 +1734,42 @@ function keptArchive() {
   try { return JSON.parse(sessionStorage.getItem(ARCHIVE_NOTE)); } catch { return null; }
 }
 
-/** Where archived sessions will be, in one sentence, from an archive preview. */
-function archivePlace(p) {
+/** Where archived sessions will be, from an archive preview. It is what the decision rests on, so it is all this says. */
+function archivePlace(p, one) {
+  const names = destNames();
+  const many = names.length > 1;
+  const at = quoted(names, "and");
   if (p.effective_mode === "move") {
-    return L(`加密存到「${p.destination}」，本机不再保留副本。恢复时要能连上它。`, `Encrypted and stored in “${p.destination}”, with no copy left on this computer. Restoring needs that location.`);
+    return many
+      ? L(`归档后加密保存在${at}，每处一份，本机不再保留副本。恢复时需要连接其中一个。`, `Archiving moves ${one ? "it" : "them"} to ${at}, encrypted, one copy in each. No copy stays on this computer, and restoring needs one of these locations.`)
+      : L(`归档后加密保存在${at}，本机不再保留副本。恢复时需要连接它。`, `Archiving moves ${one ? "it" : "them"} to ${at}, encrypted. No copy stays on this computer, and restoring needs that location.`);
   }
   return hasDest()
-    ? L(`加密压缩后留在本机，并同步到「${destName()}」。`, `Encrypted and compressed on this computer, and synced to “${destName()}”.`)
-    : L("加密压缩后留在本机，可离线恢复，没有异地副本。", "Encrypted and compressed on this computer. Restorable offline, no off-device copy.");
+    ? L(`加密保存在本机，并同步到${at}。`, `Encrypted on this computer and synced to ${at}.`)
+    : L("加密保存在本机。没有设置备份位置，如果这台电脑损坏或丢失，归档的会话也会一起丢失。", `Encrypted on this computer only. No backup location is set up: if this computer breaks or is lost, ${one ? "the session is lost with it" : "the sessions are lost with it"}.`);
 }
 
-/** Why it may not work, seen before it starts. */
+/** The same for sessions archived on this computer, to be moved from it. */
+function movePlace() {
+  const names = destNames();
+  const at = quoted(names, "and");
+  return names.length > 1
+    ? L(`移动后加密保存在${at}，每处一份，本机不再保留副本。恢复时需要连接其中一个。`, `This moves them to ${at}, encrypted, one copy in each. No copy stays on this computer, and restoring needs one of these locations.`)
+    : L(`移动后加密保存在${at}，本机不再保留副本。恢复时需要连接它。`, `This moves them to ${at}, encrypted. No copy stays on this computer, and restoring needs that location.`);
+}
+
+/** Why it may not work, or not do all it says, seen before it starts. */
 function archiveWarnings(p) {
   const out = [];
   const largest = Math.max(0, ...p.items.map((i) => i.size || 0));
-  if ((p.not_connected || []).length) {
-    const names = p.not_connected.join(L("、", ", "));
-    out.push(L(`现在连不上「${names}」。先接好硬盘或检查网络，不然这次归档不会成功。`, `“${names}” can't be reached right now. Connect the drive or check the network first, or archiving will fail.`));
+  const off = p.not_connected || [];
+  const behind = failing();
+  if (off.length) {
+    const names = quoted(off, "and");
+    out.push(L(`连不上${names}。请先接好硬盘或检查网络，否则这次会失败，什么都不会移除。`, `Can’t reach ${names}. Connect the drive or check the network first, or this fails and nothing is removed.`));
+  } else if (p.effective_mode !== "move" && behind.length) {
+    const names = quoted(behind, "and");
+    out.push(L(`上次同步${names}失败。现在也能归档，但同步成功之前，那里可能没有副本。`, `The last sync with ${names} failed. You can archive now, but until a sync works there may be no copy there.`));
   }
   if (p.free_bytes != null && p.free_bytes < largest + 68e6) {
     out.push(L(`这台电脑只剩 ${bytes(p.free_bytes)} 可用。归档要先写好副本才会移除原文件，空间可能不够，请先清理一些。`,
@@ -1622,41 +1778,66 @@ function archiveWarnings(p) {
   return out.map((t) => h("div", { class: "notice" }, IC.warn(), h("span", {}, t)));
 }
 
-/** Codes of ArchiveItem in words: a heading for all with that code. */
-function archiveReason(code, count, items, r) {
-  // Without a count it is about one session that is named already.
-  const say = (zh, en) => (count ? L(`${n(count)} 个会话：${zh}`, `${sessionsN(count)}: ${en}`) : L(zh, en[0].toUpperCase() + en.slice(1)));
-  const where = destName();
-  const full = (r.sync || []).filter((s) => s.code === "disk_full").map((s) => s.destination).join(L("、", ", "));
+/**
+ * Codes of ArchiveItem in words: what happened, what about the session, what to
+ * do. With a count it heads all those with that code; without one it is about a
+ * single session, and what stands above it says that this wasn't archived.
+ * moving: from the compressed copies here.
+ */
+function archiveReason(code, count, items, r, moving) {
+  const say = (zh, en) => (count ? L(`${n(count)} 个会话：${zh}`, `${sessionsN(count)}: ${en}`) : L(zh, en));
+  const many = count > 1;
+  const it = many ? "them" : "it";
+  const so = !count ? "" : moving ? L("，未移动", ", so not moved") : L("，未归档", ", so not archived");
+  const subject = count ? "" : "会话";
+  // Only said where it is known: one that changed may have been removed by its tool.
+  const kept = moving
+    ? L("本机的加密副本没有移除。", many ? "The encrypted copies on this computer were not removed." : "The encrypted copy on this computer was not removed.")
+    : L("原文件仍在原处。", many ? "The original files are still in place." : "The original file is still in place.");
+  const fails = (c) => (r.sync || []).filter((s) => s.code === c).map((s) => s.destination);
+  const full = quoted(fails("disk_full"), "and");
+  const left = S.ov && S.ov.free_bytes ? bytes(S.ov.free_bytes) : "";
   switch (code) {
     case "disk_full": return full
-      ? say(`备份位置「${full}」空间不够。在那里清出空间，或在设置里换一个位置，再重试。`, `the backup location “${full}” is full. Free up space there or use another location, then retry.`)
-      : say(`这台电脑的磁盘空间不够${S.ov && S.ov.free_bytes ? `（只剩 ${bytes(S.ov.free_bytes)}）` : ""}。归档要先写好副本才会移除原文件。清空废纸篓或删掉一些大文件，再重试。`,
-          `this computer's disk is full${S.ov && S.ov.free_bytes ? ` (${bytes(S.ov.free_bytes)} left)` : ""}. Archiving writes a copy before it removes an original. Empty the trash or delete some large files, then retry.`);
-    case "destination_unreachable": return say(`连不上备份位置「${where}」。接好硬盘或检查网络，再重试。`, `the backup location “${where}” can't be reached. Connect the drive or check the network, then retry.`);
-    case "verify_failed": return say(`备份没有通过校验，所以没有移除原文件。请重试；还不行的话，${verifyWhere()}。`, `the backup didn’t pass its check, so the originals were kept. Retry, and if it fails again, ${verifyWhere()}.`);
-    case "changed_meanwhile": return say(`归档时会话有变化，所以没有动。可以重试。`, `changed while being archived, so left as it was. You can retry.`);
-    case "in_use": return say(`正在使用，或还在工具里打开着，没有动。关闭它，等最后一次修改过了半小时再归档。`, `in use or still open in its tool, so left alone. Close it there and archive it half an hour after its last change.`);
+      ? say(`备份位置${full}空间不足${so}。${kept}请在那里清出空间，再重试。`, `No space left in ${full}${so}. ${kept} Free up space there, then try again.`)
+      : say(`这台电脑的磁盘空间不足${left && `（只剩 ${left}）`}${so}。${kept}归档要先写好副本，请清理一些空间，再重试。`,
+          `Not enough space on this computer${left && ` (${left} left)`}${so}. ${kept} Archiving writes a copy first, so free up some space, then try again.`);
+    case "destination_unreachable": {
+      const off = fails("destination_unreachable");
+      const where = quoted(off.length ? off : destNames(), "and");
+      return say(`连不上${where}${so}。${kept}请接好硬盘或检查网络，再重试。`, `Can’t reach ${where}${so}. ${kept} Connect the drive or check the network, then try again.`);
+    }
+    case "verify_failed": return say(`备份校验未通过${so}。${kept}请重试；仍然失败的话，${verifyWhere()}。`, `The backup didn’t pass its check${so}. ${kept} Try again, and if it still fails, ${verifyWhere()}.`);
+    case "changed_meanwhile": return say(`${subject}在这期间有变化${so}。可以重试。`, `Changed in the meantime${so}. You can try again.`);
+    case "in_use": return say(`${subject}正在使用${so}。请在工具里关闭它，最后一次修改满半小时后再归档。`, `In use${so}. Close ${it} in ${many ? "their" : "its"} tool and archive ${it} half an hour after ${many ? "their" : "its"} last change.`);
     case "grace": {
       const until = Math.max(0, ...items.map((i) => i.protected_until || 0));
       return until
-        ? say(`刚恢复过，${clock(until)} 之前不会归档。`, `just restored, so protected until ${clock(until)}.`)
-        : say(`刚恢复过，暂时不归档。`, `just restored, so left alone for now.`);
+        ? say(`刚恢复过${so}。${clock(until)} 之前，自动归档和批量归档都会跳过它。`, `Just restored${so}. Automatic and bulk archiving skip ${it} until ${clock(until)}.`)
+        : say(`刚恢复过${so}。请稍后再试。`, `Just restored${so}. Try again later.`);
     }
-    case "needed_by_fork": return say(`有较新的分叉会话还要用到它，没有动。`, `a newer fork still needs this conversation, so left alone.`);
-    case "not_old": return say(`挑选之后又用过，没有动。`, `used since you picked it, so left alone.`);
-    case "already_archived": return say(`已经归档过了。`, `already archived.`);
-    case "not_here": return say(`不在这台电脑上。`, `not on this computer.`);
-    case "not_found": return say(`找不到了。`, `can't be found any more.`);
-    default: return say(`没能归档。`, `could not be archived.`);
+    case "needed_by_fork": return say(`有较新的分叉会话还要用到它${so}。请先归档那个分叉会话。`, `A newer fork still needs ${it}${so}. Archive the fork first.`);
+    case "not_old": return say(`挑选之后又有修改${so}。`, `Changed since you picked ${it}${so}.`);
+    case "already_archived": return say("之前已经归档。", "Already archived.");
+    case "not_here": return say(`不在这台电脑上${so}。`, `Not on this computer${so}.`);
+    case "not_found": return say(count ? "已经找不到，未归档。" : "找不到这个会话。", `Can’t be found any more${so}.`);
+    // Stopped halfway before: its files may be under another name, or on a drive
+    // that is away, so nothing is said of them. The reason says what to do.
+    case "unfinished": return say(items[0].reason, items[0].reason);
+    // Anything at all: maybe the file can't be found, but it wasn't hibernut that removed it.
+    default: {
+      const safe = moving ? kept : L("hibernut 没有移除原文件。", many ? "hibernut didn’t remove the original files." : "hibernut didn’t remove the original file.");
+      return say((count ? (moving ? "未移动。" : "未归档。") : "") + safe, (count ? (moving ? "Not moved. " : "Not archived. ") : "") + safe);
+    }
   }
 }
 
-function archiveGroups(items, r, single) {
+/** alone: there is only one, so it isn't counted. named: what stands above says which. */
+function archiveGroups(items, r, { alone, named, moving }) {
   const by = new Map();
   for (const i of items) {
-    // Errors without a code of their own differ, so each kind is told apart.
-    const id = i.code === "other" ? "other\n" + i.reason : i.code;
+    // The reasons of these differ, so each kind is told apart.
+    const id = ["other", "unfinished"].includes(i.code) ? i.code + "\n" + i.reason : i.code;
     if (!by.has(id)) by.set(id, []);
     by.get(id).push(i);
   }
@@ -1664,12 +1845,16 @@ function archiveGroups(items, r, single) {
     const code = list[0].code;
     const names = h("ul", {}, list.map((i) => h("li", {}, h("span", {}, i.title || untitled()), " ", h("span", { class: "mono" }, shortId(i.id)))));
     return h("div", { class: "why" },
-      h("p", {}, archiveReason(code, single ? 0 : list.length, list, r), code === "other" && list[0].reason ? h("span", { class: "why-detail" }, list[0].reason) : null),
-      list.length > 5 ? h("details", {}, h("summary", {}, L("看看是哪些", "Show which")), names) : names);
+      h("p", {}, archiveReason(code, alone ? 0 : list.length, list, r, moving), code === "other" && list[0].reason ? h("span", { class: "why-detail" }, list[0].reason) : null),
+      named ? null : list.length > 5 ? h("details", {}, h("summary", {}, L("显示是哪些", "Show which")), names) : names);
   });
 }
 
-/** What came of archiving: {tone, title, body}. For the card, and for the dialog about a single one. */
+/**
+ * What came of archiving: {tone, title, body}. For the card, and for the dialog
+ * about a single one, of which `single` is the name. The title stands alone in a
+ * message on other pages, so it says first what failed.
+ */
 function archiveOutcome(j, req, single) {
   // Out of the compressed copies here, not out of a tool's folder.
   const moved = req && req.mode === "move";
@@ -1677,67 +1862,109 @@ function archiveOutcome(j, req, single) {
   const failed = r.failed || [];
   const skipped = [...(r.skipped_in_use || []), ...(r.skipped_grace || []), ...(r.skipped || [])];
   const count = (r.archived || []).length;
+  const alone = Boolean(single) || count + failed.length + skipped.length === 1;
   const tone = j.error || (failed.length && !count) ? "err" : failed.length || r.sync_error ? "warn" : count ? "ok" : "info";
-  const title = j.error
-    ? L("归档没有完成", "Archiving didn't finish")
-    : count
-      ? (moved ? L(`已移动 ${n(count)} 个会话`, `Moved ${sessionsN(count)}`) : L(`已归档 ${n(count)} 个会话`, `Archived ${sessionsN(count)}`)) + (r.freed > 0 ? L(`，释放 ${bytes(r.freed)}`, `, ${bytes(r.freed)} freed`) : "")
-      : failed.length
-        ? L(`${n(failed.length)} 个会话都没能归档`, failed.length === 1 ? "The session could not be archived" : `None of the ${n(failed.length)} sessions could be archived`)
+  const did = moved ? L("已移动", "Moved") : L("已归档", "Archived");
+  const freed = count && r.freed > 0 ? bytes(r.freed) : "";
+  const goesWell = !j.error && !failed.length && !r.sync_error;
+  const headline = () => {
+    if (j.error) {
+      return j.unstarted
+        ? (moved ? L("移动没有开始", "Moving didn’t start") : L("归档没有开始", "Archiving didn’t start"))
+        : single ? L(`归档「${single}」未完成`, `Archiving “${single}” didn’t finish`)
+          : moved ? L("移动未完成", "Moving didn’t finish") : L("归档未完成", "Archiving didn’t finish");
+    }
+    if (failed.length) {
+      const [zh, en] = moved ? ["移动", "move"] : ["归档", "archive"];
+      return count ? L(`${n(failed.length)} 个会话${zh}失败，${did} ${n(count)} 个`, `Couldn’t ${en} ${n(failed.length)} of ${sessionsN(failed.length + count)}`)
+        : single ? L(`${zh}「${single}」失败`, `Couldn’t ${en} “${single}”`)
+          : failed.length === 1 ? L(`1 个会话${zh}失败`, `Couldn’t ${en} ${alone ? "the" : "1"} session`)
+            : L(`${n(failed.length)} 个会话${zh}失败`, `Couldn’t ${en} any of the ${n(failed.length)} sessions`);
+    }
+    const what = count
+      ? did + (single ? L(`「${single}」`, ` “${single}”`) : L(` ${n(count)} 个会话`, ` ${sessionsN(count)}`))
+      : single ? L(`「${single}」没有归档`, `“${single}” wasn’t archived`)
         : skipped.length
-          ? L("没有归档任何会话", "Nothing was archived")
+          ? (moved ? L("没有移动任何会话", "Nothing was moved") : L("没有归档任何会话", "Nothing was archived"))
           : L("没有需要归档的旧会话", "No old sessions to archive");
+    return what + (r.sync_error ? (count ? L("，但同步失败", ", but couldn’t sync") : L("，同步也失败了", ", and the sync failed")) : freed && L(`，释放 ${freed}`, `, ${freed} freed`));
+  };
+  const unsynced = quoted((r.sync || []).filter((s) => s.error).map((s) => s.destination), "and") || L("备份位置", "the backup location");
+  const tally = [
+    ...(alone || !(failed.length || skipped.length) ? [] : [
+      `${did} ${n(count)}`, L(`跳过 ${n(skipped.length)}`, `Skipped ${n(skipped.length)}`), L(`失败 ${n(failed.length)}`, `Failed ${n(failed.length)}`)]),
+    freed && !goesWell ? L(`释放 ${freed}`, `Freed ${freed}`) : "",
+  ].filter(Boolean).join(" · ");
+  const groups = { alone, named: Boolean(single), moving: moved };
   const body = [
-    failed.length || skipped.length ? h("p", { class: "tally" }, L(`已归档 ${n(count)} · 跳过 ${n(skipped.length)} · 失败 ${n(failed.length)}`, `${n(count)} archived · ${n(skipped.length)} skipped · ${n(failed.length)} failed`)) : null,
+    tally ? h("p", { class: "tally" }, tally) : null,
     j.error ? h("p", { class: "selectable" }, j.error) : null,
-    archiveGroups(failed, r, single),
-    // Stopped as a whole: that is when people fear for their files the most.
-    failed.length || (j.error && !j.result) ? h("p", { class: "muted" }, single
-      ? L("原文件还在原处。", "Its original file is still where it was.")
-      : L("没归档成的会话，原文件都还在原处。", "Sessions that failed still have their original files where they were.")) : null,
-    archiveGroups(skipped, r, single),
+    // Stopped as a whole, so which were done isn't known here. That is when people fear for their files the most.
+    j.error && !j.result && !j.unstarted ? h("p", {}, moved
+      ? L("在备份位置确认有完整副本之前，本机的加密副本不会移除。", "An encrypted copy here is only removed once the backup location is known to have a complete one.")
+      : L("副本通过校验之前，不会移除任何原文件。", "No original is removed before its copy has passed the check.")) : null,
+    archiveGroups(failed, r, groups),
+    archiveGroups(skipped, r, groups),
     // Moving out needs the sync; then the failures above say it already.
-    r.sync_error && (count || r.mode !== "move")
+    r.sync_error && (count || !failed.length || r.mode !== "move")
       ? h("div", { class: "why" }, h("p", {},
           count
-            ? L("归档已经完成，但没能同步到备份位置。下次同步会再试。", "Archiving worked, but syncing to the backup location didn't. The next sync tries again.")
-            : L("另外，没能同步到备份位置。下次同步会再试。", "Syncing to the backup location didn't work either. The next sync tries again."),
+            ? r.mode === "move"
+              ? L(`归档已完成，但之后同步到${unsynced}失败。下次同步会再试。`, `Archiving worked, but a later sync with ${unsynced} failed. The next sync tries again.`)
+              : L(`归档已完成，副本保存在本机，但同步到${unsynced}失败。下次同步会再试。`, `Archived, with a copy on this computer, but couldn’t sync to ${unsynced}. The next sync tries again.`)
+            : failed.length
+              ? L(`同步到${unsynced}也失败了。下次同步会再试。`, `Couldn’t sync to ${unsynced} either. The next sync tries again.`)
+              : L(`同步到${unsynced}失败。下次同步会再试。`, `Couldn’t sync to ${unsynced}. The next sync tries again.`),
           h("span", { class: "why-detail" }, r.sync_error)))
       : null,
   ].flat().filter(Boolean);
-  return { tone, title, body, failed, skipped, count, sync: r.sync_error };
+  return { tone, title: headline(), body, failed, skipped, count, sync: r.sync_error };
+}
+
+/** What to send to try again what failed, or null. */
+function canRetry(done) {
+  if (!done) return null;
+  const { j, req } = done;
+  const failed = (j.result && j.result.failed) || [];
+  return j.error ? req : failed.length ? { ...(req || { batch: true }), keys: failed.map((f) => f.key) } : null;
 }
 
 function retryButton(done, before) {
-  const { j, req, single } = done;
-  const failed = (j.result && j.result.failed) || [];
-  const again = j.error ? req : failed.length ? { ...(req || { batch: true }), keys: failed.map((f) => f.key) } : null;
+  const { single } = done;
+  const again = canRetry(done);
   if (!again) return null;
   return h("button", {
     type: "button",
     class: "btn",
     id: "archive-retry",
-    disabled: working(),
+    ...jobWaits(),
     onclick: () => { if (before) before(); startArchive(again, single); },
-  }, failed.length > 1 ? L(`重试这 ${n(failed.length)} 个`, `Retry these ${n(failed.length)}`) : L("重试", "Retry"));
+  }, L("重试", "Try again"));
 }
 
+/** single: the name of the session, if it is about one and not about a selection. */
 async function startArchive(req, single) {
-  if (working()) return;
+  // Not if something else runs: this was confirmed, so the server's refusal has to be heard.
+  if (S.arc.starting || runJob.sending) return;
+  const about = single ? "archive:" + req.keys[0] : "archive";
+  const was = working() ? S.doing : null;
+  unsay(about);
+  S.doing = single ? { key: req.keys[0], what: "archive" } : was;
   S.arc.starting = true;
-  S.arc.done = null;
+  if (!single) S.arc.done = null;
   S.arc.step = "";
   paintArchiveRun(true);
   try {
     await api("/api/archive", { body: req });
   } catch (e) {
     S.arc.starting = false;
-    paintArchiveRun(true);
+    S.doing = was;
     if (e.code === KEY_UNSAVED) recoveryKeyDialog(() => startArchive(req, single));
-    else {
-      toast(L("没能开始归档：", "Couldn't start archiving: ") + e.message, "err");
-      if (e.status === 409) pollJob();
-    }
+    else if (single) toast(L(`归档「${single}」失败：`, `Couldn’t archive “${single}”: `) + e.message, "err", about);
+    // The card keeps what was ticked, to try it again. Without an answer, it isn't known whether it started.
+    else archiveDone({ error: e.message, unstarted: Boolean(e.status) }, req);
+    paintArchiveRun(true);
+    if (e.status === 409) pollJob();
     return;
   }
   keepArchive({ req, single });
@@ -1751,13 +1978,14 @@ function archiveDone(j, req, single) {
     recoveryKeyDialog(() => startArchive(req, single));
     return;
   }
-  keepArchive({ req, single, over: true, seen: Boolean(single) });
+  if (!j.unstarted) keepArchive({ req, single, over: true, seen: Boolean(single) });
   const res = j.result || {};
   for (const key of res.archived || []) markRows(key, { state: res.mode === "move" ? "moved" : "archived", is_put_away: true });
   if (S.woken && (res.archived || []).includes(S.woken.key)) S.woken = null;
   const out = archiveOutcome(j, req, single);
+  if ((res.sync || []).length && !out.sync) synced(res.sync);
   if (single) {
-    if (out.count && !out.sync) { toast(out.title, "ok"); return; }
+    if (out.count && !out.sync) { toast(out.title, "ok", "archive:" + req.keys[0]); return; }
     archiveProblem({ j, req, single }, out);
     return;
   }
@@ -1766,7 +1994,7 @@ function archiveDone(j, req, single) {
     announce(out.title);
     if (lastFocus) lastFocus = { id: "archive-result" }; // where to go on from, unless the focus is elsewhere by now
   }
-  else toast(out.title + (out.tone === "err" || out.tone === "warn" ? L("。详情见概览。", ". Details are in Overview.") : ""), out.tone === "ok" ? "ok" : out.tone === "info" ? "info" : "err");
+  else toast(out.title + (out.tone === "err" || out.tone === "warn" ? L("。详情见概览。", ". Details are in Overview.") : ""), out.tone === "ok" ? "ok" : out.tone === "info" ? "info" : "err", "archive");
 }
 
 const toneIcon = (tone) => h("span", { class: "tone " + tone }, IC[tone]());
@@ -1778,10 +2006,10 @@ function archiveProblem(done, out) {
   const okB = h("button", { type: "button", class: retry ? "btn ghost" : "btn", onclick: () => ctl.close(false) }, L("关闭", "Close"));
   ctl = openModal(h("div", { class: "dialog", role: "alertdialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
     h("h2", { id: "dlg-title", class: "with-ic" }, toneIcon(out.tone), out.title),
-    h("div", { class: "outcome" }, out.body.filter((x) => !x.classList.contains("tally"))),
+    h("div", { class: "outcome" }, out.body),
     h("div", { class: "actions" }, okB, retry)));
   // The page can't start anything until the job is over; this button can wait for that.
-  if (retry) retry.disabled = false;
+  if (retry) for (const a of ["aria-disabled", "data-tip"]) retry.removeAttribute(a);
   (retry || okB).focus({ preventScroll: true });
 }
 
@@ -1792,7 +2020,13 @@ function archiveRunHost() {
 function paintArchiveRun(find) {
   const host = $("archive-run");
   if (host) host.replaceChildren(...[archiveRunCard()].filter(Boolean));
-  for (const b of document.querySelectorAll("#put-away-now, #archive-now, #move-out-now, #backup-now, .sync-retry")) b.disabled = working();
+  // Trying again comes first, and a page has one blue button.
+  const review = $("put-away-now");
+  if (review) review.classList.toggle("ghost", review.dataset.ready !== "true" || Boolean(canRetry(S.arc.done)));
+  for (const b of document.querySelectorAll("#put-away-now, #archive-now, #move-out-now, #backup-now, .sync-retry")) {
+    for (const a of ["aria-disabled", "data-tip"]) b.removeAttribute(a);
+    for (const [k, v] of Object.entries(jobWaits())) b.setAttribute(k, v);
+  }
   if (find && S.page === "find") paintFindResults();
 }
 
@@ -1832,11 +2066,7 @@ function archiveRunCard() {
     out.failed.length || out.sync || done.j.error
       ? h("div", { class: "actions" },
           retryButton(done),
-          out.sync ? h("button", { type: "button", class: "btn ghost", disabled: working(), onclick: () => runJob("/api/sync", {}, (x) => {
-            const bad = x.error || syncErrors(x.result);
-            if (!bad) done.j.result.sync_error = null;
-            toast(bad || L("已同步", "Synced"), bad ? "err" : "ok");
-          }) }, L("立即同步", "Sync now")) : null)
+          out.sync ? h("button", { type: "button", class: "btn ghost", "data-f": "archive-sync", ...jobWaits(), onclick: () => syncNow(() => { done.j.result.sync_error = null; }) }, L("立即同步", "Sync now")) : null)
       : null);
 }
 
@@ -1866,7 +2096,7 @@ function putAwayOldNow(hibernated) {
     } catch (e) {
       body.replaceChildren(h("div", { class: "empty" },
         h("span", { class: "ic bad" }, IC.warn()),
-        h("span", { class: "h selectable" }, L("没能列出会话：", "Couldn't list the sessions: ") + e.message),
+        h("span", { class: "h selectable" }, L("读取会话失败：", "Couldn’t list the sessions: ") + e.message),
         h("button", { type: "button", class: "btn ghost sm", onclick: load }, L("重试", "Try again"))));
     }
   };
@@ -1881,7 +2111,7 @@ function fillReview(body, foot, p, move, ctl) {
   const rate = p.raw > 0 ? Math.min(1, p.freed / p.raw) : 0;
   const extra = Math.max(0, p.freed - p.raw);
   const boxes = [];
-  const all = h("input", { type: "checkbox", id: "review-all", onchange: () => { for (const b of boxes) b.checked = all.checked; count(); } });
+  const all = h("input", { type: "checkbox", id: "review-all", onchange: () => { for (const b of boxes) { b.checked = all.checked; b.closest(".pick-row").classList.toggle("off", !b.checked); } count(); } });
   const total = h("span", { class: "sheet-total", role: "status" });
   const go = h("button", {
     type: "button",
@@ -1889,7 +2119,7 @@ function fillReview(body, foot, p, move, ctl) {
     id: "review-go",
     onclick: () => {
       const keys = p.items.map((i) => i.key).filter((k) => picked.has(k));
-      if (!keys.length || working()) return;
+      if (!keys.length) return;
       ctl.close(true);
       startArchive(move ? { keys, mode: "move" } : { keys, batch: true, older_than_days: p.older_than_days });
     },
@@ -1903,35 +2133,67 @@ function fillReview(body, foot, p, move, ctl) {
     all.indeterminate = k > 0 && k < p.items.length;
     const frees = Math.round(sum * rate) + extra;
     total.textContent = k
-      ? L(`已选 ${n(k)} / ${n(p.items.length)} 个，共 ${bytes(sum)}`, `${n(k)} of ${n(p.items.length)} selected, ${bytes(sum)}`) + (frees > 0 ? L(`，约可释放 ${bytes(frees)}`, `, frees about ${bytes(frees)}`) : "")
+      ? L(`已选 ${n(k)} / ${n(p.items.length)} 个`, `${n(k)} of ${n(p.items.length)} selected`)
+        // The same figure twice says nothing.
+        + (bytes(sum) === bytes(frees) ? "" : L(`，共 ${bytes(sum)}`, `, ${bytes(sum)}`)) + (frees > 0 ? L(`，约可释放 ${bytes(frees)}`, `, frees about ${bytes(frees)}`) : "")
         + (extra > 0 ? L("（包括本机不再需要的旧副本）", " (including old copies no longer needed here)") : "")
       : L("没有选中会话", "Nothing selected");
     go.disabled = !k;
-    go.textContent = move ? L(`移动 ${n(k)} 个会话`, `Move ${sessionsN(k)}`) : L(`归档 ${n(k)} 个会话`, `Archive ${sessionsN(k)}`);
+    go.textContent = !k ? (move ? L("移动", "Move") : L("归档", "Archive")) : move ? L(`移动 ${n(k)} 个会话`, `Move ${sessionsN(k)}`) : L(`归档 ${n(k)} 个会话`, `Archive ${sessionsN(k)}`);
   };
-  const row = (it) => {
-    const box = h("input", { type: "checkbox", checked: true, value: it.key, onchange: count });
+  // The first question and the last answer tell a session better than its name.
+  const peek = async (it, host) => {
+    host.replaceChildren(h("span", { class: "muted" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
+    try {
+      const { meta: m } = await api("/api/session/" + encodeURIComponent(it.key));
+      host.replaceChildren(quoteOf(m) || h("span", { class: "muted" }, L("这个会话里没有可以预览的文字。", "There is no text in this session to preview.")));
+      host.dataset.done = "1";
+    } catch (e) {
+      host.replaceChildren(h("span", { class: "dlg-err" }, L("读取失败：", "Couldn’t read it: ") + e.message));
+    }
+  };
+  const row = (it, i) => {
+    const box = h("input", { type: "checkbox", checked: true, value: it.key, onchange: () => { mark(); count(); } });
+    const mark = () => line.classList.toggle("off", !box.checked);
     boxes.push(box);
-    return h("label", { class: "pick-row" },
-      box,
-      brandMark(it.agent, true),
-      h("span", { class: "grow" },
-        h("span", { class: "t" }, it.title || untitled()),
-        h("span", { class: "sub" },
-          h("span", { "data-tip": it.project || null }, it.project_name || L("无项目", "no project")),
-          h("span", { class: "mono" }, it.short_id),
-          h("span", {}, L(`修改于 ${fullTime(it.mtime)}`, `modified ${fullTime(it.mtime)}`)),
-          h("span", {}, L((/^[\x21-\x7e]/.test(it.destination) ? "存到 " : "存到") + it.destination, `to ${it.destination.replace(/^This /, "this ")}`)))),
-      h("span", { class: "size" }, bytes(it.size)));
+    const title = it.title || untitled();
+    const more = h("div", { class: "pick-more", id: `pick-${i}`, hidden: true });
+    const view = h("button", { type: "button", class: "btn quiet sm", "aria-expanded": "false", "aria-controls": `pick-${i}`, onclick: () => {
+      more.hidden = !more.hidden;
+      view.setAttribute("aria-expanded", String(!more.hidden));
+      name();
+      if (!more.hidden && !more.dataset.done) peek(it, more);
+    } });
+    const name = () => {
+      view.textContent = more.hidden ? L("查看", "View") : L("收起", "Hide");
+      view.setAttribute("aria-label", `${view.textContent} ${title}`);
+    };
+    name();
+    const line = h("div", { class: "pick-row" },
+      h("div", { class: "pick-line" },
+        h("label", {},
+          box,
+          brandMark(it.agent, true),
+          h("span", { class: "grow" },
+            h("span", { class: "t", "data-tip": `ID ${it.short_id}` }, title),
+            h("span", { class: "sub" },
+              h("span", { "data-tip": it.project || null }, it.project_name || L("无项目", "no project")),
+              " · ", L(`修改于 ${fullTime(it.mtime)}`, `modified ${fullTime(it.mtime)}`),
+              // Nothing else tells these apart.
+              it.title ? null : [" · ", h("span", { class: "mono" }, it.short_id)])),
+          h("span", { class: "size" }, bytes(it.size))),
+        view),
+      more);
+    return line;
   };
+  const until = (i) => (i.code === "grace" ? i.protected_until : 0);
   const heldPart = held.length
     ? h("section", { class: "held" },
         h("h3", {}, L(`这次不动（${n(held.length)}）`, `Left alone this time (${n(held.length)})`)),
-        h("ul", {}, held.map((i) => h("li", {},
+        held.some(until) ? h("p", { class: "fine" }, L("刚恢复过的会话，到所示时间之前不会自动归档或批量归档。", "Automatic and bulk archiving skip a session that was just restored until the time shown.")) : null,
+        h("ul", {}, held.map((i) => h("li", { class: until(i) ? "until" : null },
           h("span", { class: "t" }, i.title || untitled(), " ", h("span", { class: "mono muted" }, shortId(i.id))),
-          h("span", { class: "muted" }, i.code === "grace" && i.protected_until
-            ? L(`刚恢复过，${clock(i.protected_until)} 之前不会归档`, `Just restored, protected until ${clock(i.protected_until)}`)
-            : i.reason)))))
+          h("span", { class: "muted" }, until(i) ? L(`到 ${clock(until(i))}`, `Until ${clock(until(i))}`) : i.reason)))))
     : null;
 
   if (!p.items.length) {
@@ -1941,14 +2203,15 @@ function fillReview(body, foot, p, move, ctl) {
         h("span", { class: "h" }, move ? L("没有可以移动的会话", "No sessions to move") : L("没有可以归档的旧会话", "No old sessions to archive")),
         move ? null : h("span", {}, L(`超过 ${p.older_than_days} 天未修改的会话会列在这里。`, `Sessions not modified for ${p.older_than_days}+ days are listed here. `), AGE_RULE())),
       heldPart].filter(Boolean));
-    foot.replaceChildren(h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, L("关闭", "Close")));
+    foot.replaceChildren(h("div", { class: "actions" }, h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, L("关闭", "Close"))));
     return;
   }
   body.replaceChildren(...[
     h("div", { class: "sheet-intro" },
-      h("p", {}, move
-        ? L(`这些会话已经压缩在本机。移动后只在「${p.destination}」保留加密副本，恢复时要能连上它。`, `These are compressed on this computer. After moving, the only encrypted copy is in “${p.destination}”, and restoring needs that location.`)
-        : [L(`超过 ${p.older_than_days} 天未修改的会话。${AGE_RULE()}`, `Sessions not modified for ${p.older_than_days}+ days. ${AGE_RULE()} `), archivePlace(p)]),
+      h("p", { class: "place-line" }, move ? movePlace() : archivePlace(p)),
+      h("p", { class: "fine" }, move
+        ? L("这些会话现在加密保存在本机。", "They are now stored encrypted on this computer.")
+        : L(`超过 ${p.older_than_days} 天未修改的会话。${AGE_RULE()}`, `Sessions not modified for ${p.older_than_days}+ days. ${AGE_RULE()}`)),
       archiveWarnings(p)),
     h("label", { class: "pick-all" }, all, h("span", {}, L("全选", "Select all"))),
     h("div", { class: "pick-list" }, p.items.map(row)),
@@ -2109,7 +2372,7 @@ function requestsBanner() {
   return pending.map((r) =>
     h("div", { class: "req" }, IC.warn(),
       h("span", {}, h("strong", {}, L("AI 请求：", "AI request: ")), r.summary),
-      h("button", { type: "button", class: "btn sm", disabled: working(), onclick: () => decide(r.id, "approve") }, L("允许", "Allow")),
+      h("button", { type: "button", class: "btn sm", ...jobWaits(), onclick: () => decide(r.id, "approve") }, L("允许", "Allow")),
       h("button", { type: "button", class: "btn ghost sm", disabled: Boolean(S.job && S.job.running && S.job.kind === "request"), onclick: () => decide(r.id, "deny") }, L("拒绝", "Deny"))));
 }
 
@@ -2117,13 +2380,15 @@ async function decide(id, action) {
   if (action === "deny") {
     try {
       await api(`/api/requests/${id}/deny`, { body: {} });
-      toast(L("已拒绝", "Denied"), "info");
-    } catch (e) { toast(L("没能拒绝：", "Couldn't deny it: ") + e.message, "err"); }
+      toast(L("已拒绝", "Denied"), "info", "request:" + id);
+    } catch (e) { toast(L("拒绝失败：", "Couldn’t deny it: ") + e.message, "err", "request:" + id); }
     refresh();
     return;
   }
+  const failed = L("执行失败：", "Couldn’t do it: ");
+  const about = "request:" + id;
   runJob(`/api/requests/${id}/approve`, {}, (j) =>
-    toast(j.error ? L("失败：", "Failed: ") + j.error : (j.result && j.result.result) || L("已完成", "Done"), j.error ? "err" : "ok"));
+    toast(j.error ? failed + j.error : (j.result && j.result.result) || L("已完成", "Done"), j.error ? "err" : "ok", about), { failed, about });
 }
 
 // --------------------------------------------------------------- Unified Find (Recall + Sessions + 1-Step Restore + Isolated Delete)
@@ -2271,9 +2536,10 @@ async function loadProjects() {
     S.projects = r.projects;
     S.projectLabels = projectLabels(r.projects);
   } catch (e) {
-    toast(L("项目列表没有加载出来：", "Couldn't load the list of projects: ") + e.message, "err");
+    toast(L("读取项目列表失败：", "Couldn’t load the list of projects: ") + e.message, "err", "projects");
     return;
   }
+  unsay("projects");
   const sel = $("find-project");
   if (sel && document.activeElement !== sel) sel.replaceWith(projectSelect());
 }
@@ -2415,7 +2681,7 @@ async function runRecall(more) {
   f.loading = false;
   if (S.page === "find") {
     paintFindResults();
-    announce(f.error ? L("搜索出错", "The search failed") : !f.res.hits.length ? L("没有找到", "Nothing found") : onlyAlike(f.res.hits) ? noExactText(f.res.query) : foundText(f.res.hits, f.limit));
+    announce(f.error ? L("搜索失败", "The search didn’t work") : !f.res.hits.length ? L("没有找到", "Nothing found") : onlyAlike(f.res.hits) ? noExactText(f.res.query) : foundText(f.res.hits, f.limit));
   }
 }
 
@@ -2423,29 +2689,30 @@ function enableMemoryModel() {
   return runJob("/api/memory/enable", {}, (j) => {
     const err = jobError(j);
     if (err) {
-      toast(j.stage && j.stage !== "download" ? L("语义模型已下载，但索引没有完成", "The model is there, but indexing didn't finish") : L("语义模型没有下载成功", "The semantic model wasn't downloaded"), "err");
+      toast(j.stage && j.stage !== "download" ? L("语义模型已下载，但建立索引失败", "The semantic model is downloaded, but indexing didn’t finish") : L("下载语义模型失败", "Couldn’t download the semantic model"), "err", "memory");
       return;
     }
     indexingDone(j.result && j.result.backfill, L("语义搜索已启用", "Semantic search is on"));
-  });
+  }, { failed: L("下载语义模型失败：", "Couldn’t download the semantic model: "), about: "memory" });
 }
 
 function startMemoryBackfill() {
+  const failed = L("建立索引失败：", "Couldn’t finish indexing: ");
   return runJob("/api/memory/backfill", {}, (j) => {
     const err = jobError(j);
-    if (err) { toast(L("索引没有完成：", "Indexing didn't finish: ") + (err.msg || ""), "err"); return; }
+    if (err) { toast(failed + (err.msg || ""), "err", "memory"); return; }
     indexingDone(j.result, L("索引已是最新", "The index is up to date"));
-  });
+  }, { failed, about: "memory" });
 }
 
 /** What an indexing job really got done. */
 function indexingDone(r, ok) {
-  if (r && r.paused) toast(L("hibernut 已暂停，索引没有继续。点「继续」可以取消暂停。", "hibernut is paused, so indexing stopped. Press Resume to go on."), "info");
+  if (r && r.paused) toast(L("hibernut 已暂停，索引没有继续。点「继续」可以取消暂停。", "hibernut is paused, so indexing stopped. Press Resume to go on."), "info", "memory");
   else {
     const failed = r && r.failed ? r.failed.length : 0;
-    const but = failed ? L(`，但有 ${n(failed)} 个会话没能处理`, `, but ${enPl(failed, "session")} couldn't be processed`) : "";
+    const but = failed ? L(`，但有 ${n(failed)} 个会话处理失败`, `, but ${enPl(failed, "session")} couldn’t be processed`) : "";
     const more = r && r.remaining_sessions > 0 ? L("。语义索引会在后台继续建立", ". The semantic index is being built in the background") : "";
-    toast((more ? L("会话已读取", "Sessions are read") : ok) + but + more, failed ? "info" : "ok");
+    toast((more ? L("会话已读取", "Sessions are read") : ok) + but + more, failed ? "info" : "ok", "memory");
   }
   if (S.find.q.trim()) runRecall();
 }
@@ -2455,9 +2722,9 @@ async function resumeMemory() {
   const everything = Boolean(S.ov && S.ov.paused);
   if (everything) {
     const yes = await ask({
-      title: L("取消 hibernut 的暂停？", "Resume hibernut?"),
-      body: L("hibernut 现在整体处于暂停状态。取消后，索引会继续，自动备份和自动归档也会按你的设置恢复运行。", "hibernut is paused as a whole. If you resume it, indexing goes on, and so do automatic backup and archiving as you have set them."),
-      ok: L("取消暂停", "Resume"),
+      title: L("让 hibernut 继续运行？", "Resume hibernut?"),
+      body: L("hibernut 现在整体暂停。继续运行后，除了建立索引，自动备份和自动归档也会按你的设置恢复。", "All of hibernut is paused. Resuming it continues indexing, and also automatic backup and archiving as you have set them."),
+      ok: L("继续运行", "Resume"),
       cancel: L("保持暂停", "Stay paused"),
     });
     if (!yes) return;
@@ -2466,7 +2733,7 @@ async function resumeMemory() {
     if (everything) await api("/api/settings", { body: { key: "paused", value: false } });
     await api("/api/memory/pause", { body: { paused: false } });
   } catch (e) {
-    toast(L("没能继续：", "Couldn't resume: ") + e.message, "err");
+    toast(L("继续运行失败：", "Couldn’t resume: ") + e.message, "err", "memory");
     return;
   }
   await startMemoryBackfill();
@@ -2515,8 +2782,9 @@ function askPathGoneRecovery(oldPath, go, dir = "", problem = "") {
       chooseBtn.disabled = true;
       try {
         const r = await api("/api/pick-folder", { body: { project: true } });
+        unsay("folder");
         if (r && r.path) inp.value = r.path;
-      } catch (e) { toast(e.message, "err"); }
+      } catch (e) { toast(e.message, "err", "folder"); }
       chooseBtn.disabled = false;
       if (ctl.modal.isConnected) inp.focus({ preventScroll: true });
     },
@@ -2553,33 +2821,46 @@ function surfaceWokenResult(item, res) {
     title: res.title || (item.meta && item.meta.title) || item.title || "",
     cmd: res.resume || null,
     context: findContext(),
+    // Under this row or card, and where that was, in case it leaves the list.
+    from: item.key || key,
+    spot: rowsCache.items.findIndex((r) => r.key === item.key),
   };
   const now = { state: "local", is_put_away: false, here: true, ...(res.resume ? { resume: res.resume } : {}) };
   for (const a of res.also_restored || []) markRows(a.key, { state: "local", is_put_away: false, here: true });
   if (!item.key || key === item.key) markRows(key, now);
-  const name = short(S.woken.title || untitled());
+  const name = nameOf({ title: S.woken.title, id: item.session_id });
   const said = res.already_local
     ? L(`「${name}」就在这台电脑上`, `“${name}” is on this computer already`)
     : L(`已恢复「${name}」`, `Restored “${name}”`);
-  if (S.page === "find") paintFindResults();
   const t = openTranscript.now;
+  // The button that was used is replaced by another one; go on from the receipt.
+  const a = document.activeElement;
+  const used = !t && a && (a.getAttribute("aria-busy") === "true" || (a === document.body && lastFocus));
+  if (S.page === "find") paintFindResults();
   if (t) {
     if (key === t.key) trWoken(t, now);
-    toast(said, "ok");
+    toast(said, "ok", "restore:" + key);
     return;
   }
-  if (S.page !== "find") { toast(said, "ok"); return; }
-  announce(said);
+  if (S.page !== "find") { toast(said, "ok", "restore:" + key); return; }
   const card = $("wake-banner");
   if (!card) return;
+  if (used) {
+    card.focus({ preventScroll: true });
+    lastFocus = { id: "wake-banner" };
+  } else announce(said);
   card.scrollIntoView({ block: "nearest" });
-  if (lastFocus) lastFocus = { id: "wake-banner" };
 }
 
 /** Restore one. If its project folder is gone, ask for the new one and go on. gone: that folder, once it was asked. */
 async function restoreJob(item, path, body, gone) {
   const retry = (old) => (dir) => restoreJob(item, path, { ...body, project_dir: dir }, old);
-  S.waking = item.key;
+  const was = working() ? S.doing : null;
+  const name = nameOf(item);
+  const failed = L(`恢复「${name}」失败：`, `Couldn’t restore “${name}”: `);
+  const about = "restore:" + item.key;
+  S.doing = { key: item.key, what: "restore" };
+  unsay(about);
   const t = openTranscript.now;
   if (t) t.problem = "";
   const sent = runJob(path, body, (j) => {
@@ -2595,24 +2876,22 @@ async function restoreJob(item, path, body, gone) {
     }
     if (err) {
       // In a conversation it says so until the next try.
-      if (t && t === openTranscript.now && t.key === item.key) { t.problem = err.msg; trInfo(t); } else toast(L("恢复失败：", "Couldn’t restore: ") + err.msg, "err");
+      if (t && t === openTranscript.now && t.key === item.key) { t.problem = err.msg; trInfo(t); }
+      else toast(failed + err.msg, "err", about);
       return;
     }
     surfaceWokenResult(item, j.result || {});
-  });
+  }, { failed, about });
   // It is sending now, and then it runs, or couldn't be started.
   if (t) trInfo(t);
   trHead(t);
-  await sent;
-  if (!working()) S.waking = "";
+  // Refused: whatever else is running goes on.
+  if (!(await sent)) S.doing = was;
   trHead(openTranscript.now);
 }
 
-const waking = (key) => S.waking === key && working();
-const restoreLabel = (key) => (waking(key) ? [h("span", { class: "spin" }), L("正在恢复…", "Restoring…")] : L("恢复", "Restore"));
-
 function wakeSession(item) {
-  if (!item || !item.key) return;
+  if (!item || !item.key || working()) return;
   // Not /api/restore: this one also knows what to do if the session is here already.
   restoreJob(item, "/api/wake", { key: item.key });
 }
@@ -2622,23 +2901,28 @@ function sessionFacts({ title, project, id, agent, size, mtime }) {
   return h("div", { class: "dlg-box facts" },
     h("span", { class: "t" }, title || untitled()),
     h("span", { class: "sub mono" }, project || L("无项目", "no project")),
-    h("span", { class: "sub" }, [(AG[agent] || {}).name, `ID ${shortId(id)}`, bytes(size), mtime ? L(`修改于 ${fullTime(mtime)}`, `modified ${fullTime(mtime)}`) : null].filter(Boolean).join(" · ")));
+    h("span", { class: "sub" }, [(AG[agent] || {}).name, `ID ${shortId(id)}`, bytes(size), mtime ? L(`修改于 ${fullTime(mtime)}`, `modified ${fullTime(mtime)}`) : null]
+      .filter(Boolean).map((x, i) => [i ? " · " : null, h("span", { class: "nb" }, x)])));
 }
 
 async function putAwaySession(item) {
   if (!item || !item.key || working()) return;
   const req = { keys: [item.key] };
+  const name = nameOf(item);
+  const about = "archive:" + item.key;
+  const fail = (why) => toast(L(`归档「${name}」失败：`, `Couldn’t archive “${name}”: `) + why, "err", about);
+  unsay(about);
   let p;
   try {
     p = await api("/api/archive/preview", { body: req });
   } catch (e) {
-    toast(L("没能查看这个会话：", "Couldn't check this session: ") + e.message, "err");
+    fail(e.message);
     return;
   }
   const it = p.items[0];
   if (!it) {
     const why = [...p.skipped_in_use, ...p.skipped_grace, ...p.skipped];
-    toast(why.length ? archiveReason(why[0].code, 0, why, {}) : L("这个会话现在不能归档", "This session can't be archived now"), "info");
+    fail(why.length ? archiveReason(why[0].code, 0, why, {}) : L("请稍后再试。", "Try again later."));
     refresh();
     return;
   }
@@ -2646,34 +2930,52 @@ async function putAwaySession(item) {
     title: L("归档这个会话？", "Archive this session?"),
     extra: [
       sessionFacts({ ...it, id: it.id }),
-      h("p", {}, L("先备份并校验，再移除原文件。", "It is backed up and checked, then the original is removed. "), archivePlace(p),
+      h("p", { class: "place-line" }, archivePlace(p, true)),
+      h("p", { class: "fine" }, L("先备份并校验，再移除原文件。", "It is backed up and checked first, and only then is the original removed."),
         p.freed > 0 ? L(`约可释放 ${bytes(p.freed)}。`, ` Frees about ${bytes(p.freed)}.`) : ""),
       archiveWarnings(p),
     ],
     ok: L("归档", "Archive"),
   });
-  if (yes) startArchive(req, true);
+  if (yes) startArchive(req, name);
 }
 
-// Mandatory Two-Step Permanent Delete Confirmation
+/** What goes with a session that is deleted, in the order of how near it is. */
+function deletedParts(r) {
+  const tool = (AG[r.agent] || AG.claude).name;
+  const late = failing();
+  const places = destNames();
+  return [
+    r.state === "local" ? L(`${tool} 会话目录里的原文件（${n(r.files || 1)} 个）`, `The original in ${tool}’s session folder (${enPl(r.files || 1, "file")})`) : null,
+    r.state === "archived"
+      ? L("本机的归档副本和所有历史版本", "The archived copy and every version on this computer")
+      // There may be none, and this page can't tell.
+      : L("本机保存的历史版本（如果有）", "Any versions kept on this computer"),
+    places.length ? L(`备份位置${quoted(places, "and")}里的加密副本`, `The encrypted copies in ${quoted(places, "and")}`)
+      + (late.length
+        ? L(`（上次同步${quoted(late, "and")}失败，那里的副本会在下次同步成功时删除）`, ` (the last sync with ${quoted(late, "and")} failed, so the copies there are deleted at the next successful sync)`)
+        : places.length > 1
+          ? L("（现在连不上的，在下次同步成功时删除）", " (any that can’t be reached now: at the next successful sync)")
+          : L("（现在连不上的话，在下次同步成功时删除）", " (at the next successful sync if it can’t be reached now)")) : null,
+    L("搜索索引中的内容", "Its entry in the search index"),
+  ].filter(Boolean);
+}
+
+/** Two steps, and in neither does Enter delete anything unless the red button has the focus. */
 async function confirmPermanentDelete(r) {
   const facts = () => sessionFacts({ ...(r.meta || {}), id: r.session_id, agent: r.agent, size: r.size, mtime: r.mtime });
-  const tool = (AG[r.agent] || AG.claude).name;
-  const gone = [
-    r.state === "local" ? L(`${tool} 会话目录里的原文件（${n(r.files || 1)} 个）`, `The original in ${tool}'s session folder (${enPl(r.files || 1, "file")})`) : null,
-    L("这台电脑上的压缩副本和所有历史版本", "Compressed copies and all earlier versions on this computer"),
-    hasDest() ? L(`备份位置「${destName()}」里的加密副本（现在连不上的话，下次同步时删除）`, `Encrypted copies in “${destName()}” (at the next sync if it can't be reached now)`) : null,
-    L("搜索索引里的内容", "What the search index has of it"),
-  ].filter(Boolean);
+  const final = () => h("p", { class: "final" }, L("删除后无法恢复。", "This can’t be undone."));
+  // What other computers backed up of it isn't this one's to delete.
+  const others = S.devices.length > 1;
 
   const step1 = await ask({
     title: L("永久删除这个会话？", "Permanently delete this session?"),
     extra: [
       facts(),
-      h("div", {}, h("p", {}, L("会删除：", "This removes:")), h("ul", { class: "plain" }, gone.map((x) => h("li", {}, x)))),
-      h("p", {}, r.state === "local"
-        ? L("删除后无法恢复。只是想腾出空间的话，归档就够了：仍能搜索，也能恢复。", "It can't be undone. If you only need space, archive it instead: it stays searchable and restorable.")
-        : L("删除后无法恢复。", "It can't be undone.")),
+      h("div", {}, h("p", {}, L("将永久删除：", "This permanently deletes:")), h("ul", { class: "plain" }, deletedParts(r).map((x) => h("li", {}, x)))),
+      final(),
+      others ? h("p", {}, L("如果在其他电脑上也用过这个会话，那些电脑备份的版本不会删除。", "If this session was used on another computer too, the versions backed up there are not deleted.")) : null,
+      r.state === "local" ? h("p", {}, L("如果只想腾出空间，可以改为归档：会话仍能搜索，也能恢复。", "If you only need the space, archive it instead: it can still be searched and restored.")) : null,
     ],
     ok: L("继续删除…", "Continue to delete…"),
     ghostDanger: true,
@@ -2688,99 +2990,130 @@ async function confirmPermanentDelete(r) {
       id: "del-final-btn",
       class: "btn danger",
       disabled: true,
-      "data-dlg-ok": "1",
       onclick: () => { if (arm.checked) ctl.close(true); },
     }, L("永久删除", "Delete permanently"));
     arm.addEventListener("change", () => { finalBtn.disabled = !arm.checked; });
     const cancelBtn = h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, L("取消", "Cancel"));
 
     const dlg = h("div", { class: "dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title-2" },
-      h("h2", { id: "dlg-title-2" }, L("再确认一次", "Confirm once more")),
+      h("h2", { id: "dlg-title-2" }, others
+        ? L("永久删除这个会话和本机备份的所有副本？", "Delete this session and every copy this computer made?")
+        : L("永久删除这个会话和所有副本？", "Delete this session and every copy?")),
       facts(),
+      final(),
       h("label", { class: "check wrap" },
         arm,
-        h("span", {}, L("我确认永久删除原文件和所有备份副本，不可恢复", "I understand the original and all backups will be permanently erased"))),
+        h("span", {}, others
+          ? L("我了解本机备份的所有副本都会删除，无法恢复", "I understand that every copy this computer made is deleted and can’t be recovered")
+          : L("我了解 hibernut 不会再保留任何副本，也无法恢复", "I understand that hibernut keeps no copy and can’t recover it"))),
       h("div", { class: "actions" }, cancelBtn, finalBtn));
     ctl = openModal(dlg, (v) => resolve(Boolean(v)));
-    arm.focus({ preventScroll: true });
+    cancelBtn.focus({ preventScroll: true });
   });
   if (!step2) return;
 
+  const name = nameOf(r);
+  const about = "delete:" + r.key;
+  const failed = L(`删除「${name}」失败：`, `Couldn’t delete “${name}”: `);
+  unsay(about);
   runJob("/api/delete", { keys: [r.key] }, (j) => {
+    const fail = (why) => toast(failed + why, "err", about);
     const err = jobError(j);
-    if (err) { toast(L("没能删除：", "Couldn't delete it: ") + (err.msg || ""), "err"); return; }
+    // Stopped on the way, so part of it may be gone.
+    if (err) return toast(L(`删除「${name}」未完成：`, `Deleting “${name}” didn’t finish: `) + (err.msg || ""), "err", about);
     const res = j.result || {};
-    if (Array.isArray(res.skipped_in_use) && res.skipped_in_use.length) {
-      toast(L("没有删除：这个会话正在使用，先关闭它再试", "Not deleted: this session is in use. Close it first, then try again"), "err");
-      return;
-    }
-    if (Array.isArray(res.skipped_other) && res.skipped_other.length) {
-      toast(L("没有删除：", "Not deleted: ") + res.skipped_other[0][1], "err");
-      return;
-    }
+    if ((res.skipped_in_use || []).length) return fail(L("会话正在使用，什么都没有删除。请在工具里关闭它，最后一次修改满半小时后再删除。", "it is in use, so nothing was deleted. Close it in its tool and delete it half an hour after its last change."));
+    if ((res.skipped_other || []).length) return fail(res.skipped_other[0][1]);
     if (S.open === r.key) S.open = "";
     if (S.woken && S.woken.key === r.key) S.woken = null;
-    toast(
-      res.freed > 0
-        ? L(`已永久删除，释放 ${bytes(res.freed)}`, `Permanently deleted, freeing ${bytes(res.freed)}`)
-        : L("已永久删除", "Permanently deleted"),
-      "ok",
-    );
-  });
+    const late = res.not_synced || [];
+    // By itself, because it stays until a sync works or someone closes it.
+    if (late.length) {
+      toast(L(`同步${quoted(late, "and")}失败，「${name}」在那里的副本会在下次同步成功时删除。`, `Couldn’t sync with ${quoted(late, "and")}, so the copies of “${name}” there are deleted at the next successful sync.`), "err", "copies:" + r.key);
+    } else if (hasDest()) synced();
+    toast(res.freed > 0
+      ? L(`已永久删除，释放 ${bytes(res.freed)}`, `Permanently deleted, freeing ${bytes(res.freed)}`)
+      : L("已永久删除", "Permanently deleted"), "ok", about);
+  }, { failed, about });
 }
 
-/** What to do next with a session that was restored. */
+/** What has to be known about a session that was restored: how long it stays, and what couldn't be told. */
 const wokenNotes = (w) => [
-  w.cleanup_days ? L(`请尽快继续：Claude Code 会删除超过 ${n(w.cleanup_days)} 天未修改的会话。已归档的副本会保留。`, `Continue it soon: Claude Code deletes sessions not modified for ${n(w.cleanup_days)}+ days. The archived copy stays.`) : null,
   w.cmd ? null : L(`打开 ${(AG[w.agent] || AG.claude).name} 就能继续这个会话。`, `Open ${(AG[w.agent] || AG.claude).name} to continue this session.`),
+  w.cleanup_days ? L(`请尽快继续：Claude Code 会删除超过 ${n(w.cleanup_days)} 天未修改的会话。已归档的副本会保留。`, `Continue it soon: Claude Code deletes sessions not modified for ${n(w.cleanup_days)}+ days. The archived copy stays.`) : null,
+  w.protected_until ? L(`${clock(w.protected_until)} 之前不会自动归档。`, `Not auto-archived before ${clock(w.protected_until)}.`) : null,
+  (w.also_restored || []).length ? L(
+    `它接着${w.also_restored.map((a) => `「${a.title || untitled()}」`).join("")}往下聊，所以也一起恢复了。`,
+    `${quoted(w.also_restored.map((a) => a.title || untitled()), "and")} ${w.also_restored.length === 1 ? "was" : "were"} restored too, because this session continues from there.`) : null,
+  w.verified ? null : L("没有和现在内容一致的备份可以核对。", "There is no backup of the present content to check it against."),
 ].filter(Boolean);
 
-/** The receipt of a restore. It belongs to the search it was made in and goes with it. */
-function wakeBannerCard() {
+/**
+ * The receipt of a restore, where it was asked for. It belongs to the search it
+ * was made in and goes with it. inside: under a row or in a card that has the title.
+ */
+function wakeBannerCard(inside) {
   const w = S.woken;
   if (!w) return null;
-  if (w.context !== findContext()) { S.woken = null; return null; }
   const fact = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
-  const files = w.already_local
-    ? L("就在这台电脑上，没有改动任何文件", "Already on this computer, nothing was written")
-    : L(`${n(w.files)} 个文件，${bytes(w.bytes)}`, `${enPl(w.files, "file")}, ${bytes(w.bytes)}`)
-      + (w.skipped_same ? L(`（另有 ${n(w.skipped_same)} 个本来就一样）`, ` (${n(w.skipped_same)} more ${w.skipped_same === 1 ? "was" : "were"} the same already)`) : "");
-  return h("section", { class: "card wake-banner", id: "wake-banner", tabindex: "-1", "aria-label": L("恢复结果", "Restore receipt") },
+  const name = short(w.title || untitled());
+  const other = w.key !== w.from; // an earlier version, as a session of its own
+  // A page has one blue button: that of the row opened since, or of the version picker.
+  const second = S.open && !S.find.q.trim() && (S.open !== w.from || S.mode === "versions");
+  const title = w.already_local
+    ? (inside ? L("已在这台电脑上，没有改动任何文件", "Already on this computer. Nothing was changed") : L(`「${name}」已在这台电脑上，没有改动任何文件`, `“${name}” is already on this computer. Nothing was changed`))
+    : other ? L("已另存为新会话", "Saved as a new session")
+      : inside ? L("已恢复到这台电脑", "Restored to this computer") : L(`已恢复「${name}」`, `Restored “${name}”`);
+  const files = L(`${n(w.files)} 个，${bytes(w.bytes)}`, `${enPl(w.files, "file")}, ${bytes(w.bytes)}`)
+    + (w.skipped_same ? L(`（另有 ${n(w.skipped_same)} 个本来就一样）`, ` (${n(w.skipped_same)} more ${w.skipped_same === 1 ? "was" : "were"} the same already)`) : "");
+  const proof = [
+    w.path ? fact(L("位置", "Path"), h("span", { class: "mono selectable" }, w.path)) : null,
+    w.already_local ? null : fact(L("文件", "Files"), files),
+    w.verified ? fact(L("校验", "Check"), [h("span", { class: "good" }, L("和备份一致", "Matches the backup")), w.hash ? h("span", { class: "mono selectable hash" }, "BLAKE3 " + w.hash) : null]) : null,
+  ].flat().filter(Boolean);
+  return h("section", { class: "wake-banner", id: "wake-banner", tabindex: "-1", "aria-label": L("恢复结果", "Restore receipt") },
     h("div", { class: "run-head" },
       toneIcon("ok"),
-      h("span", { class: "t" }, w.already_local
-        ? L(`「${w.title || untitled()}」就在这台电脑上`, `“${w.title || untitled()}” is on this computer`)
-        : L(`已恢复「${w.title || untitled()}」`, `Restored “${w.title || untitled()}”`)),
+      h("span", { class: "t" }, title),
       h("button", {
         type: "button",
         class: "icon-btn",
+        "data-f": "woken-close",
         "aria-label": L("关闭提示", "Dismiss"),
-        onclick: () => { S.woken = null; paintFindResults(); },
+        onclick: () => {
+          S.woken = null;
+          paintFindResults();
+          // Back to the row or card it was in.
+          const at = [...$("find-results").querySelectorAll("[data-key]")].find((x) => x.dataset.key === w.from);
+          const to = at && (at.matches(".row") ? at : at.querySelector(".t"));
+          if (to) to.focus({ preventScroll: true });
+        },
       }, IC.close())),
-    h("dl", { class: "receipt" },
-      w.path ? fact(L("位置", "Path"), h("span", { class: "mono selectable" }, w.path)) : null,
-      fact(L("文件", "Files"), files),
-      (w.also_restored || []).length ? fact(L("一起恢复", "Also restored"), L(
-        `${w.also_restored.map((a) => `「${a.title || untitled()}」`).join("")}，它接着那里往下聊`,
-        `${w.also_restored.map((a) => `“${a.title || untitled()}”`).join(", ")}, which it continues from`)) : null,
-      fact(L("校验", "Check"), w.verified
-        ? h("span", { class: "good", "data-tip": w.hash ? "BLAKE3 " + w.hash : null }, L("BLAKE3 校验通过，和备份一致", "BLAKE3 verified, matches the backup"))
-        : L("没有和现在内容一致的备份可以核对", "No backup of the present content to check against")),
-      w.protected_until ? fact(L("保护", "Protected"), L(`${clock(w.protected_until)} 之前不会被自动归档`, `Not auto-archived before ${clock(w.protected_until)}`)) : null,
-      w.cmd ? fact(onPowerShell() ? pasteIntoPS() : L("续聊", "Resume"), h("code", { class: "cmd", id: "wake-cmd-text" }, w.cmd)) : null),
-    wokenNotes(w).map((x) => h("p", { class: "muted" }, x)),
-    h("div", { class: "actions" },
-      w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
-      h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open conversation"))));
+    w.cmd ? h("div", { class: "woken-go" },
+      onPowerShell() ? h("span", { class: "muted" }, pasteIntoPS()) : null,
+      h("code", { class: "cmd selectable", id: "wake-cmd-text" }, w.cmd),
+      h("button", { type: "button", class: second ? "btn ghost" : "btn", id: "copy-resume", "data-f": "woken-copy", onclick: () => copy(w.cmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")),
+      // Its own row or card has this button too.
+      inside && !other ? null : h("button", { type: "button", class: "btn ghost", "data-f": "woken-open", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open conversation"))) : null,
+    h("div", { class: "woken-notes" }, wokenNotes(w).map((x) => h("p", {}, x))),
+    proof.length ? h("details", { class: "proof", open: Boolean(w.open), ontoggle: (e) => { w.open = e.target.open; } },
+      h("summary", { "data-f": "woken-proof" }, L("文件与校验", "Files and check")),
+      h("dl", { class: "receipt" }, proof)) : null);
 }
+
+/** Whether the receipt of a restore goes with this row or card. */
+const wokenAt = (key) => Boolean(S.woken && S.woken.from === key);
+/** Whether that receipt has the resume command of this session, and the button for it. */
+const wokenTells = (key) => Boolean(wokenAt(key) && S.woken.key === key && S.woken.cmd);
 
 function sessionRow(r) {
   const open = S.open === r.key;
   const putAway = isPutAway(r.state, r);
   // Archiving is among the actions of an open row.
   const act = putAway
-    ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${r.key}`, disabled: working(), onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
-    : r.resume
+    ? jobButton(r.key, "restore", "ghost sm", `act:${r.key}`, L("恢复", "Restore"), () => wakeSession(r))
+    : doing(r.key) ? jobButton(r.key, doing(r.key), "ghost sm", `act:${r.key}`)
+    : r.resume && !wokenTells(r.key)
       ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${r.key}`, onclick: stop(() => copy(r.resume, resumeCopied())) }, L("复制续聊命令", "Copy resume command"))
       : null;
 
@@ -2803,11 +3136,9 @@ function sessionRow(r) {
     h("span", { class: "t" }, (r.meta && r.meta.title) || L("(无标题)", "(untitled)")),
     h("span", { class: "sub" }, [(r.meta && r.meta.project && projLabel(r.meta.project)) || L("无项目", "no project"), r.here === false ? r.device_label : null, bytes(r.size)].filter(Boolean).join(" · "))),
   archivedPill(r.state, r),
-  h("span", { class: "row-end" + (act ? " has-act" : "") }, h("span", { class: "when", "data-tip": fullTime(r.mtime) }, ago(r.mtime)), act));
+  h("span", { class: "row-end" + (act ? " has-act" : "") + (doing(r.key) ? " busy" : "") }, h("span", { class: "when", "data-tip": fullTime(r.mtime) }, ago(r.mtime)), act));
 
-  const out = [row];
-  if (open) out.push(detail(r));
-  return out;
+  return [row, open ? detail(r) : wokenAt(r.key) ? wakeBannerCard(true) : null].filter(Boolean);
 }
 
 /** The rest of what an open row shows. */
@@ -2919,13 +3250,20 @@ function versionPicker(r, vs) {
         ? L("将另存为新会话，当前会话不受影响。", "Saves as a new session without modifying the current one.")
         : L("Antigravity 将恢复为该历史版本（恢复前自动备份当前状态）。", "Restores this version (current state is backed up first).")),
     h("div", { class: "actions" },
-      h("button", { type: "button", class: "btn", "data-f": `ver-save:${r.key}`, disabled: working(), onclick: () => doVersion(r, asNew) },
+      h("button", { type: "button", class: "btn", "data-f": `ver-save:${r.key}`, ...jobWaits(), onclick: () => doVersion(r, asNew) },
         asNew ? L("另存此版本", "Save version as new") : L("恢复此版本", "Restore version")),
       h("button", { type: "button", class: "btn ghost", "data-f": `version:${r.key}`, onclick: () => {
         const v = vs.find((x) => x.id === S.ver);
         openTranscript(r, { version: S.ver, note: v ? L(`这是 ${when(v.created)} 的版本。`, `This is the version of ${when(v.created)}.`) : "" });
       } }, L("查看此版本", "View this version")),
       h("button", { type: "button", class: "btn ghost", onclick: () => { S.mode = "idle"; paintFindResults(); focusIn("find-results", `more:${r.key}`); } }, L("取消", "Cancel"))));
+}
+
+/** How a conversation began and how it ended, to tell which one it is. */
+function quoteOf(m) {
+  const says = (role, text) => (text ? h("span", {}, h("span", { class: "who" }, roleName(role)), plainMd(text)) : null);
+  const { first_user: asked, last_reply: answer } = m || {};
+  return asked || answer ? h("div", { class: "quote" }, says("user", asked), says("assistant", answer)) : null;
 }
 
 /** The focus to an element painted just now, by its data-f. */
@@ -2937,27 +3275,28 @@ function focusIn(host, f) {
 function detail(r) {
   const d = S.detail && S.detail.key === r.key ? S.detail : null;
   const putAway = isPutAway(r.state, r);
-  const busy = working();
-  const resumeCmd = putAway ? null : (d && d.resume) || r.resume || (S.woken && S.woken.key === r.key ? S.woken.cmd : null);
+  const receipt = wokenAt(r.key) ? wakeBannerCard(true) : null;
+  const resumeCmd = putAway || wokenTells(r.key) ? null : (d && d.resume) || r.resume;
+  // The blue button is that of the receipt, if it has one.
+  const main = receipt && S.woken.cmd ? "ghost" : "";
   const versions = (d && d.versions) || [];
-  const says = (role, text) => (text ? h("span", {}, h("span", { class: "who" }, roleName(role)), plainMd(text)) : null);
-  const { first_user: asked, last_reply: answer } = r.meta || {};
 
   return h("div", { class: "detail" },
-    asked || answer ? h("div", { class: "quote" }, says("user", asked), says("assistant", answer)) : null,
+    quoteOf(r.meta),
+    receipt,
     S.mode === "versions" && versions.length
       ? versionPicker(r, versions)
       : h("div", { class: "actions" },
           putAway
-            ? h("button", { type: "button", class: "btn" + (waking(r.key) ? " working" : ""), "data-f": `act-open:${r.key}`, disabled: busy, onclick: () => wakeSession(r) }, restoreLabel(r.key))
-            : resumeCmd ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, onclick: () => copy(resumeCmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
+            ? jobButton(r.key, "restore", main, `act-open:${r.key}`, L("恢复", "Restore"), () => wakeSession(r))
+            : resumeCmd ? h("button", { type: "button", class: main ? "btn ghost" : "btn", "data-f": `act-open:${r.key}`, onclick: () => copy(resumeCmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
           h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: () => openTranscript(r) }, L("查看对话", "Open conversation")),
-          !putAway && r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `archive:${r.key}`, disabled: busy, onclick: () => putAwaySession(r) }, L("归档…", "Archive…")) : null,
+          !putAway && r.here !== false ? jobButton(r.key, "archive", "ghost", `archive:${r.key}`, L("归档…", "Archive…"), () => putAwaySession(r)) : null,
           moreMenu(`more:${r.key}`, [
             ...takeItems(r.key),
             ...(versions.length > 1 ? [{ id: "versions", label: L("历史版本…", "Versions…"), run: () => { S.mode = "versions"; S.ver = ""; paintFindResults(); focusIn("find-results", `ver:${S.ver}`); } }] : []),
             // One of another computer's can only be deleted there.
-            ...(r.state === "remote" ? [] : [null, { id: "delete", label: L("永久删除…", "Delete permanently…"), danger: true, disabled: busy, run: () => confirmPermanentDelete(r) }]),
+            ...(r.state === "remote" ? [] : [null, { id: "delete", label: L("永久删除…", "Delete permanently…"), danger: true, job: true, run: () => confirmPermanentDelete(r) }]),
           ])),
     sessionData(r, d, resumeCmd));
 }
@@ -2973,14 +3312,14 @@ async function copyBrief(r) {
   put.catch(() => {});
   let b;
   try { b = await got; } catch (e) {
-    toast(L("没能读取这个会话：", "Couldn't read this session: ") + e.message, "err");
+    toast(L("复制失败：", "Couldn’t copy it: ") + e.message, "err", "copy");
     return;
   }
   try { await put; } catch {
-    toast(L("没能复制到剪贴板", "Couldn't copy it to the clipboard"), "err");
+    toast(L("复制失败，剪贴板不可用", "Couldn’t copy it: the clipboard isn’t available"), "err", "copy");
     return;
   }
-  toast(L(`已复制 ${n(b.included)} / ${n(b.total)} 条消息。密码和密钥已遮盖，粘贴前请再检查一遍`, `Copied ${n(b.included)} of ${enPl(b.total, "message")}. Passwords and keys are masked, but check the text before you paste it`), "ok");
+  toast(L(`已复制 ${n(b.included)} / ${n(b.total)} 条消息。密码和密钥已遮盖，粘贴前请再检查一遍`, `Copied ${n(b.included)} of ${enPl(b.total, "message")}. Passwords and keys are masked, but check the text before you paste it`), "ok", "copy");
 }
 
 function doVersion(r, asNew) {
@@ -3296,11 +3635,13 @@ function memoryHitCard(group, idx, alike) {
           hit.ts ? [" · ", h("span", { "data-tip": fullTime(hit.ts) }, ago(hit.ts))] : null)),
       h("div", { class: "mem-hit-acts" },
         isPutAway(hit.state, hit)
-          ? h("button", { type: "button", class: "btn ghost sm", "data-f": `act:${hitKey}`, disabled: working(), onclick: () => wakeSession(hit) }, L("恢复", "Restore"))
-          : hit.resume
+          ? jobButton(hit.key, "restore", "ghost sm", `act:${hitKey}`, L("恢复", "Restore"), () => wakeSession(hit))
+          : hit.resume && !wokenTells(hit.key)
             ? h("button", { type: "button", class: "btn quiet sm muted", "data-f": `act:${hitKey}`, onclick: () => copy(hit.resume, resumeCopied()) }, L("复制续聊命令", "Copy resume command"))
             : null,
         h("button", { type: "button", class: "btn ghost sm", "data-f": `open:${hitKey}`, onclick: show }, L("查看对话", "Open conversation")))),
+    // Right below the button, however much was found.
+    wokenAt(hit.key) ? wakeBannerCard(true) : null,
     h("div", { class: "mem-hit-body" },
       hitNote[reason] && !alike ? h("p", { class: "mem-note" }, hitNote[reason]()) : null,
       open
@@ -3368,7 +3709,11 @@ function paintFindResults(hostEl) {
   const f = ae && host.contains(ae) ? ae.dataset.f : null;
   const row = ae && host.contains(ae) ? ae.dataset.key : null;
   const id = ae && host.contains(ae) ? ae.id : "";
-  host.replaceChildren(...[wakeBannerCard(), ...(S.find.q.trim() ? recallResults() : sessionList())].flat(Infinity).filter(Boolean));
+  if (S.woken && S.woken.context !== findContext()) S.woken = null;
+  const found = (S.find.q.trim() ? recallResults() : sessionList()).flat(Infinity).filter(Boolean);
+  const shown = found.some((x) => x.matches("#wake-banner") || x.querySelector("#wake-banner"));
+  // What it belongs to isn't in the list.
+  host.replaceChildren(...(shown ? [] : [wakeBannerCard()].filter(Boolean)), ...found);
   paintMem();
   host.setAttribute("aria-busy", String(Boolean(S.find.q.trim() && S.find.loading)));
   const again = f
@@ -3385,7 +3730,7 @@ const emptyCard = (icon, title, ...rest) => h("section", { class: "card" }, h("d
 function recallResults() {
   const f = S.find;
   if (f.error) {
-    return [emptyCard(h("span", { class: "ic bad" }, IC.warn()), L("搜索出错：", "The search failed: ") + f.error,
+    return [emptyCard(h("span", { class: "ic bad" }, IC.warn()), L("搜索失败：", "Couldn’t search: ") + f.error,
       h("button", { type: "button", class: "btn ghost sm", "data-f": "retry", onclick: () => runRecall() }, L("重试", "Try again")))];
   }
   const res = f.res;
@@ -3452,7 +3797,7 @@ function sessionList() {
   if (rowsCache.error && !stale) {
     card.append(h("div", { class: "empty" },
       h("span", { class: "ic bad" }, IC.warn()),
-      h("span", { class: "h selectable" }, L("会话列表没有加载出来：", "Couldn't load the sessions: ") + rowsCache.error),
+      h("span", { class: "h selectable" }, L("读取会话失败：", "Couldn’t load the sessions: ") + rowsCache.error),
       h("button", { type: "button", class: "btn ghost sm", "data-f": "retry", onclick: () => loadRows() }, L("重试", "Try again"))));
   } else if (rowsCache.loading || (!items.length && (stale || (scanning && !filtered)))) {
     card.append(h("div", { class: "loading" }, h("span", { class: "spin" }), rowsCache.loading || stale ? L("加载中…", "Loading…") : L("正在扫描会话…", "Scanning sessions…")));
@@ -3472,7 +3817,13 @@ function sessionList() {
   } else {
     card.setAttribute("aria-busy", String(stale));
     if (filtered) card.append(h("div", { class: "rows-count" }, stale ? L("加载中…", "Loading…") : `${sessionsN(rowsCache.total)} · ${filterText()}`));
-    for (const r of items) card.append(...sessionRow(r));
+    // With a filter, what was restored may be gone from the list. Its receipt stays where it was.
+    const spot = S.woken && !items.some((r) => wokenAt(r.key)) ? S.woken.spot : -1;
+    items.forEach((r, i) => {
+      if (i === spot) card.append(wakeBannerCard());
+      card.append(...sessionRow(r));
+    });
+    if (spot >= items.length) card.append(wakeBannerCard());
     if (rowsCache.total > items.length) {
       card.append(h("div", { class: "more" },
         L(`已显示 ${n(items.length)} / ${n(rowsCache.total)}`, `Showing ${n(items.length)} of ${n(rowsCache.total)}`),
@@ -3696,7 +4047,7 @@ function trHead(t) {
   const act = !r || t.version ? "" : away ? "restore" : r.resume ? "resume" : "";
   const off = act === "restore" && working();
   const sub = r ? [(r.meta.project && projLabel(r.meta.project)) || L("无项目", "No project"), ...(t.version ? [] : [ago(r.mtime), away ? L("已归档", "Archived") : null].filter(Boolean))] : null;
-  const sig = JSON.stringify([S.lang, t.key, title, sub, act, off, waking(t.key), t.version]);
+  const sig = JSON.stringify([S.lang, t.key, title, sub, act, off, doing(t.key), t.version]);
   if (trHead.sig === sig) return;
   trHead.sig = sig;
   $("drawer-title").textContent = title;
@@ -3710,8 +4061,7 @@ function trHead(t) {
   const f = acts.contains(document.activeElement) ? document.activeElement.dataset.f : null;
   acts.replaceChildren(...[
     act === "restore"
-      // Not `disabled`, which would lose the focus to the page behind.
-      ? h("button", { type: "button", class: "btn" + (waking(t.key) ? " working" : ""), "data-f": "drawer-act", "aria-disabled": off ? "true" : null, onclick: () => { if (!working()) wakeSession({ ...r, key: t.key }); } }, restoreLabel(t.key))
+      ? jobButton(t.key, "restore", "", "drawer-act", L("恢复", "Restore"), () => wakeSession({ ...r, key: t.key }))
       : act === "resume"
         ? h("button", { type: "button", class: "btn ghost", "data-f": "drawer-act", onclick: () => copy(r.resume, resumeCopied()) }, L("复制续聊命令", "Copy resume command"))
         : null,
@@ -3764,7 +4114,7 @@ async function trLoad(t, tools, place) {
     body.removeAttribute("aria-busy");
     if (t.data) {
       trInfo(t);
-      toast(L("切换失败：", "Couldn’t switch tool messages: ") + e.message, "err");
+      toast(L("切换失败：", "Couldn’t switch tool messages: ") + e.message, "err", "tools");
       return;
     }
     t.failed = true;
@@ -3784,6 +4134,7 @@ async function trLoad(t, tools, place) {
   // What was opened in full stays so.
   const full = new Map(t.data ? t.data.turns.filter((x) => x.full).map((x) => [x.index, x]) : []);
   data.turns = data.turns.map((x) => full.get(x.index) || x);
+  unsay("tools");
   t.data = data;
   t.tools = tools;
   t.switched = switched;
@@ -3875,10 +4226,11 @@ function trNode(t, i) {
               b.disabled = true;
               try {
                 await trWhole(t, x);
+                unsay("whole");
                 if (node.isConnected) node.replaceWith(trNode(t, trPos(t, x.index)));
               } catch (err) {
                 b.disabled = false;
-                toast(L("完整内容没有加载出来：", "Couldn't load all of it: ") + err.message, "err");
+                toast(L("读取完整内容失败：", "Couldn’t load all of it: ") + err.message, "err", "whole");
               }
             },
           }, L("显示全部", "Show all of it")))
@@ -4163,7 +4515,7 @@ async function trFindGo(t, i) {
   const x = t.data.turns[trPos(t, m.index)];
   if (!hit() && x.clipped && !x.full) {
     // Further into a long message than what came with the conversation.
-    try { await trWhole(t, x); } catch (e) { toast(L("完整内容没有加载出来：", "Couldn't load all of it: ") + e.message, "err"); }
+    try { await trWhole(t, x); unsay("whole"); } catch (e) { toast(L("读取完整内容失败：", "Couldn’t load all of it: ") + e.message, "err", "whole"); }
     if (openTranscript.now !== t || !t.found || t.found.list[t.cur] !== m) return;
     if (!node()) trShow(t, m.index, "start");
     node().replaceWith(trNode(t, trPos(t, m.index)));
@@ -4491,7 +4843,7 @@ function archivingRows(c) {
       ? settingsRow(
           L("之前归档在本机的会话", "Sessions archived here earlier"),
           L(`还有 ${n(earlier)} 个压缩在本机。可以把它们也移动到${quoted(names, "and")}。`, `${sessionsN(earlier)} ${earlier === 1 ? "is" : "are"} still compressed on this computer. You can move ${earlier === 1 ? "it" : "them"} to ${quoted(names, "and")} too.`),
-          h("button", { type: "button", class: "btn ghost sm", id: "move-out-now", disabled: working(), onclick: () => putAwayOldNow(true) }, L("挑选并移动…", "Review and move…")),
+          h("button", { type: "button", class: "btn ghost sm", id: "move-out-now", ...jobWaits(), onclick: () => putAwayOldNow(true) }, L("挑选并移动…", "Review and move…")),
         )
       : null,
     schedulerRow(c),
@@ -4524,7 +4876,7 @@ function backupRows(c) {
       h("span", { class: "sub wrap" }, where, h("br"), last,
         st.error ? [h("br"), h("span", { class: "danger-text selectable" }, L("同步失败：", "Couldn’t sync: "), st.error)] : null),
       h("span", { class: "actions" },
-        h("button", { type: "button", class: "btn ghost sm", "data-f": "sync:" + d.name, disabled: working(), onclick: syncNow }, st.error ? L("重试", "Try again") : L("同步", "Sync")),
+        h("button", { type: "button", class: "btn ghost sm", "data-f": "sync:" + d.name, ...jobWaits(), onclick: () => syncNow() }, st.error ? L("重试", "Try again") : L("同步", "Sync")),
         h("button", { type: "button", class: "btn ghost sm", "data-f": "remove:" + d.name, onclick: () => removeDest(d.name) }, L("移除…", "Remove…"))),
     );
   });
@@ -4640,11 +4992,11 @@ function advancedRows(c) {
         onclick: () => runJob("/api/prune", {}, (j) => {
           // Versions can go without freeing anything yet: others may use the same data.
           const { versions_removed: gone = 0, bytes_freed: freed = 0 } = j.result || {};
-          toast(j.error || [
+          toast(j.error ? L("清理失败：", "Couldn’t clean up: ") + j.error : [
             gone ? L(`已删除 ${n(gone)} 个历史版本`, `Deleted ${enPl(gone, "version")}`) : "",
             freed ? L(`${gone ? "" : "已"}腾出 ${bytes(freed)}`, `${gone ? "freed" : "Freed"} ${bytes(freed)}`) : "",
-          ].filter(Boolean).join(L("，", ", ")) || L("没有可以清理的历史版本", "No versions to clean up"), j.error ? "err" : "ok");
-        }),
+          ].filter(Boolean).join(L("，", ", ")) || L("没有可以清理的历史版本", "No versions to clean up"), j.error ? "err" : "ok", "prune");
+        }, { failed: L("清理失败：", "Couldn’t clean up: "), about: "prune" }),
       }, L("清理", "Clean up")),
     ),
     settingsRow(
@@ -4655,7 +5007,7 @@ function advancedRows(c) {
     settingsRow(
       L("校验备份", "Verify backups"),
       L("把保存的每个版本解密一遍，确认内容完好。", "Decrypts every saved version to make sure its content is intact."),
-      h("button", { type: "button", class: "btn ghost sm", id: "verify-now", onclick: () => runJob("/api/verify", {}, verified) }, L("校验", "Verify")),
+      h("button", { type: "button", class: "btn ghost sm", id: "verify-now", onclick: () => runJob("/api/verify", {}, verified, { failed: L("校验失败：", "Couldn’t verify: "), about: "verify" }) }, L("校验", "Verify")),
     ),
     settingsRow(
       L("会话文件夹", "Session folders"),
@@ -4802,15 +5154,16 @@ async function confirmMemoryRebuild() {
     ok: L("重建", "Rebuild"),
   });
   if (!yes) return;
+  const failed = L("重建索引失败：", "Couldn’t rebuild the index: ");
   runJob("/api/memory/rebuild", {}, (j) => {
     const err = jobError(j);
-    if (err) { toast(L("重建没有完成：", "Rebuilding didn't finish: ") + (err.msg || ""), "err"); return; }
+    if (err) { toast(failed + (err.msg || ""), "err", "memory"); return; }
     indexingDone(j.result, L("搜索索引已重建", "The search index has been rebuilt"));
-  });
+  }, { failed, about: "memory" });
 }
 
 async function reveal(what) {
-  try { await api("/api/reveal", { body: { what } }); } catch (e) { toast(e.message, "err"); }
+  try { await api("/api/reveal", { body: { what } }); unsay("reveal"); } catch (e) { toast(e.message, "err", "reveal"); }
 }
 
 /** What runs in the background, in words. */
@@ -4868,7 +5221,7 @@ function autoToggle(c) {
     disabled: !has,
     onclick: async () => {
       if (on) return setKey("auto-backup", "off");
-      try { if (c.paused) await api("/api/settings", { body: { key: "paused", value: "off" } }); } catch (e) { return toast(e.message, "err"); }
+      try { if (c.paused) await api("/api/settings", { body: { key: "paused", value: "off" } }); } catch (e) { return toast(L("保存失败：", "Couldn’t save: ") + e.message, "err", "save"); }
       setKey("auto-backup", "on");
     },
   });
@@ -4878,9 +5231,10 @@ function autoToggle(c) {
 function verified(j) {
   const bad = (j.result && j.result.problems) || [];
   if (j.error || !bad.length) {
-    toast(j.error || L(`${n(j.result.snapshots)} 个版本全部完好`, `All ${enPl(j.result.snapshots, "version")} intact`), j.error ? "err" : "ok");
+    toast(j.error ? L("校验失败：", "Couldn’t verify: ") + j.error : L(`${n(j.result.snapshots)} 个版本全部完好`, `All ${enPl(j.result.snapshots, "version")} intact`), j.error ? "err" : "ok", "verify");
     return;
   }
+  unsay("verify");
   ask({
     title: L(`发现 ${n(bad.length)} 个问题`, `Found ${enPl(bad.length, "problem")}`),
     extra: [
@@ -4896,9 +5250,12 @@ function verified(j) {
 async function checkUpdate() {
   S.checkingUpdate = true;
   paint();
-  try { S.update = await api("/api/update/check", { body: {} }); } catch (e) { toast(e.message, "err"); }
+  let bad = "";
+  try { S.update = await api("/api/update/check", { body: {} }); } catch (e) { bad = e.message; }
   S.checkingUpdate = false;
-  if (S.update && S.update.error) toast(L("检查更新失败：", "Couldn’t check for updates: ") + S.update.error, "err");
+  bad ||= (S.update && S.update.error) || "";
+  unsay("update");
+  if (bad) toast(L("检查更新失败：", "Couldn’t check for updates: ") + bad, "err", "update");
   else if (S.update && !S.update.available) toast(L(`已是最新版本（${S.update.current}）`, `Up to date (${S.update.current})`), "ok");
   paint();
 }
@@ -4914,12 +5271,13 @@ async function openUpdate() {
     ok: L("更新", "Update"),
   });
   if (!yes) return;
+  const failed = L("更新失败：", "Couldn’t update: ");
   runJob("/api/update/install", {}, (j) => {
-    if (j.error) return toast(L("更新失败：", "Update failed: ") + j.error, "err");
+    if (j.error) return toast(failed + j.error, "err", "update");
     const r = j.result || {};
     if (r.kind !== "cli") { S.restarting = r.version; waitForRestart(); }
-    else toast(L(`已更新到 ${r.version}，重启后生效`, `Updated to ${r.version}. Restart hibernut to use it.`), "ok");
-  });
+    else toast(L(`已更新到 ${r.version}，重启后生效`, `Updated to ${r.version}. Restart hibernut to use it.`), "ok", "update");
+  }, { failed, about: "update" });
 }
 
 async function waitForRestart() {
@@ -4940,9 +5298,10 @@ async function waitForRestart() {
 async function setKey(key, value) {
   try {
     await api("/api/settings", { body: { key, value } });
+    unsay("save");
     await refresh();
   } catch (e) {
-    toast(L("保存失败：", "Couldn’t save: ") + e.message, "err");
+    toast(L("保存失败：", "Couldn’t save: ") + e.message, "err", "save");
     paint(); // or a list would go on showing what wasn't saved
   }
 }
@@ -4957,8 +5316,17 @@ async function removeDest(name) {
   if (!yes) return;
   try {
     await api("/api/destinations/" + encodeURIComponent(name), { method: "DELETE" });
-  } catch (e) { toast(e.message, "err"); }
-  refresh();
+    unsay("remove:" + name);
+  } catch (e) {
+    toast(L(`移除「${name}」失败：`, `Couldn’t remove “${name}”: `) + e.message, "err", "remove:" + name);
+    refresh();
+    return;
+  }
+  // At once, for when refreshing fails.
+  if (S.ov && S.ov.destinations) S.ov.destinations = S.ov.destinations.filter((d) => d.name !== name);
+  await refresh();
+  // No sync will reach what is there any more, so that is over. What waits for another location isn't.
+  if (!failing().length) synced();
 }
 
 async function mcpInstall(targets) {
@@ -4966,12 +5334,13 @@ async function mcpInstall(targets) {
   try {
     r = await api("/api/mcp/install", { body: { targets } });
   } catch (e) {
-    toast(L("添加失败：", "Couldn’t add it: ") + e.message, "err");
+    toast(L("添加失败：", "Couldn’t add it: ") + e.message, "err", "mcp");
     return;
   }
+  unsay("mcp");
   const bad = r.results.find((x) => !x.ok);
   if (!bad) {
-    toast(r.results.map((x) => x.text).join(L("；", "; ")), "ok");
+    toast(r.results.map((x) => x.text).join(L("；", "; ")), "ok", "mcp");
     return;
   }
   const yes = await ask({
@@ -5010,7 +5379,7 @@ function locationAdded(r) {
   S.destError = S.onb.error = "";
   S.passSet = true;
   refresh(); // so that it is listed while the first backup runs
-  runJob("/api/backup", {}, (j) => backupDone(j, !r.joined), true);
+  runJob("/api/backup", {}, (j) => backupDone(j, !r.joined), { ...backupFailed(), wait: true });
   if (r.joined) {
     // Said in a dialog: a recovery key saved before is no longer the right one.
     ask({
@@ -5061,8 +5430,9 @@ function folderField() {
       choose.disabled = true;
       try {
         const r = await api("/api/pick-folder", { body: {} });
+        unsay("folder");
         if (r.path) fill(r.path);
-      } catch (e) { toast(e.message, "err"); }
+      } catch (e) { toast(e.message, "err", "folder"); }
       choose.disabled = false;
     },
   }, L("选择…", "Choose…"));
@@ -5286,6 +5656,7 @@ async function loadUsage() {
       u.reqs = reqs;
     }
     u.error = "";
+    unsay("usage");
     // Drawing again would close a list someone has open. One that only has the focus, as after
     // a click on a name in a table, isn't open.
     const ae = document.activeElement;
@@ -5296,7 +5667,7 @@ async function loadUsage() {
   } catch (e) {
     if (seq !== loadUsage.seq) return;
     if (u.stale || !u.data) Object.assign(u, { data: null, reqs: null, error: e.message });
-    else toast(e.message, "err");
+    else toast(e.message, "err", "usage");
   }
   u.stale = false;
   if (S.page === "usage") paintUsage(firstNew);
@@ -6210,13 +6581,13 @@ function openShareModal(scope) {
 
   const copyImage = () => {
     const instead = L("无法复制图片，请改用「下载 PNG」", "Couldn’t copy the image. Use “Download PNG” instead");
-    if (!(navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined")) { toast(instead, "err"); return; }
+    if (!(navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined")) { toast(instead, "err", "image"); return; }
     // The picture is still being made when it is handed over: WebKit only lets a
     // page write to the clipboard during the click, not once the picture is done.
     const png = new Promise((ok, no) => canvas.toBlob((blob) => (blob ? ok(blob) : no(new Error("no image"))), "image/png"));
     navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(
-      () => toast(L("图片已复制", "Image copied"), "ok"),
-      () => toast(instead, "err"),
+      () => toast(L("图片已复制", "Image copied"), "ok", "image"),
+      () => toast(instead, "err", "image"),
     );
   };
 
@@ -6313,7 +6684,7 @@ function openShareModal(scope) {
             onclick: (e) => {
               try { e.currentTarget.href = canvas.toDataURL("image/png"); } catch {
                 e.preventDefault();
-                toast(L("生成图片失败，请再试一次", "Couldn’t make the image. Try again"), "err");
+                toast(L("生成图片失败，请再试一次", "Couldn’t make the image. Try again"), "err", "image");
               }
             },
           }, L("下载 PNG", "Download PNG")),
@@ -6383,6 +6754,8 @@ function go(page, patch) {
   // A receipt belongs to the page it was shown on.
   if (S.page === "find" && normPage(page) !== "find") S.woken = null;
   S.page = normPage(page);
+  // Said in full there.
+  if (S.page === "home" || S.page === "settings") unsay("archive");
   history.replaceState(null, "", "#" + S.page);
   S.moreOpen = "";
   if (!patch || patch.open === undefined) S.open = "";
@@ -6475,10 +6848,11 @@ async function loadSettings() {
       fetchMemory().catch(() => S.mem.status),
       api("/api/key/passphrase").then((r) => r.set, () => S.passSet),
     ]);
+    unsay("load");
   } catch (e) {
     // With nothing to show, the page says so instead of loading for ever.
     if (!S.settings && S.page === "settings") return refresh();
-    toast(e.message, "err");
+    toast(e.message, "err", "load");
   }
   if (S.page === "settings") paint();
 }
@@ -6490,7 +6864,7 @@ async function refresh(auto) {
       api("/api/requests"),
       api("/api/devices"),
       S.page === "settings"
-        ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err"); return S.settings; })
+        ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err", "load"); return S.settings; })
         : S.settings,
       api("/api/update").catch(() => S.update),
       fetchMemory().catch(() => S.mem.status),
@@ -6504,7 +6878,7 @@ async function refresh(auto) {
       S.lost = true;
       $("main").replaceChildren(h("div", { class: "empty" },
         h("span", { class: "ic bad" }, IC.plug()),
-        h("span", { class: "h selectable" }, L("页面没有加载出来：", "Couldn't load the page: ") + e.message),
+        h("span", { class: "h selectable" }, L("读取页面失败：", "Couldn’t load the page: ") + e.message),
         h("button", { type: "button", class: "btn ghost sm", onclick: () => refresh() }, L("重试", "Try again"))));
     }
     S.scanTimer ||= setTimeout(() => { S.scanTimer = null; refresh(true); }, 3000);
@@ -6513,6 +6887,12 @@ async function refresh(auto) {
   // Nothing of the page is left to bring up to date: show it anew.
   const back = S.lost;
   S.lost = false;
+  if (S.settings) unsay("load");
+  // A sync that failed may have been made up for in the background.
+  const places = S.ov.destinations || [];
+  for (const t of untilSynced()) {
+    if (places.length && places.every((d) => !d.error && d.last_sync > t.at)) dropToast(t);
+  }
   if (S.ov.lang) S.lang = S.ov.lang;
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 1500);
@@ -6634,7 +7014,8 @@ document.addEventListener("keydown", (e) => {
     } else if (e.key === "Enter") {
       const a = document.activeElement;
       if (a && a.tagName === "INPUT" && a.type !== "checkbox") return;
-      if (a && (a.tagName === "BUTTON" || a.tagName === "A") && S.dlg.el.contains(a)) return;
+      // Its own button, or that of a message beside the dialog.
+      if (a && (a.tagName === "BUTTON" || a.tagName === "A" || a.tagName === "SUMMARY") && (S.dlg.el.contains(a) || $("toasts").contains(a))) return;
       e.preventDefault();
       S.dlg.ok();
     } else if (e.key === "Tab") {

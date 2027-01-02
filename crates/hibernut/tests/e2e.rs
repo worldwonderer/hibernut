@@ -2323,8 +2323,11 @@ fn an_unfinished_session_isnt_deleted() {
     a.index.kv_set(&format!("unfinished:{key}"), &note.to_string()).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let r = a.delete(std::slice::from_ref(&key), &no_progress);
+    // Nor archived, and then nobody is told that the original is in place.
+    let put_away = a.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress);
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let r = r.unwrap();
+    assert_eq!(put_away.unwrap().failed.iter().map(|f| f.code).collect::<Vec<_>>(), ["unfinished"]);
     assert!(r.deleted.is_empty() && r.skipped_other.len() == 1);
     a.scan(&no_progress).unwrap();
     assert!(file.exists());
@@ -3002,7 +3005,10 @@ fn removing_a_location_while_others_are_away() {
     std::fs::rename(&usb, w.base.join("away2")).unwrap();
     let e = a.remove_destination("usb").unwrap_err().to_string();
     assert!(e.contains("delete") || e.contains("删除"), "{e}");
-    a.delete(&[key], &no_progress).unwrap();
+    // And the report says where copies are still to go.
+    let mut late = a.delete(&[key], &no_progress).unwrap().not_synced;
+    late.sort();
+    assert_eq!(late, ["nas", "usb"]);
     a.remove_destination("usb").unwrap();
     a.remove_destination("nas").unwrap();
 }
