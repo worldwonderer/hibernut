@@ -1745,6 +1745,35 @@ fn copies_that_vanished_from_a_location() {
     }
 }
 
+/// A power cut may leave a location with part of a file, or with an empty one.
+#[test]
+fn copies_that_are_cut_short_in_a_location() {
+    let w = World::new();
+    let mut a = with_destination(&w, OLD);
+    hibernate(&mut a, &format!("claude:{OLD}"), ArchiveMode::Move);
+    let mut b = joined(&w, &a, "b");
+    let check = |a: &mut Engine| {
+        a.sync(&no_progress).unwrap();
+        copies(a, OLD)
+    };
+    assert_eq!((check(&mut a), check(&mut b)), (is(true, false, "nas", ""), is(true, false, "nas", "")));
+    let packs: Vec<PathBuf> = walkdir::WalkDir::new(w.base.join("nas/hibernut-store/packs")).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect();
+    let whole: Vec<Vec<u8>> = packs.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let leave = |part: fn(usize) -> usize| {
+        for (p, d) in packs.iter().zip(&whole) {
+            std::fs::write(p, &d[..part(d.len())]).unwrap();
+        }
+    };
+    leave(|n| n / 3);
+    assert_eq!(check(&mut a), is(true, false, "", "nas"));
+    // The one that didn't make it doesn't know how large it should be.
+    assert_eq!(check(&mut b), is(true, false, "nas", ""));
+    leave(|_| 0);
+    assert_eq!((check(&mut a), check(&mut b)), (is(true, false, "", "nas"), is(true, false, "", "nas")));
+    leave(|n| n);
+    assert_eq!((check(&mut a), check(&mut b)), (is(true, false, "nas", ""), is(true, false, "nas", "")));
+}
+
 /// A location that was added later lacks what was moved out before.
 #[test]
 fn copies_when_a_second_location_lacks_it() {

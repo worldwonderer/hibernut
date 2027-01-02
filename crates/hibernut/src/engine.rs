@@ -1702,10 +1702,13 @@ impl Engine {
 
     /// Note the versions and packs a destination has, for `copies`. By what was
     /// seen there and not by time: another process may store a version while a
-    /// sync that doesn't know of it is running.
-    fn note_holds(&self, name: &str, there: &HashSet<String>) -> Result<()> {
+    /// sync that doesn't know of it is running. `sizes`: of the packs, as they
+    /// were listed. One that is cut short there is no copy.
+    fn note_holds(&self, name: &str, there: &HashSet<String>, sizes: &HashMap<String, Option<u64>>) -> Result<()> {
+        let stored: HashMap<String, u64> = self.index.packs()?.into_iter().map(|p| (p.0, p.1)).collect();
+        let cut = |k: &str| sizes.get(k).is_some_and(|n| cut_short(*n, stored.get(id_of(k)).copied().unwrap_or(0)));
         // Without its list, nobody else can read a pack.
-        let whole = |k: &str| k.starts_with("snapshots/") || k.starts_with("packs/") && there.contains(&format!("index/{}", id_of(k)));
+        let whole = |k: &str| k.starts_with("snapshots/") || k.starts_with("packs/") && there.contains(&format!("index/{}", id_of(k))) && !cut(k);
         let mut ids: Vec<&str> = there.iter().filter(|k| whole(k)).map(|k| id_of(k)).collect();
         ids.sort_unstable();
         let (k, v) = (format!("holds:{name}"), ids.join(" "));
@@ -3781,16 +3784,17 @@ impl Engine {
         let deleted = self.index.deleted_ids()?;
         let mut applied = self.exchange_records(remote.as_ref(), 20)?;
 
-        let list = |b: &dyn Backend| -> Result<HashSet<String>> {
-            let mut out = HashSet::new();
-            for p in ["packs", "index", "snapshots", "devices", "memory"] {
+        // Packs first: others write the versions that need them later.
+        let list = |b: &dyn Backend, mut out: HashSet<String>| -> Result<HashSet<String>> {
+            for p in ["index", "snapshots", "devices", "memory"] {
                 out.extend(b.list(p)?.into_iter().filter(|k| !hidden(k)));
             }
             Ok(out)
         };
-        let mut there = list(remote.as_ref())?;
+        let sizes: HashMap<String, Option<u64>> = remote.sizes("packs")?.into_iter().filter(|(k, _)| !hidden(k)).collect();
+        let mut there = list(remote.as_ref(), sizes.keys().cloned().collect())?;
         // At once: what isn't there any more may be why this fails later.
-        self.note_holds(&rep.destination, &there)?;
+        self.note_holds(&rep.destination, &there, &sizes)?;
         // Up to 0.1.5 the note was a hash of hibernut.json, which an unplugged
         // drive's folder may have too. The drive has most of the packs.
         let mut not_there = vec![];
@@ -3818,7 +3822,8 @@ impl Engine {
                 known_place = true;
             }
         }
-        let here = list(self.store.local.as_ref())?;
+        let packs_here = self.store.local.list("packs")?.into_iter().filter(|k| !hidden(k)).collect();
+        let here = list(self.store.local.as_ref(), packs_here)?;
         let me = self.cfg.device_id.clone();
         let mine = |k: &str| -> bool {
             k == format!("devices/{me}")
@@ -4081,7 +4086,7 @@ impl Engine {
         let same = place_of(remote.as_ref())? == place;
         if same {
             self.index.kv_set(&format!("synced:{}", rep.destination), &place)?;
-            self.note_holds(&rep.destination, &there)?;
+            self.note_holds(&rep.destination, &there, &sizes)?;
         }
         progress("sync", 1, 1, &rep.destination);
         Ok((rep, (same && (known_place || new_place)).then_some(there)))
@@ -5199,8 +5204,7 @@ impl Engine {
             for (place, packs) in &places {
                 match packs.get(&id) {
                     None => {}
-                    // The size isn't known of one that another computer made.
-                    Some(Some(n)) if *n == 0 || stored > 0 && *n != stored => {
+                    Some(n) if cut_short(*n, stored) => {
                         cut = true;
                         rep.problems.push(crate::t!("{place}：备份包 {id} 不完整", "{place}: backup pack {id} is incomplete"));
                     }
@@ -5568,6 +5572,12 @@ fn short_name(ids: &ShortIds, r: &SessionRow) -> String {
 fn some_of(names: Vec<String>) -> String {
     let more = if names.len() > 5 { "…" } else { "" };
     names.into_iter().take(5).collect::<Vec<_>>().join(crate::i18n::s("、", ", ")) + more
+}
+
+/// Whether a pack of this size somewhere isn't all of it. `stored` is its size
+/// in index.db, which is 0 for one that another computer made.
+fn cut_short(size: Option<u64>, stored: u64) -> bool {
+    size.is_some_and(|n| n == 0 || stored > 0 && n != stored)
 }
 
 /// The packs a destination has together with their lists.

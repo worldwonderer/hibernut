@@ -43,7 +43,7 @@ Those transcripts are also your engineering logbook: how you tracked down a blan
 
 ## How it works
 
-1. **Set your archiving policy.** On first launch, choose **Manual archive only** or **Auto-archive after 30+ days of inactivity** (configurable to 7, 14, 30, or 90 days). Nothing is touched until you choose. Optionally attach a backup destination — local folder, external drive, NAS, WebDAV, S3-compatible object storage, or Google Drive.
+1. **Set your archiving policy.** On first launch, choose **Manual archive only** or **Auto-archive** sessions not modified for 30+ days, or sooner (usually 14+) if Claude Code would otherwise delete them first (configurable to 7, 14, 30, or 90 days in Settings). Nothing is touched until you choose. Optionally attach a backup destination — local folder, external drive, NAS, WebDAV, S3-compatible object storage, or Google Drive.
 2. **Review and archive safely.** Inspect eligible sessions and uncheck any you want to keep active. hibernut chunks, compresses, encrypts, writes, and re-verifies every session by `BLAKE3` checksum before removing the original files.
 3. **Search and inspect transcripts.** Press `⌘K` (or `/`) to search across every tool and both session states, filtered by agent, project, or time range. Jump straight to the matching turn, use `⌘F` / `Ctrl+F` across the full transcript, browse your prompt outline via **Your questions**, and view embedded images from Claude Code and Codex sessions.
 4. **Resume or hand off.** Click **Restore** to put every session file back in place with byte-level verification and copy the exact CLI resume command. Switching agents? **Copy for another tool** generates a compact, secret-masked context summary ready to paste.
@@ -74,7 +74,7 @@ The Windows installer adds `hibernut` to your user `PATH` automatically. On macO
 
 Choose **Manual archive only** or **Auto-archive inactive sessions**, and optionally add a backup destination. Without an external destination, archived packs remain encrypted and compressed on your local disk for offline restore (freeing space without creating a second physical copy).
 
-If you use **Claude Code**, set auto-archive to **14 days** (available directly on the welcome screen) or add a backup destination so sessions are captured before Claude Code's default 30-day cleanup removes them. Full-text search works immediately; optional **semantic search** downloads a one-time 223 MB local model.
+If you use **Claude Code**, choose **Auto-archive** on the welcome screen, which then suggests **14 days**, or add a backup destination so sessions are captured before Claude Code's default 30-day cleanup removes them. Full-text search works immediately; optional **semantic search** downloads a one-time 223 MB local model.
 
 ### 3 · Command-line workflow
 
@@ -150,7 +150,7 @@ Register hibernut's local stdio MCP server with Claude Code and Codex in one com
 hibernut mcp install claude codex
 ```
 
-For **Antigravity**, add the server entry to `~/.gemini/config/mcp_config.json` (`hibernut mcp install agy` prints the snippet with your exact binary path, or copy it from **Settings → Connect AI tools**):
+For **Antigravity**, add the server entry to `~/.gemini/config/mcp_config.json` (`hibernut mcp install agy` prints the snippet with your exact binary path, or copy it from **Settings → AI tools (MCP) → Add to Antigravity**):
 
 ```json
 {
@@ -196,7 +196,7 @@ The **Usage** view and `hibernut usage` aggregate input tokens, output tokens, c
 ### 4 · Archiving, verification, restore & multi-device sync
 
 - **Verify-before-delete pipeline**: Sessions are split with content-defined chunking (FastCDC), deduplicated, compressed with `zstd`, and encrypted with `age` (X25519). hibernut reads back the written pack and verifies its `BLAKE3` digest before deleting any original file. On any I/O or verification error, originals remain untouched.
-- **Flexible storage**: With a backup destination configured, archived packs are offloaded there by default so local disk space is reclaimed immediately (you can optionally retain a local compressed copy in **Settings → Where archived sessions go**). Without a backup destination, encrypted packs live locally on your machine.
+- **Flexible storage**: With a backup destination configured, archived packs are offloaded there by default so local disk space is reclaimed immediately (you can optionally retain a local compressed copy with **Settings → Keep archived sessions → Also on this computer**). Without a backup destination, encrypted packs live locally on your machine.
 - **Active-work protections**: hibernut automatically skips sessions modified in the last 30 minutes, open Claude Code sessions (even if idle for days), sessions restored within the last 30 minutes, and base Codex sessions still referenced by a newer unarchived fork.
 - **Complete restore**: Restoring reconstructs conversation logs, tool outputs, sub-agent transcripts, Codex fork chains, and Antigravity `brain` artifacts at their expected paths, verifying every restored file by `BLAKE3`. If a project directory moved, remap it via `--project-dir DIR` or `--map OLD=NEW`.
 - **Multi-computer sync**: Point multiple machines at the same backup destination to search and restore sessions across devices. Always connect the existing destination *before* archiving on a second machine — two independently initialized backup repositories cannot be merged.

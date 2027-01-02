@@ -650,7 +650,7 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
   gap: 12px;
   padding: 14px 16px;
 }
-.row + .row::before, .detail + .row::before, .adv-body > .row + .row::before {
+.row + .row::before, .detail + .row::before, .row + .fold > .row::before, .fold + .fold > .row::before, .fold-body > .row::before {
   content: "";
   position: absolute;
   top: 0;
@@ -916,33 +916,37 @@ input[type=checkbox]:indeterminate {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2.2 5h5.6' stroke='white' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 
-.onboard-card { gap: 20px; }
+.onboard-card { width: 100%; max-width: 640px; margin: 0 auto; padding: 28px; gap: 24px; }
 .onboard-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
-.onboard-card h2 { margin: 0; font: 600 17px/24px var(--font); }
+.onboard-card h2 { margin: 0; font: 600 20px/28px var(--font); }
 .onboard-card h3 { margin: 0; font: 600 13.5px/20px var(--font); }
-.onboard-text { margin: -12px 0 0; font-size: 13px; line-height: 20px; color: var(--fg-2); max-width: 68ch; }
+.onboard-text { margin: -16px 0 0; font-size: 13px; line-height: 20px; color: var(--fg-2); max-width: 68ch; }
 .onboard-part { display: flex; flex-direction: column; gap: 8px; }
-.onboard-note { margin: 0; font-size: 12.5px; line-height: 19px; color: var(--fg-3); max-width: 80ch; }
+.onboard-note { margin: 0; font-size: 13px; line-height: 20px; color: var(--fg-2); }
 .onboard-note.bad { color: var(--red-text); }
-.onboard-part > .form { margin: 0 -20px; border-bottom: 0.5px solid var(--line); }
+.onboard-part > .form { margin: 0 -28px; padding-left: 28px; padding-right: 28px; border-bottom: 0.5px solid var(--line); }
 .onboard-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 16px; border-top: 0.5px solid var(--line); }
 .onboard-part:has(> .form) + .onboard-foot { padding-top: 0; border-top: 0; }
 .choice {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  margin: 0 -12px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: var(--r-panel);
-  transition: background-color var(--t-fast) var(--ease);
+  box-shadow: inset 0 0 0 0.5px var(--ctl-border);
+  transition: background-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
 .choice:hover { background: var(--bg-sunken); }
-.choice.on { background: var(--accent-soft); }
+.choice.on { background: var(--accent-soft); box-shadow: inset 0 0 0 1.5px var(--accent); }
 .choice .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .choice .t { font-size: 13.5px; font-weight: 500; }
 .choice .sub { font-size: 12.5px; line-height: 19px; color: var(--fg-2); }
 .place { margin: 0; display: flex; align-items: flex-start; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
 .place svg { flex: none; margin-top: 2px; color: var(--green-text); }
+.place.bad svg { color: var(--orange-text); }
+/* What is lost with a choice is said in it, and as plain as its name. */
+.choice .risk { display: flex; align-items: flex-start; gap: 6px; margin-top: 2px; color: var(--fg-1); }
+.choice .risk svg { flex: none; width: 14px; height: 14px; margin-top: 3px; color: var(--orange-text); }
 
 .butler-note { margin: 0; padding-top: 16px; border-top: 0.5px solid var(--line); color: var(--fg-2); }
 .butler-ready-info { flex: 1; min-width: min(100%, 260px); }
@@ -1085,7 +1089,7 @@ input[type=checkbox]:indeterminate {
 .receipt .cmd, .about .cmd { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .receipt .cmd { background: var(--bg-sunken); }
 
-.with-dot { display: inline-flex; align-items: center; gap: 8px; }
+.with-dot { display: flex; align-items: center; gap: 8px; }
 .row .sub.wrap { overflow-wrap: anywhere; }
 @media (pointer: coarse) {
   .choice, .pick-row, .pick-all { min-height: 44px; }
@@ -1094,12 +1098,17 @@ input[type=checkbox]:indeterminate {
   .dialog .check, .why summary { min-height: 40px; align-items: center; }
 }
 
-/* ------------------------------------------------------------- Collapsible <details> in Settings */
-details.adv-details > summary { list-style: none; }
-details.adv-details > summary::-webkit-details-marker { display: none; }
-details.adv-details[open] > summary { box-shadow: inset 0 -0.5px 0 var(--line); background: var(--bg-sunken); }
-details.adv-details[open] > summary .chev { transform: rotate(90deg); }
-.adv-body { display: flex; flex-direction: column; }
+/* ------------------------------------------------------------- Settings: parts that fold away */
+.fold > summary { list-style: none; border-radius: var(--r-group); }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary .ch { flex: none; color: var(--fg-4); transition: transform var(--t) var(--ease); }
+.fold[open] > summary .ch { transform: rotate(90deg); }
+#settings-mcp .fold-body { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 6px 16px 16px; }
+#settings-mcp .fold-body > * { max-width: 100%; }
+#settings-mcp .mcp-json { width: 100%; }
+.fold-text { margin: 0; font-size: 12px; line-height: 18px; color: var(--fg-2); overflow-wrap: anywhere; }
+.tool-switches { display: flex; flex-wrap: wrap; gap: 12px 28px; }
+.tool-switch { display: inline-flex; align-items: center; gap: 8px; min-height: 24px; font-size: 13px; }
 
 /* ------------------------------------------------------------- Share Card Modal */
 .dialog.share-dlg {
@@ -1677,7 +1686,6 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .project-pick { max-width: 240px; text-overflow: ellipsis; }
 
 /* Settings: connect AI tools */
-.mcp-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .mcp-json { margin: 0; padding: 10px 12px; border-radius: var(--r-panel); background: var(--bg-sunken); font: 12px/18px var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .mcp-tools { margin: 0; display: grid; grid-template-columns: minmax(128px, max-content) 1fr; gap: 4px 16px; font-size: 12px; line-height: 18px; }
 .mcp-tools > div { display: contents; }
@@ -2015,14 +2023,19 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   .fsel, .actions, .pickrow, .onboard-inline, .butler-ready { flex-wrap: wrap; }
   .fsel { flex: 1 1 100%; margin-left: 0; }
   .fsel select { flex: 1 1 130px; max-width: 100%; }
+  .onboard-card { padding: 20px 16px; }
+  .onboard-part > .form { margin: 0 -16px; padding-left: 16px; padding-right: 16px; }
   .onboard-acts, .onboard-inline { padding-left: 0; }
+  .tool-switch { min-height: 40px; }
   .onboard-inline input, .pickrow input { flex: 1 1 100%; }
   .form { grid-template-columns: minmax(0, 1fr); }
   .form .field input, .form .field select { width: 100%; }
 
   /* Lists: the text takes the first line; what doesn't fit beside it (a switch does) goes below. */
   .row:not(.click):not(.stack), .req, .wake-banner, .free { flex-wrap: wrap; }
-  .row:not(.click):not(.stack) > .grow, .req > span, .free > .grow { flex: 1 1 calc(100% - 84px); }
+  .req > span, .free > .grow { flex: 1 1 calc(100% - 84px); }
+  /* Room for one button or list, as far as the text can spare it; what is wider goes below the text. */
+  .row:not(.click):not(.stack) > .grow { flex: 1 1 calc(100% - max(132px, 28%)); }
   .row { row-gap: 4px; }
   .row:not(.click):not(.stack) { row-gap: 10px; }
   .row .actions { flex-wrap: wrap; }

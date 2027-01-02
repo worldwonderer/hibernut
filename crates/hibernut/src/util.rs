@@ -342,7 +342,7 @@ pub fn backup_volumes() -> Vec<(String, std::path::PathBuf)> {
             let p = e.path();
             // The system disk shows up here as a link to "/". Installer
             // images (an opened .dmg) are read-only and can't hold backups.
-            if std::fs::canonicalize(&p).map(|c| c == Path::new("/")).unwrap_or(true) || read_only(&p) {
+            if std::fs::canonicalize(&p).map(|c| c == Path::new("/")).unwrap_or(true) || read_only(&p) || not_for_people(&p) {
                 continue;
             }
             out.push((e.file_name().to_string_lossy().to_string(), p));
@@ -389,6 +389,20 @@ fn read_only(p: &Path) -> bool {
     }
     let flags = st.f_flag as u64;
     flags & libc::ST_RDONLY as u64 != 0
+}
+
+/// A volume that the Finder doesn't show, such as the system's "Recovery". By
+/// that mark and not by name: someone's own drive may have any name.
+#[cfg(target_os = "macos")]
+fn not_for_people(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return true };
+    // SAFETY: statfs fills the struct we pass; c is a valid C string.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return true;
+    }
+    st.f_flags & libc::MNT_DONTBROWSE as u32 != 0
 }
 
 /// Which of these processes are running, and since when (ms); 0 if that can't
@@ -511,6 +525,31 @@ mod tests {
         assert_eq!(r.len(), 2, "{r:?}");
         assert!((r[&pid] - started).abs() < 30_000 && r[&me] <= r[&pid] + 1000, "{r:?}, {started}");
         assert!(!running_since(&[pid, me]).contains_key(&pid));
+    }
+
+    /// Against what `mount` says of the volumes of this Mac: the system disk is
+    /// one to see, the volumes it comes with are not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn volumes_the_finder_hides_are_not_offered() {
+        let out = std::process::Command::new("/sbin/mount").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        // "/dev/disk3s6 on /System/Volumes/VM (apfs, local, nobrowse)"
+        let disks: Vec<(&Path, bool)> = text
+            .lines()
+            .filter(|l| l.starts_with("/dev/"))
+            .filter_map(|l| {
+                let (at, how) = l.split_once(" on ")?.1.rsplit_once(" (")?;
+                Some((Path::new(at), how.trim_end_matches(')').split(", ").any(|f| f == "nobrowse")))
+            })
+            .collect();
+        assert!(disks.contains(&(Path::new("/"), false)), "{text}");
+        let offered = backup_volumes();
+        for (at, hidden) in disks {
+            assert_eq!(not_for_people(at), hidden, "{}", at.display());
+            assert!(!hidden || offered.iter().all(|v| v.1 != at), "{} is offered", at.display());
+        }
+        assert!(not_for_people(Path::new("/Volumes/there is no such volume")));
     }
 
     #[cfg(unix)]
