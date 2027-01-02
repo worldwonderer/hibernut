@@ -574,7 +574,7 @@ fn recall_sessions(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<St
     }
     let left_out = |hits: usize, near: usize| {
         crate::t!(
-            "\n为控制长度，省略了 {hits} 段匹配和 {near} 段相邻片段。可以用 project、agent 或 since_days 缩小范围，或用 read_session 阅读。\n",
+            "\n为控制长度，省略了 {hits} 处相关内容和 {near} 段相邻片段。可以用 project、agent 或 since_days 缩小范围，或用 read_session 阅读。\n",
             "\nLeft out to keep this short: {hits} more matching and {near} neighboring passages. Narrow it down with project, agent or since_days, or read on with read_session.\n"
         )
     };

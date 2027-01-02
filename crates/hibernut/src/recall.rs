@@ -1843,6 +1843,8 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
         #[serde(default)]
         format: u32,
     }
+    // Named like the tables (see SCHEMA in index.rs): under a new key every pack
+    // would be fetched and imported again. Not about the AI tools' memory files.
     let done = || engine.index.kv_set(&format!("mem-imported:{object_key}"), "1");
     let plain = engine.store.open_recall_pack(sealed)?;
     if serde_json::from_slice::<Head>(&plain).map(|h| h.format).unwrap_or(0) != RECALL_PACK_FORMAT {
