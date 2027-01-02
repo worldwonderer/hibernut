@@ -434,11 +434,29 @@ fn the_page_has_no_patterns_old_webkit_cannot_read() {
 
 /// Edit > Find in the Mac app calls the page by name.
 #[test]
-fn the_desktop_menu_finds_its_function() {
+fn the_desktop_menu_finds_its_functions() {
     let desktop = include_str!("../../hibernut-desktop/src/main.rs");
-    let name = desktop.split("evaluate_script(\"").nth(1).unwrap().split("();").next().unwrap();
-    assert_eq!(name, "findCommand");
-    assert!(include_str!("../ui/app.js").contains(&format!("\nfunction {name}() {{")));
+    let names: Vec<&str> = desktop.split("evaluate_script(\"").skip(1).map(|x| x.split("();").next().unwrap()).collect();
+    assert_eq!(names, ["findCommand", "settingsCommand"]);
+    for name in names {
+        assert!(include_str!("../ui/app.js").contains(&format!("\nfunction {name}() {{")), "{name}");
+    }
+}
+
+/// Eight sizes of text, and lines as thin as the screen can show them.
+#[test]
+fn text_sizes_and_hairlines_come_from_one_place() {
+    let css = include_str!("../ui/app.css");
+    for l in css.lines() {
+        for x in l.split("font").skip(1).filter(|x| x.starts_with(':') || x.starts_with("-size:")) {
+            let v = x.split([';', '}']).next().unwrap();
+            let Some(px) = v.split("px").next().filter(|_| v.contains("px")) else { continue };
+            let size = px.rsplit([' ', ':']).next().unwrap();
+            // 16 is for fingers only: iOS zooms into a field with less.
+            assert!(["11", "12", "13", "14", "15", "16", "17", "20", "24"].contains(&size), "{l}");
+        }
+        assert!(!l.contains("0.5px") || l.contains("--hair: 0.5px"), "{l}");
+    }
 }
 
 /// In a plain script the second function of a name silently replaces the first.

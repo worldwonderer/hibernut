@@ -235,7 +235,7 @@ fn hide<T>(window: &Window, target: &EventLoopWindowTarget<T>) {
 
 /// The macOS menu bar menus (needed for ⌘C / ⌘V / ⌘A to work in the window).
 #[cfg(target_os = "macos")]
-fn app_menu(quit: &MenuItem, find: &MenuItem) -> anyhow::Result<Menu> {
+fn app_menu(quit: &MenuItem, find: &MenuItem, settings: &MenuItem) -> anyhow::Result<Menu> {
     use tray_icon::menu::{AboutMetadata, Submenu};
     let about = AboutMetadata {
         name: Some("hibernut".into()),
@@ -248,7 +248,16 @@ fn app_menu(quit: &MenuItem, find: &MenuItem) -> anyhow::Result<Menu> {
         &Submenu::with_items(
             "hibernut",
             true,
-            &[&PredefinedMenuItem::about(None, Some(about)), &PredefinedMenuItem::separator(), &PredefinedMenuItem::hide(None), &PredefinedMenuItem::hide_others(None), &PredefinedMenuItem::separator(), quit],
+            &[
+                &PredefinedMenuItem::about(None, Some(about)),
+                &PredefinedMenuItem::separator(),
+                settings,
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::hide(None),
+                &PredefinedMenuItem::hide_others(None),
+                &PredefinedMenuItem::separator(),
+                quit,
+            ],
         )?,
         &Submenu::with_items(
             s("编辑", "Edit"),
@@ -418,7 +427,9 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let app_find = MenuItem::new(s("查找…", "Find…"), true, Some(tray_icon::menu::accelerator::Accelerator::new(Some(tray_icon::menu::accelerator::Modifiers::SUPER), tray_icon::menu::accelerator::Code::KeyF)));
     #[cfg(target_os = "macos")]
-    let _app_menu = app_menu(&app_quit, &app_find)?;
+    let app_settings = MenuItem::new(s("设置…", "Settings…"), true, Some(tray_icon::menu::accelerator::Accelerator::new(Some(tray_icon::menu::accelerator::Modifiers::SUPER), tray_icon::menu::accelerator::Code::Comma)));
+    #[cfg(target_os = "macos")]
+    let _app_menu = app_menu(&app_quit, &app_find, &app_settings)?;
     #[cfg(target_os = "macos")]
     let quit_ids = [quit.id().clone(), app_quit.id().clone()];
     #[cfg(not(target_os = "macos"))]
@@ -519,6 +530,14 @@ fn main() -> anyhow::Result<()> {
                 }
                 continue;
             }
+            #[cfg(target_os = "macos")]
+            if ev.id == *app_settings.id() {
+                show(&window, target);
+                if let Some(w) = webview.as_ref() {
+                    let _ = w.evaluate_script("settingsCommand();");
+                }
+                continue;
+            }
             if ev.id == *open_item.id() {
                 show(&window, target);
             } else if ev.id == *backup.id() {
@@ -567,6 +586,7 @@ fn main() -> anyhow::Result<()> {
                 {
                     app_quit.set_text(s("退出 hibernut", "Quit hibernut"));
                     app_find.set_text(s("查找…", "Find…"));
+                    app_settings.set_text(s("设置…", "Settings…"));
                 }
             }
         }
