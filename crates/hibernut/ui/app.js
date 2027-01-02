@@ -5322,6 +5322,8 @@ async function removeDest(name) {
     refresh();
     return;
   }
+  // At once, for when refreshing fails.
+  if (S.ov && S.ov.destinations) S.ov.destinations = S.ov.destinations.filter((d) => d.name !== name);
   await refresh();
   // No sync will reach what is there any more, so that is over. What waits for another location isn't.
   if (!failing().length) synced();
