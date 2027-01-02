@@ -170,7 +170,7 @@ pub fn status(paths: &Paths, cfg: &Config) -> SchedulerStatus {
         running,
         working: running && hb.working,
         last_success: some(hb.last_success),
-        last_error: Some(hb.last_error).filter(|_| failed),
+        last_error: failed.then_some(hb.last_error),
         last_problems: if failed { hb.last_problems } else { vec![] },
         last_error_at: some(hb.last_error_at).filter(|_| failed),
         next_check: some(hb.next_check).filter(|_| running && !cfg.paused && has_work(cfg)),
