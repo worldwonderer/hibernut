@@ -4,7 +4,7 @@
 
 # hibernut
 
-**面向 Claude Code、Codex 与 Antigravity 的本地会话加密归档、原文搜索、MCP 记忆与 Token 用量统计工具**
+**面向 Claude Code、Codex 与 Antigravity 的本地会话加密归档、原文搜索、MCP 接入与 Token 用量统计工具**
 
 释放数十 GB 历史会话占用的磁盘空间，完整留存每一次排障过程与架构决策。<br>
 100% 本机离线可查，无需注册账号、云端服务或外置硬盘。
@@ -30,14 +30,14 @@
 
 日常使用 **Claude Code**、**Codex** 和 **Antigravity** 开发时，完整对话、工具调用输出、子代理记录以及粘贴的截图都会持续写入本地磁盘，很快就会累积数十 GB；与此同时，Claude Code 默认会在后台静默清理超过 30 天未修改的历史会话（`cleanupPeriodDays`）。
 
-但这些历史会话恰恰沉淀着最关键的工程记忆：某次构建白屏如何定位、本地鉴权依赖哪些环境变量、某个模块为何放弃旧方案，以及上亿 Token 具体消耗在哪些项目与模型上。
+但这些历史会话恰恰沉淀着最关键的工程经验：某次构建白屏如何定位、本地鉴权依赖哪些环境变量、某个模块为何放弃旧方案，以及上亿 Token 具体消耗在哪些项目与模型上。
 
 **hibernut** 将所有会话统一收敛为 **活跃** 与 **已归档** 两种状态，兼顾空间清理与历史回溯：
 
 - **先校验后清理的加密归档**：支持手动勾选或按闲置天数（默认 30 天）自动将旧会话切块去重、`zstd` 压缩并以 `age` 加密存储；归档副本完整读回并通过 `BLAKE3` 哈希校验后，才会清理原文件。
 - **跨工具毫秒级离线搜索**：把三款工具的活跃与已归档会话纳入同一套本地索引，既支持 SQLite `FTS5` 精确全文搜索，也支持可选本地多语言模型的语义搜索。
 - **逐字节无损恢复与跨工具续接**：一键将会话还原回原工具目录并生成续聊命令（`claude --resume`、`codex resume`、`agy --resume`），或导出脱敏精简摘要直接粘贴到另一款 AI 工具继续推进。
-- **MCP 记忆接入与人机权限隔离**：通过本地 MCP 服务与 Agent Skill 让 AI 编程工具主动搜索过往排障方案和 Token 开销；归档、删除、密钥与审批操作严格限制由用户本人执行。
+- **MCP 接入与人机权限隔离**：通过本地 MCP 服务与 Agent Skill 让 AI 编程工具主动搜索过往排障方案和 Token 开销；归档、删除、密钥与审批操作严格限制由用户本人执行。
 - **去重 Token 统计与本地分享卡**：对主会话、子代理与 `codex exec` 的每次模型请求精确去重计数，归档后历史统计依然保留，并可在本机渲染 2400×1350 高清 PNG 用量分享卡。
 
 ## 工作流程
@@ -103,7 +103,7 @@ hibernut usage --range today --by request    # 按单次请求查看今日明细
 # 可选扩展：备份存储、语义搜索、AI 工具连接与后台服务
 hibernut dest add folder /Volumes/Backup     # 添加备份位置（首次添加将引导设置备份密码）
 hibernut backup                              # 立即执行一次增量备份
-hibernut memory enable                       # 下载 223 MB 向量模型并建立本地语义索引
+hibernut semantic enable                     # 下载 223 MB 向量模型并建立本地语义索引
 hibernut mcp install claude codex            # 将本地 MCP 服务注册至 Claude Code 与 Codex
 hibernut service install                     # 安装登录自启服务，后台执行备份与自动归档
 ```
@@ -115,7 +115,7 @@ hibernut service install                     # 安装登录自启服务，后台
 <details>
 <summary><strong>自动化脚本与 JSON 输出</strong></summary>
 
-`status`、`sessions`、`search`、`recall`、`archive`、`restore`、`backup`、`sync`、`devices`、`usage` 与 `memory status` 均支持 `--json`：标准输出始终返回单一 JSON 对象（包括报错场景），进度与交互提示统一输出至 `stderr`：
+`status`、`sessions`、`search`、`recall`、`archive`、`restore`、`backup`、`sync`、`devices`、`usage` 与 `semantic status` 均支持 `--json`：标准输出始终返回单一 JSON 对象（包括报错场景），进度与交互提示统一输出至 `stderr`：
 
 ```sh
 hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.size)"'
@@ -132,7 +132,7 @@ hibernut archive --yes --json | jq '{archived: (.archived | length), failed: (.f
 
 ## 核心机制与架构设计
 
-### 1 · 原文级会话记忆
+### 1 · 原文级会话搜索
 
 hibernut 直接对原始对话建索引，不依赖大模型二次摘要，确保报错码、命令行参数、文件路径与当时的取舍依据原样保留。
 
@@ -164,10 +164,10 @@ hibernut mcp install claude codex
 
 | MCP 工具名称 | 权限与执行机制 |
 | :-- | :-- |
-| `recall_memory`、`search_sessions`、`read_session`、`session_stats`、`check_request` | **只读直查** —— 立即返回脱敏后的搜索或统计结果 |
+| `recall_sessions`、`search_sessions`、`read_session`、`session_stats`、`check_request` | **只读直查** —— 立即返回脱敏后的搜索或统计结果 |
 | `restore_session`、`archive_sessions` | **人工审批** —— 仅登记待办请求，必须由你在 hibernut 窗口或个人终端运行 `hibernut approve` 批准后才真正执行 |
 
-`recall_memory` 与 `read_session` 单次调用上限约为 8,000 Token；超过 4,000 字符的长消息会自动分段并提示 AI 按偏移量续读。
+`recall_sessions` 与 `read_session` 单次调用上限约为 8,000 Token；超过 4,000 字符的长消息会自动分段并提示 AI 按偏移量续读。
 
 **人机权限隔离**：在设置中关闭 **AI 访问** 后，MCP 服务与命令行都会同时拒绝 AI 工具调用。即使开启了 AI 访问，只要检测到命令由 Claude Code、Codex 或 Antigravity 等 AI 环境发起（基于 `CLAUDECODE`、`CODEX_THREAD_ID`、`ANTIGRAVITY_CONVERSATION_ID`、`AI_AGENT` 环境变量识别），`archive`、`delete`、`prune`、`approve`、`key`、`settings` 与 `init` 等涉及清理、配置与密钥的操作都会直接拒绝执行，从源头杜绝 AI 误删或越权自批（该机制用于防范代理误操作，不针对同系统用户下的恶意程序绕过）。
 
@@ -243,7 +243,7 @@ claude plugin install hibernut --marketplace worldwonderer/hibernut
 
 - **扫描全程只读**：列出会话、搜索内容与统计 Token 用量绝不修改原始会话文件；仅在执行归档且新副本通过 `BLAKE3` 校验后才移除原文件。
 - **隔离登录凭据**：绝不读取或备份 `~/.codex/auth.json`、`~/.claude.json` 及任何 OAuth 登录令牌。
-- **静态加密范围**：所有已归档会话包与跨设备同步记忆包（无论存放在本机还是远程备份位置）均采用 `age`（X25519）加密。
+- **静态加密范围**：所有已归档会话包与跨设备同步的搜索索引包（无论存放在本机还是远程备份位置）均采用 `age`（X25519）加密。
 - **本机明文索引（`index.db`）**：为保证毫秒级离线搜索，本机搜索索引 `index.db` 与文件名缓存 `folders` 未加密，文件权限严格限制为当前系统账户可读（`0600`/`0700`）。如需防范整机或硬盘物理遗失风险，请开启系统级全盘加密（FileVault、BitLocker 或 LUKS）。
 - **多层敏感信息遮盖**：常见密码、API Key、访问令牌、私钥、恢复密钥、URL 内嵌凭据及账号密码配对行在写入索引前统一替换为 `***`，并在界面展示与 MCP 返回前再次脱敏。由于规则匹配无法穷举自然语言句子中的口令（如 `"my password is correcthorsebattery"`），请知悉本地索引边界；加密归档包本身不做篡改，确保恢复后与原始文件逐字节一致。
 - **最小化联网**：无任何遥测上报。程序仅在访问你配置的备份存储、每日检查一次 GitHub 版本更新（可关闭，更新包强制核对 SHA-256 校验和）以及启用语义搜索下载 Hugging Face（或镜像站）模型时发起网络连接。自动遵循 `HTTPS_PROXY` 环境变量或 macOS / Windows 系统 HTTPS 代理（局域网地址直连，暂不支持 SOCKS 代理）。
@@ -287,7 +287,7 @@ Claude Code 默认会在无提示情况下删除超过 30 天未修改的命令�
 <details>
 <summary><strong>开启语义搜索会让安装包变大或导致电脑发烫吗？</strong></summary>
 
-安装包内置不含模型文件，运行 `hibernut memory enable` 时才按需下载一次（223 MB）。向量化索引按小批次在后台低优先级 CPU 线程运行，支持随时暂停；建索引期间全文搜索全程可用。
+安装包内置不含模型文件，运行 `hibernut semantic enable` 时才按需下载一次（223 MB）。向量化索引按小批次在后台低优先级 CPU 线程运行，支持随时暂停；建索引期间全文搜索全程可用。
 
 </details>
 
@@ -323,7 +323,7 @@ cargo test
 ## 致谢
 
 - 简繁中文等价检索字表来自 [OpenCC](https://github.com/BYVoid/OpenCC)（Apache-2.0）。
-- 本地代理原文记忆召回设计受 [huggingface/funes](https://github.com/huggingface/funes)（Apache-2.0）启发。
+- 本地会话原文搜索的设计受 [huggingface/funes](https://github.com/huggingface/funes)（Apache-2.0）启发。
 - 感谢 [LINUX DO](https://linux.do) 社区支持。
 
 ## 许可证

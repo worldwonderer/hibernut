@@ -599,7 +599,7 @@ impl Engine {
         }
         let filled = (|| -> Result<IndexRebuilt> {
             let archived = if old.exists() {
-                self.index.salvage(&old, &[UNFINISHED, KEPT_TITLE, FORKS, "woken:", "last_backup", "memory_paused"])?
+                self.index.salvage(&old, &[UNFINISHED, KEPT_TITLE, FORKS, "woken:", "last_backup", crate::recall::PAUSED])?
             } else {
                 HashMap::new()
             };
@@ -1630,9 +1630,9 @@ impl Engine {
             }
         }
         self.flush(&mut packer, &mut pending, &mut same, &mut rep)?;
-        let mut mem_keys: Vec<String> = todo.iter().map(|(_, f)| session_key(&f.root, &f.id)).collect();
-        mem_keys.extend(unchanged_keys.into_iter().take(32));
-        let _ = crate::memory::index_keys_incremental(self, &mem_keys);
+        let mut recall_keys: Vec<String> = todo.iter().map(|(_, f)| session_key(&f.root, &f.id)).collect();
+        recall_keys.extend(unchanged_keys.into_iter().take(32));
+        let _ = crate::recall::index_keys_incremental(self, &recall_keys);
         self.store.write_device(&DeviceInfo {
             id: self.cfg.device_id.clone(),
             name: self.cfg.device_name.clone(),
@@ -2493,7 +2493,7 @@ impl Engine {
                 }
             }
         }
-        let _ = crate::memory::index_keys_incremental(self, &good);
+        let _ = crate::recall::index_keys_incremental(self, &good);
         let present = if mode == ArchiveMode::Move && !good.is_empty() {
             all_synced(&self.sync(progress)?)?;
             Some(self.remote_pack_sets()?)
@@ -2510,7 +2510,7 @@ impl Engine {
         let before = self.store.local.usage().unwrap_or(0);
         let (from, to) = if mode == ArchiveMode::Move { (State::Archived, State::Moved) } else { (State::Moved, State::Archived) };
         if mode == ArchiveMode::Move {
-            let _ = crate::memory::index_keys_incremental(self, keys);
+            let _ = crate::recall::index_keys_incremental(self, keys);
         }
         let present = if mode == ArchiveMode::Move {
             all_synced(&self.sync(progress)?)?;
@@ -2901,7 +2901,7 @@ impl Engine {
                 for s in mine {
                     freed.extend(self.packs_of(&self.manifest(&s.id)?)?);
                     self.store.delete_manifest(&s.device, &s.id)?;
-                    let _ = self.store.delete_memory_packs(&s.device, &s.id);
+                    let _ = self.store.delete_recall_packs(&s.device, &s.id);
                     self.index.remove_snapshot(&s.id)?;
                 }
                 self.index.remove_session(key)?;
@@ -3841,14 +3841,14 @@ impl Engine {
                 || k.starts_with(&format!("memory/{me}/"))
                 || id_of(k).starts_with(&format!("{me}-"))
         };
-        // Upload what's missing (manifests and memory packs last, so they never point at missing packs).
+        // Upload what's missing (manifests and recall packs last, so they never point at missing packs).
         let mut uploads: Vec<&String> = here.iter().filter(|k| !there.contains(*k)).collect();
         uploads.sort_by_key(|k| (k.starts_with("memory/"), k.starts_with("snapshots/"), k.starts_with("index/"), (*k).clone()));
         let total = uploads.len();
         let mut new_snapshots = false;
         let mut done = vec![];
         for (n, k) in uploads.into_iter().enumerate() {
-            let del_id = if k.starts_with("memory/") { crate::memory::pack_snapshot_id(k) } else { id_of(k) };
+            let del_id = if k.starts_with("memory/") { crate::recall::pack_snapshot_id(k) } else { id_of(k) };
             if self.index.is_deleted(del_id)? {
                 continue;
             }
@@ -3978,7 +3978,7 @@ impl Engine {
                 there.remove(&k);
                 rep.deleted += 1;
             } else if k.starts_with("memory/") && mine(&k) {
-                let sid = crate::memory::pack_snapshot_id(&k);
+                let sid = crate::recall::pack_snapshot_id(&k);
                 if deleted.contains(sid) && !self.index.has_snapshot(sid)? {
                     remote.delete(&k)?;
                     there.remove(&k);
@@ -4075,10 +4075,10 @@ impl Engine {
                 }
             }
         }
-        let mut mem_there: Vec<&String> = there.iter().filter(|k| k.starts_with("memory/")).collect();
-        mem_there.sort();
-        for k in mem_there {
-            let sid = crate::memory::pack_snapshot_id(k);
+        let mut packs_there: Vec<&String> = there.iter().filter(|k| k.starts_with("memory/")).collect();
+        packs_there.sort();
+        for k in packs_there {
+            let sid = crate::recall::pack_snapshot_id(k);
             if self.index.is_deleted(sid)? {
                 continue;
             }
@@ -4086,10 +4086,10 @@ impl Engine {
                 continue;
             }
             if let Ok(sealed) = remote.get(k) {
-                if mine(k) && !self.store.has_memory_pack(&me, sid) {
+                if mine(k) && !self.store.has_recall_pack(&me, sid) {
                     let _ = self.store.local.put(k, &sealed);
                 }
-                let _ = crate::memory::import_encrypted_pack(self, k, &sealed);
+                let _ = crate::recall::import_encrypted_pack(self, k, &sealed);
             }
         }
         // Unless the drive was plugged in, or out, halfway.
@@ -4331,7 +4331,7 @@ impl Engine {
             }
         }
         self.store.delete_manifest(&s.device, &s.id)?;
-        let _ = self.store.delete_memory_packs(&s.device, &s.id);
+        let _ = self.store.delete_recall_packs(&s.device, &s.id);
         self.index.remove_snapshot(&s.id)?;
         let Some(row) = self.index.session(&key)?.filter(|r| r.snapshot == s.id) else { return Ok(()) };
         let rest = self.index.snapshots_of(&s.root, &s.session_id)?;
@@ -4772,10 +4772,10 @@ impl Engine {
             loaded += 1;
         }
         self.scan_found(progress)?;
-        if let Ok(mem_keys) = self.store.local.list("memory") {
-            for k in mem_keys {
+        if let Ok(packs) = self.store.local.list("memory") {
+            for k in packs {
                 if let Ok(sealed) = self.store.local.get(&k) {
-                    let _ = crate::memory::import_encrypted_pack(self, &k, &sealed);
+                    let _ = crate::recall::import_encrypted_pack(self, &k, &sealed);
                 }
             }
         }
@@ -4942,7 +4942,7 @@ impl Engine {
             for s in &doomed {
                 freed.extend(self.packs_of(&self.manifest(&s.id)?)?);
                 self.store.delete_manifest(&s.device, &s.id)?;
-                let _ = self.store.delete_memory_packs(&s.device, &s.id);
+                let _ = self.store.delete_recall_packs(&s.device, &s.id);
                 self.index.remove_snapshot(&s.id)?;
             }
         }
@@ -5432,26 +5432,26 @@ impl Engine {
         self.index.device_name(device).ok().flatten().unwrap_or_else(|| crate::t!("电脑 {}", "Computer {}", &device[..device.len().min(6)]))
     }
 
-        // ---------------------------------------------------------------- memory
+    // ---------------------------------------------------------------- semantic search
 
-    pub fn memory_status(&self) -> Result<crate::memory::MemoryStatus> {
-        crate::memory::status(self)
+    pub fn semantic_status(&self) -> Result<crate::recall::SemanticStatus> {
+        crate::recall::status(self)
     }
 
-    pub fn memory_download_model(&mut self, progress: Progress) -> Result<crate::memory::ModelDownloadReport> {
-        crate::memory::download_model(&self.paths, progress)
+    pub fn semantic_download_model(&mut self, progress: Progress) -> Result<crate::recall::ModelDownloadReport> {
+        crate::recall::download_model(&self.paths, progress)
     }
 
-    pub fn memory_backfill(&mut self, max_sessions: Option<usize>, progress: Progress) -> Result<crate::memory::BackfillReport> {
-        crate::memory::backfill(self, max_sessions, progress)
+    pub fn semantic_backfill(&mut self, max_sessions: Option<usize>, progress: Progress) -> Result<crate::recall::BackfillReport> {
+        crate::recall::backfill(self, max_sessions, progress)
     }
 
-    pub fn memory_rebuild(&mut self, progress: Progress) -> Result<crate::memory::BackfillReport> {
-        crate::memory::rebuild(self, true, progress)
+    pub fn semantic_rebuild(&mut self, progress: Progress) -> Result<crate::recall::BackfillReport> {
+        crate::recall::rebuild(self, true, progress)
     }
 
-    pub fn recall(&self, query: &crate::memory::RecallQuery) -> Result<crate::memory::RecallResult> {
-        crate::memory::recall(self, query)
+    pub fn recall(&self, query: &crate::recall::RecallQuery) -> Result<crate::recall::RecallResult> {
+        crate::recall::recall(self, query)
     }
 
     // ------------------------------------------------------------------ misc

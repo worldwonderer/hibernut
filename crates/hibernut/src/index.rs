@@ -338,6 +338,11 @@ DROP TABLE IF EXISTS memory_vectors;
 /// what it was. The words stay in the file until `purge`, or if a text only changed
 /// until SQLite merges its lists. With `secure-delete` they'd be gone at once, but
 /// a long session would block all others for a minute.
+///
+/// `memory_*` are the passages and vectors of the search index (recall.rs), not
+/// the AI tools' memory files. They keep this name, as does `memory/` in the
+/// store: under a new one every session would have to be embedded again, and the
+/// old packs would stay at the backup locations for good.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_pack ON chunks(pack);
@@ -844,7 +849,7 @@ impl Index {
 
     /// Secrets are masked on the way in, here and in `set_text`, whoever calls.
     pub fn set_meta(&self, key: &str, m: &Meta, meta_fp: Option<&str>) -> Result<()> {
-        let clean = crate::redact::sanitize_memory;
+        let clean = crate::redact::sanitize_indexed;
         self.conn.execute(
             "UPDATE sessions SET title=?2, project=?3, model=?4, account=?5, provider=?6, origin=?7, turns=?8,
              first_user=?9, last_reply=?10, started=?11, meta_fp=COALESCE(?12, meta_fp) WHERE key=?1",
@@ -935,7 +940,7 @@ impl Index {
         self.atomically(|| {
             self.conn.execute("DELETE FROM sessions WHERE key=?", [key])?;
             self.delete_text(key)?;
-            crate::memory::delete_session_memory(self, key)?;
+            crate::recall::delete_session_passages(self, key)?;
             self.kv_set(PURGE, "1")
         })?;
         // The log still has it.
@@ -1115,7 +1120,7 @@ impl Index {
 
     /// Only pieces that are different are written.
     pub fn set_text(&self, key: &str, title: &str, body: &str) -> Result<()> {
-        let (title, body) = (crate::redact::sanitize_memory(title), crate::redact::sanitize_memory(body));
+        let (title, body) = (crate::redact::sanitize_indexed(title), crate::redact::sanitize_indexed(body));
         let now: Vec<String> = pieces(&body).map(str::to_string).collect();
         self.atomically(|| {
             let (ids, old_title, was) = self.text(key)?;

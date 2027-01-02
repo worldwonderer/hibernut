@@ -53,7 +53,7 @@ impl Paths {
         self.data_dir.join("hibernut.lock")
     }
     pub fn models_dir(&self) -> PathBuf {
-        if let Some(dir) = crate::memory::scoped_model_dir_for(&self.data_dir) {
+        if let Some(dir) = crate::recall::scoped_model_dir_for(&self.data_dir) {
             return dir;
         }
         if let Some(dir) = std::env::var_os("HIBERNUT_MODEL_DIR") {

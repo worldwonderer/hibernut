@@ -5,7 +5,7 @@ use hibernut::config::{Config, Destination, DestinationKind, Paths};
 use hibernut::crypto::{KeyError, WrappedKey};
 use hibernut::engine::{no_progress, ArchiveMode, Engine, RestoreOpts};
 use hibernut::index::State;
-use hibernut::memory::RecallQuery;
+use hibernut::recall::RecallQuery;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -132,7 +132,7 @@ fn a_backup_location_doesnt_open_itself() {
     let w = World::new();
     let a = paired(&w);
     let key = a.store.keys().recovery_key();
-    let (mut packs, mut memory) = (0, 0);
+    let (mut packs, mut recall) = (0, 0);
     for (p, content) in all_of(&w.base.join("nas")) {
         let Some(content) = content else { continue };
         for secret in ["AGE-SECRET-KEY", key.trim_start_matches("AGE-SECRET-KEY-"), PASS, "zebramarker"] {
@@ -140,12 +140,12 @@ fn a_backup_location_doesnt_open_itself() {
         }
         let rel = p.strip_prefix(w.base.join("nas/hibernut-store")).unwrap().to_string_lossy().replace('\\', "/");
         packs += usize::from(rel.starts_with("packs/"));
-        memory += usize::from(rel.starts_with("memory/"));
+        recall += usize::from(rel.starts_with("memory/"));
         if !rel.starts_with("hibernut") {
             assert!(content.starts_with(b"age-encryption.org/v1"), "{rel} isn't encrypted");
         }
     }
-    assert!(packs > 0 && memory > 0);
+    assert!(packs > 0 && recall > 0);
     // The passphrase is nowhere here either, and the key only in its own file.
     for (p, content) in all_of(&w.base.join("a-home")) {
         let Some(content) = content else { continue };

@@ -51,8 +51,8 @@ pub fn strip_blobs(text: &str) -> String {
     strip_blobs_with(text, crate::i18n::s("[已省略二进制内容]", "[binary content omitted]"))
 }
 
-/// What the index and memory packs store: the same in every language.
-pub fn sanitize_memory(text: &str) -> String {
+/// What the index and recall packs store: the same in every language.
+pub fn sanitize_indexed(text: &str) -> String {
     mask(&strip_blobs_with(text, "[binary content omitted]"))
 }
 
@@ -1233,7 +1233,7 @@ impl Named<'_> {
                 return i;
             }
             let stop = match c {
-                _ if c.is_whitespace() || crate::memory::is_cjk(c) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF | 0x2026 | 0x201C | 0x201D) => true,
+                _ if c.is_whitespace() || crate::recall::is_cjk(c) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF | 0x2026 | 0x201C | 0x201D) => true,
                 '&' | '#' | '<' | '>' | ')' | '"' | '\'' | '`' | '\\' | ']' if self.query => true,
                 '"' | '\'' | '`' => !alnum(i + 1),
                 '\\' => matches!(b.get(i + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'' | b'`' | b'\\') | None),
@@ -1769,8 +1769,8 @@ mod tests {
         assert_eq!(strip_blobs(&s), "看图 [已省略二进制内容] 完");
         assert_eq!(strip_blobs(&format!("→ data:image/png;base64,{}…", "Ab1+".repeat(140))), "→ [已省略二进制内容]…");
         let s = format!("x {} y {} z", "Ab1+".repeat(200), "Ab1+".repeat(100));
-        assert_eq!(sanitize_memory(&s), format!("x [binary content omitted] y {} z", "Ab1+".repeat(100)));
-        assert_eq!(sanitize_memory(&sanitize_memory(&format!("TOKEN={}", "a".repeat(900)))), "TOKEN=[binary content omitted]");
+        assert_eq!(sanitize_indexed(&s), format!("x [binary content omitted] y {} z", "Ab1+".repeat(100)));
+        assert_eq!(sanitize_indexed(&sanitize_indexed(&format!("TOKEN={}", "a".repeat(900)))), "TOKEN=[binary content omitted]");
     }
 
     /// Random mixes of the pieces above: no panics, and masking twice is masking once.

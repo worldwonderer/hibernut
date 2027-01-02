@@ -74,7 +74,7 @@ impl Web {
             .env("HIBERNUT_AGY_CLI_DIR", base.join("agy-cli"))
             .env("HIBERNUT_AGY_IDE_DIR", base.join("agy-ide"))
             .env("HIBERNUT_MODEL_DIR", base.join("models"))
-            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "0")
+            .env("HIBERNUT_SEMANTIC_TEST_EMBEDDER", "0")
             .env("HIBERNUT_LANG", "en");
         c
     }
@@ -159,7 +159,7 @@ fn a_long_message_can_be_had_in_full() {
     let secret = "sk-ant-api03-SUPERSECRETKEY9876543210";
     let end = format!("The zebrawood hinge goes on the left. {secret}");
     let web = Web::start(1, |d| session(d, LONG, "/w/shop", &[("user", "Plan the cabinet"), ("assistant", &filler), ("assistant", &filler), ("assistant", &end), ("user", "Thanks")]));
-    let hit = web.get("/api/memory/recall?query=zebrawood%20hinge")["hits"][0].clone();
+    let hit = web.get("/api/recall?query=zebrawood%20hinge")["hits"][0].clone();
     assert_eq!(hit["message_index"], 1);
     let t = web.get(&format!("/api/session/claude:{LONG}/transcript"));
     let shown = &t["turns"][1];
@@ -368,7 +368,7 @@ fn find_can_be_limited_to_the_last_days() {
     });
     let list = |q: &str| web.get(&format!("/api/sessions?{q}"))["total"].clone();
     assert_eq!((list("since_days=30"), list("since_days=90"), list("")), (json!(1), json!(2), json!(2)));
-    let recall = |q: &str| web.get(&format!("/api/memory/recall?query=marmalade{q}"))["total"].clone();
+    let recall = |q: &str| web.get(&format!("/api/recall?query=marmalade{q}"))["total"].clone();
     assert_eq!((recall("&since_days=30"), recall("")), (json!(1), json!(2)));
 }
 
@@ -380,11 +380,11 @@ fn recall_can_be_limited_to_one_computer() {
         session(d, SHORT, "/w/api", &[("user", "More marmalade please"), ("assistant", "Done.")]);
     });
     let me = web.get("/api/overview?scan=0")["device_id"].as_str().unwrap().to_string();
-    let here = web.get(&format!("/api/memory/recall?query=marmalade&device={me}"));
+    let here = web.get(&format!("/api/recall?query=marmalade&device={me}"));
     assert_eq!((here["total"].as_u64(), here["searched_sessions"].as_u64()), (Some(2), Some(2)));
-    let other = web.get("/api/memory/recall?query=marmalade&device=another");
+    let other = web.get("/api/recall?query=marmalade&device=another");
     assert_eq!((other["total"].as_u64(), other["searched_sessions"].as_u64()), (Some(0), Some(0)));
-    let posted = web.call("POST", "/api/memory/recall?device=another", r#"{"query":"marmalade"}"#);
+    let posted = web.call("POST", "/api/recall?device=another", r#"{"query":"marmalade"}"#);
     assert_eq!(posted["total"], 0);
 }
 
@@ -393,14 +393,14 @@ fn recall_can_be_limited_to_one_computer() {
 #[test]
 fn indexing_goes_on_when_the_pause_ends() {
     let web = Web::start(1, |d| session(d, LONG, "/w/shop", &[("user", "Hello"), ("assistant", "Hi.")]));
-    web.call("POST", "/api/memory/pause", r#"{"paused":true}"#);
+    web.call("POST", "/api/semantic/pause", r#"{"paused":true}"#);
     session(&web.tmp.path().join("claude"), SHORT, "/w/api", &[("user", "Late rhubarb"), ("assistant", "Noted.")]);
     assert!(web.cmd(&["sessions", "--json"]).output().unwrap().status.success());
-    let st = web.get("/api/memory/status");
+    let st = web.get("/api/semantic/status");
     assert_eq!((&st["paused"], &st["coverage"]["pending_sessions"]), (&json!(true), &json!(1)));
-    web.call("POST", "/api/memory/pause", r#"{"paused":false}"#);
+    web.call("POST", "/api/semantic/pause", r#"{"paused":false}"#);
     let t0 = Instant::now();
-    while web.get("/api/memory/status")["coverage"]["complete"] != true {
+    while web.get("/api/semantic/status")["coverage"]["complete"] != true {
         assert!(t0.elapsed() < Duration::from_secs(30), "still not read");
         std::thread::sleep(Duration::from_millis(50));
     }

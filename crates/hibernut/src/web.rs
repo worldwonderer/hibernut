@@ -121,7 +121,7 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             }
             e.scan(&progress)?;
             // Search can start on the sessions while their usage is counted.
-            kick_memory(&app);
+            kick_index(&app);
             e.index.kv_set("last_scan", &now_ms().to_string())?;
             e.scan_usage(&progress)?;
             Ok(())
@@ -142,7 +142,7 @@ fn kick_scan_after(app: &Shared, age_ms: i64) {
             }
         }
         crate::util::release_memory();
-        kick_memory(&app);
+        kick_index(&app);
     });
 }
 
@@ -173,55 +173,55 @@ fn being_rebuilt() -> anyhow::Error {
 /// away, on one thread and in small writes so requests aren't held up; then
 /// the vectors, for as long as no job is running. That may take hours, so it
 /// isn't a job itself: it would be in the way of every other one.
-fn kick_memory(app: &Shared) {
+fn kick_index(app: &Shared) {
     if app.backfill_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        memory_round(app.clone());
+        index_round(app.clone());
     }
 }
 
 /// How long vectors are worked on before looking for new text again.
-const MEMORY_ROUND: std::time::Duration = std::time::Duration::from_secs(60);
+const INDEX_ROUND: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// One round of `kick_memory`, and the next one if there is more to do. Each on
+/// One round of `kick_index`, and the next one if there is more to do. Each on
 /// a thread of its own, as the one that makes vectors has its priority lowered.
-fn memory_round(app: Shared) {
+fn index_round(app: Shared) {
     std::thread::spawn(move || {
         let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
         let job = || app.job.lock().unwrap().running;
         let mut more = false;
         let res = no_panic(|| {
             let mut e = Engine::open_at(paths)?;
-            if crate::memory::paused(&e)? {
+            if crate::recall::paused(&e)? {
                 return Ok(());
             }
-            crate::memory::catch_up(&e, std::time::Duration::MAX, || !crate::memory::paused(&e).unwrap_or(true))?;
+            crate::recall::catch_up(&e, std::time::Duration::MAX, || !crate::recall::paused(&e).unwrap_or(true))?;
             let busy = job() || app.scan.lock().unwrap().running;
-            if !busy && !crate::memory::paused(&e)? && lacks_vectors(&e)? {
+            if !busy && !crate::recall::paused(&e)? && lacks_vectors(&e)? {
                 let t0 = std::time::Instant::now();
-                let rep = crate::memory::embed(&mut e, &|| t0.elapsed() < MEMORY_ROUND && !job())?;
+                let rep = crate::recall::embed(&mut e, &|| t0.elapsed() < INDEX_ROUND && !job())?;
                 // What fails is tried again later, not at once.
                 more = !rep.paused && rep.chunks_embedded + rep.indexed_sessions > 0 && !job();
             }
             Ok(())
         });
         if let Err(e) = check_index(&app, res) {
-            eprintln!("[{}] memory backfill skipped: {e:#}", chrono::Local::now().format("%F %T"));
+            eprintln!("[{}] indexing skipped: {e:#}", chrono::Local::now().format("%F %T"));
         }
         if more {
-            return memory_round(app);
+            return index_round(app);
         }
         app.backfill_running.store(false, Ordering::SeqCst);
         crate::util::release_memory();
     });
 }
 
-/// Asked twice a minute, so not by `memory_status`, which reads far more.
+/// Asked twice a minute, so not by `semantic_status`, which reads far more.
 fn lacks_vectors(e: &Engine) -> Result<bool> {
-    let model = crate::memory::model_in_use(&e.paths);
+    let model = crate::recall::model_in_use(&e.paths);
     if model.is_empty() {
         return Ok(false);
     }
-    let c = crate::memory::coverage(&e.index, &model)?;
+    let c = crate::recall::coverage(&e.index, &model)?;
     Ok(c.embedded_sessions < c.discovered_sessions)
 }
 
@@ -359,14 +359,14 @@ pub fn router(app: Shared) -> Router {
         .route("/api/devices", get(devices))
         .route("/api/mcp/install", post(mcp_install))
         .route("/api/mcp/info", get(mcp_info))
-        .route("/api/memory/status", get(memory_status))
-        .route("/api/memory/suggestions", get(memory_suggestions))
+        .route("/api/semantic/status", get(semantic_status))
+        .route("/api/recall/suggestions", get(recall_suggestions))
         .route("/api/projects", get(projects))
-        .route("/api/memory/recall", get(memory_recall_get).post(memory_recall_post))
-        .route("/api/memory/enable", post(start_memory_enable))
-        .route("/api/memory/backfill", post(start_memory_backfill))
-        .route("/api/memory/rebuild", post(start_memory_rebuild))
-        .route("/api/memory/pause", post(set_memory_pause));
+        .route("/api/recall", get(recall_get).post(recall_post))
+        .route("/api/semantic/enable", post(start_semantic_enable))
+        .route("/api/semantic/backfill", post(start_semantic_backfill))
+        .route("/api/semantic/rebuild", post(start_semantic_rebuild))
+        .route("/api/semantic/pause", post(set_semantic_pause));
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
@@ -582,7 +582,7 @@ where
         j.running = false;
         j.finished = now_ms();
         // Vectors gave way to this job. Before anyone can see that it is over.
-        kick_memory(&app2);
+        kick_index(&app2);
         match res {
             Ok(v) => {
                 // Automatic work goes on after a step that failed.
@@ -613,9 +613,9 @@ fn job_label(k: &str) -> &'static str {
         "prune" => s("清理", "cleaning up"),
         "verify" => s("校验", "verifying"),
         "update" => s("更新", "updating"),
-        "memory-enable" => s("启用语义搜索", "enabling semantic search"),
-        "memory-backfill" => s("建立语义索引", "indexing sessions"),
-        "memory-rebuild" => s("重建搜索索引", "rebuilding the search index"),
+        "semantic-enable" => s("启用语义搜索", "enabling semantic search"),
+        "semantic-backfill" => s("建立语义索引", "indexing sessions"),
+        "semantic-rebuild" => s("重建搜索索引", "rebuilding the search index"),
         "request" => s("处理 AI 的请求", "carrying out an AI request"),
         _ => s("工作", "working"),
     }
@@ -637,7 +637,7 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         kick_scan(&app);
     }
     let scanning = app.scan.lock().unwrap().clone();
-    let app_for_mem = app.clone();
+    let app2 = app.clone();
     read(&app, move |e| {
         let o = e.overview()?;
         let mut v = serde_json::to_value(&o)?;
@@ -647,9 +647,9 @@ async fn overview(AxState(app): AxState<Shared>, Query(q): Query<OverviewQ>) -> 
         v["device_id"] = json!(e.cfg.device_id);
         v["store_dir"] = json!(e.paths.store_dir());
         v["scheduler"] = json!(crate::scheduler::status(&e.paths, &e.cfg));
-        if let Ok(ms) = build_memory_status(e, &app_for_mem) {
+        if let Ok(ms) = build_semantic_status(e, &app2) {
             v["coverage"] = ms["coverage"].clone();
-            v["memory"] = ms;
+            v["semantic"] = ms;
         }
         Ok(v)
     })
@@ -1408,13 +1408,13 @@ async fn mcp_info(AxState(app): AxState<Shared>) -> ApiResult {
     read(&app, |_| crate::mcp::info()).await
 }
 
-// ------------------------------------------------------------------ memory
+// ------------------------------------------------------------------ semantic search
 
-fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
-    let st = e.memory_status()?;
+fn build_semantic_status(e: &Engine, app: &App) -> Result<Value> {
+    let st = e.semantic_status()?;
     let job_running = {
         let j = app.job.lock().unwrap();
-        j.running && j.kind.starts_with("memory-")
+        j.running && j.kind.starts_with("semantic-")
     };
     let backfill_running = app.backfill_running.load(Ordering::Relaxed) || job_running;
     let mut v = serde_json::to_value(&st)?;
@@ -1423,25 +1423,25 @@ fn build_memory_status(e: &Engine, app: &App) -> Result<Value> {
     Ok(v)
 }
 
-async fn memory_status(AxState(app): AxState<Shared>) -> ApiResult {
+async fn semantic_status(AxState(app): AxState<Shared>) -> ApiResult {
     let app2 = app.clone();
-    read(&app, move |e| build_memory_status(e, &app2)).await
+    read(&app, move |e| build_semantic_status(e, &app2)).await
 }
 
-async fn memory_suggestions(AxState(app): AxState<Shared>) -> ApiResult {
+async fn recall_suggestions(AxState(app): AxState<Shared>) -> ApiResult {
     let paths = app.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).paths.clone();
     // Trying them takes a few searches: with its own engine, so that nothing
     // else waits for it.
     let r = tokio::task::spawn_blocking(move || -> Result<Value> {
         let e = Engine::open_at(paths)?;
-        Ok(json!({"suggestions": crate::memory::suggestions(&e)?, "coverage": crate::memory::engine_coverage(&e)?}))
+        Ok(json!({"suggestions": crate::recall::suggestions(&e)?, "coverage": crate::recall::engine_coverage(&e)?}))
     })
     .await;
     Ok(Json(r.map_err(anyhow::Error::from)??))
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct MemoryRecallReq {
+struct RecallReq {
     #[serde(default, alias = "q")]
     query: String,
     agent: Option<String>,
@@ -1455,14 +1455,14 @@ struct MemoryRecallReq {
     neighbors: Option<usize>,
 }
 
-async fn memory_recall_get(AxState(app): AxState<Shared>, Query(req): Query<MemoryRecallReq>) -> ApiResult {
-    memory_recall(app, req).await
+async fn recall_get(AxState(app): AxState<Shared>, Query(req): Query<RecallReq>) -> ApiResult {
+    recall(app, req).await
 }
 
-async fn memory_recall_post(
+async fn recall_post(
     AxState(app): AxState<Shared>,
-    Query(qreq): Query<MemoryRecallReq>,
-    body: std::result::Result<Json<MemoryRecallReq>, axum::extract::rejection::JsonRejection>,
+    Query(qreq): Query<RecallReq>,
+    body: std::result::Result<Json<RecallReq>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let req = match body {
         Ok(Json(mut b)) => {
@@ -1497,15 +1497,15 @@ async fn memory_recall_post(
         }
         Err(_) => qreq,
     };
-    memory_recall(app, req).await
+    recall(app, req).await
 }
 
-async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
+async fn recall(app: Shared, req: RecallReq) -> ApiResult {
     kick_scan(&app);
     let app2 = app.clone();
     read(&app, move |e| {
         let q = req.query.trim();
-        anyhow::ensure!(!q.is_empty(), "{}", s("请输入要回忆的问题或关键词", "Enter a question or keywords to recall"));
+        anyhow::ensure!(!q.is_empty(), "{}", s("请输入要搜索的问题或关键词", "Enter a question or keywords to search for"));
         let agent = match req.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(
                 AgentKind::parse(raw)
@@ -1524,7 +1524,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         } else {
             None
         };
-        let rq = crate::memory::RecallQuery {
+        let rq = crate::recall::RecallQuery {
             query: q.to_string(),
             agent,
             project: None,
@@ -1537,7 +1537,7 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
         };
         let res = e.recall(&rq)?;
         if !res.coverage.complete {
-            kick_memory(&app2);
+            kick_index(&app2);
         }
         let mut v = serde_json::to_value(&res)?;
         v["took_ms"] = json!(res.elapsed_ms);
@@ -1554,12 +1554,12 @@ async fn memory_recall(app: Shared, req: MemoryRecallReq) -> ApiResult {
     .await
 }
 
-async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
-    start_job(&app, "memory-enable", |e, p| {
-        let _ = e.index.kv_remove("memory_paused");
-        let dl = e.memory_download_model(p)?;
+async fn start_semantic_enable(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "semantic-enable", |e, p| {
+        let _ = e.index.kv_remove(crate::recall::PAUSED);
+        let dl = e.semantic_download_model(p)?;
         let _ = e.scan(p);
-        let bf = crate::memory::read_texts(e, p)?;
+        let bf = crate::recall::read_texts(e, p)?;
         if !e.cfg.destinations.is_empty() {
             let _ = e.sync(p);
         }
@@ -1567,11 +1567,11 @@ async fn start_memory_enable(AxState(app): AxState<Shared>) -> ApiResult {
     })
 }
 
-async fn start_memory_backfill(AxState(app): AxState<Shared>) -> ApiResult {
-    start_job(&app, "memory-backfill", move |e, p| {
-        let _ = e.index.kv_remove("memory_paused");
+async fn start_semantic_backfill(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "semantic-backfill", move |e, p| {
+        let _ = e.index.kv_remove(crate::recall::PAUSED);
         let _ = e.scan(p);
-        let rep = crate::memory::read_texts(e, p)?;
+        let rep = crate::recall::read_texts(e, p)?;
         if !e.cfg.destinations.is_empty() && rep.packs_written > 0 {
             let _ = e.sync(p);
         }
@@ -1579,11 +1579,11 @@ async fn start_memory_backfill(AxState(app): AxState<Shared>) -> ApiResult {
     })
 }
 
-async fn start_memory_rebuild(AxState(app): AxState<Shared>) -> ApiResult {
-    start_job(&app, "memory-rebuild", |e, p| {
-        let _ = e.index.kv_remove("memory_paused");
+async fn start_semantic_rebuild(AxState(app): AxState<Shared>) -> ApiResult {
+    start_job(&app, "semantic-rebuild", |e, p| {
+        let _ = e.index.kv_remove(crate::recall::PAUSED);
         let _ = e.scan(p);
-        let rep = crate::memory::rebuild(e, false, p)?;
+        let rep = crate::recall::rebuild(e, false, p)?;
         if !e.cfg.destinations.is_empty() && rep.packs_written > 0 {
             let _ = e.sync(p);
         }
@@ -1592,19 +1592,19 @@ async fn start_memory_rebuild(AxState(app): AxState<Shared>) -> ApiResult {
 }
 
 #[derive(Deserialize)]
-struct MemoryPauseReq {
+struct SemanticPauseReq {
     paused: bool,
 }
 
-async fn set_memory_pause(AxState(app): AxState<Shared>, Json(r): Json<MemoryPauseReq>) -> ApiResult {
+async fn set_semantic_pause(AxState(app): AxState<Shared>, Json(r): Json<SemanticPauseReq>) -> ApiResult {
     let app2 = app.clone();
     read(&app, move |e| {
         if r.paused {
-            e.index.kv_set("memory_paused", "1")?;
+            e.index.kv_set(crate::recall::PAUSED, "1")?;
         } else {
-            e.index.kv_remove("memory_paused")?;
+            e.index.kv_remove(crate::recall::PAUSED)?;
             // Go on now, not at the next scan.
-            kick_memory(&app2);
+            kick_index(&app2);
         }
         Ok(json!({"ok": true, "paused": r.paused}))
     })
@@ -1632,7 +1632,7 @@ fn scheduler_loop(app: Shared) {
             crate::update::check(&paths);
         }
         if !cfg.paused {
-            kick_memory(&app);
+            kick_index(&app);
         }
         hb.next_check = (last_backup + cfg.backup_interval_min.max(1) as i64 * 60_000).max(soon());
         let has_backup_work = cfg.auto_backup && !cfg.destinations.is_empty();
@@ -1983,16 +1983,16 @@ mod tests {
     #[test]
     fn vectors_are_missed_without_reading_the_text() {
         let (tmp, app) = test_app(0);
-        let memory = crate::memory::ScopedTestMemory::new(tmp.path(), false, tmp.path().join("no-models"));
+        let embedder = crate::recall::ScopedTestEmbedder::new(tmp.path(), false, tmp.path().join("no-models"));
         let file = tmp.path().join("claude/projects/-w-app/5b0c2d11-1111-4222-8333-944455556666.jsonl");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, json!({"type":"user","cwd":"/w/app","message":{"role":"user","content":"Where does the lantern hang?"}}).to_string() + "\n").unwrap();
         let mut e = app.reader.lock().unwrap();
         e.scan(&crate::engine::no_progress).unwrap();
         assert!(!lacks_vectors(&e).unwrap(), "there is no model");
-        memory.set_test_embedder(true, tmp.path().join("no-models"));
+        embedder.set_test_embedder(true, tmp.path().join("no-models"));
         assert!(lacks_vectors(&e).unwrap());
-        e.memory_backfill(None, &crate::engine::no_progress).unwrap();
+        e.semantic_backfill(None, &crate::engine::no_progress).unwrap();
         assert!(!lacks_vectors(&e).unwrap());
         e.index.conn.execute_batch("DROP TABLE memory_chunks").unwrap();
         assert!(!lacks_vectors(&e).unwrap());
@@ -2162,7 +2162,7 @@ mod tests {
             let mut e = app.reader.lock().unwrap();
             e.scan(&crate::engine::no_progress).unwrap();
             e.scan_usage(&crate::engine::no_progress).unwrap();
-            e.memory_backfill(Some(10), &crate::engine::no_progress).unwrap();
+            e.semantic_backfill(Some(10), &crate::engine::no_progress).unwrap();
             assert_eq!(e.effective_put_away_mode(), ArchiveMode::Keep);
         }
 
@@ -2178,7 +2178,7 @@ mod tests {
         assert_eq!(ov["put_away_ready_sessions"], 1);
         assert_eq!(ov["put_away_sessions"], 0);
         assert!(ov["month_usage"]["ready"].as_bool().unwrap());
-        assert!(ov["memory"]["indexed_chunks"].as_u64().unwrap() > 0);
+        assert!(ov["semantic"]["indexed_chunks"].as_u64().unwrap() > 0);
 
         // 4. Settings: JSON bool/number/null/string values work cleanly; missing `value` is rejected.
         let (st_bad, _, _) = call_api(port, &app, "POST", "/api/settings", Some(json!({"key": "onboarding_done"}))).await;
@@ -2234,7 +2234,7 @@ mod tests {
         assert!(ov3["freed_bytes"].as_u64().unwrap() > 0, "freed_bytes should be > 0: {ov3}");
 
         // 6. Unified recall returns mixed Local + Archived hits with key, state, is_put_away, resume.
-        let (st, _, rec) = call_api(port, &app, "GET", "/api/memory/recall?query=butler_unique_marker_99", None).await;
+        let (st, _, rec) = call_api(port, &app, "GET", "/api/recall?query=butler_unique_marker_99", None).await;
         assert_eq!(st, 200);
         let hits = rec["hits"].as_array().unwrap();
         assert!(hits.len() >= 2, "expected hits across both sessions, got {}", hits.len());
@@ -2300,7 +2300,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn memory_enable_embeds_beyond_64_sessions_and_exposes_embedded_sessions() {
+    async fn semantic_enable_embeds_beyond_64_sessions_and_exposes_embedded_sessions() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tmp, app) = test_app(port);
@@ -2327,16 +2327,16 @@ mod tests {
         let (st_before, st_after, job_done) = tokio::task::spawn_blocking({
             let app = app.clone();
             move || {
-                let scoped_mem = crate::memory::ScopedTestMemory::new(&tmp_base, false, &empty_models);
+                let scoped = crate::recall::ScopedTestEmbedder::new(&tmp_base, false, &empty_models);
                 {
                     let mut e = app.reader.lock().unwrap();
                     e.scan(&crate::engine::no_progress).unwrap();
-                    e.memory_backfill(None, &crate::engine::no_progress).unwrap();
+                    e.semantic_backfill(None, &crate::engine::no_progress).unwrap();
                 }
-                let (_, _, before) = http_call(port, &app.token, "GET", "/api/memory/status", None);
+                let (_, _, before) = http_call(port, &app.token, "GET", "/api/semantic/status", None);
 
-                scoped_mem.set_test_embedder(true, &empty_models);
-                let (code, _, _) = http_call(port, &app.token, "POST", "/api/memory/enable", Some(json!({})));
+                scoped.set_test_embedder(true, &empty_models);
+                let (code, _, _) = http_call(port, &app.token, "POST", "/api/semantic/enable", Some(json!({})));
                 assert_eq!(code, 200);
                 let mut fin = Job::default();
                 for _ in 0..4000 {
@@ -2354,7 +2354,7 @@ mod tests {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(15));
                 }
-                let (_, _, after) = http_call(port, &app.token, "GET", "/api/memory/status", None);
+                let (_, _, after) = http_call(port, &app.token, "GET", "/api/semantic/status", None);
                 (before, after, fin)
             }
         })
@@ -2365,7 +2365,7 @@ mod tests {
         assert_eq!(st_before["embedded_sessions"], 0);
         assert_eq!(st_before["model_ready"], false);
 
-        assert!(job_done.error.is_empty(), "memory-enable failed: {}", job_done.error);
+        assert!(job_done.error.is_empty(), "semantic-enable failed: {}", job_done.error);
         assert_eq!(job_done.result["backfill"]["remaining_sessions"], 70, "they don't keep other jobs waiting");
 
         assert_eq!(st_after["model_ready"], true);
@@ -2382,12 +2382,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn vectors_are_in_nobodys_way() {
         let (tmp, app) = test_app(0);
-        let _memory = crate::memory::ScopedTestMemory::new(tmp.path(), true, tmp.path().join("no-models"));
+        let _embedder = crate::recall::ScopedTestEmbedder::new(tmp.path(), true, tmp.path().join("no-models"));
         let file = tmp.path().join("claude/projects/-w-app/5b0c2d11-1111-4222-8333-944455556666.jsonl");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, json!({"type":"user","cwd":"/w/app","message":{"role":"user","content":"Where does the lantern hang?"}}).to_string() + "\n").unwrap();
         app.reader.lock().unwrap().scan(&crate::engine::no_progress).unwrap();
-        let embedded = || app.reader.lock().unwrap().memory_status().unwrap().embedded_sessions;
+        let embedded = || app.reader.lock().unwrap().semantic_status().unwrap().embedded_sessions;
         let idle = || async {
             for _ in 0..3000 {
                 if !app.backfill_running.load(Ordering::SeqCst) {
@@ -2400,9 +2400,9 @@ mod tests {
 
         let (go, wait) = std::sync::mpsc::channel::<()>();
         assert!(start_job(&app, "verify", move |_, _| Ok(json!(wait.recv().is_ok()))).is_ok());
-        kick_memory(&app);
+        kick_index(&app);
         idle().await;
-        let c = app.reader.lock().unwrap().memory_status().unwrap().coverage;
+        let c = app.reader.lock().unwrap().semantic_status().unwrap().coverage;
         assert_eq!((c.complete, c.embedded_sessions), (true, 0), "its text can be searched already");
         // They are made once it is over.
         go.send(()).unwrap();
@@ -2418,10 +2418,10 @@ mod tests {
 
         // Also after a job for the index, and not while that is paused.
         app.reader.lock().unwrap().index.conn.execute_batch("DELETE FROM memory_vectors; UPDATE memory_sources SET model_id=''; INSERT OR REPLACE INTO kv(k, v) VALUES('memory_paused', '1')").unwrap();
-        kick_memory(&app);
+        kick_index(&app);
         idle().await;
         assert_eq!(embedded(), 0);
-        assert!(start_memory_backfill(AxState(app.clone())).await.is_ok());
+        assert!(start_semantic_backfill(AxState(app.clone())).await.is_ok());
         assert_eq!(wait_job(&app).await.error, "");
         idle().await;
         assert_eq!(embedded(), 1);

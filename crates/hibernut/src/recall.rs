@@ -1,16 +1,16 @@
-//! Verbatim bilingual semantic + lexical memory across Claude Code, Codex, and Antigravity.
+//! Verbatim bilingual semantic + lexical search across Claude Code, Codex, and Antigravity.
 //!
 //! Design principles:
 //! 1. Verbatim deterministic chunking over `Engine::transcript` (works identically
 //!    for `Local`, `Archived`, `Moved`, `Gone`, and `Remote` sessions) — zero LLM
 //!    summarization loss, balanced code fences, and every passage knows which
 //!    messages of the conversation it is made of.
-//! 2. Double secret redaction: `redact::sanitize_memory` (`strip_blobs` + `mask`)
+//! 2. Double secret redaction: `redact::sanitize_indexed` (`strip_blobs` + `mask`)
 //!    runs before chunking, FTS tokenization, embedding, SQLite storage, and encrypted
 //!    pack creation, and `redact::mask` runs again before returning any recall hit.
 //! 3. On-demand local neural embedding via pure-Rust `candle` (`XLMRobertaModel` and
 //!    `BertModel`) with `int8` L2-normalized vector quantization, graceful BM25-only
-//!    degradation before model download, and deterministic `HIBERNUT_MEMORY_TEST_EMBEDDER=1`
+//!    degradation before model download, and deterministic `HIBERNUT_SEMANTIC_TEST_EMBEDDER=1`
 //!    for fast offline unit/E2E testing.
 //! 4. Hybrid retrieval: candidates from FTS5 BM25 (CJK bigrams, code identifiers
 //!    and their parts) and `int8` vector cosine search, then one score for each:
@@ -42,7 +42,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// 6-layer XLM-RoBERTa (384d, BF16 safetensors ~223 MB total), CLS pooling.
 pub const DEFAULT_MODEL_ID: &str = "ibm-granite/granite-embedding-107m-multilingual";
 pub const TEST_MODEL_ID: &str = "hibernut-test-v1";
-const MEMORY_PACK_FORMAT: u32 = 3;
+/// Set while the user has paused indexing. An old name, like `memory_*` in
+/// index.rs: under a new one the pause would be forgotten.
+pub const PAUSED: &str = "memory_paused";
+const RECALL_PACK_FORMAT: u32 = 3;
 const CHUNK_VERSION: &str = "v3";
 
 const TARGET_CHUNK_CHARS: usize = 1350;
@@ -73,13 +76,13 @@ impl RecallMode {
     pub fn label(&self) -> &'static str {
         match self {
             RecallMode::Hybrid => crate::i18n::s("语义 + 全文", "Semantic + Full-text"),
-            RecallMode::Bm25 => crate::i18n::s("全文检索", "Full-text"),
+            RecallMode::Bm25 => crate::i18n::s("全文搜索", "Full-text"),
         }
     }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MemoryStatus {
+pub struct SemanticStatus {
     pub model_id: String,
     pub model_name: String,
     pub dims: usize,
@@ -284,7 +287,7 @@ pub fn active_model_spec() -> ModelSpec {
     if is_test_embedder_enabled() {
         return test_model_spec();
     }
-    let raw = std::env::var("HIBERNUT_MEMORY_MODEL")
+    let raw = std::env::var("HIBERNUT_SEMANTIC_MODEL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -348,11 +351,11 @@ fn test_overrides() -> &'static std::sync::RwLock<Vec<(PathBuf, bool, PathBuf)>>
 
 /// Per-directory test embedder and model directory override for parallel in-process tests,
 /// avoiding process-global `std::env::set_var` races across concurrent test threads.
-pub struct ScopedTestMemory {
+pub struct ScopedTestEmbedder {
     prefix: PathBuf,
 }
 
-impl ScopedTestMemory {
+impl ScopedTestEmbedder {
     pub fn new(prefix: impl Into<PathBuf>, test_embedder: bool, model_dir: impl Into<PathBuf>) -> Self {
         let prefix = prefix.into();
         let model_dir = model_dir.into();
@@ -375,7 +378,7 @@ impl ScopedTestMemory {
     }
 }
 
-impl Drop for ScopedTestMemory {
+impl Drop for ScopedTestEmbedder {
     fn drop(&mut self) {
         let mut guard = test_overrides().write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|(p, _, _)| p != &self.prefix);
@@ -392,7 +395,7 @@ pub fn scoped_model_dir_for(data_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn is_test_embedder_enabled() -> bool {
-    std::env::var("HIBERNUT_MEMORY_TEST_EMBEDDER")
+    std::env::var("HIBERNUT_SEMANTIC_TEST_EMBEDDER")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
         .unwrap_or(false)
 }
@@ -443,7 +446,7 @@ pub fn model_disk_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
-/// Short deterministic tag for encrypted memory pack filenames.
+/// Short deterministic tag for encrypted recall pack filenames.
 pub fn model_pack_tag(model_id: &str) -> String {
     if model_id.is_empty() {
         return format!("bm25{CHUNK_VERSION}");
@@ -994,7 +997,7 @@ pub fn chunk_transcript(messages: &[Turn], fallback_ts: i64) -> Vec<ChunkRecord>
         if t.echo {
             continue;
         }
-        let clean = crate::redact::sanitize_memory(t.text.trim());
+        let clean = crate::redact::sanitize_indexed(t.text.trim());
         if clean.is_empty() {
             continue;
         }
@@ -1471,7 +1474,7 @@ fn fts_expr(terms: &[Term]) -> String {
 // ------------------------------------------------------------------ Encrypted Sync Pack
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryPackChunk {
+pub struct RecallPackChunk {
     #[serde(flatten)]
     pub chunk: ChunkRecord,
     /// Empty when this session has no vectors.
@@ -1482,7 +1485,7 @@ pub struct MemoryPackChunk {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryPack {
+pub struct RecallPack {
     pub format: u32,
     pub key: String,
     pub root: String,
@@ -1496,7 +1499,7 @@ pub struct MemoryPack {
     pub model_id: String,
     pub dims: usize,
     pub created: i64,
-    pub chunks: Vec<MemoryPackChunk>,
+    pub chunks: Vec<RecallPackChunk>,
 }
 
 // ------------------------------------------------------------------ SQLite Storage & Indexing
@@ -1539,7 +1542,7 @@ fn stored_chunks(index: &Index, key: &str) -> Result<(String, HashMap<u32, (i64,
 /// are the same stay as they are, with their vectors: mostly all but the last
 /// one of a conversation that goes on. Returns how many were written.
 fn store_chunks(index: &Index, row: &SessionRow, chunks: &[ChunkRecord], unreadable: bool) -> Result<usize> {
-    let clean = crate::redact::sanitize_memory;
+    let clean = crate::redact::sanitize_indexed;
     let title = clean(&row.meta.title);
     let tokens_of_title = title_tokens(&title);
     index.atomically(|| {
@@ -1618,7 +1621,7 @@ fn store_vectors(index: &Index, key: &str, fingerprint: &str, model_id: &str, di
 const NO_VECTOR: &str = "SELECT c.id FROM memory_chunks c LEFT JOIN memory_vectors v ON v.chunk_id=c.id AND v.model_id=?2 WHERE c.key=?1 AND v.chunk_id IS NULL";
 
 /// Part of a transaction: see `Index::atomically`.
-pub fn delete_session_memory(index: &Index, key: &str) -> Result<()> {
+pub fn delete_session_passages(index: &Index, key: &str) -> Result<()> {
     let (title, chunks) = stored_chunks(index, key)?;
     for (id, ch) in chunks.into_values() {
         delete_chunk(index, &title, id, &ch)?;
@@ -1786,7 +1789,7 @@ fn ensure_pack(engine: &Engine, key: &str, embedder: bool) -> Result<bool> {
         return Ok(false);
     }
     let mut dims = 0;
-    let chunks: Vec<MemoryPackChunk> = engine
+    let chunks: Vec<RecallPackChunk> = engine
         .index
         .conn
         .prepare_cached(
@@ -1795,7 +1798,7 @@ fn ensure_pack(engine: &Engine, key: &str, embedder: bool) -> Result<bool> {
         )?
         .query_map([key, &model_id], |r| {
             dims = r.get::<_, Option<i64>>(10)?.unwrap_or(dims as i64) as usize;
-            Ok(MemoryPackChunk {
+            Ok(RecallPackChunk {
                 chunk: ChunkRecord {
                     chunk_idx: r.get(0)?,
                     turn_start: r.get(1)?,
@@ -1803,7 +1806,7 @@ fn ensure_pack(engine: &Engine, key: &str, embedder: bool) -> Result<bool> {
                     msg_start: r.get(3)?,
                     msg_end: r.get(4)?,
                     ts: r.get(5)?,
-                    body: crate::redact::sanitize_memory(&r.get::<_, String>(6)?),
+                    body: crate::redact::sanitize_indexed(&r.get::<_, String>(6)?),
                     segs: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
                 },
                 scale: r.get::<_, Option<f64>>(8)?.unwrap_or(0.0) as f32,
@@ -1811,8 +1814,8 @@ fn ensure_pack(engine: &Engine, key: &str, embedder: bool) -> Result<bool> {
             })
         })?
         .collect::<Result<_, _>>()?;
-    let pack = MemoryPack {
-        format: MEMORY_PACK_FORMAT,
+    let pack = RecallPack {
+        format: RECALL_PACK_FORMAT,
         key: row.key,
         root: row.root,
         agent: row.agent.slug().to_string(),
@@ -1820,20 +1823,20 @@ fn ensure_pack(engine: &Engine, key: &str, embedder: bool) -> Result<bool> {
         device: row.device,
         snapshot: row.snapshot.clone(),
         fingerprint: row.fingerprint,
-        title: crate::redact::sanitize_memory(&row.meta.title),
-        project: crate::redact::sanitize_memory(&row.meta.project),
+        title: crate::redact::sanitize_indexed(&row.meta.title),
+        project: crate::redact::sanitize_indexed(&row.meta.project),
         model_id,
         dims,
         created: now_ms(),
         chunks,
     };
     // The one without vectors, or of another model.
-    let _ = engine.store.delete_other_memory_packs(&engine.cfg.device_id, &row.snapshot, &pack_id);
-    engine.store.write_memory_pack(&engine.cfg.device_id, &pack_id, &serde_json::to_vec(&pack)?)?;
+    let _ = engine.store.delete_other_recall_packs(&engine.cfg.device_id, &row.snapshot, &pack_id);
+    engine.store.write_recall_pack(&engine.cfg.device_id, &pack_id, &serde_json::to_vec(&pack)?)?;
     Ok(true)
 }
 
-/// Import an `age`-encrypted memory pack fetched during `Engine::sync` or `reindex`.
+/// Import an `age`-encrypted recall pack fetched during `Engine::sync` or `reindex`.
 pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -> Result<bool> {
     #[derive(Deserialize)]
     struct Head {
@@ -1841,13 +1844,13 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
         format: u32,
     }
     let done = || engine.index.kv_set(&format!("mem-imported:{object_key}"), "1");
-    let plain = engine.store.open_memory_pack(sealed)?;
-    if serde_json::from_slice::<Head>(&plain).map(|h| h.format).unwrap_or(0) != MEMORY_PACK_FORMAT {
+    let plain = engine.store.open_recall_pack(sealed)?;
+    if serde_json::from_slice::<Head>(&plain).map(|h| h.format).unwrap_or(0) != RECALL_PACK_FORMAT {
         // Another version's: nothing here can read it, now or on the next sync.
         done()?;
         return Ok(false);
     }
-    let pack: MemoryPack = serde_json::from_slice(&plain)?;
+    let pack: RecallPack = serde_json::from_slice(&plain)?;
     if engine.index.is_deleted(&pack.snapshot)? {
         return Ok(false);
     }
@@ -1901,7 +1904,7 @@ pub fn import_encrypted_pack(engine: &Engine, object_key: &str, sealed: &[u8]) -
 
 // ------------------------------------------------------------------ Status, Backfill & Recall
 
-pub fn status(engine: &Engine) -> Result<MemoryStatus> {
+pub fn status(engine: &Engine) -> Result<SemanticStatus> {
     let spec = active_model_spec_for(&engine.paths);
     let test_embedder = is_test_embedder_enabled_for(&engine.paths);
     let dir = model_dir_for(&engine.paths, &spec.id);
@@ -1920,7 +1923,7 @@ pub fn status(engine: &Engine) -> Result<MemoryStatus> {
     let embedded_chunks = if model_ready { count("SELECT COUNT(*) FROM memory_vectors WHERE model_id=?", &[&spec.id])? } else { 0 };
     let synced_packs = engine.store.local.list("memory").map(|v| v.len() as u64).unwrap_or(0);
 
-    Ok(MemoryStatus {
+    Ok(SemanticStatus {
         model_id: spec.id,
         model_name: spec.name,
         dims: spec.dims,
@@ -1953,14 +1956,14 @@ fn drop_orphans(engine: &Engine) -> Result<usize> {
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for k in &orphans {
-        engine.index.atomically(|| delete_session_memory(&engine.index, k))?;
+        engine.index.atomically(|| delete_session_passages(&engine.index, k))?;
     }
     Ok(orphans.len())
 }
 
 /// Whether indexing in the background is paused, by itself or with everything else.
 pub fn paused(engine: &Engine) -> Result<bool> {
-    Ok(engine.cfg.paused || engine.index.kv_get("memory_paused")?.as_deref() == Some("1"))
+    Ok(engine.cfg.paused || engine.index.kv_get(PAUSED)?.as_deref() == Some("1"))
 }
 
 /// How long a search started from the command line or by an AI may first spend
@@ -2039,7 +2042,7 @@ fn run(engine: &mut Engine, extent: &Extent, progress: Progress) -> Result<Backf
     let Extent { max_sessions, vectors, pause, go_on } = *extent;
     let _ = engine.reload();
     // Before the model is loaded, which takes a while.
-    let index_paused = |engine: &Engine| engine.index.kv_get("memory_paused").is_ok_and(|v| v.as_deref() == Some("1"));
+    let index_paused = |engine: &Engine| engine.index.kv_get(PAUSED).is_ok_and(|v| v.as_deref() == Some("1"));
     let was_paused = pause == Pause::Later && index_paused(engine);
     let paused = |engine: &Engine| {
         pause != Pause::Never && (crate::config::Config::load_or_init(&engine.paths).is_ok_and(|c| c.paused) || !was_paused && index_paused(engine))
@@ -2081,7 +2084,7 @@ fn run(engine: &mut Engine, extent: &Extent, progress: Progress) -> Result<Backf
                 rep.packs_written += ensure_pack(engine, key, embedder.is_some()).unwrap_or(false) as usize;
             }
             Err(e) => {
-                // One that is only elsewhere can't be read here until its memory
+                // One that is only elsewhere can't be read here until its recall
                 // pack is synced: note it without failing the rest.
                 failed.insert(key);
                 rep.failed.push((key.to_string(), format!("{e:#}")));
@@ -2150,7 +2153,7 @@ pub fn rebuild(engine: &mut Engine, vectors: bool, progress: Progress) -> Result
          DELETE FROM kv WHERE substr(k, 1, 13)='mem-imported:';
          COMMIT;",
     )?;
-    // Re-import any synced remote memory packs first so remote moved-out sessions stay searchable.
+    // Re-import any synced remote recall packs first so remote moved-out sessions stay searchable.
     if let Ok(keys) = engine.store.local.list("memory") {
         for k in keys {
             if let Ok(sealed) = engine.store.local.get(&k) {
@@ -2169,7 +2172,7 @@ pub fn rebuild(engine: &mut Engine, vectors: bool, progress: Progress) -> Result
 }
 
 /// Index specific session keys incrementally (called by `Engine::backup` and `Engine::archive`),
-/// and ensure backed-up sessions have an `age`-encrypted memory pack ready for `sync`.
+/// and ensure backed-up sessions have an `age`-encrypted recall pack ready for `sync`.
 pub fn index_keys_incremental(engine: &Engine, keys: &[String]) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -2357,7 +2360,7 @@ pub fn recall(engine: &Engine, q: &RecallQuery) -> Result<RecallResult> {
     let t0 = std::time::Instant::now();
     let spec = active_model_spec_for(&engine.paths);
     let model = model_in_use(&engine.paths);
-    let query = crate::redact::sanitize_memory(q.query.trim());
+    let query = crate::redact::sanitize_indexed(q.query.trim());
     let limit = q.limit.clamp(1, 50);
     let neighbors = q.neighbors.min(3);
     let allowed = allowed_sessions(engine, q, &model)?;
@@ -2988,13 +2991,13 @@ pub(crate) mod tests {
         // Enable deterministic test embedder scoped to this temp directory (no global env race).
         let empty_models = base.join("empty-models");
         std::fs::create_dir_all(&empty_models).unwrap();
-        let scoped_mem = ScopedTestMemory::new(&base, true, &empty_models);
+        let scoped = ScopedTestEmbedder::new(&base, true, &empty_models);
 
         let mut a = mk_engine("a", true);
         a.set_passphrase("correct horse battery").unwrap();
         a.backup(None, "manual", &no_progress).unwrap();
 
-        let st = a.memory_status().unwrap();
+        let st = a.semantic_status().unwrap();
         assert_eq!(st.mode, RecallMode::Hybrid);
         assert_eq!(st.indexed_sessions, 3);
         assert_eq!(st.embedded_sessions, 3);
@@ -3026,31 +3029,31 @@ pub(crate) mod tests {
         assert_eq!(r_moved.hits[0].key, codex_key);
         assert_eq!(r_moved.hits[0].state, State::Moved);
 
-        // 3. Assert ZERO plaintext secrets anywhere in SQLite or NAS memory packs!
+        // 3. Assert ZERO plaintext secrets anywhere in SQLite or NAS recall packs!
         let secrets = ["TOPSECRET998877", "TOPSECRETGITHUB", "supersecrettokenvalue", "1QQQQQQQQQQQQQQQQ"];
         let db_bytes = std::fs::read(a.paths.index_db()).unwrap();
         let db_lossy = String::from_utf8_lossy(&db_bytes);
         for sec in secrets {
             assert!(!db_lossy.contains(sec), "secret {sec} leaked into SQLite index.db!");
         }
-        let nas_mem_dir = nas.join("hibernut-store/memory");
+        let nas_recall_dir = nas.join("hibernut-store/memory");
         let mut pack_count = 0;
-        for entry in walkdir::WalkDir::new(&nas_mem_dir).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&nas_recall_dir).into_iter().flatten() {
             if entry.file_type().is_file() {
                 pack_count += 1;
                 let raw_cipher = std::fs::read(entry.path()).unwrap();
                 assert!(
                     raw_cipher.starts_with(b"age-encryption.org/v1"),
-                    "memory pack must be age-encrypted!"
+                    "recall pack must be age-encrypted!"
                 );
-                let plain = a.store.open_memory_pack(&raw_cipher).unwrap();
+                let plain = a.store.open_recall_pack(&raw_cipher).unwrap();
                 let plain_str = String::from_utf8_lossy(&plain);
                 for sec in secrets {
-                    assert!(!plain_str.contains(sec), "secret {sec} leaked inside decrypted memory pack!");
+                    assert!(!plain_str.contains(sec), "secret {sec} leaked inside decrypted recall pack!");
                 }
             }
         }
-        assert!(pack_count >= 3, "expected encrypted memory packs on NAS");
+        assert!(pack_count >= 3, "expected encrypted recall packs on NAS");
 
         // 4. Device B adopts key, syncs, and IMMEDIATELY recalls moved-out sessions without waking/restoring!
         let mut b = mk_engine("b", false);
@@ -3072,13 +3075,13 @@ pub(crate) mod tests {
         assert_eq!(rb_cn.hits[0].session_id, claude_id);
 
         // 5. Even if the embedder becomes unavailable later, subsequent backup -> sync must preserve
-        // existing neural vectors and memory packs without downgrading or re-uploading `-bm25` packs.
-        scoped_mem.set_test_embedder(false, &empty_models);
+        // existing neural vectors and recall packs without downgrading or re-uploading `-bm25` packs.
+        scoped.set_test_embedder(false, &empty_models);
         a.backup(None, "auto", &no_progress).unwrap();
         let settle = a.sync(&no_progress).unwrap();
-        assert_eq!(settle[0].uploaded, 0, "must not regenerate or re-upload memory packs: {:?}", settle[0]);
-        scoped_mem.set_test_embedder(true, &empty_models);
-        assert_eq!(a.memory_status().unwrap().embedded_sessions, 3);
+        assert_eq!(settle[0].uploaded, 0, "must not regenerate or re-upload recall packs: {:?}", settle[0]);
+        scoped.set_test_embedder(true, &empty_models);
+        assert_eq!(a.semantic_status().unwrap().embedded_sessions, 3);
     }
 
     #[test]
@@ -3092,7 +3095,7 @@ pub(crate) mod tests {
         let empty_models = base.join("empty-models");
         std::fs::create_dir_all(&empty_models).unwrap();
 
-        let scoped_mem = ScopedTestMemory::new(&base, false, &empty_models);
+        let scoped = ScopedTestEmbedder::new(&base, false, &empty_models);
 
         let paths = Paths {
             config_file: base.join("home/config.toml"),
@@ -3123,7 +3126,7 @@ pub(crate) mod tests {
         // 1. Before semantic model is enabled: backfill runs with stage "index" (BM25 full-text only).
         let stages = Mutex::new(Vec::<(String, usize, usize)>::new());
         let rep_bm25 = e
-            .memory_backfill(None, &|st, done, total, _| {
+            .semantic_backfill(None, &|st, done, total, _| {
                 stages.lock().unwrap().push((st.to_string(), done, total));
             })
             .unwrap();
@@ -3134,7 +3137,7 @@ pub(crate) mod tests {
         assert!(recorded.iter().all(|(s, _, _)| s == "index"), "expected stage 'index', got {recorded:?}");
         assert_eq!(recorded.last().cloned(), Some(("index".into(), 3, 3)));
 
-        let st0 = e.memory_status().unwrap();
+        let st0 = e.semantic_status().unwrap();
         assert!(!st0.model_ready);
         assert_eq!(st0.mode, RecallMode::Bm25);
         assert_eq!(st0.total_sessions, 3);
@@ -3145,8 +3148,8 @@ pub(crate) mod tests {
 
         // 2. Semantic model becomes ready, BEFORE vector backfill runs:
         // all 3 are searchable by text and none by meaning.
-        scoped_mem.set_test_embedder(true, &empty_models);
-        let st1 = e.memory_status().unwrap();
+        scoped.set_test_embedder(true, &empty_models);
+        let st1 = e.semantic_status().unwrap();
         assert!(st1.model_ready);
         assert_eq!(st1.indexed_sessions, 3);
         assert_eq!(st1.embedded_sessions, 0);
@@ -3158,7 +3161,7 @@ pub(crate) mod tests {
         // 3. Partial vector backfill (1 session) reports stage "embed" and increments embedded_sessions to 1.
         stages.lock().unwrap().clear();
         let rep_part = e
-            .memory_backfill(Some(1), &|st, done, total, _| {
+            .semantic_backfill(Some(1), &|st, done, total, _| {
                 stages.lock().unwrap().push((st.to_string(), done, total));
             })
             .unwrap();
@@ -3167,19 +3170,19 @@ pub(crate) mod tests {
         let recorded_embed = stages.lock().unwrap().clone();
         assert!(recorded_embed.iter().all(|(s, _, _)| s == "embed"), "expected stage 'embed', got {recorded_embed:?}");
 
-        let st2 = e.memory_status().unwrap();
+        let st2 = e.semantic_status().unwrap();
         assert_eq!(st2.indexed_sessions, 3);
         assert_eq!(st2.embedded_sessions, 1);
         assert_eq!(st2.unembedded_sessions, 2);
 
         // 4. Model download reports stage "download" and unbounded backfill embeds all remaining sessions.
         let dl_stages = Mutex::new(Vec::<String>::new());
-        e.memory_download_model(&|st, _, _, _| dl_stages.lock().unwrap().push(st.to_string())).unwrap();
+        e.semantic_download_model(&|st, _, _, _| dl_stages.lock().unwrap().push(st.to_string())).unwrap();
         assert!(dl_stages.lock().unwrap().iter().all(|s| s == "download"));
 
-        let rep_rest = e.memory_backfill(None, &no_progress).unwrap();
+        let rep_rest = e.semantic_backfill(None, &no_progress).unwrap();
         assert_eq!(rep_rest.indexed_sessions, 2);
-        let st3 = e.memory_status().unwrap();
+        let st3 = e.semantic_status().unwrap();
         assert_eq!(st3.indexed_sessions, 3);
         assert_eq!(st3.embedded_sessions, 3);
         assert_eq!(st3.unembedded_sessions, 0);

@@ -1,6 +1,6 @@
 [package]
 name = "hibernut"
-description = "Local encrypted archive, verbatim search, MCP memory, and token analytics for Claude Code, Codex, and Antigravity sessions."
+description = "Local encrypted archive, verbatim search, MCP recall, and token analytics for Claude Code, Codex, and Antigravity sessions."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

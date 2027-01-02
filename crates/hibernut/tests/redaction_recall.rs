@@ -4,7 +4,7 @@
 use hibernut::config::{Config, Destination, DestinationKind, Paths};
 use hibernut::engine::{no_progress, ArchiveMode, Engine};
 use hibernut::index::{Filter, State};
-use hibernut::memory::{self, RecallMode, RecallQuery, RecallResult, ScopedTestMemory};
+use hibernut::recall::{self, RecallMode, RecallQuery, RecallResult, ScopedTestEmbedder};
 use hibernut::transcript::Role;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -16,7 +16,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_hibernut");
 
 struct World {
     tmp: tempfile::TempDir,
-    mem: ScopedTestMemory,
+    mem: ScopedTestEmbedder,
     embedder: bool,
 }
 
@@ -43,7 +43,7 @@ impl World {
         std::env::set_var("HIBERNUT_LANG", "en");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("models")).unwrap();
-        let mem = ScopedTestMemory::new(tmp.path(), embedder, tmp.path().join("models"));
+        let mem = ScopedTestEmbedder::new(tmp.path(), embedder, tmp.path().join("models"));
         World { tmp, mem, embedder }
     }
 
@@ -83,7 +83,7 @@ impl World {
             .env("HIBERNUT_AGY_CLI_DIR", self.base().join("agy-cli"))
             .env("HIBERNUT_AGY_IDE_DIR", self.base().join("agy-ide"))
             .env("HIBERNUT_MODEL_DIR", self.base().join("models"))
-            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", if self.embedder { "1" } else { "0" })
+            .env("HIBERNUT_SEMANTIC_TEST_EMBEDDER", if self.embedder { "1" } else { "0" })
             .env("HIBERNUT_LANG", "en");
         c
     }
@@ -325,7 +325,7 @@ fn no_part_of_a_secret_is_kept_or_shown() {
     {
         let mut e = w.engine(|_| ());
         e.backup(None, "manual", &no_progress).unwrap();
-        assert!(memory::engine_coverage(&e).unwrap().complete);
+        assert!(recall::engine_coverage(&e).unwrap().complete);
     }
     // The program's own index, both ways to list, search and read it.
     for args in [
@@ -350,7 +350,7 @@ fn no_part_of_a_secret_is_kept_or_shown() {
     assert!(r["hits"][0]["text"].as_str().unwrap().contains("MAIL_PASSWORD=***"));
 
     let calls = [
-        ("recall_memory", json!({"query": "AUTH_SECRET", "limit": 30, "neighbors": 3})),
+        ("recall_sessions", json!({"query": "AUTH_SECRET", "limit": 30, "neighbors": 3})),
         ("search_sessions", json!({"query": "AUTH_SECRET"})),
         ("search_sessions", json!({})),
         ("read_session", json!({"id": "aaaaaaaa", "include_tools": true, "limit": 400})),
@@ -364,8 +364,8 @@ fn no_part_of_a_secret_is_kept_or_shown() {
 
     let web = w.web();
     web.wait_covered(3);
-    let mut pages = vec!["/api/overview".to_string(), "/api/sessions".into(), "/api/memory/suggestions".into(), "/api/projects".into(), "/api/usage/requests".into()];
-    pages.extend(["AUTH_SECRET", "MAIL_PASSWORD", "密码", "Authorization"].iter().flat_map(|q| [format!("/api/sessions?q={}", enc(q)), format!("/api/memory/recall?query={}&limit=50&neighbors=3", enc(q))]));
+    let mut pages = vec!["/api/overview".to_string(), "/api/sessions".into(), "/api/recall/suggestions".into(), "/api/projects".into(), "/api/usage/requests".into()];
+    pages.extend(["AUTH_SECRET", "MAIL_PASSWORD", "密码", "Authorization"].iter().flat_map(|q| [format!("/api/sessions?q={}", enc(q)), format!("/api/recall?query={}&limit=50&neighbors=3", enc(q))]));
     pages.extend(keys.iter().flat_map(|k| [format!("/api/session/{k}"), format!("/api/session/{k}/transcript"), format!("/api/session/{k}/transcript?tools=true"), format!("/api/session/{k}/export")]));
     for p in &pages {
         clean(p, &web.text(p), &gone);
@@ -385,7 +385,7 @@ fn no_part_of_a_secret_is_kept_or_shown() {
     for k in packs {
         let sealed = e.store.local.get(&k).unwrap();
         assert!(sealed.starts_with(b"age-encryption.org/v1"));
-        clean(&k, &String::from_utf8_lossy(&e.store.open_memory_pack(&sealed).unwrap()), &gone);
+        clean(&k, &String::from_utf8_lossy(&e.store.open_recall_pack(&sealed).unwrap()), &gone);
     }
 }
 
@@ -441,10 +441,10 @@ fn an_older_versions_text_never_stands_in_for_the_latest() {
     }
     assert_eq!(packs.len(), 2);
     let latest = e.index.session(&format!("claude:{id}")).unwrap().unwrap().snapshot;
-    packs.sort_by_key(|(k, _)| memory::pack_snapshot_id(k) == latest);
+    packs.sort_by_key(|(k, _)| recall::pack_snapshot_id(k) == latest);
     e.index.conn.execute_batch("DELETE FROM memory_sources; INSERT INTO memory_fts(memory_fts) VALUES('delete-all'); DELETE FROM memory_chunks; DELETE FROM kv WHERE k LIKE 'mem-imported:%'").unwrap();
     for (k, sealed) in &packs {
-        memory::import_encrypted_pack(&e, k, sealed).unwrap();
+        recall::import_encrypted_pack(&e, k, sealed).unwrap();
     }
     assert!(ask(&e, "animal").hits[0].text.contains("buffalo"));
 }
@@ -465,7 +465,7 @@ fn a_lost_index_finds_put_away_sessions_again() {
     }
     let mut e = w.engine(|_| ());
     e.reindex(&no_progress).unwrap();
-    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    recall::catch_up(&e, Duration::from_secs(60), || true).unwrap();
     assert_eq!(ask(&e, "wombat").hits.len(), 1);
     assert_eq!(e.index.list_sessions(&Filter { query: Some("wombat".into()), ..Default::default() }).unwrap().1, 1);
 }
@@ -481,7 +481,7 @@ fn a_growing_session_only_writes_what_is_new() {
     let index = |e: &mut Engine, says: &[Say]| {
         w.claude(id, "/w/x", says);
         e.scan(&no_progress).unwrap();
-        e.memory_backfill(None, &no_progress).unwrap()
+        e.semantic_backfill(None, &no_progress).unwrap()
     };
     let rows = |e: &Engine| -> Vec<(i64, String, i64, i64)> {
         let mut st = e.index.conn.prepare("SELECT c.id, c.body, v.rowid, c.ts FROM memory_chunks c JOIN memory_vectors v ON v.chunk_id=c.id ORDER BY c.chunk_idx").unwrap();
@@ -502,7 +502,7 @@ fn a_growing_session_only_writes_what_is_new() {
     let grown = rows(&e);
     assert_eq!(first[..first.len() - 1], grown[..first.len() - 1]);
     assert!(ask(&e, "wombat").hits[0].text.contains("The wombat did it"));
-    let st = e.memory_status().unwrap();
+    let st = e.semantic_status().unwrap();
     assert_eq!((st.embedded_sessions, st.embedded_chunks, st.total_chunks), (1, grown.len() as u64, grown.len() as u64));
 
     // Something else in the middle, and shorter.
@@ -512,7 +512,7 @@ fn a_growing_session_only_writes_what_is_new() {
     assert!(ask(&e, "wombat").hits.iter().all(|h| !h.text.contains("wombat")) && ask(&e, "gardening").hits[0].text.contains("gardening instead"));
     let (now, words) = (rows(&e), terms(&e));
     assert!(now[0] == first[0] && now.len() < first.len());
-    let rep = e.memory_rebuild(&no_progress).unwrap();
+    let rep = e.semantic_rebuild(&no_progress).unwrap();
     assert_eq!((rep.indexed_sessions, rep.chunks_written, rep.chunks_embedded), (1, now.len(), now.len()));
     assert_eq!(terms(&e), words);
     assert_eq!(rows(&e).into_iter().map(|r| (r.1, r.3)).collect::<Vec<_>>(), now.into_iter().map(|r| (r.1, r.3)).collect::<Vec<_>>());
@@ -530,17 +530,17 @@ fn a_long_session_gets_its_vectors_bit_by_bit() {
     w.claude(&numbered(1), "/w/x", &long_session(200));
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    let rep = memory::read_texts(&mut e, &no_progress).unwrap();
+    let rep = recall::read_texts(&mut e, &no_progress).unwrap();
     let total = rep.chunks_written;
     assert!(total > 150, "{total}");
     assert_eq!((rep.indexed_sessions, rep.chunks_embedded, rep.remaining_sessions), (1, 0, 1));
 
     // hibernut is closed after the first few.
     let asked = std::cell::Cell::new(0);
-    let rep = memory::embed(&mut e, &|| asked.replace(asked.get() + 1) < 1).unwrap();
+    let rep = recall::embed(&mut e, &|| asked.replace(asked.get() + 1) < 1).unwrap();
     let first = rep.chunks_embedded;
     assert!(first > 0 && first < total && !rep.paused && rep.remaining_sessions == 1, "{rep:?}");
-    let st = e.memory_status().unwrap();
+    let st = e.semantic_status().unwrap();
     assert_eq!((st.embedded_sessions, st.embedded_chunks as usize), (0, first));
     drop(e);
 
@@ -549,7 +549,7 @@ fn a_long_session_gets_its_vectors_bit_by_bit() {
     let seen = std::sync::Mutex::new(vec![]);
     let other = w.engine(|_| ());
     let rep = e
-        .memory_backfill(None, &|stage, done, all, _| {
+        .semantic_backfill(None, &|stage, done, all, _| {
             seen.lock().unwrap().push((stage.to_string(), done, all));
             if done > 0 {
                 let c = rusqlite::Connection::open(w.paths().data_dir.join("index.db")).unwrap();
@@ -559,12 +559,12 @@ fn a_long_session_gets_its_vectors_bit_by_bit() {
         .unwrap();
     assert!(rep.paused && rep.chunks_embedded == first && rep.remaining_sessions == 1, "{rep:?}");
     assert_eq!(seen.into_inner().unwrap(), [("embed".to_string(), 0, total - first), ("embed".to_string(), first, total - first)]);
-    assert!(memory::paused(&other).unwrap());
+    assert!(recall::paused(&other).unwrap());
 
     // Asked for all the same, the rest is done, and nothing twice.
-    let rep = e.memory_backfill(None, &no_progress).unwrap();
+    let rep = e.semantic_backfill(None, &no_progress).unwrap();
     assert_eq!((rep.chunks_embedded, rep.indexed_sessions, rep.remaining_sessions, rep.paused), (total - 2 * first, 1, 0, false));
-    let st = e.memory_status().unwrap();
+    let st = e.semantic_status().unwrap();
     assert_eq!((st.embedded_sessions, st.embedded_chunks as usize, st.unembedded_sessions), (1, total, 0));
 }
 
@@ -575,10 +575,10 @@ fn a_backup_leaves_most_vectors_for_later() {
     w.claude(&numbered(1), "/w/x", &long_session(600));
     let mut e = w.engine(|_| ());
     e.backup(None, "manual", &no_progress).unwrap();
-    let st = e.memory_status().unwrap();
+    let st = e.semantic_status().unwrap();
     assert!(st.total_chunks > 400 && st.embedded_chunks > 0 && st.embedded_chunks < 350, "{st:?}");
     assert_eq!((st.pending_sessions, st.embedded_sessions, e.store.local.list("memory").unwrap().len()), (0, 0, 0));
-    let rep = memory::embed(&mut e, &|| true).unwrap();
+    let rep = recall::embed(&mut e, &|| true).unwrap();
     assert_eq!((rep.chunks_embedded as u64, rep.packs_written), (st.total_chunks - st.embedded_chunks, 1));
 }
 
@@ -594,7 +594,7 @@ fn search_reads_long_sessions_to_the_end() {
     assert_eq!((find(&e, "wombat"), find(&e, "很长的说明")), (1, 1));
     // Also once it is only read from its archive.
     e.archive(&[format!("claude:{}", numbered(1))], ArchiveMode::Keep, false, &no_progress).unwrap();
-    e.memory_rebuild(&no_progress).unwrap();
+    e.semantic_rebuild(&no_progress).unwrap();
     assert_eq!(find(&e, "wombat"), 1);
 }
 
@@ -605,7 +605,7 @@ fn recall_finds_both_chinese_scripts() {
     w.claude(&numbered(2), "/w/x", &[user("別的問題"), ai("这里说的是网络设置。")]);
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     for (q, id, forms) in [("验证", 1, vec!["驗證"]), ("驗證", 1, vec![]), ("測試還原", 1, vec![]), ("测试还原", 1, vec!["測試還原"]), ("網絡設置", 2, vec!["网络设置"])] {
         let r = ask(&e, q);
         assert_eq!(r.hits.iter().map(|h| h.session_id.clone()).collect::<Vec<_>>(), [numbered(id)], "{q}");
@@ -625,8 +625,8 @@ fn rebuilding_says_how_much_there_is() {
     let mut e = w.engine(|_| ());
     e.backup(None, "manual", &no_progress).unwrap();
     e.archive(&[0, 1].map(|i| format!("claude:{}", numbered(i))), ArchiveMode::Keep, false, &no_progress).unwrap();
-    let rep = e.memory_rebuild(&no_progress).unwrap();
-    let st = e.memory_status().unwrap();
+    let rep = e.semantic_rebuild(&no_progress).unwrap();
+    let st = e.semantic_status().unwrap();
     assert_eq!((rep.indexed_sessions, rep.chunks_written as u64, rep.remaining_sessions), (3, st.total_chunks, 0));
     assert!(st.total_chunks >= 3 && st.index_bytes >= std::fs::metadata(e.paths.index_db()).unwrap().len());
 }
@@ -640,7 +640,7 @@ fn a_deleted_session_leaves_nothing_in_the_index() {
     w.claude(&numbered(2), "/w/x", &[user("something else"), ai("Nothing was painted.")]);
     let mut e = w.engine(|_| ());
     e.backup(None, "manual", &no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     let on_disk = || ["index.db", "index.db-wal"].map(|f| String::from_utf8_lossy(&std::fs::read(w.paths().data_dir.join(f)).unwrap_or_default()).into_owned()).concat();
     assert!(on_disk().contains(said));
     let mut other = w.engine(|_| ());
@@ -669,7 +669,7 @@ fn masking_can_be_off_for_reading_only() {
     web.wait_covered(1);
     let page = "/api/session/claude:aaaaaaaa-1111-4222-8333-444444444444/transcript";
     assert!(web.text(page).contains(&secret));
-    assert!(!web.text("/api/memory/recall?query=AUTH_SECRET").contains(&secret));
+    assert!(!web.text("/api/recall?query=AUTH_SECRET").contains(&secret));
     assert!(!web.text("/api/sessions?q=AUTH_SECRET").contains(&secret));
     drop(web);
     for f in ["index.db", "index.db-wal"] {
@@ -681,7 +681,7 @@ fn masking_can_be_off_for_reading_only() {
 }
 
 #[test]
-fn a_memory_pack_of_another_format_is_ignored() {
+fn a_recall_pack_of_another_format_is_ignored() {
     let w = World::new(false);
     w.claude("aaaaaaaa-1111-4222-8333-444444444444", "/w/x", &[user("what is this about"), ai("Only a test.")]);
     let mut e = w.engine(|_| ());
@@ -689,13 +689,13 @@ fn a_memory_pack_of_another_format_is_ignored() {
     let me = e.cfg.device_id.clone();
     for (n, plain) in [&br#"{"format":99,"chunks":"not a list"}"#[..], br#"{"key":"x"}"#, b"[1,2]", b"not json"].iter().enumerate() {
         let id = format!("{n}snapshot-other");
-        e.store.write_memory_pack(&me, &id, plain).unwrap();
+        e.store.write_recall_pack(&me, &id, plain).unwrap();
         let key = format!("memory/{me}/{id}");
         let sealed = e.store.local.get(&key).unwrap();
-        assert!(!memory::import_encrypted_pack(&e, &key, &sealed).unwrap());
+        assert!(!recall::import_encrypted_pack(&e, &key, &sealed).unwrap());
     }
     e.reindex(&no_progress).unwrap();
-    e.memory_rebuild(&no_progress).unwrap();
+    e.semantic_rebuild(&no_progress).unwrap();
     assert_eq!(ask(&e, "only a test").hits.len(), 1);
 }
 
@@ -719,16 +719,16 @@ fn thirty_sessions_are_covered_without_asking() {
     let o = web.wait_covered(30);
     let c = &o["coverage"];
     assert_eq!((c["fts_indexed_sessions"].as_u64(), c["pending_sessions"].as_u64()), (Some(30), Some(0)));
-    let r = web.get("/api/memory/recall?query=module17");
+    let r = web.get("/api/recall?query=module17");
     assert_eq!(r["hits"][0]["session_id"], numbered(17));
-    for (what, v) in [("overview", web.get("/api/overview?scan=0")), ("status", web.get("/api/memory/status")), ("recall", r)] {
+    for (what, v) in [("overview", web.get("/api/overview?scan=0")), ("status", web.get("/api/semantic/status")), ("recall", r)] {
         // Vectors are still being added.
         for k in ["discovered_sessions", "fts_indexed_sessions", "pending_sessions", "unreadable_sessions", "complete"] {
             assert_eq!(v["coverage"][k], c[k], "{what} {k}");
         }
     }
     drop(web);
-    let status: Value = serde_json::from_str(&w.cli(&["memory", "status", "--json"])).unwrap();
+    let status: Value = serde_json::from_str(&w.cli(&["semantic", "status", "--json"])).unwrap();
     let recall: Value = serde_json::from_str(&w.cli(&["recall", "module3", "--json"])).unwrap();
     assert_eq!(status["coverage"], recall["coverage"]);
     assert_eq!(status["coverage"]["fts_indexed_sessions"], 30);
@@ -759,12 +759,12 @@ fn new_sessions_count_and_pausing_holds_everywhere() {
     assert_eq!((&coverage()["discovered_sessions"], &coverage()["complete"]), (&json!(1), &json!(true)));
     add(1);
     assert_eq!((&coverage()["discovered_sessions"], &coverage()["complete"]), (&json!(2), &json!(true)));
-    w.engine(|_| ()).index.kv_set("memory_paused", "1").unwrap();
+    w.engine(|_| ()).index.kv_set(recall::PAUSED, "1").unwrap();
     add(2);
     assert_eq!((&coverage()["discovered_sessions"], &coverage()["pending_sessions"]), (&json!(3), &json!(1)));
     assert!(w.cli(&["recall", "module0"]).contains("only 2/3 sessions indexed"));
-    assert!(w.mcp(&[("recall_memory", json!({"query": "module0"}))])[0].contains("only 2/3 sessions"));
-    let status: Value = serde_json::from_str(&w.cli(&["memory", "status", "--json"])).unwrap();
+    assert!(w.mcp(&[("recall_sessions", json!({"query": "module0"}))])[0].contains("only 2/3 sessions"));
+    let status: Value = serde_json::from_str(&w.cli(&["semantic", "status", "--json"])).unwrap();
     assert_eq!(status["paused"], true);
 }
 
@@ -777,27 +777,27 @@ fn coverage_says_what_is_left_and_always_completes() {
     std::fs::File::options().append(true).open(&files[0]).unwrap().set_modified(hour_ago).unwrap();
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    let c = |e: &Engine| memory::engine_coverage(e).unwrap();
+    let c = |e: &Engine| recall::engine_coverage(e).unwrap();
     assert_eq!((c(&e).discovered_sessions, c(&e).pending_sessions, c(&e).complete), (4, 4, false));
-    assert_eq!(memory::suggestions(&e).unwrap(), []);
+    assert_eq!(recall::suggestions(&e).unwrap(), []);
     // One is gone before it was read, and there is no backup of it.
     std::fs::remove_file(&files[0]).unwrap();
     let mut left = 3;
-    memory::catch_up(&e, Duration::from_secs(60), || {
+    recall::catch_up(&e, Duration::from_secs(60), || {
         left -= 1;
         left >= 0
     })
     .unwrap();
     assert_eq!((c(&e).fts_indexed_sessions, c(&e).pending_sessions), (3, 1));
-    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    recall::catch_up(&e, Duration::from_secs(60), || true).unwrap();
     assert_eq!((c(&e).fts_indexed_sessions, c(&e).unreadable_sessions, c(&e).embedded_sessions, c(&e).complete), (4, 1, 0, true));
-    assert_eq!(memory::catch_up(&e, Duration::from_secs(60), || true).unwrap(), 0, "it isn't tried again at once");
+    assert_eq!(recall::catch_up(&e, Duration::from_secs(60), || true).unwrap(), 0, "it isn't tried again at once");
 
     // No vectors yet: this is a search by text, and says so.
     let r = ask(&e, "module2");
     assert_eq!((r.mode, r.searched_sessions, r.searched_embedded_sessions), (RecallMode::Bm25, 4, 0));
     assert!(r.hits[0].semantic_score.is_none());
-    e.memory_backfill(Some(1), &no_progress).unwrap();
+    e.semantic_backfill(Some(1), &no_progress).unwrap();
     let r = ask(&e, "module2");
     assert_eq!((r.mode, r.searched_embedded_sessions, r.coverage.embedded_sessions), (RecallMode::Hybrid, 1, 1));
     // Filtered down to sessions without vectors, it is by text again.
@@ -806,18 +806,18 @@ fn coverage_says_what_is_left_and_always_completes() {
     e.index.conn.execute("UPDATE sessions SET project='/w/other' WHERE key=?", [&other]).unwrap();
     let r = e.recall(&RecallQuery { query: "module".into(), project_exact: Some("/w/other".into()), ..Default::default() }).unwrap();
     assert_eq!((r.mode, r.searched_sessions, r.searched_embedded_sessions), (RecallMode::Bm25, 1, 0));
-    e.memory_backfill(None, &no_progress).unwrap();
-    assert_eq!(e.memory_status().unwrap().unembedded_sessions, 0);
+    e.semantic_backfill(None, &no_progress).unwrap();
+    assert_eq!(e.semantic_status().unwrap().unembedded_sessions, 0);
 
     // A changed session is pending until it is read again.
     w.claude(&numbered(1), "/w/lib", &[user("something else entirely"), ai("now about gardening")]);
     e.scan(&no_progress).unwrap();
     assert_eq!((c(&e).pending_sessions, c(&e).complete), (1, false));
-    memory::catch_up(&e, Duration::from_secs(60), || true).unwrap();
+    recall::catch_up(&e, Duration::from_secs(60), || true).unwrap();
     assert_eq!(ask(&e, "gardening").hits[0].session_id, numbered(1));
     // Without the model there is nothing to add vectors to.
     w.mem.set_test_embedder(false, w.base().join("models"));
-    assert_eq!(e.memory_status().unwrap().unembedded_sessions, 0);
+    assert_eq!(e.semantic_status().unwrap().unembedded_sessions, 0);
 }
 
 // ------------------------------------------------------------------ Where a passage is
@@ -859,7 +859,7 @@ fn messages_keep_their_place_whatever_is_shown() {
         let shown: Vec<_> = all["turns"].as_array().unwrap().iter().filter(|t| t["role"] != "tool").collect();
         assert_eq!(some["turns"].as_array().unwrap().iter().collect::<Vec<_>>(), shown);
         // A hit points at the message that says it.
-        let r = web.get("/api/memory/recall?query=flux%20capacitor%20gigawatts");
+        let r = web.get("/api/recall?query=flux%20capacitor%20gigawatts");
         let h = &r["hits"][0];
         assert_eq!((&h["message_index"], &h["message_end"], &h["turn_end"], &h["kind"]), (&json!(9), &json!(9), &json!(2), &json!("assistant")));
         let i = h["message_index"].as_u64().unwrap() as usize;
@@ -927,7 +927,7 @@ fn a_rebuild_keeps_what_was_said_since_the_backup() {
     let drive = w.base().join("drive");
     std::fs::create_dir_all(&drive).unwrap();
     e.add_destination(Destination { name: "drive".into(), kind: DestinationKind::Folder { path: drive } }, Some("correct horse battery")).unwrap();
-    memory::rebuild(&mut e, true, &no_progress).unwrap();
+    recall::rebuild(&mut e, true, &no_progress).unwrap();
     e.backup(None, "manual", &no_progress).unwrap();
     e.sync(&no_progress).unwrap();
     assert!(e.store.local.list("memory").unwrap().len() == 1);
@@ -938,9 +938,9 @@ fn a_rebuild_keeps_what_was_said_since_the_backup() {
     for _ in 0..2 {
         let out = w.cli(&["recall", "wombats"]);
         assert!(out.contains("wombats") && !out.contains("No matching"), "{out}");
-        w.cli(&["memory", "rebuild"]);
+        w.cli(&["semantic", "rebuild"]);
     }
-    let out = &w.mcp(&[("recall_memory", json!({"query": "wombats"}))])[0];
+    let out = &w.mcp(&[("recall_sessions", json!({"query": "wombats"}))])[0];
     assert!(out.contains("**Automatic** · #3") && out.contains("**User** · #1"), "{out}");
     for (q, automatic) in [("wombats", true), ("quolls", true), ("numbats", false)] {
         let v: Value = serde_json::from_str(&w.cli(&["recall", q, "--json"])).unwrap();
@@ -979,11 +979,11 @@ fn projects_can_be_listed_and_filtered_exactly() {
     for (project, _, n) in &all {
         let s = web.get(&format!("/api/sessions?project={}", enc(project)));
         assert_eq!(s["total"], *n, "{project}");
-        let r = web.get(&format!("/api/memory/recall?query=checkout&limit=50&project={}", enc(project)));
+        let r = web.get(&format!("/api/recall?query=checkout&limit=50&project={}", enc(project)));
         assert_eq!(r["searched_sessions"], *n);
         assert!(r["hits"].as_array().unwrap().iter().all(|h| h["project"] == **project) && !r["hits"].as_array().unwrap().is_empty());
     }
-    assert_eq!(web.get("/api/memory/recall?query=checkout&project=shop")["hits"], json!([]));
+    assert_eq!(web.get("/api/recall?query=checkout&project=shop")["hits"], json!([]));
     drop(web);
     // On the command line part of the name is enough.
     let r: Value = serde_json::from_str(&w.cli(&["recall", "checkout", "--project", "shop", "--json"])).unwrap();
@@ -1144,10 +1144,10 @@ fn questions_find_their_session() {
     seed_library(&w);
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     ask_all(&e, RecallMode::Bm25, false);
     w.mem.set_test_embedder(true, w.base().join("models"));
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     ask_all(&e, RecallMode::Hybrid, true);
     assert_eq!(unseen_missed(&e), ["镜像太大怎么减小体积", "生产环境登录被拒绝"]);
     // Half the vectors missing changes nothing.
@@ -1157,8 +1157,8 @@ fn questions_find_their_session() {
     // folder, too large to come with the tests, the same is asked of that.
     if let Some(dir) = std::env::var_os("HIBERNUT_TEST_MODEL_DIR") {
         w.mem.set_test_embedder(false, PathBuf::from(dir));
-        assert!(e.memory_status().unwrap().model_ready);
-        e.memory_rebuild(&no_progress).unwrap();
+        assert!(e.semantic_status().unwrap().model_ready);
+        e.semantic_rebuild(&no_progress).unwrap();
         ask_all(&e, RecallMode::Hybrid, true);
         assert_eq!(unseen_missed(&e), ["镜像太大怎么减小体积"]);
     }
@@ -1172,7 +1172,7 @@ fn a_part_of_a_word_is_not_the_word() {
     w.claude(&numbered(3), "/w/c", &[user("slow requests"), ai("The timeout was too long; images are cached now.")]);
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     let r = ask(&e, "web");
     let list = |v: &[String]| v.join(",");
     assert_eq!(r.hits[0].session_id, numbered(2));
@@ -1222,7 +1222,7 @@ fn the_form_of_a_word_does_not_matter() {
     w.claude(&numbered(2), "/w/shop", &[user("compress the product pictures"), tool("node scripts/resize.mjs --ratio 4:3", "ok"), ai("212 pictures went from 184MB to 61MB.")]);
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     for (q, id) in [
         ("how did we shrink the container image size", DOCKER.to_string()),
         ("users couldn't log in to production", SECRET.into()),
@@ -1248,13 +1248,13 @@ fn suggestions_work_when_typed() {
     w.claude(&numbered(6), "/w/f", &[user("ok"), ai("What next?")]);
     let web = w.web();
     web.wait_covered(6);
-    let s = web.get("/api/memory/suggestions");
+    let s = web.get("/api/recall/suggestions");
     let mut got: Vec<(&str, &str)> = s["suggestions"].as_array().unwrap().iter().map(|s| (s["query"].as_str().unwrap(), s["key"].as_str().unwrap())).collect();
     got.sort();
     let (k1, k2) = (format!("claude:{}", numbered(1)), format!("claude:{}", numbered(2)));
     assert_eq!(got, [("Fix the flaky checkout tests", k1.as_str()), ("修复支付回调重复扣款", k2.as_str())]);
     for (q, key) in got {
-        assert_eq!(web.get(&format!("/api/memory/recall?query={}", enc(q)))["hits"][0]["key"], key);
+        assert_eq!(web.get(&format!("/api/recall?query={}", enc(q)))["hits"][0]["key"], key);
     }
     drop(web);
     let e = w.engine(|_| ());
@@ -1266,7 +1266,7 @@ fn suggestions_work_when_typed() {
 /// As `mcp.rs` counts them.
 fn tokens(text: &str) -> usize {
     let each = |c: char| match c {
-        c if memory::is_cjk(c) || "，。：（）「」、".contains(c) => 5,
+        c if recall::is_cjk(c) || "，。：（）「」、".contains(c) => 5,
         c if c.is_ascii_uppercase() => 2,
         c if c.is_ascii_digit() || !c.is_ascii() => 4,
         c if c.is_ascii_punctuation() => 3,
@@ -1387,7 +1387,7 @@ fn what_an_ai_recalls_stays_short_and_says_everything_once() {
     // Every message matches. Its mark comes last, as the title shows the start.
     let says = |s: usize, n: usize| -> Vec<Say> { (0..n).map(|i| if i % 2 == 0 { user(format!("{} 标记{s}-{i}结束", "订单回填的检查点间隔".repeat(90))) } else { ai(format!("{} 标记{s}-{i}结束", "检查点间隔取两千行".repeat(100))) }).collect() };
     w.claude(&numbered(1), "/w/orders", &says(1, 80));
-    let ask = |args: Value| w.mcp(&[("recall_memory", args)]).remove(0);
+    let ask = |args: Value| w.mcp(&[("recall_sessions", args)]).remove(0);
     let marks = |text: &str| {
         let all: Vec<String> = text.split("标记").skip(1).map(|t| t.split("结束").next().unwrap().to_string()).filter(|m| m.contains('-')).collect();
         let different: std::collections::HashSet<_> = all.iter().cloned().collect();
@@ -1399,7 +1399,7 @@ fn what_an_ai_recalls_stays_short_and_says_everything_once() {
     assert!(tokens(&text) <= 8000 && tokens(&text) > 5000, "{}", tokens(&text));
     let hits = blocks(&text, "[verbatim passage");
     assert!(hits >= 3 && marks(&text) >= hits);
-    assert!(text.contains(&format!("Recalled {hits} verbatim")));
+    assert!(text.contains(&format!("Found {hits} matching passages")));
     let left = text.split("Left out to keep this short: ").nth(1).expect("says so").split(' ').next().unwrap();
     assert_eq!(left.parse::<usize>().unwrap() + hits, 30);
 
@@ -1424,11 +1424,11 @@ fn asking_hibernut_leaves_no_trace_in_recall() {
     let answer = numbered(1);
     w.claude(&answer, "/w/orders", &[user("How large should each step be?"), ai("The orders backfill saves a checkpoint after 2000 rows.")]);
     let question = "orders backfill checkpoint batch size";
-    let found = format!("Recalled 1 verbatim memory passages: {question}. The orders backfill saves a checkpoint.");
+    let found = format!("Found 1 matching passages, verbatim: {question}. The orders backfill saves a checkpoint.");
     // Of each tool, one that asked over MCP or in a shell.
     for i in 10..13 {
         let id = numbered(i);
-        let (name, input) = if i % 2 == 0 { ("mcp__hibernut__recall_memory", json!({"query": question})) } else { ("Bash", json!({"command": format!("hibernut recall '{question}'")})) };
+        let (name, input) = if i % 2 == 0 { ("mcp__hibernut__recall_sessions", json!({"query": question})) } else { ("Bash", json!({"command": format!("hibernut recall '{question}'")})) };
         let lines = [
             json!({"type": "user", "cwd": "/w/asks", "sessionId": id, "message": {"role": "user", "content": "please look that up with hibernut"}}),
             json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": input}]}}),
@@ -1442,14 +1442,14 @@ fn asking_hibernut_leaves_no_trace_in_recall() {
     let lines = [
         json!({"timestamp": "2026-12-05T09:00:00Z", "type": "session_meta", "payload": {"id": id, "cwd": "/w/asks"}}),
         item(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "please look that up"}]})),
-        item(json!({"type": "function_call", "call_id": "c1", "name": "mcp__hibernut__recall_memory", "arguments": json!({"query": question}).to_string()})),
+        item(json!({"type": "function_call", "call_id": "c1", "name": "mcp__hibernut__recall_sessions", "arguments": json!({"query": question}).to_string()})),
         item(json!({"type": "function_call_output", "call_id": "c1", "output": found})),
     ];
     write(&w.base().join(format!("codex/sessions/2026/12/05/rollout-2026-12-05T09-00-00-{id}.jsonl")), &lines.map(|l| format!("{l}\n")).concat());
     let agy = numbered(30);
     let lines = [
         json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "please look that up"}),
-        json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "\"hibernut\"", "ToolName": "\"recall_memory\""}}]}),
+        json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "", "tool_calls": [{"name": "call_mcp_tool", "args": {"ServerName": "\"hibernut\"", "ToolName": "\"recall_sessions\""}}]}),
         json!({"source": "MODEL", "type": "MCP_TOOL", "content": found}),
     ];
     write(&w.base().join(format!("agy-ide/brain/{agy}/.system_generated/logs/transcript_full.jsonl")), &lines.map(|l| format!("{l}\n")).concat());
@@ -1459,7 +1459,7 @@ fn asking_hibernut_leaves_no_trace_in_recall() {
 
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     let r = ask(&e, question);
     assert!(r.coverage.complete && r.coverage.unreadable_sessions == 0, "{:?}", r.coverage);
     assert_eq!(r.hits.iter().map(|h| h.session_id.as_str()).collect::<Vec<_>>(), [answer.as_str()]);
@@ -1471,7 +1471,7 @@ fn asking_hibernut_leaves_no_trace_in_recall() {
     // Reading the conversation still shows all of it.
     for id in [&numbered(10), &numbered(11), &id, &agy] {
         let shown = w.cli(&["show", id, "--tools"]);
-        assert!(shown.contains("Recalled 1 verbatim"), "{shown}");
+        assert!(shown.contains("Found 1 matching passages"), "{shown}");
     }
 }
 
@@ -1485,7 +1485,7 @@ fn very_common_words_count_when_they_are_all_there_is() {
     }
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     let matched = |q: &str, i: usize| ask(&e, q).hits.into_iter().find(|h| h.session_id == numbered(i)).map(|h| h.matched.exact);
     assert_eq!(matched("为什么", 0), Some(vec!["为什么".to_string()]));
     assert_eq!(matched("为什么会超时", 1), Some(vec!["超时".to_string()]));
@@ -1501,7 +1501,7 @@ fn names_with_signs_are_found() {
     }
     let mut e = w.engine(|_| ());
     e.scan(&no_progress).unwrap();
-    e.memory_backfill(None, &no_progress).unwrap();
+    e.semantic_backfill(None, &no_progress).unwrap();
     for (q, i) in [("C++", 0), ("c++ parser", 0), ("C#", 1), ("C# 后端", 1), (".NET", 2), ("F#", 3)] {
         let r = ask(&e, q);
         assert_eq!(r.hits.first().map(|h| h.session_id.clone()), Some(numbered(i)), "{q}");
