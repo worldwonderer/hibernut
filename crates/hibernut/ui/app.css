@@ -109,8 +109,8 @@
     --fill: #26262A;
     --fill-hover: #2E2E33;
     --fill-press: #36363C;
-    --seg-track: #222226;
-    --seg-sel: #34343B;
+    --seg-track: #2A2A2F;
+    --seg-sel: #43434B;
     --line: #29292E;
     --line-strong: #34343B;
     --ctl-border: #44444D;
@@ -152,6 +152,21 @@
 
     --series-in: #586074;
     --series-out: #5B89E5;
+  }
+  /* What lies over the page is lighter than the cards on it. */
+  .dialog, .drawer-panel {
+    --bg-content: #222226;
+    --bg-group: #2A2A2F;
+    --bg-sunken: #1A1A1D;
+    --fill: #2E2E33;
+    --fill-hover: #36363C;
+    --fill-press: #3E3E45;
+    --seg-track: #1A1A1D;
+    --seg-sel: #3A3A41;
+    --line: #303036;
+    --line-strong: #3E3E46;
+    --ctl-border: #50505A;
+    --fg-4: #9696A0;
   }
 }
 
@@ -381,7 +396,8 @@ html:not(.mac) .nav button:hover:not(.on) { background: var(--fill); }
 .btn.sm { height: 26px; padding: 0 10px; font-size: 12px; line-height: 18px; }
 .btn.lg { height: var(--h-ctl-lg); padding: 0 14px; }
 .btn.wide { min-width: 120px; }
-.btn:disabled { opacity: 0.45; pointer-events: none; }
+.btn:disabled, .btn[aria-disabled] { opacity: 0.45; pointer-events: none; }
+.btn .spin { border-color: color-mix(in srgb, currentColor 35%, transparent); border-top-color: currentColor; }
 .btn.quiet, .link {
   background: transparent;
   box-shadow: none;
@@ -714,12 +730,15 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
   padding: 8px 16px 16px 52px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
   background: var(--bg-sunken);
   overflow-wrap: anywhere;
 }
-.meta { font-size: 12px; line-height: 18px; color: var(--fg-3); }
-.meta.mono { font-size: 12px; }
+.about { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; font-size: 12px; line-height: 18px; }
+.about dt { color: var(--fg-3); }
+.about dd { margin: 0; color: var(--fg-2); font-variant-numeric: tabular-nums; }
+.about .link { height: auto; min-height: 0; padding: 0 4px; margin: 0 -4px; border-radius: 4px; }
+.versions { display: flex; flex-direction: column; gap: 10px; }
 .quote {
   max-width: 68ch;
   padding: 10px 12px;
@@ -737,7 +756,6 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
 .row .actions { flex-wrap: nowrap; }
 .warn { color: var(--orange-text); font-size: 12.5px; }
 .danger-text { color: var(--red-text); }
-.okline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--fg-2); }
 .cmd {
   font-family: var(--mono);
   font-size: 12px;
@@ -835,13 +853,14 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
 .tool-nums b { font-weight: 500; color: var(--fg-1); }
 
 /* ------------------------------------------------------------- Restore Ready Banner & More Menu */
-.more-wrap { position: relative; display: inline-flex; align-items: center; margin-left: auto; }
+.more-wrap { position: relative; display: inline-flex; align-items: center; }
+.more-btn[aria-expanded=true] { background: var(--fill); color: var(--fg-1); }
 .more-menu {
   position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
+  left: 0;
+  top: calc(100% + 6px);
   z-index: 15;
-  min-width: 168px;
+  min-width: 184px;
   padding: 4px;
   border-radius: 9px;
   background: var(--mat-pop);
@@ -853,6 +872,8 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
   gap: 2px;
   animation: fade var(--t-fast) var(--ease);
 }
+.more-menu.up { top: auto; bottom: calc(100% + 6px); }
+.drawer-acts .more-menu { left: auto; right: 0; }
 .more-item {
   height: 28px;
   padding: 0 10px;
@@ -865,9 +886,11 @@ input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-off
   text-align: left;
   white-space: nowrap;
 }
-.more-item:hover { background: var(--fill); }
+.more-item:hover, .more-item:focus-visible { background: var(--fill); outline: none; }
 .more-item.danger { color: var(--red-text); }
-.more-item.danger:hover { background: var(--red-soft); }
+.more-item.danger:hover, .more-item.danger:focus-visible { background: var(--red-soft); }
+.more-item:disabled { opacity: 0.45; }
+.more-sep { height: 0.5px; margin: 3px 10px; background: var(--line-strong); }
 
 /* ------------------------------------------------------------- First screen, archiving, restore receipt */
 .selectable { user-select: text; -webkit-user-select: text; }
@@ -1057,7 +1080,8 @@ input[type=checkbox]:indeterminate {
 .receipt dt { color: var(--fg-3); }
 .receipt dd { margin: 0; color: var(--fg-1); overflow-wrap: anywhere; }
 .receipt .good { color: var(--green-text); }
-.receipt .cmd { display: inline-block; max-width: 100%; overflow-wrap: anywhere; background: var(--bg-sunken); }
+.receipt .cmd, .about .cmd { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+.receipt .cmd { background: var(--bg-sunken); }
 
 .with-dot { display: inline-flex; align-items: center; gap: 8px; }
 .row .sub.wrap { overflow-wrap: anywhere; }
@@ -1275,7 +1299,7 @@ details.adv-details[open] > summary .chev { transform: rotate(90deg); }
 .drawer-panel {
   position: relative;
   z-index: 1;
-  width: min(720px, calc(100% - 104px));
+  width: min(680px, calc(100% - 104px));
   height: 100%;
   background: var(--bg-content);
   box-shadow: var(--shadow-lg);
@@ -1292,66 +1316,63 @@ details.adv-details[open] > summary .chev { transform: rotate(90deg); }
   display: flex;
   align-items: center;
   padding: 0 14px 0 20px;
-  gap: 12px;
+  gap: 10px;
   background: var(--bg-content);
   border-bottom: 0.5px solid var(--line-strong);
 }
-.drawer-head strong {
-  flex: 1;
-  min-width: 0;
-  font: 600 14px/20px var(--font);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.drawer-name { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.drawer-name strong { font: 600 14px/20px var(--font); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer-sub { display: flex; font-size: 12px; line-height: 16px; color: var(--fg-3); white-space: nowrap; }
+.drawer-sub .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.drawer-sub .rest { flex: none; white-space: pre; font-variant-numeric: tabular-nums; }
+.drawer-acts { flex: none; display: flex; align-items: center; gap: 4px; }
 .drawer-body {
   flex: 1;
   min-height: 0;
-  padding: 20px 24px 44px;
+  padding: 20px 20px 44px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-html:not(.mac) .drawer-body { overflow-y: scroll; }
+/* With the scrollbar the text has as much room on the right as on the left. */
+html:not(.mac) .drawer-body { overflow-y: scroll; padding-right: 10px; }
 
+/* A question and what follows it stand together. */
+.turn.user:not(:first-child) { margin-top: 16px; }
 .turn {
-  font-size: 13.5px;
-  line-height: 1.62;
+  font-size: 14px;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
 }
 .turn .who {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font: 600 12px/16px var(--font);
-  color: var(--fg-3);
-  margin-bottom: 6px;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
   white-space: normal;
 }
-.turn .body { max-width: 68ch; }
 .turn.user .body {
-  background: var(--bg-sunken);
+  background: var(--fill);
   border-radius: var(--r-panel);
   padding: 10px 14px;
 }
 .turn.tool {
-  max-width: 76ch;
   font: 12px/18px var(--mono);
   color: var(--fg-3);
   background: var(--bg-sunken);
   border-radius: var(--r-panel);
   padding: 10px 12px;
 }
-.turn.tool .who { font-family: var(--font); }
 .turn pre {
   margin: 8px 0;
   padding: 10px 12px;
   border-radius: var(--r-panel);
   background: var(--bg-sunken);
-  box-shadow: inset 0 0 0 0.5px var(--line);
+  box-shadow: inset 0 0 0 0.5px var(--line-strong);
   font: 12px/18px var(--mono);
   white-space: pre-wrap;
   overflow-x: auto;
@@ -1360,11 +1381,11 @@ html:not(.mac) .drawer-body { overflow-y: scroll; }
 .turn .li .bul { flex: none; color: var(--fg-3); }
 .turn .li > span:last-child { flex: 1; min-width: 0; }
 .turn .body code, .mem-rich code { padding: 1px 5px; border-radius: 4px; background: var(--fill); font-size: 12px; }
-.turn.user .body code { background: var(--bg-group); }
+.turn.user .body code { background: var(--bg-content); }
 /* The message one came for: stays marked while reading around it. */
-.turn.at {
-  margin: 0 -12px;
-  padding: 10px 12px;
+.turn.at, .turn.at:not(:first-child) {
+  margin: 0 -8px;
+  padding: 8px;
   border-radius: var(--r-panel);
   box-shadow: 0 0 0 1.5px var(--accent);
   background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
@@ -1374,10 +1395,14 @@ html:not(.mac) .drawer-body { overflow-y: scroll; }
 .drawer-body:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .drawer-info:empty { display: none; }
 .drawer-info { flex: none; padding: 8px 14px 8px 20px; display: flex; flex-direction: column; gap: 4px; border-bottom: 0.5px solid var(--line-strong); font-size: 12px; line-height: 18px; color: var(--fg-3); }
-.drawer-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 26px; font-variant-numeric: tabular-nums; }
-.drawer-facts .sp { flex: 1; }
+.drawer-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; min-height: 26px; font-variant-numeric: tabular-nums; }
+.drawer-go { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.drawer-go .check { margin: 0 4px; font-size: 12px; }
+.drawer-go .btn { padding: 0 6px; }
+.drawer-go .btn:last-child { margin-right: -6px; }
 .drawer-note { margin: 0; color: var(--fg-1); overflow-wrap: anywhere; }
 .drawer-note.quiet { color: var(--fg-3); }
+.drawer-note.bad { color: var(--red-text); user-select: text; -webkit-user-select: text; }
 .drawer-find { flex: none; padding: 8px 14px 8px 20px; display: flex; flex-direction: column; gap: 4px; border-bottom: 0.5px solid var(--line-strong); font-size: 12px; line-height: 18px; }
 .drawer-find-row { display: flex; align-items: center; gap: 4px; }
 .drawer-find-row input { flex: 1; min-width: 0; }
@@ -1534,7 +1559,7 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
 .fsel select { max-width: 200px; text-overflow: ellipsis; }
 .filters .sp { flex: 1; }
 
-.find-bar { flex-direction: column; align-items: stretch; gap: 10px; }
+.find-bar { flex-flow: column nowrap; align-items: stretch; gap: 10px; }
 /* What gets the focus isn't under the bar. */
 @media (min-width: 721px) { .pane:has(#find-bar) { scroll-padding-top: 112px; } }
 @media (min-width: 721px) and (max-width: 980px) { .pane:has(#find-bar) { scroll-padding-top: 148px; } }
@@ -1542,7 +1567,7 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
 .mem-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .find-sel { display: contents; }
 /* The tools in one line, what else there is in the next. */
-@media (max-width: 980px) { .find-sel { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } }
+@media (max-width: 980px) { .find-sel { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } }
 
 .mem-status { padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
 .mem-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
@@ -1574,7 +1599,6 @@ html:not(.mac) .filters { margin-right: -18px; padding-right: 18px; }
 /* One row for all filters in a window of the usual width. */
 #find-bar .project-pick { flex: 1 1 100px; max-width: none; }
 .link.proj { color: var(--accent-text); height: auto; min-height: 0; padding: 0 4px; margin: 0 -4px; border-radius: 4px; max-width: 100%; text-align: left; overflow-wrap: anywhere; white-space: normal; }
-.detail .link.proj { align-self: flex-start; }
 .mem-hit-acts { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 .mem-hit-body { padding: 8px 16px 12px 52px; display: flex; flex-direction: column; gap: 6px; }
@@ -2039,6 +2063,10 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   .drawer-head { height: auto; min-height: 52px; padding: 4px 8px 4px 16px; }
   html.native.mac .drawer-head { padding-left: 78px; }
   .drawer-body { padding: 16px 16px 32px; }
+  html:not(.mac) .drawer-body { padding-right: 6px; }
+  .turn.at, .turn.at:not(:first-child) { margin: 0 -4px; padding: 8px 4px; }
+  .drawer-info, .drawer-find { padding-left: 16px; padding-right: 8px; }
+  .drawer-go { margin-left: -6px; }
   .toasts { left: 12px; right: 12px; bottom: 12px; align-items: stretch; }
   .toast { max-width: none; }
 }

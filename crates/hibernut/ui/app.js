@@ -33,10 +33,11 @@ const S = {
   limit: 80,
   device: "",
   open: "",
-  moreOpen: "",
+  moreOpen: "", // the menu that is open, see moreMenu()
   mode: "idle",
   detail: null,
   ver: "",
+  waking: "", // the session being restored
   woken: null, // what a restore answered, with title, cmd and the search it belongs to
   settings: null,
   devices: [],
@@ -124,7 +125,6 @@ const isPutAway = (st, item) => {
   if (item && typeof item.is_put_away === "boolean") return item.is_put_away;
   return Boolean(st && st !== "local");
 };
-const stateLabel = (st, item) => (isPutAway(st, item) ? L("已归档", "Archived") : L("活跃", "Active"));
 const archivedPill = (st, item) => (isPutAway(st, item) ? h("span", { class: "status st-archived" }, L("已归档", "Archived")) : null);
 
 const rootLabel = (r) => ({
@@ -352,6 +352,90 @@ const IC = {
 const chev = () => { const c = IC.chev(); c.classList.add("ch"); return c; };
 const stop = (f) => (e) => { e.stopPropagation(); f(e); };
 
+/**
+ * A button with a menu of what is done less often. Items: { label, run } or
+ * { label, href }, with tip, danger and disabled; null is a line between them.
+ * `id` is in S.moreOpen while the menu is open, so that it stays open when the
+ * page around it is painted anew.
+ */
+function moreMenu(id, items) {
+  const label = L("更多操作", "More actions");
+  const list = () => h("div", { class: "more-menu" + (moreMenu.up ? " up" : ""), role: "menu", "aria-label": label }, items.map((x, i) => (x
+    ? h(x.href ? "a" : "button", {
+        ...(x.href ? { href: x.href, download: true } : { type: "button", disabled: x.disabled }),
+        role: "menuitem",
+        tabindex: "-1",
+        class: "more-item" + (x.danger ? " danger" : ""),
+        "data-f": `${id}:${i}`,
+        "data-tip": x.tip,
+        // A link that is gone by then may not be followed.
+        onclick: () => { if (x.href) setTimeout(() => close(true)); else { close(true); x.run(); } },
+      }, x.label)
+    : h("div", { class: "more-sep", role: "separator" }))));
+  const close = (back) => {
+    closeMore();
+    if (back && btn.isConnected) btn.focus({ preventScroll: true });
+  };
+  const open = (last) => {
+    closeMore();
+    S.moreOpen = id;
+    moreMenu.up = false;
+    btn.setAttribute("aria-expanded", "true");
+    const menu = wrap.appendChild(list());
+    moreMenu.up = menu.getBoundingClientRect().bottom > innerHeight - 8;
+    menu.classList.toggle("up", moreMenu.up);
+    const all = menu.querySelectorAll(".more-item:not(:disabled)");
+    if (all.length) all[last ? all.length - 1 : 0].focus({ preventScroll: true });
+  };
+  const btn = h("button", {
+    type: "button",
+    class: "icon-btn more-btn",
+    "data-f": id,
+    "aria-label": label,
+    "aria-haspopup": "menu",
+    "aria-expanded": String(S.moreOpen === id),
+    "data-tip": label,
+    onclick: () => (S.moreOpen === id ? close(true) : open()),
+  }, IC.dots());
+  const wrap = h("div", {
+    class: "more-wrap",
+    onclick: (e) => e.stopPropagation(),
+    onkeydown: (e) => {
+      if (S.moreOpen !== id) {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(e.key === "ArrowUp"); }
+        return;
+      }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); return; }
+      // On to what comes after the button.
+      if (e.key === "Tab") { close(true); return; }
+      const all = [...wrap.querySelectorAll(".more-item:not(:disabled)")];
+      const i = all.indexOf(document.activeElement);
+      // A link only knows Enter.
+      if (e.key === " " && i >= 0) { e.preventDefault(); all[i].click(); return; }
+      const to = { ArrowDown: i + 1, ArrowUp: i < 0 ? all.length - 1 : i - 1, Home: 0, End: all.length - 1 }[e.key];
+      if (to === undefined || !all.length) return;
+      e.preventDefault();
+      all[(to + all.length) % all.length].focus({ preventScroll: true });
+    },
+  }, btn, S.moreOpen === id ? list() : null);
+  return wrap;
+}
+
+/** Closes the menu that is open, without painting anything anew. */
+function closeMore() {
+  S.moreOpen = "";
+  const menu = document.querySelector(".more-menu");
+  if (!menu) return;
+  menu.parentElement.querySelector(".more-btn").setAttribute("aria-expanded", "false");
+  menu.remove();
+}
+
+/** The two ways to take a conversation somewhere else, for a menu. */
+const takeItems = (key) => [
+  { label: L("复制给其他工具", "Copy for another tool"), tip: L("最早的提问加上最近的消息，长度适合贴到别的工具里", "The first request and the latest messages, short enough to paste"), run: () => copyBrief({ key }) },
+  { label: L("导出 Markdown", "Export Markdown"), href: "/api/session/" + encodeURIComponent(key) + "/export" },
+];
+
 function toast(msg, kind) {
   kind = kind || (/^(失败|Failed|备份出错|Backup failed)/.test(String(msg)) ? "err" : "ok");
   const host = $("toasts");
@@ -384,7 +468,7 @@ document.addEventListener("pointerdown", (e) => {
 function refocus() {
   let a = document.activeElement;
   if (a && a.closest(".modal.closing")) a = null;
-  if (!lastFocus || S.dlg || (a && a !== document.body && !a.disabled)) return;
+  if (!lastFocus || S.dlg || !$("drawer").hidden || (a && a !== document.body && !a.disabled)) return;
   const { id, f, key } = lastFocus;
   const e = id ? $(id) : [...$("main").querySelectorAll(f ? "[data-f]" : ".row[data-key]")].find((x) => (f ? x.dataset.f === f : x.dataset.key === key));
   if (e && !e.disabled) e.focus({ preventScroll: true });
@@ -541,6 +625,7 @@ async function pollJob(onDone) {
     await new Promise((r) => setTimeout(r, 550));
   }
   if (pollJob.on === me) pollJob.on = null;
+  if (!working()) S.waking = "";
   await refresh();
   refocus();
   const { next } = pollJob;
@@ -991,7 +1076,6 @@ function paintChrome() {
   }
 
   $("drawer-close").setAttribute("aria-label", L("关闭", "Close"));
-  $("drawer-tools-label").textContent = L("显示工具调用", "Show tool calls");
 
   const tools = $("page-tools");
   if (tools.firstChild) tools.replaceChildren();
@@ -1013,6 +1097,7 @@ function setRun(tone, label, num = "", tip = "") {
 }
 
 function paintRun() {
+  trHead(openTranscript.now);
   const j = S.job;
   const o = S.ov;
   const of = (x) => (x.total > 0 ? `${n(x.done)} / ${n(x.total)}` : "");
@@ -2235,11 +2320,7 @@ async function loadRows() {
     if (seq !== loadRows.seq) return;
     rowsCache = { items: [], total: 0, loading: false, error: e.message, for: key };
   }
-  if (S.open && !S.detail) {
-    api("/api/session/" + encodeURIComponent(S.open))
-      .then((det) => { if (S.open === det.key) { S.detail = det; paintFindResults(); } })
-      .catch(() => {});
-  }
+  if (S.open) loadDetail(S.open);
   if (S.page === "find" && !S.find.q.trim()) paintFindResults();
 }
 
@@ -2451,14 +2532,21 @@ function surfaceWokenResult(item, res) {
     cmd: res.resume || null,
     context: findContext(),
   };
+  const now = { state: "local", is_put_away: false, here: true, ...(res.resume ? { resume: res.resume } : {}) };
   for (const a of res.also_restored || []) markRows(a.key, { state: "local", is_put_away: false, here: true });
-  if (!item.key || key === item.key) markRows(key, { state: "local", is_put_away: false, here: true, ...(res.resume ? { resume: res.resume } : {}) });
+  if (!item.key || key === item.key) markRows(key, now);
   const name = short(S.woken.title || untitled());
   const said = res.already_local
     ? L(`「${name}」就在这台电脑上`, `“${name}” is on this computer already`)
     : L(`已恢复「${name}」`, `Restored “${name}”`);
+  if (S.page === "find") paintFindResults();
+  const t = openTranscript.now;
+  if (t) {
+    if (key === t.key) trWoken(t, now);
+    toast(said, "ok");
+    return;
+  }
   if (S.page !== "find") { toast(said, "ok"); return; }
-  paintFindResults();
   announce(said);
   const card = $("wake-banner");
   if (!card) return;
@@ -2467,9 +2555,12 @@ function surfaceWokenResult(item, res) {
 }
 
 /** Restore one. If its project folder is gone, ask for the new one and go on. gone: that folder, once it was asked. */
-function restoreJob(item, path, body, gone) {
+async function restoreJob(item, path, body, gone) {
   const retry = (old) => (dir) => restoreJob(item, path, { ...body, project_dir: dir }, old);
-  runJob(path, body, (j) => {
+  S.waking = item.key;
+  const t = openTranscript.now;
+  if (t) t.problem = "";
+  const sent = runJob(path, body, (j) => {
     const err = jobError(j);
     if (err && err.pathGone) {
       askPathGoneRecovery(err.pathGone, retry(err.pathGone));
@@ -2481,12 +2572,22 @@ function restoreJob(item, path, body, gone) {
       return;
     }
     if (err) {
-      toast(L("没能恢复：", "Couldn't restore it: ") + err.msg, "err");
+      // In a conversation it says so until the next try.
+      if (t && t === openTranscript.now && t.key === item.key) { t.problem = err.msg; trInfo(t); } else toast(L("恢复失败：", "Couldn’t restore: ") + err.msg, "err");
       return;
     }
     surfaceWokenResult(item, j.result || {});
   });
+  // It is sending now, and then it runs, or couldn't be started.
+  if (t) trInfo(t);
+  trHead(t);
+  await sent;
+  if (!working()) S.waking = "";
+  trHead(openTranscript.now);
 }
+
+const waking = (key) => S.waking === key && working();
+const restoreLabel = (key) => (waking(key) ? [h("span", { class: "spin" }), L("正在恢复…", "Restoring…")] : L("恢复", "Restore"));
 
 function wakeSession(item) {
   if (!item || !item.key) return;
@@ -2532,10 +2633,8 @@ async function putAwaySession(item) {
   if (yes) startArchive(req, true);
 }
 
-// Mandatory Two-Step Permanent Delete Confirmation (isolated inside secondary ⋯ menu)
+// Mandatory Two-Step Permanent Delete Confirmation
 async function confirmPermanentDelete(r) {
-  S.moreOpen = "";
-  paintFindResults();
   const facts = () => sessionFacts({ ...(r.meta || {}), id: r.session_id, agent: r.agent, size: r.size, mtime: r.mtime });
   const tool = (AG[r.agent] || AG.claude).name;
   const gone = [
@@ -2608,12 +2707,17 @@ async function confirmPermanentDelete(r) {
   });
 }
 
+/** What to do next with a session that was restored. */
+const wokenNotes = (w) => [
+  w.cleanup_days ? L(`请尽快继续：Claude Code 会删除超过 ${n(w.cleanup_days)} 天未修改的会话。已归档的副本会保留。`, `Continue it soon: Claude Code deletes sessions not modified for ${n(w.cleanup_days)}+ days. The archived copy stays.`) : null,
+  w.cmd ? null : L(`打开 ${(AG[w.agent] || AG.claude).name} 就能继续这个会话。`, `Open ${(AG[w.agent] || AG.claude).name} to continue this session.`),
+].filter(Boolean);
+
 /** The receipt of a restore. It belongs to the search it was made in and goes with it. */
 function wakeBannerCard() {
   const w = S.woken;
   if (!w) return null;
   if (w.context !== findContext()) { S.woken = null; return null; }
-  const agName = (AG[w.agent] || AG.claude).name;
   const fact = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
   const files = w.already_local
     ? L("就在这台电脑上，没有改动任何文件", "Already on this computer, nothing was written")
@@ -2642,8 +2746,7 @@ function wakeBannerCard() {
         : L("没有和现在内容一致的备份可以核对", "No backup of the present content to check against")),
       w.protected_until ? fact(L("保护", "Protected"), L(`${clock(w.protected_until)} 之前不会被自动归档`, `Not auto-archived before ${clock(w.protected_until)}`)) : null,
       w.cmd ? fact(onPowerShell() ? pasteIntoPS() : L("续聊", "Resume"), h("code", { class: "cmd", id: "wake-cmd-text" }, w.cmd)) : null),
-    w.cleanup_days ? h("p", { class: "muted", id: "wake-cleanup" }, L(`请尽快继续：Claude Code 会删除超过 ${n(w.cleanup_days)} 天未修改的会话。已归档的副本会保留。`, `Continue it soon: Claude Code deletes sessions unused for ${enPl(w.cleanup_days, "day")}. The archived copy stays.`)) : null,
-    w.cmd ? null : h("p", { class: "muted" }, L(`打开 ${agName} 就能继续这个会话。`, `Open ${agName} to continue this session.`)),
+    wokenNotes(w).map((x) => h("p", { class: "muted" }, x)),
     h("div", { class: "actions" },
       w.cmd ? h("button", { type: "button", class: "btn", id: "copy-resume", onclick: () => copy(w.cmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
       h("button", { type: "button", class: "btn ghost", onclick: () => openTranscript({ key: w.key, title: w.title }) }, L("查看对话", "Open conversation"))));
@@ -2685,8 +2788,19 @@ function sessionRow(r) {
   return out;
 }
 
-async function toggleRow(r) {
-  S.moreOpen = "";
+/** The rest of what an open row shows. */
+async function loadDetail(key) {
+  let d;
+  try { d = await api("/api/session/" + encodeURIComponent(key)); } catch { d = { key, failed: true }; }
+  const old = S.detail && S.detail.key === key ? S.detail : null;
+  // What was there before is better than nothing.
+  if (S.open !== key || (d.failed && old) || JSON.stringify(d) === JSON.stringify(old)) return;
+  S.detail = d;
+  paintFindResults();
+}
+
+function toggleRow(r) {
+  closeMore();
   if (S.open === r.key) {
     S.open = "";
     paintFindResults();
@@ -2699,158 +2813,123 @@ async function toggleRow(r) {
   paintFindResults();
   const d = $("rows") && $("rows").querySelector(".row.open + .detail");
   if (d) d.classList.add("expand-in");
-  try {
-    const det = await api("/api/session/" + encodeURIComponent(r.key));
-    if (S.open !== r.key) return;
-    S.detail = det;
-    paintFindResults();
-  } catch (e) {
-    if (S.open === r.key) toast(e.message, "err");
+  loadDetail(r.key);
+}
+
+/**
+ * Where a session is kept. People delete things and pull out drives going by
+ * this, so it only says what is known, and never "the only copy": another
+ * computer or a location since removed may have one. c: `Copies` in engine.rs.
+ */
+function storedText(r, c) {
+  if (!isPutAway(r.state, r)) return L("在本机", "On this computer");
+  if (r.state === "remote") {
+    const from = r.device_label || L("另一台电脑", "another computer");
+    return L(`来自「${from}」的加密副本`, `Encrypted copy from ${from}`);
   }
+  // hibernut didn't remove the original of these: their tool did, or someone else.
+  const lead = r.state === "gone" ? L("原文件已经不在：", "Original is gone: ") : L("已归档：", "Archived: ");
+  const names = (list) => list.map((x) => L(`「${x}」`, `“${x}”`)).join(L("、", " and "));
+  const places = ((S.ov && S.ov.destinations) || []).map((d) => d.name);
+  if (!c) return lead + L("有加密副本", "kept as an encrypted copy");
+  const at = names(c.synced);
+  // What is here of a session moved out is left over, and goes with a later sync.
+  if (c.here && r.state !== "moved") {
+    return lead + (at
+      ? L(`本机有一份加密副本，并同步到${at}`, `an encrypted copy here, synced to ${at}`)
+      : places.length
+        ? L(`加密副本在本机，还要同步到${names(places)}`, `an encrypted copy here, still to be synced to ${names(places)}`)
+        : L("加密副本在本机，还没有备份位置", "an encrypted copy here, with no backup location set up"));
+  }
+  if (!at) return lead + L("加密副本在备份位置里", "the encrypted copy is in a backup location");
+  if (c.here) return lead + L(`加密副本在${at}`, `encrypted copy in ${at}`);
+  return lead + L(`加密副本在${at}，本机没有`, `encrypted copy in ${at}, none on this computer`);
 }
 
-function usageLine(u) {
-  const t = u.total;
-  const models = u.models.map((m) => modelLabel(m.model) + (u.models.length > 1 ? L(`（${n(m.calls)} 次）`, ` (${n(m.calls)})`) : ""));
-  return [[
-    models.length ? L("模型：", "Model: ") + models.join(L("、", ", ")) : null,
-    `${L("Token：", "Tokens: ")}${L("输入", "in")} ${fmtTok(t.input)}`,
-    `${L("输出", "out")} ${fmtTok(t.output)}`,
-    `${L("缓存读取", "cache")} ${fmtTok(t.cache_read)}`,
-  ].filter(Boolean).join(" · "), " · ", h("span", { "data-tip": costTip(t) }, L(`估算费用 ${costText(t)}`, `est. cost ${costText(t)}`))];
-}
-
-function detail(r) {
-  const d = S.detail && S.detail.key === r.key ? S.detail : null;
-  const a = AG[r.agent] || AG.claude;
-  const st = r.state;
-  const putAway = isPutAway(st, r);
-  const box = h("div", { class: "detail" });
-
-  const storageWhere = {
-    local: L("活跃 · 本地工具目录", "Active · Local tool folder"),
-    archived: hasDest()
-      ? L(`已归档 · 本地压缩（${tilde(S.ov && S.ov.store_dir)}）并加密同步至 ${destName()}`, `Archived · Compressed locally (${tilde(S.ov && S.ov.store_dir)}) & encrypted to ${destName()}`)
-      : L(`已归档 · 本地压缩（${tilde(S.ov && S.ov.store_dir)}）`, `Archived · Compressed locally (${tilde(S.ov && S.ov.store_dir)})`),
-    moved: L(`已归档 · 加密存放在 ${destName() || L("备份盘", "backup drive")}（不占本机空间）`, `Archived · Encrypted on ${destName() || "backup drive"} (0 B local)`),
-    gone: L("已归档 · 原文件已移除，可从加密副本恢复", "Archived · Original removed, restorable from the encrypted copy"),
-    remote: L(`已归档 · 来自 ${r.device_label || L("另一台电脑", "another Mac")} 的加密同步副本`, `Archived · Encrypted copy from ${r.device_label || "another Mac"}`),
-  }[st] || stateLabel(st, r);
-
-  box.append(h("span", { class: "meta" }, [
-    a.name,
-    r.meta && r.meta.model,
-    r.account_label,
-    r.meta && r.meta.turns ? L(`${r.meta.turns} 轮对话`, `${r.meta.turns} turn${r.meta.turns === 1 ? "" : "s"}`) : null,
-    r.mtime ? L(`修改于 ${fullTime(r.mtime)}`, `modified ${fullTime(r.mtime)}`) : null,
-    storageWhere,
-  ].filter(Boolean).join(" · ")));
-
-  if (r.meta && r.meta.project) box.append(projectLink(r.meta.project, "meta mono", r.meta.project));
-  if (d && d.usage && d.usage.total && d.usage.total.calls) {
-    box.append(h("span", { class: "meta" },
-      usageLine(d.usage),
+/** What an open row says about a session. Every line is there from the start, so nothing moves when the rest comes in. */
+function sessionData(r, d, resumeCmd) {
+  const project = r.meta && r.meta.project;
+  const u = d && d.usage && d.usage.total && d.usage.total.calls ? d.usage : null;
+  const models = u ? u.models.map((m) => modelLabel(m.model) + (u.models.length > 1 ? L(`（${n(m.calls)} 次）`, ` (${n(m.calls)})`) : "")).join(L("、", ", ")) : (r.meta && r.meta.model) || "";
+  const wait = d ? null : "…";
+  const fact = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
+  return h("dl", { class: "about" },
+    fact(L("项目", "Project"), project ? projectLink(project, "", project) : L("无项目", "No project")),
+    fact(L("存放位置", "Stored"), wait && isPutAway(r.state, r) ? wait : storedText(r, d && d.copies)),
+    fact(L("模型", "Model"), models || L("未知模型", "Unknown model")),
+    fact(L("用量", "Usage"), wait || (d.failed ? L("加载失败", "Couldn’t load") : !u ? L("没有用量记录", "None recorded") : [
+      `${L("Token：", "Tokens: ")}${L("输入", "in")} ${fmtTok(u.total.input)} · ${L("输出", "out")} ${fmtTok(u.total.output)} · ${L("缓存读取", "cache")} ${fmtTok(u.total.cache_read)} · `,
+      h("span", { "data-tip": costTip(u.total) }, L(`估算费用 ${costText(u.total)}`, `est. cost ${costText(u.total)}`)),
       " · ",
       h("button", {
         type: "button",
         class: "link",
-        onclick: stop(() => showRequests({ key: r.key, title: r.meta && r.meta.title })),
-      }, L(`查看 ${n(d.usage.total.calls)} 次请求`, `See ${requestsEn(d.usage.total.calls)}`))));
-  }
+        "data-f": `requests:${r.key}`,
+        onclick: () => showRequests({ key: r.key, title: r.meta && r.meta.title }),
+      }, L(`查看 ${n(u.total.calls)} 次请求`, `See ${requestsEn(u.total.calls)}`)),
+    ])),
+    resumeCmd ? fact(onPowerShell() ? L("续聊命令（PowerShell）", "Resume command (PowerShell)") : L("续聊命令", "Resume command"), h("code", { class: "cmd" }, resumeCmd)) : null);
+}
 
-  if (r.meta && (r.meta.first_user || r.meta.last_reply)) {
-    box.append(h("div", { class: "quote" },
-      r.meta.first_user ? h("span", {}, h("span", { class: "who" }, roleName("user")), plainMd(r.meta.first_user)) : null,
-      r.meta.last_reply ? h("span", {}, h("span", { class: "who" }, roleName("assistant")), plainMd(r.meta.last_reply)) : null));
-  }
-
-  const busy = working();
-  const resumeCmd = (d && d.resume) || r.resume || (S.woken && S.woken.key === r.key ? S.woken.cmd : null);
-
-  if (!putAway && resumeCmd) {
-    box.append(h("div", { class: "okline" },
-      onPowerShell() ? L(`继续对话，${pasteIntoPS()}：`, `${pasteIntoPS()} to resume:`) : L("续聊命令：", "Resume command:"),
-      h("code", { class: "cmd" }, resumeCmd)));
-  }
-
-  if (S.mode === "versions" && d && Array.isArray(d.versions)) {
-    const vs = d.versions;
-    if (!S.ver && vs.length) S.ver = vs[Math.min(1, vs.length - 1)].id;
-    box.append(h("div", { class: "vers" }, vs.slice(0, 12).map((v) =>
+/** Earlier versions of a session, to look at or go back to. */
+function versionPicker(r, vs) {
+  if (!S.ver) S.ver = vs[Math.min(1, vs.length - 1)].id;
+  const asNew = r.agent !== "agy";
+  return h("div", { class: "versions" },
+    h("div", { class: "vers", role: "group", "aria-label": L("历史版本", "Versions") }, vs.slice(0, 12).map((v) =>
       h("button", {
         type: "button",
         class: S.ver === v.id ? "on" : "",
-        onclick: stop(() => { S.ver = v.id; paintFindResults(); }),
-      }, `${when(v.created)} · ${v.turns || "?"} ${L("轮", v.turns === 1 ? "turn" : "turns")}` + (v.pinned ? L(" · 已固定", " · Pinned") : "")))));
-    const asNew = r.agent !== "agy";
-    box.append(h("span", { class: "muted small" },
+        "aria-pressed": String(S.ver === v.id),
+        "data-f": `ver:${v.id}`,
+        onclick: () => { S.ver = v.id; paintFindResults(); },
+      }, `${when(v.created)} · ${v.turns || "?"} ${L("轮", v.turns === 1 ? "turn" : "turns")}` + (v.pinned ? L(" · 已固定", " · Pinned") : "")))),
+    h("span", { class: "muted small" },
       asNew
         ? L("将另存为新会话，当前会话不受影响。", "Saves as a new session without modifying the current one.")
-        : L("Antigravity 将恢复为该历史版本（恢复前自动备份当前状态）。", "Restores this version (current state is backed up first).")));
-    box.append(h("div", { class: "actions" },
-      h("button", { type: "button", class: "btn", disabled: busy || !S.ver, onclick: stop(() => doVersion(r, asNew)) },
+        : L("Antigravity 将恢复为该历史版本（恢复前自动备份当前状态）。", "Restores this version (current state is backed up first).")),
+    h("div", { class: "actions" },
+      h("button", { type: "button", class: "btn", "data-f": `ver-save:${r.key}`, disabled: working(), onclick: () => doVersion(r, asNew) },
         asNew ? L("另存此版本", "Save version as new") : L("恢复此版本", "Restore version")),
-      h("button", { type: "button", class: "btn ghost", "data-f": `version:${r.key}`, disabled: !S.ver, onclick: stop(() => {
+      h("button", { type: "button", class: "btn ghost", "data-f": `version:${r.key}`, onclick: () => {
         const v = vs.find((x) => x.id === S.ver);
         openTranscript(r, { version: S.ver, note: v ? L(`这是 ${when(v.created)} 的版本。`, `This is the version of ${when(v.created)}.`) : "" });
-      }) }, L("查看此版本", "View this version")),
-      h("button", { type: "button", class: "btn ghost", onclick: stop(() => { S.mode = "idle"; paintFindResults(); }) }, L("取消", "Cancel"))));
-    return box;
-  }
+      } }, L("查看此版本", "View this version")),
+      h("button", { type: "button", class: "btn ghost", onclick: () => { S.mode = "idle"; paintFindResults(); focusIn("find-results", `more:${r.key}`); } }, L("取消", "Cancel"))));
+}
 
-  const canDelete = r.here !== false || st === "archived" || st === "moved" || st === "gone";
-  const moreOpen = S.moreOpen === r.key;
+/** The focus to an element painted just now, by its data-f. */
+function focusIn(host, f) {
+  const e = [...$(host).querySelectorAll("[data-f]")].find((x) => x.dataset.f === f);
+  if (e) e.focus({ preventScroll: true });
+}
 
-  box.append(h("div", { class: "actions" },
-    putAway
-      ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => wakeSession(r)) }, L("恢复", "Restore"))
-      : [
-          resumeCmd ? h("button", { type: "button", class: "btn", onclick: stop(() => copy(resumeCmd, resumeCopied())) }, L("复制续聊命令", "Copy resume command")) : null,
-          r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `act-open:${r.key}`, disabled: busy, onclick: stop(() => putAwaySession(r)) }, L("归档", "Archive")) : null,
-        ],
-    h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: stop(() => openTranscript(r)) }, L("查看对话", "Open conversation")),
-    h("a", {
-      class: "btn ghost",
-      href: "/api/session/" + encodeURIComponent(r.key) + "/export",
-      download: true,
-      onclick: (e) => e.stopPropagation(),
-    }, L("导出 Markdown", "Export Markdown")),
-    h("button", {
-      type: "button",
-      class: "btn ghost",
-      "data-f": `brief:${r.key}`,
-      "data-tip": L("最早的提问加上最近的消息，长度适合贴到别的工具里", "The first request and the latest messages, short enough to paste"),
-      onclick: stop(() => copyBrief(r)),
-    }, L("复制给其他工具", "Copy for another tool")),
-    d && Array.isArray(d.versions) && d.versions.length > 1
-      ? h("button", { type: "button", class: "btn ghost", onclick: stop(() => { S.mode = "versions"; S.ver = ""; paintFindResults(); }) },
-          L(`历史版本 (${d.versions.length})`, `Versions (${d.versions.length})`))
-      : null,
-    canDelete && st !== "remote"
-      ? h("div", { class: "more-wrap" },
-          h("button", {
-            type: "button",
-            class: "icon-btn more-menu-btn",
-            "data-f": `more:${r.key}`,
-            "aria-label": L("更多操作", "More actions"),
-            "aria-expanded": String(moreOpen),
-            "data-tip": L("更多操作", "More actions"),
-            onclick: stop(() => { S.moreOpen = moreOpen ? "" : r.key; paintFindResults(); }),
-          }, IC.dots()),
-          moreOpen
-            ? h("div", { class: "more-menu", role: "menu", onclick: (e) => e.stopPropagation() },
-                h("button", {
-                  type: "button",
-                  role: "menuitem",
-                  class: "more-item danger",
-                  "data-f": `more:${r.key}`,
-                  disabled: busy,
-                  onclick: stop(() => confirmPermanentDelete(r)),
-                }, L("永久删除…", "Delete permanently…")))
-            : null)
-      : null));
+function detail(r) {
+  const d = S.detail && S.detail.key === r.key ? S.detail : null;
+  const putAway = isPutAway(r.state, r);
+  const busy = working();
+  const resumeCmd = putAway ? null : (d && d.resume) || r.resume || (S.woken && S.woken.key === r.key ? S.woken.cmd : null);
+  const versions = (d && d.versions) || [];
+  const says = (role, text) => (text ? h("span", {}, h("span", { class: "who" }, roleName(role)), plainMd(text)) : null);
+  const { first_user: asked, last_reply: answer } = r.meta || {};
 
-  return box;
+  return h("div", { class: "detail" },
+    asked || answer ? h("div", { class: "quote" }, says("user", asked), says("assistant", answer)) : null,
+    S.mode === "versions" && versions.length
+      ? versionPicker(r, versions)
+      : h("div", { class: "actions" },
+          putAway
+            ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, disabled: busy, onclick: () => wakeSession(r) }, restoreLabel(r.key))
+            : resumeCmd ? h("button", { type: "button", class: "btn", "data-f": `act-open:${r.key}`, onclick: () => copy(resumeCmd, resumeCopied()) }, L("复制续聊命令", "Copy resume command")) : null,
+          h("button", { type: "button", class: "btn ghost", "data-f": `transcript:${r.key}`, onclick: () => openTranscript(r) }, L("查看对话", "Open conversation")),
+          !putAway && r.here !== false ? h("button", { type: "button", class: "btn ghost", "data-f": `archive:${r.key}`, disabled: busy, onclick: () => putAwaySession(r) }, L("归档…", "Archive…")) : null,
+          moreMenu(`more:${r.key}`, [
+            ...takeItems(r.key),
+            ...(versions.length > 1 ? [{ label: L("历史版本…", "Versions…"), run: () => { S.mode = "versions"; S.ver = ""; paintFindResults(); focusIn("find-results", `ver:${S.ver}`); } }] : []),
+            // One of another computer's can only be deleted there.
+            ...(r.state === "remote" ? [] : [null, { label: L("永久删除…", "Delete permanently…"), danger: true, disabled: busy, run: () => confirmPermanentDelete(r) }]),
+          ])),
+    sessionData(r, d, resumeCmd));
 }
 
 async function copyBrief(r) {
@@ -3259,6 +3338,7 @@ function paintFindResults(hostEl) {
   const ae = document.activeElement;
   const f = ae && host.contains(ae) ? ae.dataset.f : null;
   const row = ae && host.contains(ae) ? ae.dataset.key : null;
+  const id = ae && host.contains(ae) ? ae.id : "";
   host.replaceChildren(...[wakeBannerCard(), ...(S.find.q.trim() ? recallResults() : sessionList())].flat(Infinity).filter(Boolean));
   paintMem();
   host.setAttribute("aria-busy", String(Boolean(S.find.q.trim() && S.find.loading)));
@@ -3266,7 +3346,7 @@ function paintFindResults(hostEl) {
     ? [...host.querySelectorAll("[data-f]")].find((x) => x.dataset.f === f)
     : row
       ? [...host.querySelectorAll(".row[data-key]")].find((x) => x.dataset.key === row)
-      : null;
+      : id ? $(id) : null;
   if (again) again.focus({ preventScroll: true });
 }
 
@@ -3523,18 +3603,18 @@ function openTranscript(r, opts = {}) {
   if (dr.hidden) openTranscript.back = document.activeElement;
   dr.classList.remove("closing");
   dr.hidden = false;
-  const title = (r.meta && r.meta.title) || r.title || r.session_id || L("(无标题)", "(untitled)");
-  $("drawer-title").textContent = title;
-  $("drawer-title").title = title;
+  closeMore();
   $("drawer-panel").setAttribute("role", "dialog");
   $("drawer-panel").setAttribute("aria-modal", "true");
   $("drawer-panel").setAttribute("aria-labelledby", "drawer-title");
   body.tabIndex = 0;
   body.setAttribute("aria-label", L("对话内容", "Conversation"));
-  $("drawer-tools").checked = Boolean(opts.tools);
   $("drawer-info").replaceChildren();
   const t = {
     key: r.key,
+    title: (r.meta && r.meta.title) || r.title || "",
+    info: null, // the session's details, once they are here
+    problem: "", // why it couldn't be restored
     version: opts.version || "",
     at: Number.isInteger(opts.at) && opts.at >= 0 ? opts.at : null,
     notes: [opts.note].filter(Boolean),
@@ -3560,12 +3640,67 @@ function openTranscript(r, opts = {}) {
   openTranscript.now = t;
   body.replaceChildren(h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")));
   body.onscroll = () => trScroll(t);
-  $("drawer-tools").onchange = () => trLoad(t, $("drawer-tools").checked, trPlace(t));
+  trHead(t);
+  trDetails(t);
   trLoad(t, Boolean(opts.tools), null);
   setTimeout(() => $("drawer-close").focus({ preventScroll: true }), 0);
 }
 
 const trUrl = (t, more, what = "transcript") => `/api/session/${encodeURIComponent(t.key)}/${what}?${new URLSearchParams({ ...(t.version ? { version: t.version } : {}), ...more })}`;
+
+/** What the bar at the top shows besides the title. Without it one can still read. */
+async function trDetails(t) {
+  let info;
+  try { info = await api("/api/session/" + encodeURIComponent(t.key)); } catch { return; }
+  if (openTranscript.now !== t) return;
+  t.info = info;
+  trHead(t);
+}
+
+/** The bar at the top: what this is, and what can be done with it. Painted only if something changed: a job calls this all the time. */
+function trHead(t) {
+  if (!t || openTranscript.now !== t) return;
+  const r = t.info;
+  const title = t.title || (r && r.meta.title) || untitled();
+  const away = Boolean(r) && isPutAway(r.state, r);
+  // An earlier version is only for reading.
+  const act = !r || t.version ? "" : away ? "restore" : r.resume ? "resume" : "";
+  const off = act === "restore" && working();
+  const sub = r ? [(r.meta.project && projLabel(r.meta.project)) || L("无项目", "No project"), ...(t.version ? [] : [ago(r.mtime), away ? L("已归档", "Archived") : null].filter(Boolean))] : null;
+  const sig = JSON.stringify([S.lang, t.key, title, sub, act, off, waking(t.key), t.version]);
+  if (trHead.sig === sig) return;
+  trHead.sig = sig;
+  $("drawer-title").textContent = title;
+  $("drawer-title").title = title;
+  $("drawer-mark").replaceChildren(brandMark(r ? r.agent : t.key.startsWith("agy") ? "agy" : t.key.split(":")[0], true, true));
+  $("drawer-sub").replaceChildren(...(sub ? [
+    h("span", { class: "name", title: r.meta.project || null }, sub[0]),
+    sub[1] ? h("span", { class: "rest", "data-tip": fullTime(r.mtime) }, sub.slice(1).map((x) => " · " + x).join("")) : null,
+  ].filter(Boolean) : []));
+  const acts = $("drawer-acts");
+  const f = acts.contains(document.activeElement) ? document.activeElement.dataset.f : null;
+  acts.replaceChildren(...[
+    act === "restore"
+      // Not `disabled`, which would lose the focus to the page behind.
+      ? h("button", { type: "button", class: "btn", "data-f": "drawer-act", "aria-disabled": off ? "true" : null, onclick: () => { if (!working()) wakeSession({ ...r, key: t.key }); } }, restoreLabel(t.key))
+      : act === "resume"
+        ? h("button", { type: "button", class: "btn ghost", "data-f": "drawer-act", onclick: () => copy(r.resume, resumeCopied()) }, L("复制续聊命令", "Copy resume command"))
+        : null,
+    r && !t.version ? moreMenu("drawer-more", takeItems(t.key)) : null,
+  ].filter(Boolean));
+  if (!f) return;
+  focusIn("drawer-acts", f);
+  if (!acts.contains(document.activeElement)) focusIn("drawer-acts", "drawer-more");
+}
+
+/** It was restored from here: go on with what can be done now. */
+function trWoken(t, now) {
+  if (!t.version) t.notes = [...t.notes, ...wokenNotes(S.woken)];
+  if (t.info) Object.assign(t.info, now);
+  trHead(t);
+  trInfo(t);
+  trDetails(t);
+}
 
 /** Another conversation is opened, or none. */
 function trEnd(t) {
@@ -3597,8 +3732,8 @@ async function trLoad(t, tools, place) {
     if (seq !== t.seq || openTranscript.now !== t) return;
     body.removeAttribute("aria-busy");
     if (t.data) {
-      $("drawer-tools").checked = t.tools;
-      toast(L("没能切换工具调用的显示：", "Couldn't switch tool calls: ") + e.message, "err");
+      trInfo(t);
+      toast(L("切换失败：", "Couldn’t switch tool messages: ") + e.message, "err");
       return;
     }
     t.failed = true;
@@ -3610,8 +3745,8 @@ async function trLoad(t, tools, place) {
     }
     body.replaceChildren(h("div", { class: "empty" },
       h("span", { class: "ic bad" }, IC.warn()),
-      h("span", { class: "h selectable" }, L("对话没有加载出来：", "Couldn't load the conversation: ") + e.message),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => trLoad(t, $("drawer-tools").checked, null) }, L("重试", "Try again"))));
+      h("span", { class: "h selectable" }, L("加载失败：", "Couldn’t load the conversation: ") + e.message),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => trLoad(t, tools, null) }, L("重试", "Try again"))));
     return;
   }
   if (seq !== t.seq || openTranscript.now !== t) return;
@@ -3620,7 +3755,6 @@ async function trLoad(t, tools, place) {
   data.turns = data.turns.map((x) => full.get(x.index) || x);
   t.data = data;
   t.tools = tools;
-  $("drawer-tools").checked = tools;
   t.switched = switched;
   if (t.at !== null && t.at >= data.messages_total && !t.missing) {
     t.missing = true;
@@ -3639,7 +3773,7 @@ async function trLoad(t, tools, place) {
   }
   if (place) trShow(t, place.index, place.top);
   else if (t.at !== null && !t.missing) trShow(t, t.at, null);
-  else trShow(t, 0, 0);
+  else trShow(t, 0, "start");
 }
 
 /** The words found may be further into the message than what comes with the conversation. */
@@ -3687,11 +3821,9 @@ function trStep(t, i, dir) {
 }
 
 function trNode(t, i) {
-  const all = t.data.turns;
-  const x = all[i];
+  const x = t.data.turns[i];
   const target = x.index === t.at;
   const auto = x.role === "user" && notAsked(x.text);
-  const starts = (x.role === "user" && !auto) || i === 0 || all[i - 1].turn !== x.turn;
   // The pictures themselves take the place of what stands for them.
   const marks = x.pictures && x.role === "user" ? x.text.match(PICTURE_MARK) || [] : [];
   const text = marks.length && marks.length <= x.pictures ? x.text.replace(PICTURE_MARK, "").trim() : x.text;
@@ -3699,9 +3831,7 @@ function trNode(t, i) {
   if (target) markIn(body, t.find);
   if (x.pictures) body.append(h("div", { class: "pics" }, Array.from({ length: x.pictures }, (_, k) => trPicture(t, x.index, k))));
   const node = h("div", { class: "turn " + x.role + (target ? " at" : ""), "data-i": String(x.index) },
-    h("div", { class: "who" }, roleBadge(auto ? "auto" : x.role),
-      h("span", { class: "msg-no" }, messageText(x.index)),
-      starts ? h("span", { class: "msg-no" }, L(`第 ${n(x.turn)} 轮`, `Turn ${n(x.turn)}`)) : null),
+    h("div", { class: "who" }, roleBadge(auto ? "auto" : x.role), msgNo(x.index)),
     body,
     x.clipped
       ? h("div", { class: "turn-cut" },
@@ -3997,14 +4127,14 @@ async function trFindGo(t, i) {
   const body = $("drawer-body");
   const node = () => body.querySelector(`.turn[data-i="${m.index}"]`);
   const hit = () => node().querySelector(`mark.found[data-k="${m.k}"]`);
-  if (!node()) trShow(t, m.index, 0);
+  if (!node()) trShow(t, m.index, "start");
   if (!node()) return;
   const x = t.data.turns[trPos(t, m.index)];
   if (!hit() && x.clipped && !x.full) {
     // Further into a long message than what came with the conversation.
     try { await trWhole(t, x); } catch (e) { toast(L("完整内容没有加载出来：", "Couldn't load all of it: ") + e.message, "err"); }
     if (openTranscript.now !== t || !t.found || t.found.list[t.cur] !== m) return;
-    if (!node()) trShow(t, m.index, 0);
+    if (!node()) trShow(t, m.index, "start");
     node().replaceWith(trNode(t, trPos(t, m.index)));
   }
   for (const e of body.querySelectorAll("mark.now")) e.classList.remove("now");
@@ -4020,13 +4150,13 @@ function trFindInfo(t) {
   if ($("drawer-find").hidden) return;
   const f = t.found;
   const none = !f || !f.list.length;
-  $("drawer-count").textContent = t.error ? L("没能查找", "Couldn't search") : !f ? "" : none ? L("没有找到", "No matches") : `${n(t.cur + 1)} / ${n(f.total)}`;
+  $("drawer-count").textContent = t.error ? L("查找失败", "Couldn’t search") : !f ? "" : none ? L("没有找到", "No matches") : `${n(t.cur + 1)} / ${n(f.total)}`;
   $("drawer-prev").disabled = $("drawer-next").disabled = none;
   $("drawer-find-notes").replaceChildren(...[
     t.error ? h("p", { class: "drawer-note" }, t.error) : null,
     f && f.hidden
       ? h("p", { class: "drawer-note" }, L(`没有显示的工具消息里有 ${n(f.hidden)} 处。`, `${n(f.hidden)} in tool messages that aren't shown.`),
-          h("button", { type: "button", class: "btn quiet sm", onclick: () => { trLoad(t, true, trPlace(t)); $("drawer-q").focus({ preventScroll: true }); } }, L("显示工具调用", "Show tool calls")))
+          h("button", { type: "button", class: "btn quiet sm", onclick: () => { trLoad(t, true, trPlace(t)); $("drawer-q").focus({ preventScroll: true }); } }, L("显示工具消息", "Show tool messages")))
       : null,
     f && f.cut ? h("p", { class: "drawer-note quiet" }, L(`有 ${n(f.cut)} 条消息太长，只查找了开头的部分。`, `${enPl(f.cut, "message")} too long to keep in full: only the beginning was searched.`)) : null,
   ].filter(Boolean));
@@ -4050,12 +4180,12 @@ function trAsked(t) {
   const asked = t.data.turns.filter((x) => x.role === "user" && !notAsked(x.text));
   const at = (trPlace(t) || { index: 0 }).index;
   const here = asked.filter((x) => x.index <= at).pop();
-  box.setAttribute("aria-label", L("提问列表", "Questions"));
+  box.setAttribute("aria-label", L("提问列表", "Your questions"));
   box.replaceChildren(asked.length
     ? h("ol", {}, asked.map((x) => h("li", {}, h("button", {
         type: "button",
         "aria-current": x === here ? "true" : null,
-        onclick: () => { trAskedClose(); trShow(t, x.index, 0); $("drawer-body").focus({ preventScroll: true }); },
+        onclick: () => { trAskedClose(); trShow(t, x.index, "start"); $("drawer-body").focus({ preventScroll: true }); },
         onkeydown: (e) => {
           const li = e.key === "ArrowDown" ? e.currentTarget.parentElement.nextElementSibling : e.key === "ArrowUp" ? e.currentTarget.parentElement.previousElementSibling : null;
           if (li) { e.preventDefault(); li.firstElementChild.focus(); }
@@ -4068,7 +4198,7 @@ function trAsked(t) {
   if (go) { go.focus({ preventScroll: true }); box.scrollTop = go.offsetTop - box.clientHeight / 3; }
 }
 
-/** Show the stretch around a message, with its top `top` px below the edge, or (null) where it is easy to read. */
+/** Show the stretch around a message: with its top `top` px below the edge, from its "start", or (null) where the match is easy to read. */
 function trShow(t, index, top) {
   const body = $("drawer-body");
   const i = trPos(t, index);
@@ -4079,10 +4209,10 @@ function trShow(t, index, top) {
   body.replaceChildren(...nodes);
   const node = nodes[i - t.lo];
   const y = (el) => el.getBoundingClientRect().top - body.getBoundingClientRect().top;
-  if (top !== null) {
+  if (typeof top === "number") {
     body.scrollTop += y(node) - top;
   } else {
-    const marks = [...node.querySelectorAll("mark")];
+    const marks = top === null ? [...node.querySelectorAll("mark")] : [];
     let first = null;
     if (marks.length) {
       const text = t.data.turns[i].text;
@@ -4093,8 +4223,9 @@ function trShow(t, index, top) {
     }
     // The start of the message, unless the match would then be out of sight.
     const room = body.clientHeight;
-    const lead = first && y(first) - y(node) > room * 0.6 ? y(first) - room * 0.35 : y(node) - 16;
-    body.scrollTop += lead;
+    if (first && y(first) - y(node) > room * 0.6) body.scrollTop += y(first) - room * 0.35;
+    else if (i === 0) body.scrollTop = 0;
+    else body.scrollTop += y(node) - 16;
   }
   trScroll(t);
   trInfo(t);
@@ -4147,44 +4278,52 @@ function trScroll(t) {
 /** The lines above the conversation: how long it is, what isn't shown, where to go. */
 function trInfo(t) {
   const d = t.data;
-  const hidden = t.tools ? 0 : d.messages_total - d.turns.length;
-  const jump = (label, f) => h("button", { type: "button", class: "btn quiet sm", onclick: () => { f(); $("drawer-body").focus({ preventScroll: true }); } }, label);
+  const info = $("drawer-info");
+  const f = info.contains(document.activeElement) ? document.activeElement.dataset.f : null;
+  const note = (...kids) => h("p", { class: "drawer-note" }, kids);
+  const problem = t.problem ? h("p", { class: "drawer-note bad", role: "alert" }, L("恢复失败：", "Couldn’t restore: "), t.problem) : null;
+  if (!d) { info.replaceChildren(...(problem ? [problem] : [])); return; }
+  const toolsN = t.tools ? d.turns.filter((x) => x.role === "tool").length : d.messages_total - d.turns.length;
+  const button = (id, label, attrs) => h("button", { type: "button", class: "btn quiet sm", "data-f": id, ...attrs }, label);
+  const jump = (id, label, go) => button(id, label, { onclick: () => { go(); $("drawer-body").focus({ preventScroll: true }); } });
   const last = d.turns.length ? d.turns[d.turns.length - 1].index : 0;
   const long = d.turns.length > TR_STEP;
-  const toEnd = () => { trShow(t, last, 0); const b = $("drawer-body"); b.scrollTop = b.scrollHeight; };
+  const toEnd = () => { trShow(t, last, "start"); const b = $("drawer-body"); b.scrollTop = b.scrollHeight; };
   const goto = t.at !== null && !t.missing;
   const targetHidden = goto && !d.turns.some((x) => x.index === t.at);
-  $("drawer-info").replaceChildren(...[
+  info.replaceChildren(...[
     h("div", { class: "drawer-facts" },
       h("span", {}, [
         L(`${n(d.messages_total)} 条消息`, enPl(d.messages_total, "message")),
         L(`${n(d.turns_total)} 轮`, enPl(d.turns_total, "turn")),
-        hidden ? L(`${n(hidden)} 条工具消息未显示`, `${enPl(hidden, "tool message")} hidden`) : null,
-      ].filter(Boolean).join(" · ")),
-      h("span", { class: "sp" }),
-      h("button", { type: "button", class: "btn quiet sm", onclick: () => trFindOpen(t) }, L("查找", "Find")),
-      h("button", { type: "button", class: "btn quiet sm", id: "drawer-asked-open", "aria-expanded": String(!$("drawer-asked").hidden), "aria-controls": "drawer-asked", onclick: () => trAsked(t) }, L("提问列表", "Questions")),
-      goto && !targetHidden ? jump(L(`回到第 ${n(t.at + 1)} 条`, `Back to message ${n(t.at + 1)}`), () => trShow(t, t.at, null)) : null,
-      long ? jump(L("开头", "Start"), () => trShow(t, 0, 0)) : null,
-      long ? jump(L("末尾", "End"), toEnd) : null),
-    t.switched ? h("p", { class: "drawer-note" }, L("定位到的是一条工具消息，已打开「显示工具调用」。", "This is a tool message, so “Show tool calls” was turned on.")) : null,
+      ].join(" · ")),
+      h("div", { class: "drawer-go" },
+        goto && !targetHidden ? jump("drawer-back", L(`回到 #${n(t.at + 1)}`, `Back to #${n(t.at + 1)}`), () => trShow(t, t.at, null)) : null,
+        long ? jump("drawer-start", L("开头", "Start"), () => trShow(t, 0, "start")) : null,
+        long ? jump("drawer-end", L("末尾", "End"), toEnd) : null,
+        toolsN ? h("label", { class: "check" }, h("input", { type: "checkbox", id: "drawer-tools", "data-f": "drawer-tools", checked: t.tools, onchange: (e) => trLoad(t, e.target.checked, trPlace(t)) }), L(`显示工具消息（${n(toolsN)}）`, `Show tool messages (${n(toolsN)})`)) : null,
+        button("drawer-find-open", L("查找", "Find"), { onclick: () => trFindOpen(t) }),
+        button("drawer-asked-open", L("提问列表", "Your questions"), { id: "drawer-asked-open", "aria-expanded": String(!$("drawer-asked").hidden), "aria-controls": "drawer-asked", onclick: () => trAsked(t) }))),
+    problem,
+    t.switched ? note(L("定位到的是一条工具消息，已打开「显示工具消息」。", "This is a tool message, so “Show tool messages” was turned on.")) : null,
     d.continues_from
-      ? h("p", { class: "drawer-note" }, L("前面的内容在另一个会话里，这里接着往下聊：", "Continues from "),
-          jump(d.continues_from.title || untitled(), () => openTranscript(d.continues_from)))
+      ? note(L("前面的内容在另一个会话里，这里接着往下聊：", "Continues from "), jump("drawer-from", d.continues_from.title || untitled(), () => openTranscript(d.continues_from)))
       : null,
-    ...t.notes.map((x) => h("p", { class: "drawer-note" }, x)),
+    ...t.notes.map((x) => note(x)),
     targetHidden
-      ? h("p", { class: "drawer-note" }, L(`定位的第 ${n(t.at + 1)} 条是工具消息，现在没有显示。`, `Message ${n(t.at + 1)} is a tool message and hidden now.`),
-          jump(L("显示它", "Show it"), () => trLoad(t, true, null)))
+      ? note(L(`定位的第 ${n(t.at + 1)} 条是工具消息，现在没有显示。`, `Message ${n(t.at + 1)} is a tool message and hidden now.`),
+          jump("drawer-show-it", L("显示它", "Show it"), () => trLoad(t, true, null)))
       : null,
     d.masked && d.turns.some((x) => x.text.includes("***")) ? h("p", { class: "drawer-note quiet" }, L("密码和密钥已用 *** 遮盖。", "Passwords and keys are shown as ***.")) : null,
   ].filter(Boolean));
+  if (f) focusIn("drawer-info", f);
 }
 
 function closeDrawer() {
   const dr = $("drawer");
   if (dr.hidden || dr.classList.contains("closing")) return;
   dr.classList.add("closing");
+  closeMore();
   trEnd(openTranscript.now);
   openTranscript.now = null;
   closeDrawer.timer = setTimeout(() => { dr.hidden = true; dr.classList.remove("closing"); $("drawer-body").replaceChildren(); }, 150);
@@ -6308,11 +6447,8 @@ $("pane").addEventListener("scroll", () => {
 }, { passive: true });
 $("drawer").addEventListener("click", (e) => { if (e.target.id === "drawer") closeDrawer(); });
 document.addEventListener("click", (e) => {
-  if (S.moreOpen && !(e.target.closest && e.target.closest(".more-wrap"))) {
-    S.moreOpen = "";
-    if (S.page === "find") paintFindResults();
-  }
-});
+  if (S.moreOpen && !(e.target.closest && e.target.closest(".more-wrap"))) closeMore();
+}, true);
 
 const ROOT = document.documentElement;
 if (window.ipc && ROOT.classList.contains("mac")) {
@@ -6385,13 +6521,13 @@ document.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (e.isComposing) return;
+    if (S.moreOpen) { closeMore(); return; }
     if (!$("drawer").hidden) {
       if (!$("drawer-find").hidden) trFindClose(openTranscript.now);
       else if (!$("drawer-asked").hidden) { trAskedClose(); $("drawer-asked-open").focus({ preventScroll: true }); }
       else closeDrawer();
       return;
     }
-    if (S.moreOpen) { S.moreOpen = ""; if (S.page === "find") paintFindResults(); return; }
     const a = document.activeElement;
     if (a && a.tagName === "INPUT") a.blur();
   }
@@ -6406,7 +6542,8 @@ document.addEventListener("mouseover", (e) => {
   if (!t) return;
   tip.target = t;
   tip.timer = setTimeout(() => {
-    if (!document.contains(t)) return;
+    // Not on top of the menu of the button itself.
+    if (!document.contains(t) || t.getAttribute("aria-expanded") === "true" && t.matches(".more-btn")) return;
     const node = h("div", { class: "tip", role: "tooltip" }, t.dataset.tip);
     document.body.append(node);
     const r = t.getBoundingClientRect();

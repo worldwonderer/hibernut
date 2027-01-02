@@ -844,6 +844,8 @@ async fn session_detail(AxState(app): AxState<Shared>, AxPath(key): AxPath<Strin
         v["device_label"] = json!(e.device_label(&r.device));
         v["here"] = json!(r.device == e.cfg.device_id);
         v["versions"] = serde_json::to_value(versions)?;
+        // Nobody should miss the rest because this can't be told.
+        v["copies"] = json!(r.state.is_put_away().then(|| e.copies(&r).ok()).flatten());
         let used = usage::report(&e.index, Range::All, None, Some(&key), now_ms())?;
         v["usage"] = json!({"total": used.total, "models": used.models});
         v["resume"] = json!(e.resume_command(&r.root, &r.session_id, &r.meta.project));

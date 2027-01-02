@@ -329,6 +329,16 @@ pub struct SyncReport {
     pub code: Option<&'static str>,
 }
 
+/// Where the version a put-away session wakes from is.
+#[derive(Debug, Default, Serialize)]
+pub struct Copies {
+    /// All of it is on this computer.
+    pub here: bool,
+    /// The destinations all of it was synced to. Empty for another computer's
+    /// version: only that one knows.
+    pub synced: Vec<String>,
+}
+
 /// Whether a destination has the backup passphrase that was just set.
 #[derive(Debug, Serialize)]
 pub struct PassphraseReport {
@@ -1656,6 +1666,28 @@ impl Engine {
         Ok(best.cloned())
     }
 
+    /// Where that version is, as far as it is known without asking the backup
+    /// locations, which may be slow or not connected.
+    pub fn copies(&self, row: &SessionRow) -> Result<Copies> {
+        let Some(s) = self.put_away_snapshot(row)? else { return Ok(Copies::default()) };
+        let m = self.manifest(&s.id)?;
+        let here = self.check_complete(&m).is_ok() && self.packs_of(&m)?.iter().all(|p| self.store.pack_is_local(p));
+        // Its id tells when it was written. `created` is older if it is a copy
+        // of a version (`copy_version`), maybe one from another computer.
+        let written = uuid::Uuid::parse_str(&s.id).ok().and_then(|u| u.get_timestamp()).map_or(s.created, |t| {
+            let (secs, nanos) = t.to_unix();
+            secs as i64 * 1000 + nanos as i64 / 1_000_000
+        });
+        let mut synced = vec![];
+        for d in self.cfg.destinations.iter().filter(|_| s.device == self.cfg.device_id) {
+            let began = self.index.kv_get(&format!("sent:{}", d.name))?.and_then(|v| v.parse::<i64>().ok());
+            if began.is_some_and(|t| t >= written) {
+                synced.push(d.name.clone());
+            }
+        }
+        Ok(Copies { here, synced })
+    }
+
     /// The version a hibernated or moved-out session wakes from.
     fn put_away_snapshot(&self, row: &SessionRow) -> Result<Option<SnapshotRow>> {
         let all = self.index.snapshots_of(&row.root, &row.session_id)?;
@@ -2952,7 +2984,7 @@ impl Engine {
 
     /// Another destination may get the same name later.
     pub fn forget_destination(&self, name: &str) -> Result<()> {
-        ["added", "sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
+        ["added", "sync", "sync-error", "sent", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
     }
 
     /// Every piece of this version is in some pack.
@@ -3657,8 +3689,11 @@ impl Engine {
         let mut seen = vec![];
         for i in 0..self.store.remotes.len() {
             let name = self.store.remotes[i].label();
+            let began = now_ms();
             let rep = match self.sync_one(i, progress) {
                 Ok((rep, keys)) => {
+                    // What was written before is there now; see `copies`.
+                    self.index.kv_set(&format!("sent:{name}"), &began.to_string())?;
                     self.index.kv_set(&format!("sync:{name}"), &now_ms().to_string())?;
                     self.index.kv_set(&format!("sync-error:{name}"), "")?;
                     seen.extend(keys);

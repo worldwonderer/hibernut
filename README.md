@@ -45,7 +45,7 @@ Those transcripts are also your engineering logbook: how you tracked down a blan
 
 1. **Set your archiving policy.** On first launch, choose **Manual archive only** or **Auto-archive after 30+ days of inactivity** (configurable to 7, 14, 30, or 90 days). Nothing is touched until you choose. Optionally attach a backup destination — local folder, external drive, NAS, WebDAV, S3-compatible object storage, or Google Drive.
 2. **Review and archive safely.** Inspect eligible sessions and uncheck any you want to keep active. hibernut chunks, compresses, encrypts, writes, and re-verifies every session by `BLAKE3` checksum before removing the original files.
-3. **Search and inspect transcripts.** Press `⌘K` (or `/`) to search across every tool and both session states, filtered by agent, project, or time range. Jump straight to the matching turn, use `⌘F` / `Ctrl+F` across the full transcript, browse your prompt outline via **Questions**, and view embedded images from Claude Code and Codex sessions.
+3. **Search and inspect transcripts.** Press `⌘K` (or `/`) to search across every tool and both session states, filtered by agent, project, or time range. Jump straight to the matching turn, use `⌘F` / `Ctrl+F` across the full transcript, browse your prompt outline via **Your questions**, and view embedded images from Claude Code and Codex sessions.
 4. **Resume or hand off.** Click **Restore** to put every session file back in place with byte-level verification and copy the exact CLI resume command. Switching agents? **Copy for another tool** generates a compact, secret-masked context summary ready to paste.
 
 ## Quick start
