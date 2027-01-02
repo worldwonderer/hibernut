@@ -254,7 +254,7 @@ Cold CLI and initial MCP runs include opening SQLite, checking for newly modifie
 <details>
 <summary><strong>Are archived sessions still searchable?</strong></summary>
 
-Yes. Transcript text remains indexed locally in `index.db`, so **Find**, `hibernut recall`, and connected AI tools search active and archived sessions together offline. You can read full archived conversations directly inside hibernut whenever their storage location is reachable; you only need **Restore** when you want to continue chatting inside the original AI tool.
+Yes. Transcript text remains indexed locally in `index.db`, so **Search**, `hibernut recall`, and connected AI tools search active and archived sessions together offline. You can read full archived conversations directly inside hibernut whenever their storage location is reachable; you only need **Restore** when you want to continue chatting inside the original AI tool.
 
 </details>
 
