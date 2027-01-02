@@ -467,7 +467,7 @@ fn backup_json_syncs_and_a_missing_destination_is_a_failure() {
     let copies = || {
         let e = pc.engine();
         let c = e.copies(&e.index.session(&old[2]).unwrap().unwrap()).unwrap();
-        assert!(c.complete && c.here && !c.unsure);
+        assert!(c.complete && c.here && c.last_seen.is_empty());
         (c.confirmed.join(" "), c.unconfirmed.join(" "))
     };
     assert_eq!(copies(), ("nas".into(), "usb".into()));

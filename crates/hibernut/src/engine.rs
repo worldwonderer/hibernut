@@ -339,11 +339,11 @@ pub struct Copies {
     pub here: bool,
     /// The destinations that had all of it when they were last synced.
     pub confirmed: Vec<String>,
-    /// The others. They may have it too, or part of it.
-    pub unconfirmed: Vec<String>,
-    /// The last sync with one of those confirmed failed. A drive that isn't
+    /// They had it too, but the last sync with them failed. A drive that isn't
     /// connected looks the same as one that was emptied.
-    pub unsure: bool,
+    pub last_seen: Vec<String>,
+    /// The others. They may have it, or part of it.
+    pub unconfirmed: Vec<String>,
 }
 
 /// Whether a destination has the backup passphrase that was just set.
@@ -1689,12 +1689,13 @@ impl Engine {
             let holds = self.index.kv_get(&format!("holds:{name}"))?.unwrap_or_default();
             let holds: HashSet<&str> = holds.split(' ').collect();
             let all = holds.contains(s.id.as_str()) && packs.iter().all(|p| holds.contains(p.as_str()));
-            if !all {
-                c.unconfirmed.push(name);
-                continue;
-            }
-            c.unsure |= self.index.kv_get(&format!("sync-error:{name}"))?.is_some_and(|e| !e.is_empty());
-            c.confirmed.push(name);
+            let failed = self.index.kv_get(&format!("sync-error:{name}"))?.is_some_and(|e| !e.is_empty());
+            let list = match (all, failed) {
+                (false, _) => &mut c.unconfirmed,
+                (true, true) => &mut c.last_seen,
+                (true, false) => &mut c.confirmed,
+            };
+            list.push(name);
         }
         Ok(c)
     }

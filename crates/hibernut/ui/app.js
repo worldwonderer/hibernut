@@ -2827,20 +2827,23 @@ function storedText(r, c) {
   if (!c) return lead + L("查不到加密副本在哪里", "couldn’t check where the encrypted copy is");
   const names = (list, and) => list.map((x, i) => (i ? L("、", i === list.length - 1 ? ` ${and} ` : ", ") : "") + L(`「${x}」`, `“${x}”`)).join("");
   const at = names(c.confirmed, "and");
+  // It was there, but the last sync with these failed.
+  const was = names(c.last_seen, "and");
   const rest = names(c.unconfirmed, "or");
   const noPlace = L("，也没有设置备份位置", ", and no backup location is set up");
   if (!c.complete) {
     return lead + L("没有找到完整的加密副本", "no complete encrypted copy found")
       + (rest ? L(`，请检查备份位置${rest}`, `; check ${names(c.unconfirmed, "and")}`) : noPlace);
   }
+  const wasToo = was ? L(`，上次同步时${was}里也有`, `, last seen in ${was} too`) : "";
   // Only an archived session keeps its copy here. That of others is left over,
   // and goes once it is in every location.
   if (c.here && (r.state === "archived" || !at)) {
-    return lead + (at ? L(`本机有一份加密副本，并同步到${at}`, `an encrypted copy here, synced to ${at}`) : L("加密副本在本机", "an encrypted copy here"))
-      + (rest ? L(`，还没确认${rest}里也有`, `, not yet confirmed in ${rest}`) : at ? "" : L("，没有设置备份位置", ", with no backup location set up"));
+    return lead + (at ? L(`本机有一份加密副本，并同步到${at}`, `an encrypted copy here, synced to ${at}`) : L("加密副本在本机", "an encrypted copy here")) + wasToo
+      + (rest ? L(`，还没确认${rest}里也有`, `, not yet confirmed in ${rest}`) : at || was ? "" : L("，没有设置备份位置", ", with no backup location set up"));
   }
-  if (!at) return lead + L("本机没有完整的加密副本", "no complete encrypted copy here") + (rest ? L(`，也还没确认${rest}里有`, `, and none confirmed in ${rest} yet`) : noPlace);
-  return lead + (c.unsure ? L(`加密副本上次同步时在${at}里`, `encrypted copy last seen in ${at}`) : L(`加密副本在${at}里`, `encrypted copy in ${at}`)) + (c.here ? "" : L("，不在本机", ", not on this computer"))
+  if (!at && !was) return lead + L("本机没有完整的加密副本", "no complete encrypted copy here") + (rest ? L(`，也还没确认${rest}里有`, `, and none confirmed in ${rest} yet`) : noPlace);
+  return lead + (at ? L(`加密副本在${at}里`, `encrypted copy in ${at}`) + wasToo : L(`加密副本上次同步时在${was}里`, `encrypted copy last seen in ${was}`)) + (c.here ? "" : L("，不在本机", ", not on this computer"))
     + (rest ? L(`，还没确认${rest}里也有`, `; not yet confirmed in ${rest}`) : "");
 }
 
@@ -2850,10 +2853,12 @@ function sessionData(r, d, resumeCmd) {
   const u = d && d.usage && d.usage.total && d.usage.total.calls ? d.usage : null;
   const models = u ? u.models.map((m) => modelLabel(m.model) + (u.models.length > 1 ? L(`（${n(m.calls)} 次）`, ` (${n(m.calls)})`) : "")).join(L("、", ", ")) : (r.meta && r.meta.model) || "";
   const wait = d ? null : "…";
+  // Just archived or restored: what is known is from before.
+  const moved = d && !d.failed && d.state !== r.state;
   const fact = (k, v) => [h("dt", {}, k), h("dd", {}, v)];
   return h("dl", { class: "about" },
     fact(L("项目", "Project"), project ? projectLink(project, "", project) : L("无项目", "No project")),
-    fact(L("存放位置", "Stored"), wait && isPutAway(r.state, r) ? wait : storedText(r, d && d.copies)),
+    fact(L("存放位置", "Stored"), (wait || moved) && isPutAway(r.state, r) ? "…" : storedText(r, d && d.copies)),
     fact(L("模型", "Model"), models || L("未知模型", "Unknown model")),
     fact(L("用量", "Usage"), wait || (d.failed ? L("加载失败", "Couldn’t load") : !u ? L("没有用量记录", "None recorded") : [
       `${L("Token：", "Tokens: ")}${L("输入", "in")} ${fmtTok(u.total.input)} · ${L("输出", "out")} ${fmtTok(u.total.output)} · ${L("缓存读取", "cache")} ${fmtTok(u.total.cache_read)} · `,

@@ -1732,13 +1732,13 @@ fn copies_that_vanished_from_a_location() {
         if with_usb {
             // The sync can't finish, but it has seen that much.
             assert!(r.iter().all(|r| r.error.is_some()), "{r:?}");
-            assert_eq!(copies(&a, OLD), is(true, false, "usb", "nas"));
-            assert!(a.copies(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap()).unwrap().unsure);
+            assert_eq!(copies(&a, OLD), is(true, false, "", "nas"));
+            assert_eq!(a.copies(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap()).unwrap().last_seen, ["usb"]);
             std::fs::rename(&away, &usb).unwrap();
             round(&mut w.engine("a"));
             let a = w.engine("a");
             assert_eq!(copies(&a, OLD), is(true, false, "nas usb", ""));
-            assert!(!a.copies(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap()).unwrap().unsure);
+            assert!(a.copies(&a.index.session(&format!("claude:{OLD}")).unwrap().unwrap()).unwrap().last_seen.is_empty());
         } else {
             assert_eq!(copies(&a, OLD), is(false, false, "", "nas"));
         }
