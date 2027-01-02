@@ -575,9 +575,9 @@ fn main() -> anyhow::Result<()> {
 
 fn pause_text(paused: bool) -> &'static str {
     if paused {
-        s("继续自动归档", "Resume Auto-Archive")
+        s("继续自动备份和归档", "Resume Backup and Archiving")
     } else {
-        s("暂停自动归档", "Pause Auto-Archive")
+        s("暂停自动备份和归档", "Pause Backup and Archiving")
     }
 }
 
@@ -621,7 +621,7 @@ fn status_text(port: u16, token: &str) -> String {
                     text.push_str(&hibernut::t!(" · 已释放 {}", " · {} freed", hibernut::util::human_bytes(freed)));
                 }
                 if recalled > 0 {
-                    text.push_str(&hibernut::t!(" · 可检索 {recalled}", " · {recalled} indexed"));
+                    text.push_str(&hibernut::t!(" · 可搜索 {recalled}", " · {recalled} searchable"));
                 }
                 if tokens > 0 {
                     text.push_str(&hibernut::t!(
