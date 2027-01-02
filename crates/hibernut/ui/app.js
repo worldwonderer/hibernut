@@ -1887,7 +1887,7 @@ function archiveOutcome(j, req, single) {
         : skipped.length
           ? (moved ? L("没有移动任何会话", "Nothing was moved") : L("没有归档任何会话", "Nothing was archived"))
           : L("没有需要归档的旧会话", "No old sessions to archive");
-    return what + (r.sync_error ? L("，但同步失败", ", but couldn’t sync") : freed && L(`，释放 ${freed}`, `, ${freed} freed`));
+    return what + (r.sync_error ? (count ? L("，但同步失败", ", but couldn’t sync") : L("，同步也失败了", ", and the sync failed")) : freed && L(`，释放 ${freed}`, `, ${freed} freed`));
   };
   const unsynced = quoted((r.sync || []).filter((s) => s.error).map((s) => s.destination), "and") || L("备份位置", "the backup location");
   const tally = [
@@ -5317,9 +5317,14 @@ async function removeDest(name) {
   try {
     await api("/api/destinations/" + encodeURIComponent(name), { method: "DELETE" });
     unsay("remove:" + name);
-    synced(); // no sync will reach what is there any more
-  } catch (e) { toast(L(`移除「${name}」失败：`, `Couldn’t remove “${name}”: `) + e.message, "err", "remove:" + name); }
-  refresh();
+  } catch (e) {
+    toast(L(`移除「${name}」失败：`, `Couldn’t remove “${name}”: `) + e.message, "err", "remove:" + name);
+    refresh();
+    return;
+  }
+  await refresh();
+  // No sync will reach what is there any more, so that is over. What waits for another location isn't.
+  if (!failing().length) synced();
 }
 
 async function mcpInstall(targets) {
