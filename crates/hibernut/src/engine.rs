@@ -1587,7 +1587,7 @@ impl Engine {
             }
             if self.unfinished(&key)? {
                 rep.failed.push((key.clone(), self.check_finished(&key).unwrap_err().to_string()));
-                rep.failed_codes.push(archive::OTHER);
+                rep.failed_codes.push(archive::UNFINISHED);
                 continue;
             }
             if let Some(s) = self.current_snapshot(&f.root, &f.id)?.filter(|s| s.fingerprint == f.fingerprint()) {
@@ -2607,6 +2607,8 @@ impl Engine {
             // By another process, since this one looked.
             return Err(why(archive::ALREADY, archive::already_text(row.state)));
         }
+        // Or its files would look as if the tool had removed them.
+        self.check_finished(key)?;
         let root = self.root(&row.root).with_context(|| crate::t!("未知的会话位置", "Unknown session location"))?;
         let found = self.find_whole(&root, &row.session_id)?.ok_or_else(|| why(archive::CHANGED, crate::t!("原文件已经不在了", "The original files are already gone")))?;
         if let Some(u) = self.forks_unknown(&row)? {
@@ -2698,17 +2700,16 @@ impl Engine {
             return Ok(());
         }
         // See `recover_unfinished`.
-        if let Some(r) = key.split(':').next().and_then(|label| self.root(label)).filter(|r| !r.path.exists()) {
-            bail!(
-                "{}",
-                crate::t!(
-                    "上次恢复或归档没有完成，而 {} 现在不在。如果它在移动硬盘上，请先连接；否则请先打开一次该工具，再试一次",
-                    "Restoring or archiving it was interrupted, and {} isn't there now. If it's on an external drive, connect that. Otherwise open the tool once, then try again.",
-                    r.path.display()
-                )
-            );
-        }
-        bail!("{}", crate::t!("上次恢复或归档没有完成，请关闭正在使用它的工具后再试", "Restoring or archiving it was interrupted. Close the tool that uses it and try again."))
+        let away = key.split(':').next().and_then(|label| self.root(label)).filter(|r| !r.path.exists());
+        let text = match away {
+            Some(r) => crate::t!(
+                "上次恢复或归档没有完成，而 {} 现在不在。如果它在移动硬盘上，请先连接；否则请先打开一次该工具，再试一次。",
+                "Restoring or archiving it was interrupted, and {} isn't there now. If it's on an external drive, connect that. Otherwise open the tool once, then try again.",
+                r.path.display()
+            ),
+            None => crate::t!("上次恢复或归档没有完成。请关闭正在使用它的工具后再试。", "Restoring or archiving it was interrupted. Close the tool that uses it and try again."),
+        };
+        Err(why(archive::UNFINISHED, text))
     }
 
     fn note_unfinished(&self, key: &str, swap: &Swap) -> Result<()> {
@@ -2784,7 +2785,10 @@ impl Engine {
         });
         if let Err(e) = done {
             // If this fails too, the note stays for `finish_interrupted`.
-            swap.undo()?;
+            if let Err(u) = swap.undo() {
+                let text = crate::t!("它的文件没有全部放回原处：{u:#}。请关闭正在使用它的工具后再试。", "Not all of its files are back in place: {u:#}. Close the tool that uses it and try again.");
+                return Err(why(archive::UNFINISHED, text));
+            }
             self.note_finished(&row.key)?;
             return Err(e);
         }

@@ -2323,8 +2323,11 @@ fn an_unfinished_session_isnt_deleted() {
     a.index.kv_set(&format!("unfinished:{key}"), &note.to_string()).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let r = a.delete(std::slice::from_ref(&key), &no_progress);
+    // Nor archived, and then nobody is told that the original is in place.
+    let put_away = a.archive(std::slice::from_ref(&key), ArchiveMode::Keep, false, &no_progress);
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let r = r.unwrap();
+    assert_eq!(put_away.unwrap().failed.iter().map(|f| f.code).collect::<Vec<_>>(), ["unfinished"]);
     assert!(r.deleted.is_empty() && r.skipped_other.len() == 1);
     a.scan(&no_progress).unwrap();
     assert!(file.exists());

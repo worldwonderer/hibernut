@@ -28,6 +28,9 @@ pub const DISK_FULL: &str = "disk_full";
 pub const UNREACHABLE: &str = "destination_unreachable";
 pub const VERIFY_FAILED: &str = "verify_failed";
 pub const CHANGED: &str = "changed_meanwhile";
+/// Archiving or restoring it was cut short before and isn't settled yet, so its
+/// files may be set aside, or on a drive that is away.
+pub const UNFINISHED: &str = "unfinished";
 pub const OTHER: &str = "other";
 /// Not of a session but of a request: a session named in it contradicts one of its filters.
 pub const FILTER_CONFLICT: &str = "filter_conflict";
