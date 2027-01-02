@@ -1458,11 +1458,12 @@ impl Index {
     }
 
     /// Projects with requests in `span`: (project, tokens, requests), most tokens first.
+    /// "" stands for requests whose project isn't known.
     pub fn usage_projects(&self, span: (i64, i64), scope: Scope) -> Result<Vec<(String, u64, u64)>> {
         let (cond, args) = usage_where(span, scope);
         let mut st = self.conn.prepare(&format!(
-            "SELECT s.project, SUM(u.input+u.cache_write+u.output) t, COUNT(*) FROM usage_events u JOIN sessions s ON s.key=u.session
-             WHERE {cond} AND s.project<>'' GROUP BY s.project ORDER BY t DESC, s.project"
+            "SELECT COALESCE(s.project,'') p, SUM(u.input+u.cache_write+u.output) t, COUNT(*) FROM usage_events u LEFT JOIN sessions s ON s.key=u.session
+             WHERE {cond} GROUP BY p ORDER BY t DESC, p"
         ))?;
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?;
         Ok(rows.collect::<Result<_, _>>()?)

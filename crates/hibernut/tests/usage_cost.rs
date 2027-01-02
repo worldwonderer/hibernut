@@ -249,8 +249,9 @@ fn filters_cover_the_same_requests_everywhere() {
     let site = web.get("/api/usage?range=7d&project=/w/site");
     assert_eq!((tokens(&site["total"]), &site["total"]["cost_state"]), (50_000, &json!("priced")));
     let projects = web.get("/api/usage/projects?range=7d");
-    assert_eq!(projects, json!({"items": [{"project": PROJECT, "tokens": 213_620, "calls": 3}, {"project": OTHER, "tokens": 50_000, "calls": 2}]}));
-    assert_eq!(web.get("/api/usage/projects?range=today"), json!({"items": []}));
+    assert_eq!(projects, json!({"items": [{"project": PROJECT, "tokens": 213_620, "calls": 3}, {"project": "", "tokens": 150_780, "calls": 3}, {"project": OTHER, "tokens": 50_000, "calls": 2}]}));
+    assert_eq!(web.get("/api/usage/projects?range=today"), json!({"items": [{"project": "", "tokens": 130_310, "calls": 2}]}));
+    assert_eq!(web.get("/api/usage/projects?range=7d&agent=codex"), json!({"items": []}));
 
     let list = |q: &str| {
         let v = web.get(&format!("/api/usage/requests?range=7d{q}"));
