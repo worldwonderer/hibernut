@@ -2097,7 +2097,7 @@ fn run(engine: &mut Engine, extent: &Extent, progress: Progress) -> Result<Backf
     }
 
     // This takes a while and all the cores it gets: let everything else go first.
-    crate::util::background_thread();
+    crate::util::patient_thread();
     // Counted in passages: one session may have thousands, and most have a few.
     let lacking = without_vectors(&engine.index, embedder.model_id())?;
     let lacks = |key: &String| lacking.get(key).copied().unwrap_or(0);
