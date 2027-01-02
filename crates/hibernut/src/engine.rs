@@ -329,6 +329,23 @@ pub struct SyncReport {
     pub code: Option<&'static str>,
 }
 
+/// Where the version a put-away session wakes from is.
+#[derive(Debug, Default, Serialize)]
+pub struct Copies {
+    /// There is such a version, and it is known where each piece of it is, or
+    /// was when that was last looked at.
+    pub complete: bool,
+    /// All of it is on this computer.
+    pub here: bool,
+    /// The destinations that had all of it when they were last synced.
+    pub confirmed: Vec<String>,
+    /// They had it too, but the last sync with them failed. A drive that isn't
+    /// connected looks the same as one that was emptied.
+    pub last_seen: Vec<String>,
+    /// The others. They may have it, or part of it.
+    pub unconfirmed: Vec<String>,
+}
+
 /// Whether a destination has the backup passphrase that was just set.
 #[derive(Debug, Serialize)]
 pub struct PassphraseReport {
@@ -1656,6 +1673,48 @@ impl Engine {
         Ok(best.cloned())
     }
 
+    /// Where that version is, as far as it is known without asking the backup
+    /// locations, which may be slow or not connected.
+    pub fn copies(&self, row: &SessionRow) -> Result<Copies> {
+        let names = self.cfg.destinations.iter().map(|d| d.name.clone());
+        let nowhere = Copies { unconfirmed: names.clone().collect(), ..Default::default() };
+        let Some(s) = self.put_away_snapshot(row)? else { return Ok(nowhere) };
+        let m = self.manifest(&s.id)?;
+        if self.check_complete(&m).is_err() {
+            return Ok(nowhere);
+        }
+        let packs = self.packs_of(&m)?;
+        let mut c = Copies { complete: true, here: packs.iter().all(|p| self.store.pack_is_local(p)), ..Default::default() };
+        for name in names {
+            let holds = self.index.kv_get(&format!("holds:{name}"))?.unwrap_or_default();
+            let holds: HashSet<&str> = holds.split(' ').collect();
+            let all = holds.contains(s.id.as_str()) && packs.iter().all(|p| holds.contains(p.as_str()));
+            let failed = self.index.kv_get(&format!("sync-error:{name}"))?.is_some_and(|e| !e.is_empty());
+            let list = match (all, failed) {
+                (false, _) => &mut c.unconfirmed,
+                (true, true) => &mut c.last_seen,
+                (true, false) => &mut c.confirmed,
+            };
+            list.push(name);
+        }
+        Ok(c)
+    }
+
+    /// Note the versions and packs a destination has, for `copies`. By what was
+    /// seen there and not by time: another process may store a version while a
+    /// sync that doesn't know of it is running.
+    fn note_holds(&self, name: &str, there: &HashSet<String>) -> Result<()> {
+        // Without its list, nobody else can read a pack.
+        let whole = |k: &str| k.starts_with("snapshots/") || k.starts_with("packs/") && there.contains(&format!("index/{}", id_of(k)));
+        let mut ids: Vec<&str> = there.iter().filter(|k| whole(k)).map(|k| id_of(k)).collect();
+        ids.sort_unstable();
+        let (k, v) = (format!("holds:{name}"), ids.join(" "));
+        if self.index.kv_get(&k)?.as_ref() != Some(&v) {
+            self.index.kv_set(&k, &v)?;
+        }
+        Ok(())
+    }
+
     /// The version a hibernated or moved-out session wakes from.
     fn put_away_snapshot(&self, row: &SessionRow) -> Result<Option<SnapshotRow>> {
         let all = self.index.snapshots_of(&row.root, &row.session_id)?;
@@ -2952,7 +3011,7 @@ impl Engine {
 
     /// Another destination may get the same name later.
     pub fn forget_destination(&self, name: &str) -> Result<()> {
-        ["added", "sync", "sync-error", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
+        ["added", "sync", "sync-error", "holds", "synced", "relied-on", "looked-for", "damaged"].iter().try_for_each(|k| self.index.kv_remove(&format!("{k}:{name}")))
     }
 
     /// Every piece of this version is in some pack.
@@ -3730,6 +3789,8 @@ impl Engine {
             Ok(out)
         };
         let mut there = list(remote.as_ref())?;
+        // At once: what isn't there any more may be why this fails later.
+        self.note_holds(&rep.destination, &there)?;
         // Up to 0.1.5 the note was a hash of hibernut.json, which an unplugged
         // drive's folder may have too. The drive has most of the packs.
         let mut not_there = vec![];
@@ -4020,6 +4081,7 @@ impl Engine {
         let same = place_of(remote.as_ref())? == place;
         if same {
             self.index.kv_set(&format!("synced:{}", rep.destination), &place)?;
+            self.note_holds(&rep.destination, &there)?;
         }
         progress("sync", 1, 1, &rep.destination);
         Ok((rep, (same && (known_place || new_place)).then_some(there)))

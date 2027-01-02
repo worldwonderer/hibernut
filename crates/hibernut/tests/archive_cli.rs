@@ -463,8 +463,17 @@ fn backup_json_syncs_and_a_missing_destination_is_a_failure() {
     pc.ok(&["settings", "put-away-mode", "local"]);
     let (ok, v) = pc.json(&["archive", "--yes", "--agent", "codex"]);
     assert!(!ok && keys(&v["archived"]) == [old[2].clone()] && v["failed"] == json!([]) && text(&v["error"]).contains("usb"), "{v}");
+    // What the page says about where the copy is.
+    let copies = || {
+        let e = pc.engine();
+        let c = e.copies(&e.index.session(&old[2]).unwrap().unwrap()).unwrap();
+        assert!(c.complete && c.here && c.last_seen.is_empty());
+        (c.confirmed.join(" "), c.unconfirmed.join(" "))
+    };
+    assert_eq!(copies(), ("nas".into(), "usb".into()));
     std::fs::rename(tmp.path().join("drawer"), &usb).unwrap();
     assert!(pc.json(&["backup"]).0);
+    assert_eq!(copies(), ("nas usb".into(), "".into()));
 }
 
 /// A folder where writing packs fails like on a full disk.
