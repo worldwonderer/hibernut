@@ -28,7 +28,7 @@ const S = {
   lang: (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en",
   ov: null,
   volumes: null,
-  onb: { choice: "", days: 30, busy: false, adding: false, error: "" }, // first screen
+  onb: { choice: "", days: null, busy: false, adding: false, error: "" }, // first screen
   arc: { starting: false, step: "", done: null }, // archiving: the step it is at, and { j, req, single } when over
   limit: 80,
   device: "",
@@ -42,7 +42,7 @@ const S = {
   settings: null,
   devices: [],
   requests: [],
-  adv: false,
+  folds: {}, // what is unfolded in Settings, see fold()
   addDest: "",
   destDraft: {},
   destError: "",
@@ -553,6 +553,8 @@ function projName(p) {
 }
 const tilde = (p) => String(p || "").replace(/^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)/, "~");
 const hasDest = () => !!(S.ov && S.ov.destinations && S.ov.destinations.length);
+/** Names as text: “NAS”, “Samsung T7” and “Studio”. */
+const quoted = (list, and) => list.map((x, i) => (i ? L("、", i === list.length - 1 ? ` ${and} ` : ", ") : "") + L(`「${x}」`, `“${x}”`)).join("");
 const destName = () => (hasDest() ? S.ov.destinations.map((d) => d.name).join(L("、", ", ")) : "");
 
 // -------------------------------------------------------------- job runner
@@ -710,7 +712,7 @@ async function recoveryKeyDialog(then) {
   try {
     k = await api("/api/key");
   } catch (e) {
-    toast(L("读不到恢复密钥：", "Couldn't get the recovery key: ") + e.message, "err");
+    toast(L("读不到恢复密钥：", "Couldn’t get the recovery key: ") + e.message, "err");
     return;
   }
   const unsaved = !k.saved;
@@ -740,17 +742,18 @@ async function recoveryKeyDialog(then) {
   const tick = h("input", { type: "checkbox", id: "key-saved", onchange: () => { okB.disabled = !tick.checked; } });
   const copyB = h("button", { type: "button", class: "btn ghost", id: "key-copy", onclick: () => copy(k.key.replace(/\s+/g, ""), L("恢复密钥已复制", "Recovery key copied")) }, L("复制", "Copy"));
   const dlg = h("div", { class: "dialog key-dlg", role: "dialog", "aria-modal": "true", "aria-labelledby": "dlg-title" },
-    h("h2", { id: "dlg-title" }, then ? L("先保存恢复密钥", "Save your recovery key first") : L("恢复密钥", "Recovery key")),
+    h("h2", { id: "dlg-title" }, then ? L("先保存恢复密钥", "Save your recovery key first") : unsaved ? L("保存恢复密钥", "Save your recovery key") : L("恢复密钥", "Recovery key")),
     h("p", {}, then
       ? L("归档会移除原文件，之后只剩加密副本。万一这台电脑坏了或丢了，要靠这把密钥打开它们。请把它存到别处，比如密码管理器。",
           "Archiving removes the original files and leaves encrypted copies. If this computer breaks or gets lost, this key is what opens them. Keep it somewhere else, such as a password manager.")
-      : L("有了它，就能在任何电脑上打开你的加密备份。请存到这台电脑以外的地方，也不要给别人看。",
-          "It opens your encrypted backups on any computer. Keep it somewhere other than this computer, and don't share it.")),
+      : [L("有了它，就能在任何电脑上打开你的加密备份。请存到这台电脑以外的地方，也不要给别人看。",
+          "It opens your encrypted backups on any computer. Keep it somewhere other than this computer, and don’t share it."),
+        unsaved ? L("确认保存之前，不会归档任何会话。", " Nothing is archived until you confirm that it is saved.") : null]),
     h("div", { class: "keybox", id: "key-text" }, k.key),
     h("div", { class: "actions start" },
       copyB,
       h("a", { class: "btn ghost", id: "key-file", href: "/api/key/file", download: "hibernut-recovery-key.txt" }, L("存为文件", "Save to a file"))),
-    unsaved ? h("label", { class: "check wrap" }, tick, h("span", {}, L("我已保存", "I've saved it"))) : null,
+    unsaved ? h("label", { class: "check wrap" }, tick, h("span", {}, L("我已保存", "I’ve saved it"))) : null,
     err,
     h("div", { class: "actions" },
       unsaved ? h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, then ? L("取消", "Cancel") : L("以后再说", "Not now")) : null,
@@ -1201,7 +1204,7 @@ async function finishOnboarding() {
   if (!w.choice || w.busy) return;
   // Filled in but never added: going on would drop it without a word.
   if (S.addDest && Object.values(S.destDraft).some((v) => String(v).trim())) {
-    w.error = L("备份位置还没有添加。请先点「测试并添加」，或者取消它。", "The backup location hasn't been added yet. Click “Test and add” first, or cancel it.");
+    w.error = L("备份位置还没有添加。请先点「测试并添加」，或者取消它。", "The backup location hasn’t been added yet. Click “Test and add” first, or cancel it.");
     paint();
     return;
   }
@@ -1214,10 +1217,12 @@ async function finishOnboarding() {
     S.addDest = "";
     S.destDraft = {};
   } catch (e) {
-    w.error = L("没能保存这个选择：", "Couldn't save your choice: ") + e.message;
+    w.error = L("保存失败：", "Couldn’t save your choice: ") + e.message;
   }
   w.busy = false;
   await refresh();
+  // Archiving waits for the key, so that comes next. "Not now" is an answer too: Overview goes on asking.
+  if (!w.error && w.choice === "auto" && S.ov && S.ov.recovery_key_saved === false) recoveryKeyDialog();
 }
 
 async function pickLocation(e) {
@@ -1267,10 +1272,10 @@ function cleanupNotice(c, sooner) {
   }
   return h("div", { class: "notice", id: "claude-cleanup" }, IC.warn(),
     h("span", {}, what, L(
-      `可以${sooner ? "提早归档、" : ""}添加备份位置，或在 Claude Code 的设置里调大 `,
-      `You can ${sooner ? "archive sooner, " : ""}add a backup location, or raise `),
+      `可以${sooner ? "提早归档、" : ""}${hasDest() ? "开启自动备份" : "添加备份位置"}，或在 Claude Code 的设置里调大 `,
+      `You can ${sooner ? "archive sooner, " : ""}${hasDest() ? "turn on automatic backup" : "add a backup location"}, or raise `),
       h("code", { class: "cmd", "data-tip": tilde(c.settings) }, "cleanupPeriodDays"),
-      L("。", " in Claude Code's settings.")),
+      L("。", " in Claude Code’s settings.")),
     sooner);
 }
 
@@ -1286,6 +1291,8 @@ const unreadNotices = (list) => (list || []).map((u) => h("div", { class: "notic
     `${(AG[u.agent] || AG.claude).name}：无法读取文件夹（${u.error || "没有读取权限"}）：${tilde(u.path)}。它的会话仍按上次读到的显示。`,
     `${(AG[u.agent] || AG.claude).name}: folder can't be read (${u.error || "permission denied"}): ${tilde(u.path)}. Its sessions are shown as they were last seen.`))));
 
+const verifyWhere = () => L("在「设置 → 高级」里校验备份", "run Verify backups in Settings, under Advanced");
+
 const REBUILT_SEEN = "hibernut.rebuilt";
 /** Said for a day after the search index had to be made again, or until it is dismissed. */
 function rebuiltNotice(o) {
@@ -1294,7 +1301,7 @@ function rebuiltNotice(o) {
   try { if (localStorage.getItem(REBUILT_SEEN) === String(r.at)) return null; } catch {}
   const what = r.damaged ? L("搜索索引已损坏，现已重建。", "The search index was damaged and has been rebuilt.") : L("搜索索引不见了，现已重建。", "The search index was missing and has been rebuilt.");
   const bad = r.unreadable > 0
-    ? L(`但有 ${n(r.unreadable)} 个已保存的版本读不出来，请在设置里运行完整校验。`, ` But ${enPl(r.unreadable, "saved version")} can't be read. Run Verify in Settings.`)
+    ? L(`但有 ${n(r.unreadable)} 个已保存的版本读不出来，请${verifyWhere()}。`, ` But ${enPl(r.unreadable, "saved version")} can’t be read: ${verifyWhere()}.`)
     : r.stored && !r.unchecked ? L("已归档的会话都完好。", " Your archived sessions are intact.") : "";
   const away = r.unchecked > 0
     ? L(`有 ${n(r.unchecked)} 个已归档的会话没能检查，因为有备份位置没有连接。`, ` ${enPl(r.unchecked, "archived session")} couldn't be checked, because a backup location isn't connected.`)
@@ -1315,7 +1322,16 @@ function onboardingPage(o) {
     : scanning
       ? L("正在查找这台电脑上的会话…", "Looking for sessions on this computer… ")
       : L("还没有找到会话。用过 Claude Code、Codex 或 Antigravity 之后，会话会自动出现在这里。", "No sessions found yet. They show up here once you use Claude Code, Codex, or Antigravity. ");
-  const option = (id, title, sub) => h("label", { class: "choice" + (w.choice === id ? " on" : "") },
+
+  // Claude Code deletes old sessions itself: offer an age that comes before
+  // that. Once, so that what is offered doesn't change while someone reads it.
+  const cl = o.claude_cleanup;
+  w.days ??= (cl && cl.gap && cl.archive_days) || 30;
+  const inTime = cl && w.days < cl.days;
+  const lost = cl && cl.gap ? h("span", { class: "sub risk" }, IC.warn(), h("span", {}, L(
+    `Claude Code 会自己删除超过 ${n(cl.days)} 天未修改的会话。那之前没有归档或备份的，以后就恢复不了。`,
+    `Claude Code itself deletes sessions not modified for ${enPl(cl.days, "day")}. Any you haven’t archived or backed up by then can’t be restored.`))) : null;
+  const option = (id, title, ...lines) => h("label", { class: "choice" + (w.choice === id ? " on" : "") },
     h("input", {
       type: "radio",
       name: "old-sessions",
@@ -1325,15 +1341,16 @@ function onboardingPage(o) {
       disabled: w.busy,
       onchange: () => { w.choice = id; w.error = ""; paint(); },
     }),
-    h("span", { class: "grow" }, h("span", { class: "t" }, title), h("span", { class: "sub" }, sub)));
-
-  const cl = o.claude_cleanup;
-  const early = cl && cl.gap && !(w.choice === "auto" && w.days < cl.days);
+    h("span", { class: "grow" }, h("span", { class: "t" }, title), lines.map((x) => (typeof x === "string" ? h("span", { class: "sub" }, x) : x))));
 
   const dests = o.destinations || [];
-  const places = dests.map((d) => h("p", { class: "place" }, IC.ok(),
+  const kept = o.effective_put_away_mode === "move"
+    ? L("归档的会话会先在本机加密，然后只存到那里，本机不保留。", "Archived sessions are encrypted here first, then kept only there, with no copy on this computer.")
+    : L("归档的会话会先在本机加密，再存到那里，本机也保留一份。", "Archived sessions are encrypted here first, then stored there as well as on this computer.");
+  const places = dests.map((d) => h("p", { class: "place" + (d.error ? " bad" : "") }, d.error ? IC.warn() : IC.ok(),
     h("span", {}, L(`已添加「${d.name}」。`, `Added “${d.name}”. `),
-      d.error ? L("同步出错：", "Sync problem: ") + d.error : L("归档的会话会先在本机加密，再存到那里。", "Archived sessions are encrypted here first, then stored there."))));
+      d.error ? L("同步失败：", "Couldn’t sync: ") + d.error : kept)));
+  const keyNext = w.choice === "auto" && o.recovery_key_saved === false;
 
   return h("section", { class: "card onboard-card", id: "onboarding-card", "aria-labelledby": "onboard-title" },
     h("div", { class: "onboard-top" },
@@ -1342,43 +1359,43 @@ function onboardingPage(o) {
     h("p", { class: "onboard-text" }, found, L("在你选好之前，不会归档任何会话。", "Nothing is archived until you choose.")),
     h("div", { class: "onboard-part", role: "radiogroup", "aria-labelledby": "onboard-q1" },
       h("h3", { id: "onboard-q1" }, L("旧会话怎么处理？", "What should happen to old sessions?")),
-      option("manual", L("只手动归档", "Manual archive only"),
-        L("hibernut 不会自己归档会话，由你挑选。", "hibernut never archives by itself. You pick the sessions.")),
+      option("manual", L("仅手动归档", "Manual archive only"),
+        L("由你挑选会话，hibernut 不会自动归档。", "You pick the sessions. hibernut never archives by itself."),
+        lost),
       option("auto", L(`自动归档超过 ${w.days} 天未修改的会话`, `Auto-archive sessions not modified for ${w.days}+ days`),
-        L("每个会话先备份并校验，再移除原文件。归档后仍可搜索和恢复。", "Each one is backed up and checked before its original is removed. You can still search and restore it.")),
-      h("p", { class: "onboard-note" }, AGE_RULE()),
-      early ? cleanupNotice(cl, cl.archive_days ? h("button", {
-        type: "button",
-        class: "btn ghost sm",
-        id: "archive-sooner",
-        disabled: w.busy,
-        onclick: () => { w.choice = "auto"; w.days = cl.archive_days; w.error = ""; paint(); },
-      }, L(`${cl.archive_days} 天就自动归档`, `Auto-archive after ${enPl(cl.archive_days, "day")}`)) : null) : null),
+        L("每个会话先备份并校验，再移除原文件。归档后仍可搜索和恢复。", "Each one is backed up and checked before its original is removed. You can still search and restore it."),
+        inTime
+          ? L(`Claude Code 会自己删除超过 ${n(cl.days)} 天未修改的会话，所以要在那之前归档。`, `Claude Code itself deletes sessions not modified for ${enPl(cl.days, "day")}, so hibernut archives them before that.`)
+          : lost && lost.cloneNode(true),
+        AGE_RULE())),
     h("div", { class: "onboard-part" },
       h("h3", {}, L("备份位置（可选）", "Backup location (optional)")),
       dests.length ? places : h("p", { class: "onboard-note" },
-        L("无需外置盘：本机加密压缩，可离线恢复，但没有异地副本", "No external drive needed: encrypted local compression, restorable offline, no off-device copy")),
+        L("可以先跳过。归档的会话会加密保存在这台电脑上，但如果电脑损坏或丢失，它们也就没有了。", "You can skip this. Archived sessions are then kept encrypted on this computer only. If it breaks or is lost, so are they.")),
       S.addDest
         ? destForm()
         : h("div", { class: "onboard-acts" },
             (dests.length ? [] : S.volumes || []).map((v) => h("button", {
               type: "button",
               class: "btn ghost",
+              "data-f": "volume:" + v.path,
               "data-tip": v.path,
               disabled: busy,
               onclick: () => addFolder(v.path.replace(/\/+$/, "") + "/hibernut", v.name),
-            }, IC.drive(), v.name)),
+            }, IC.drive(), L(`使用「${v.name}」`, `Use “${v.name}”`))),
             h("button", { type: "button", class: "btn ghost", id: "onboarding-pick", disabled: busy, onclick: pickLocation }, L("选择文件夹…", "Choose folder…")),
             h("button", { type: "button", class: "btn quiet", id: "onboarding-other", disabled: busy, onclick: () => { S.addDest = "webdav"; paint(); } }, L("WebDAV / 对象存储…", "WebDAV / object storage…")),
             w.adding ? h("span", { class: "spin", role: "status", "aria-label": L("正在添加…", "Adding…") }) : null)),
     h("div", { class: "onboard-foot" },
-      h("button", { type: "button", class: "btn lg", id: "onboarding-done", disabled: !w.choice || busy, onclick: finishOnboarding }, L("开始使用", "Get started")),
+      h("button", { type: "button", class: S.addDest ? "btn ghost lg" : "btn lg", id: "onboarding-done", disabled: !w.choice || busy, onclick: finishOnboarding }, L("开始使用", "Get started")),
       h("span", { class: w.error ? "onboard-note bad" : "onboard-note", role: w.error ? "alert" : null },
-        w.error || (w.choice ? L("以后可以在设置里更改。", "You can change this later in Settings.") : L("请先选择旧会话的处理方式。", "First choose what happens to old sessions.")))));
+        w.error || (!w.choice ? L("请先选择旧会话的处理方式。", "First choose what happens to old sessions.")
+          : keyNext ? L("下一步保存恢复密钥，保存之前不会归档。", "Next you save your recovery key. Nothing is archived before that.")
+            : L("以后可以在设置里更改。", "You can change this later in Settings.")))));
 }
 
 /** What "old" means. The same sentence wherever an age decides. */
-const AGE_RULE = () => L("天数从会话文件最后一次修改算起，只是查看不会重新计时。", "Age counts from when the session file was last modified. Viewing a session doesn't reset it.");
+const AGE_RULE = () => L("天数从会话文件最后一次修改算起，只是查看不会重新计时。", "Age counts from when the session file was last modified. Viewing a session doesn’t reset it.");
 
 function overviewMetrics(o) {
   return {
@@ -1397,7 +1414,6 @@ function overviewMetrics(o) {
 
 /** Old sessions there are, but none to archive now. */
 const heldWhy = () => L("暂时不会归档：刚刚恢复过、还在工具里打开着，或有较新的分叉会话还要用到。", "Left alone for now: just restored, still open in its tool, or needed by a newer fork.");
-const heldText = (m) => L(`${n(m.held)} 个会话超过 ${m.oldDays} 天未修改，`, `${sessionsN(m.held)} not modified for ${m.oldDays}+ days. `) + heldWhy();
 
 /** Sync every backup location, and say what came of it. */
 const syncNow = () => runJob("/api/sync", {}, (j) => {
@@ -1548,7 +1564,7 @@ function schedulerNotices(o) {
 }
 
 const schedulerStart = () => [
-  L("后台没有运行，不会自动备份或归档。打开 hibernut 桌面应用，或在终端运行 ", "Nothing runs in the background, so there is no automatic backup or archiving. Open the hibernut desktop app, or run "),
+  L("hibernut 没有在后台运行，不会自动备份或归档。请打开桌面应用，或在终端运行 ", "hibernut isn’t running in the background, so nothing is backed up or archived automatically. Open the desktop app, or run "),
   h("code", { class: "cmd" }, "hibernut service install"),
   L("。", " in a terminal."),
 ];
@@ -1609,7 +1625,7 @@ function archiveReason(code, count, items, r) {
       : say(`这台电脑的磁盘空间不够${S.ov && S.ov.free_bytes ? `（只剩 ${bytes(S.ov.free_bytes)}）` : ""}。归档要先写好副本才会移除原文件。清空废纸篓或删掉一些大文件，再重试。`,
           `this computer's disk is full${S.ov && S.ov.free_bytes ? ` (${bytes(S.ov.free_bytes)} left)` : ""}. Archiving writes a copy before it removes an original. Empty the trash or delete some large files, then retry.`);
     case "destination_unreachable": return say(`连不上备份位置「${where}」。接好硬盘或检查网络，再重试。`, `the backup location “${where}” can't be reached. Connect the drive or check the network, then retry.`);
-    case "verify_failed": return say(`备份没有通过校验，所以没有移除原文件。请重试；还不行的话，在设置里运行完整校验。`, `the backup didn't pass its check, so the originals were kept. Retry, and if it fails again run Verify in Settings.`);
+    case "verify_failed": return say(`备份没有通过校验，所以没有移除原文件。请重试；还不行的话，${verifyWhere()}。`, `the backup didn’t pass its check, so the originals were kept. Retry, and if it fails again, ${verifyWhere()}.`);
     case "changed_meanwhile": return say(`归档时会话有变化，所以没有动。可以重试。`, `changed while being archived, so left as it was. You can retry.`);
     case "in_use": return say(`正在使用，或还在工具里打开着，没有动。关闭它，等最后一次修改过了半小时再归档。`, `in use or still open in its tool, so left alone. Close it there and archive it half an hour after its last change.`);
     case "grace": {
@@ -1656,7 +1672,7 @@ function archiveOutcome(j, req, single) {
   const title = j.error
     ? L("归档没有完成", "Archiving didn't finish")
     : count
-      ? (moved ? L(`已移走 ${n(count)} 个会话`, `Moved ${sessionsN(count)}`) : L(`已归档 ${n(count)} 个会话`, `Archived ${sessionsN(count)}`)) + (r.freed > 0 ? L(`，释放 ${bytes(r.freed)}`, `, ${bytes(r.freed)} freed`) : "")
+      ? (moved ? L(`已移动 ${n(count)} 个会话`, `Moved ${sessionsN(count)}`) : L(`已归档 ${n(count)} 个会话`, `Archived ${sessionsN(count)}`)) + (r.freed > 0 ? L(`，释放 ${bytes(r.freed)}`, `, ${bytes(r.freed)} freed`) : "")
       : failed.length
         ? L(`${n(failed.length)} 个会话都没能归档`, failed.length === 1 ? "The session could not be archived" : `None of the ${n(failed.length)} sessions could be archived`)
         : skipped.length
@@ -1827,7 +1843,7 @@ function putAwayOldNow(hibernated) {
   const foot = h("div", { class: "sheet-foot" });
   const panel = h("div", { class: "dialog sheet", role: "dialog", "aria-modal": "true", "aria-labelledby": "sheet-title" },
     h("div", { class: "sheet-head" },
-      h("h2", { id: "sheet-title" }, move ? L("移到备份位置", "Move to the backup location") : L("归档旧会话", "Archive old sessions")),
+      h("h2", { id: "sheet-title" }, move ? L("移动到备份位置", "Move to the backup location") : L("归档旧会话", "Archive old sessions")),
       h("button", { type: "button", class: "icon-btn", id: "sheet-close", "aria-label": L("关闭", "Close"), onclick: () => ctl.close(false) }, IC.close())),
     body, foot);
   ctl = openModal(panel);
@@ -1913,7 +1929,7 @@ function fillReview(body, foot, p, move, ctl) {
     body.replaceChildren(...[
       h("div", { class: "empty" },
         h("span", { class: "ic" }, IC.ok()),
-        h("span", { class: "h" }, move ? L("没有可以移走的会话", "No sessions to move") : L("没有可以归档的旧会话", "No old sessions to archive")),
+        h("span", { class: "h" }, move ? L("没有可以移动的会话", "No sessions to move") : L("没有可以归档的旧会话", "No old sessions to archive")),
         move ? null : h("span", {}, L(`超过 ${p.older_than_days} 天未修改的会话会列在这里。`, `Sessions not modified for ${p.older_than_days}+ days are listed here. `), AGE_RULE())),
       heldPart].filter(Boolean));
     foot.replaceChildren(h("button", { type: "button", class: "btn ghost", onclick: () => ctl.close(false) }, L("关闭", "Close")));
@@ -1922,7 +1938,7 @@ function fillReview(body, foot, p, move, ctl) {
   body.replaceChildren(...[
     h("div", { class: "sheet-intro" },
       h("p", {}, move
-        ? L(`这些会话已经压缩在本机。移走后只在「${p.destination}」保留加密副本，恢复时要能连上它。`, `These are compressed on this computer. After moving, the only encrypted copy is in “${p.destination}”, and restoring needs that location.`)
+        ? L(`这些会话已经压缩在本机。移动后只在「${p.destination}」保留加密副本，恢复时要能连上它。`, `These are compressed on this computer. After moving, the only encrypted copy is in “${p.destination}”, and restoring needs that location.`)
         : [L(`超过 ${p.older_than_days} 天未修改的会话。${AGE_RULE()}`, `Sessions not modified for ${p.older_than_days}+ days. ${AGE_RULE()} `), archivePlace(p)]),
       archiveWarnings(p)),
     h("label", { class: "pick-all" }, all, h("span", {}, L("全选", "Select all"))),
@@ -2828,15 +2844,14 @@ function storedText(r, c) {
     // hibernut didn't remove the original of these: their tool did, or someone else.
     : r.state === "gone" ? L("原文件已经不在：", "Original is gone: ") : L("已归档：", "Archived: ");
   if (!c) return lead + L("查不到加密副本在哪里", "couldn’t check where the encrypted copy is");
-  const names = (list, and) => list.map((x, i) => (i ? L("、", i === list.length - 1 ? ` ${and} ` : ", ") : "") + L(`「${x}」`, `“${x}”`)).join("");
-  const at = names(c.confirmed, "and");
+  const at = quoted(c.confirmed, "and");
   // It was there, but the last sync with these failed.
-  const was = names(c.last_seen, "and");
-  const rest = names(c.unconfirmed, "or");
+  const was = quoted(c.last_seen, "and");
+  const rest = quoted(c.unconfirmed, "or");
   const noPlace = L("，也没有设置备份位置", ", and no backup location is set up");
   if (!c.complete) {
     return lead + L("没有找到完整的加密副本", "no complete encrypted copy found")
-      + (rest ? L(`，请检查备份位置${rest}`, `; check ${names(c.unconfirmed, "and")}`) : noPlace);
+      + (rest ? L(`，请检查备份位置${rest}`, `; check ${quoted(c.unconfirmed, "and")}`) : noPlace);
   }
   const wasToo = was ? L(`，上次同步时${was}里也有`, `, last seen in ${was} too`) : "";
   // Only an archived session keeps its copy here. That of others is left over,
@@ -4356,267 +4371,288 @@ function drawerTab(e) {
 function settings() {
   const c = S.settings;
   if (!c) return [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))];
-  const out = [
+  const group = (label, rows) => [h("span", { class: "label" }, label), h("section", { class: "card" }, rows)];
+  return [
     requestsBanner(),
     archiveRunHost(),
     unreadNotices(c.unread),
     cleanupGap(c.claude_cleanup),
-  ];
-  const group = (label, rows) => [h("span", { class: "label" }, label), h("section", { class: "card" }, rows)];
-  const row = (title, sub, right) => {
-    // A switch or a list has no text of its own.
-    if (right instanceof Element && right.matches(".switch, select") && typeof title === "string") right.setAttribute("aria-label", title);
-    return h("div", { class: "row" },
-      h("span", { class: "grow" },
-        h("span", { class: "t" }, title),
-        sub ? (sub instanceof Node ? sub : h("span", { class: "sub wrap" }, sub)) : null),
-      right);
-  };
-  const toggle = (key, on, disabled, customClick) => h("button", {
-    type: "button",
-    role: "switch",
-    "aria-checked": String(Boolean(on)),
-    class: "switch" + (on ? " on" : ""),
-    disabled,
-    onclick: customClick || (() => setKey(key, on ? "off" : "on")),
-  }, h("span"));
-  const select = (key, value, options, asNumber) => h("select", {
-    class: "pick",
-    onchange: (e) => setKey(key, asNumber ? Number(e.target.value) : e.target.value),
-  }, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
+    group(L("归档", "Archiving"), archivingRows(c)),
+    group(L("备份与同步", "Backup and sync"), backupRows(c)),
+    searchSection(),
+    h("span", { class: "label" }, L("AI 工具（MCP）", "AI tools (MCP)")),
+    mcpCard(),
+    group(L("通用", "General"), generalRows(c)),
+    h("section", { class: "card" }, fold("adv", L("高级", "Advanced"), L("历史版本、压缩、校验和文件夹", "Versions, compression, verification, and folders"), advancedRows(c))),
+  ].flat();
+}
 
-  // 1. Top Card: Auto-Archive
-  const autoEnabled = !c.onboarding_needed && c.auto_archive_days != null && Number(c.auto_archive_days) > 0;
+/** A line of Settings. A switch or a list on the right has no text of its own, so it gets the title. */
+function settingsRow(title, sub, right) {
+  if (right instanceof Element && right.matches(".switch, select") && typeof title === "string") right.setAttribute("aria-label", title);
+  return h("div", { class: "row" },
+    h("span", { class: "grow" },
+      h("span", { class: "t" }, title),
+      sub ? (sub instanceof Node ? sub : h("span", { class: "sub wrap" }, sub)) : null),
+    right);
+}
+
+/** With ids: the focus stays where it was when the page is painted again. */
+const settingsSwitch = (key, on, attrs) => h("button", {
+  type: "button",
+  role: "switch",
+  id: `set-${key}`,
+  "aria-checked": String(Boolean(on)),
+  class: "switch" + (on ? " on" : ""),
+  onclick: () => setKey(key, on ? "off" : "on"),
+  ...attrs,
+}, h("span"));
+
+const settingsPick = (id, key, value, options, asNumber) => h("select", {
+  class: "pick",
+  id: `pick-${id}`,
+  onchange: (e) => setKey(key, asNumber ? Number(e.target.value) : e.target.value),
+}, options.map(([v, l]) => h("option", { value: v, selected: String(v) === String(value) }, l)));
+
+/** A part of Settings that is folded away. What is open is in S.folds: the page is painted anew now and then. */
+const fold = (key, title, sub, body) => h("details", { class: "fold", open: S.folds[key], ontoggle: (e) => { S.folds[key] = e.currentTarget.open; } },
+  h("summary", { class: "row click", id: `fold-${key}` },
+    h("span", { class: "grow" },
+      h("span", { class: "t" }, title),
+      h("span", { class: "sub wrap" }, sub)),
+    chev()),
+  h("div", { class: "fold-body" }, body));
+
+/** A title with a dot before it: something is waiting for the user, or how it is going. */
+const dotted = (tone, title) => h("span", { class: "with-dot" }, h("span", { class: "dot " + tone }), title);
+
+function archivingRows(c) {
+  const on = !c.onboarding_needed && Number(c.auto_archive_days) > 0;
   const oldDays = String(c.auto_archive_days || c.old_after_days || 30);
-  const policyMode = c.put_away_mode === "local" ? "local" : "auto";
-  const inMove = c.effective_put_away_mode === "move";
-  const policyDesc = policyMode === "local"
-    ? L("归档后在本机保留加密的压缩副本，不连备份位置也能恢复。", "Archived sessions keep an encrypted, compressed copy on this computer, so they restore without a backup location.")
-    : inMove
-      ? L(`归档后只存到「${destName()}」，不占本机空间。恢复时要能连上它。`, `Archived sessions are stored only in “${destName()}” and take no space here. Restoring needs that location.`)
-      : L("还没有备份位置，所以归档后在本机保留压缩副本。添加备份位置后，会改为只存到那里。", "There is no backup location yet, so archived sessions stay here compressed. Once you add one, they go there instead.");
-  const m = S.ov ? overviewMetrics(S.ov) : { ready: 0, held: 0, oldDays: 30 };
-  const compressed = (S.ov && S.ov.archived) || 0;
-
-  out.push(...group(L("归档", "Archiving"), [
-    row(
+  const names = c.destinations.map((d) => d.name);
+  const moves = c.effective_put_away_mode === "move";
+  const keep = moves
+    ? names.length > 1
+      ? L(`副本都加密保存在${quoted(names, "and")}，本机不保留。恢复时需要连接其中一个。`, `The only copies are in ${quoted(names, "and")}, encrypted. None stays on this computer, and restoring needs one of these locations.`)
+      : L(`唯一的副本加密保存在${quoted(names, "and")}，本机不保留。恢复时需要连接它。`, `The only copy is in ${quoted(names, "and")}, encrypted. None stays on this computer, and restoring needs that location.`)
+    : c.put_away_mode !== "local"
+      ? L("还没有备份位置，归档的会话留在本机。添加之后，新归档的会话只保存到那里。", "No backup location yet, so archived sessions stay here. Once you add one, newly archived ones are kept only there.")
+      : names.length
+        ? L("本机保留一份加密的压缩副本，不连接备份位置也能恢复。", "An encrypted, compressed copy stays here, so you can restore without the backup location.")
+        : L("还没有备份位置，归档的会话只有本机这一份加密的压缩副本。", "No backup location yet, so the only copy is the encrypted, compressed one here.");
+  const earlier = (S.ov && S.ov.archived) || 0;
+  // What it still waits for. "Are archived automatically" would be untrue until then.
+  const first = !c.recovery_key_saved ? L("保存恢复密钥之后，", "Once you have saved your recovery key, ")
+    : c.paused ? L("继续运行之后，", "Once hibernut is resumed, ")
+      : !(c.scheduler && c.scheduler.running) ? L("hibernut 在后台运行时，", "While hibernut runs in the background, ") : "";
+  return [
+    settingsRow(
       L("自动归档旧会话", "Auto-archive old sessions"),
       c.onboarding_needed
         ? L("还没有选择。选好之前不会自动归档。", "Not chosen yet. Nothing is archived automatically until you do.")
-        : autoEnabled
-          ? L(`超过 ${oldDays} 天未修改的会话会自动归档，归档后仍可搜索和恢复。`, `Sessions not modified for ${oldDays}+ days are archived automatically. You can still search and restore them.`)
-          : L("已关闭，只在你手动操作时归档。", "Off. Sessions are archived only when you do it."),
-      toggle("auto_archive_days", autoEnabled, false, () => setKey("auto_archive_days", autoEnabled ? null : Number(oldDays))),
+        : !on
+          ? L("已关闭，只在你手动操作时归档。", "Off. Sessions are archived only when you do it.")
+          : first + L(`超过 ${oldDays} 天未修改的会话会自动归档，归档后仍可搜索和恢复。`, `${first ? "s" : "S"}essions not modified for ${oldDays}+ days are archived automatically. You can still search and restore them.`),
+      settingsSwitch("auto_archive_days", on, { onclick: () => setKey("auto_archive_days", on ? null : Number(oldDays)) }),
     ),
-    row(
+    settingsRow(
       L("多久算旧", "What counts as old"),
       AGE_RULE() + L("刚修改过的会话，以及在 Claude Code 里打开着的会话，不会归档。", " Sessions modified just now, or open in Claude Code, are not archived."),
-      select(
-        autoEnabled ? "auto_archive_days" : "old_after_days",
-        oldDays,
-        [...new Set(["7", "14", "30", "90", oldDays])].sort((a, b) => a - b).map((d) => [d, L(`${d} 天未修改`, `${d} days`)]),
-        true,
-      ),
+      settingsPick("age", on ? "auto_archive_days" : "old_after_days", oldDays,
+        [...new Set(["7", "14", "30", "90", oldDays])].sort((a, b) => a - b).map((d) => [d, L(`${d} 天未修改`, `${d} days`)]), true),
     ),
-    row(
-      L("归档旧会话", "Archive old sessions"),
-      m.ready > 0
-        ? L(`现在有 ${n(m.ready)} 个会话超过 ${m.oldDays} 天未修改。`, `${sessionsN(m.ready)} not modified for ${m.oldDays}+ days right now.`)
-        : m.held > 0 ? heldText(m)
-        : L(`现在没有超过 ${m.oldDays} 天未修改的会话。`, `No sessions have gone ${m.oldDays}+ days without changes.`),
-      h("button", { type: "button", class: "btn ghost sm", id: "archive-now", disabled: working(), onclick: () => putAwayOldNow() }, L("挑选并归档…", "Review and archive…")),
-    ),
-    row(
-      L("归档后存在哪里", "Where archived sessions go"),
-      policyDesc + L("更改只影响之后归档的会话。", " Changing this only affects sessions archived from now on."),
-      select("put_away_mode", policyMode, [
-        ["auto", L("优先释放本机空间", "Free up this computer")],
-        ["local", L("在本机保留压缩副本", "Keep a compressed copy here")],
+    settingsRow(
+      L("归档保存在", "Keep archived sessions"),
+      keep + L("更改只影响之后归档的会话。", " Changing this only affects sessions archived from now on."),
+      settingsPick("keep", "put_away_mode", c.put_away_mode === "local" ? "local" : "auto", [
+        ["auto", L("仅备份位置", "Only in the backup location")],
+        ["local", L("本机也保留一份", "Also on this computer")],
       ]),
     ),
-    inMove && compressed > 0
-      ? row(
-          L("之前归档在本机的会话", "Sessions archived on this computer earlier"),
-          L(`${n(compressed)} 个仍压缩在本机。可以把它们也移到「${destName()}」。`, `${sessionsN(compressed)} still compressed here. You can move ${compressed === 1 ? "it" : "them"} to “${destName()}” too.`),
-          h("button", { type: "button", class: "btn ghost sm", id: "move-out-now", disabled: working(), onclick: () => putAwayOldNow(true) }, L("挑选并移走…", "Review and move…")),
+    moves && earlier > 0
+      ? settingsRow(
+          L("之前归档在本机的会话", "Sessions archived here earlier"),
+          L(`还有 ${n(earlier)} 个压缩在本机。可以把它们也移动到${quoted(names, "and")}。`, `${sessionsN(earlier)} still compressed on this computer. You can move ${earlier === 1 ? "it" : "them"} to ${quoted(names, "and")} too.`),
+          h("button", { type: "button", class: "btn ghost sm", id: "move-out-now", disabled: working(), onclick: () => putAwayOldNow(true) }, L("挑选并移动…", "Review and move…")),
         )
       : null,
-    schedulerRow(c, row),
-  ]));
+    schedulerRow(c),
+  ];
+}
 
-  // 2. Backup Destinations & Cross-Device Sync
-  const dests = [];
-  for (const d of c.destinations) {
+/** What automatic backup does right now. "Every ten minutes" would be untrue while it can't. */
+function autoBackupText(c) {
+  const every = Math.max(1, Number(c.backup_interval_min));
+  if (!c.destinations.length) {
+    return c.auto_backup && !c.paused
+      ? L("添加备份位置后自动开启。", "Turns on once you add a backup location.")
+      : L("需要先添加备份位置。", "Needs a backup location first.");
+  }
+  if (c.paused) return L("hibernut 已暂停。打开这里会继续运行。", "hibernut is paused. Turning this on resumes it.");
+  if (!c.auto_backup) return L("已关闭，可以在概览里手动备份。", "Off. You can back up by hand from Overview.");
+  if (!(c.scheduler && c.scheduler.running)) return L("已开启，但要等 hibernut 在后台运行时才会备份。", "On, but only while hibernut runs in the background, and it isn’t running now.");
+  return L(`每 ${n(every)} 分钟备份有变化的会话，并同步到备份位置。`, `Every ${every === 1 ? "minute" : `${n(every)} minutes`}, backs up sessions that changed and syncs them.`);
+}
+
+function backupRows(c) {
+  const any = c.destinations.length > 0;
+  const unsaved = !c.recovery_key_saved;
+  const places = c.destinations.map((d) => {
     const st = (S.ov && S.ov.destinations && S.ov.destinations.find((x) => x.name === d.name)) || {};
     const where = d.type === "folder" ? tilde(d.path) : d.type === "webdav" ? d.endpoint : d.type === "s3" ? `${d.endpoint} / ${d.bucket}` : "Google Drive";
-    dests.push(row(
-      d.name,
-      `${where} · ${st.error ? L("出错：", "Error: ") + st.error : st.last_sync ? L(`${ago(st.last_sync)}同步`, `synced ${ago(st.last_sync)}`) : L("尚未同步", "not synced yet")}`,
+    const last = st.last_sync ? L(`上次同步：${ago(st.last_sync)}`, `Last synced ${ago(st.last_sync)}`) : L("还没有同步过", "Not synced yet");
+    return settingsRow(
+      st.error ? dotted("orange", d.name) : d.name,
+      h("span", { class: "sub wrap" }, where, h("br"), last,
+        st.error ? [h("br"), h("span", { class: "danger-text selectable" }, L("同步失败：", "Couldn’t sync: "), st.error)] : null),
       h("span", { class: "actions" },
-        h("button", {
-          type: "button",
-          class: "btn ghost sm",
-          onclick: syncNow,
-        }, L("同步", "Sync")),
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => removeDest(d.name) }, L("移除", "Remove"))),
-    ));
-  }
-  dests.push(row(
-    c.destinations.length ? L("添加其他备份位置", "Add another backup location") : L("添加备份位置", "Add a backup location"),
-    L("支持移动硬盘、NAS、同步目录、WebDAV 和对象存储（S3 / R2 / OSS / COS），全程本地加密。", "External drive, NAS, folder, WebDAV, or S3 / R2 / OSS / COS — encrypted locally before upload."),
-    S.addDest ? null : h("button", {
-      type: "button",
-      class: c.destinations.length ? "btn ghost sm" : "btn sm",
-      onclick: () => { S.addDest = "folder"; paint(); },
-    }, L("添加", "Add")),
-  ));
-  if (S.addDest) dests.push(destForm());
-  if (c.destinations.length || S.passSet) {
-    dests.push(row(
-      L("备份密码", "Backup passphrase"),
-      S.passSet === false
-        ? L("还没有设置。没有它，另一台电脑只能用恢复密钥打开这些备份。", "Not set. Without it, another computer can only open these backups with the recovery key.")
-        : L("在另一台电脑上打开这些备份时要输入它。", "Another computer asks for it to open these backups."),
-      h("button", { type: "button", class: "btn ghost sm", id: "change-passphrase", onclick: changePassphrase }, S.passSet === false ? L("设置…", "Set…") : L("更改…", "Change…")),
-    ));
-  }
-  dests.push(row(
-    L("自动加密备份与多端同步", "Automatic backup & sync"),
-    c.destinations.length
-      ? L(`每 ${c.backup_interval_min} 分钟自动增量备份并同步会话与检索索引`, `Syncs changed sessions and search index every ${c.backup_interval_min} minutes`)
-      : L("添加备份位置后自动开启", "Starts automatically once a backup location is added"),
-    autoToggle(c),
-  ));
-  if (S.devices.length > 1) {
-    for (const d of S.devices) {
-      dests.push(row(
-        d.me ? L(`本机（${d.name}）`, `This Mac (${d.name})`) : d.name,
-        `${d.os} · ${sessionsN(d.sessions)}` + (d.me ? "" : L(" · 仅同步会话与检索索引，账号凭证留在本地", " · sessions & index only, credentials stay local")),
-        h("span", { class: "value" + (d.me ? " good" : "") }, d.me ? L("当前设备", "This device") : ago(d.updated)),
-      ));
-    }
-  }
-  out.push(...group(L("备份位置与跨设备同步", "Backup & Cross-Device Sync"), dests));
+        h("button", { type: "button", class: "btn ghost sm", "data-f": "sync:" + d.name, disabled: working(), onclick: syncNow }, st.error ? L("重试", "Try again") : L("同步", "Sync")),
+        h("button", { type: "button", class: "btn ghost sm", "data-f": "remove:" + d.name, onclick: () => removeDest(d.name) }, L("移除…", "Remove…"))),
+    );
+  });
+  return [
+    places,
+    settingsRow(
+      any ? L("添加其他备份位置", "Add another backup location") : L("添加备份位置", "Add a backup location"),
+      L("移动硬盘、NAS、文件夹、WebDAV 或对象存储（S3 / R2 / OSS / COS）。会话先在本机加密，再存过去。", "An external drive, NAS, folder, WebDAV, or S3-compatible storage. Sessions are encrypted here before anything is sent."),
+      // The one blue button of the page is for the key, as long as that isn't saved.
+      S.addDest ? null : h("button", { type: "button", class: any || unsaved ? "btn ghost sm" : "btn sm", id: "add-dest", onclick: () => { S.addDest = "folder"; paint(); } }, L("添加…", "Add…")),
+    ),
+    S.addDest ? destForm() : null,
+    settingsRow(
+      L("自动备份", "Automatic backup"),
+      autoBackupText(c),
+      autoToggle(c),
+    ),
+    any || S.passSet
+      ? settingsRow(
+          L("备份密码", "Backup passphrase"),
+          S.passSet === false
+            ? L("还没有设置。没有它，在其他电脑上只能用恢复密钥打开这些备份。", "Not set. Without it, only the recovery key opens these backups on another computer.")
+            : any
+              ? L("在其他电脑上打开这些备份时，输入它就可以。", "Enter it on another computer to open these backups there.")
+              : L("之后添加的备份位置会使用它。", "Backup locations you add later will use it."),
+          h("button", { type: "button", class: "btn ghost sm", id: "change-passphrase", onclick: changePassphrase }, S.passSet === false ? L("设置…", "Set…") : L("更改…", "Change…")),
+        )
+      : null,
+    settingsRow(
+      unsaved ? dotted("orange", L("恢复密钥", "Recovery key")) : L("恢复密钥", "Recovery key"),
+      unsaved
+        ? L("还没有确认保存。保存之前不会归档任何会话。", "Not confirmed as saved yet. Nothing is archived before that.")
+        : L("能在任何电脑上打开你的加密备份，忘了备份密码也行。", "Opens your encrypted backups on any computer, even without the backup passphrase."),
+      h("button", { type: "button", class: unsaved && !S.addDest ? "btn sm" : "btn ghost sm", id: "show-key", onclick: () => recoveryKeyDialog() }, unsaved ? L("保存…", "Save…") : L("查看…", "Show…")),
+    ),
+    S.devices.length > 1 ? computersRow() : null,
+  ];
+}
 
-  out.push(...group(L("界面", "Display"), [
-    row(
+/** Who else uses these backups, and what they get to see. */
+function computersRow() {
+  const os = { macos: "macOS", windows: "Windows", linux: "Linux" };
+  return h("div", { class: "row stack" },
+    h("span", { class: "grow" },
+      h("span", { class: "t" }, L("共用这些备份的电脑", "Computers that share these backups")),
+      h("span", { class: "sub wrap" }, L("会话、搜索索引和电脑名称会在它们之间同步。AI 工具的登录信息和设置不会。", "Sessions, the search index, and the computers’ names are synced between them. Sign-ins and settings of your AI tools are not."))),
+    h("dl", { class: "about" }, S.devices.map((d) => [
+      h("dt", {}, d.me ? L(`${d.name}（本机）`, `${d.name} (this computer)`) : d.name),
+      h("dd", {}, [os[d.os] || d.os, sessionsN(d.sessions), L(`上次备份：${ago(d.updated)}`, `Last backed up ${ago(d.updated)}`)].filter(Boolean).join(" · "))])));
+}
+
+function generalRows(c) {
+  const up = S.update || {};
+  return [
+    settingsRow(
       L("界面语言", "Language"),
       null,
-      select("language", /^zh/i.test(c.language) ? "zh" : /^en/i.test(c.language) ? "en" : "auto", [
+      settingsPick("language", "language", /^zh/i.test(c.language) ? "zh" : /^en/i.test(c.language) ? "en" : "auto", [
         ["auto", L("跟随系统", "System")],
         ["zh", "简体中文"],
         ["en", "English"],
       ]),
     ),
-  ]));
+    h("div", { class: "row stack" },
+      h("span", { class: "grow" },
+        h("span", { class: "t" }, L("管理哪些工具的会话", "Tools whose sessions are managed")),
+        h("span", { class: "sub wrap" }, L("关闭后，不再查找和备份这个工具的新内容。已经备份或归档的内容会保留。", "When one is off, hibernut stops looking for its sessions and backing them up. What is backed up or archived already stays."))),
+      h("div", { class: "tool-switches" }, Object.keys(AG).map((id) => h("span", { class: "tool-switch" },
+        brandSvg(id, 15), AG[id].name, settingsSwitch(`agent.${id}`, c.agents[id], { "aria-label": L(`管理 ${AG[id].name} 的会话`, `Manage ${AG[id].name} sessions`) }))))),
+    settingsRow(
+      L("自动检查更新", "Check for updates"),
+      L("每天向 GitHub 查询一次新版本，不会发送会话内容。", "Asks GitHub once a day for a new version. Nothing about your sessions is sent."),
+      settingsSwitch("check-updates", c.check_updates !== false),
+    ),
+    settingsRow(
+      L("当前版本", "Version"),
+      h("span", { class: "sub wrap" },
+        up.available
+          ? L(`当前是 ${up.current}，可以更新到 ${up.latest}。`, `This is ${up.current}. ${up.latest} is available.`)
+          : up.checked
+            ? L(`${up.current} 是最新版本，${ago(up.checked)}检查过。`, `${up.current} is the latest version. Checked ${ago(up.checked)}.`)
+            : up.current || "",
+        up.available && up.url ? [" ", h("a", { class: "link", style: "padding:0", href: up.url, target: "_blank" }, L("更新日志", "Release notes"))] : null),
+      up.available
+        ? h("button", { type: "button", class: "btn ghost sm", id: "update-now", disabled: !!(S.job && S.job.running), onclick: openUpdate }, L(`更新到 ${up.latest}…`, `Update to ${up.latest}…`))
+        : h("button", { type: "button", class: "btn ghost sm", id: "update-check", disabled: !!S.checkingUpdate, onclick: checkUpdate }, S.checkingUpdate ? L("检查中…", "Checking…") : L("检查更新", "Check now")),
+    ),
+  ];
+}
 
-  // 3. Collapsible <details> Advanced & Manual Maintenance
+function advancedRows(c) {
   const roots = (c.roots || []).filter((x) => x.exists);
-  const up = S.update || {};
-  const upSub = up.available
-    ? L(`当前 ${up.current}，新版本 ${up.latest} 可用`, `Current ${up.current}; ${up.latest} available`)
-    : up.checked
-      ? L(`${up.current || ""} · 已是最新 · ${ago(up.checked)}检查`, `${up.current || ""} · up to date · checked ${ago(up.checked)}`)
-      : (up.current || "");
   const level = c.compression_level <= 3 ? "fast" : c.compression_level >= 15 ? "max" : "balanced";
-
-  const keyRow = row(
-    L("恢复密钥", "Recovery key"),
-    c.recovery_key_saved
-      ? L("能在任何电脑上打开你的加密备份，忘了备份密码也行。", "Opens your encrypted backups on any computer, even without the backup passphrase.")
-      : L("还没有确认保存。保存之前不会归档任何会话。", "Not confirmed as saved yet. Nothing is archived before that."),
-    h("button", { type: "button", class: c.recovery_key_saved ? "btn ghost sm" : "btn sm", id: "show-key", onclick: () => recoveryKeyDialog() }, c.recovery_key_saved ? L("查看", "Show") : L("保存…", "Save…")),
-  );
-
-  out.push(...searchSection());
-  out.push(...mcpSection());
-
-  const advDetails = h("details", {
-    class: "card adv-details",
-    id: "adv-details",
-    open: S.adv,
-    ontoggle: (e) => { S.adv = e.currentTarget.open; },
-  },
-  h("summary", { class: "row click adv-summary" },
-    h("span", { class: "grow" },
-      h("span", { class: "t" }, L("高级设置与维护", "Advanced & maintenance")),
-      h("span", { class: "sub" }, L("恢复密钥、历史版本与完整性校验", "Recovery key, versions & verify"))),
-    h("span", { class: "chev" }, IC.chev())),
-  h("div", { class: "adv-body" }, [
-    keyRow,
-    row(
-      L("历史版本保留策略", "Version retention"),
-      L(`近 ${c.retention.daily} 天每天 1 份，近 ${c.retention.weekly} 周每周 1 份，近 ${c.retention.monthly} 个月每月 1 份`,
-        `Daily for ${c.retention.daily}d, weekly for ${c.retention.weekly}w, monthly for ${c.retention.monthly}m`),
-      select("retention", `${c.retention.daily},${c.retention.weekly},${c.retention.monthly}`, [
-        ["7,4,12", L("保留 1 年", "Keep 1 year")],
-        ["7,4,3", L("保留 3 个月", "Keep 3 months")],
-        ["14,8,24", L("保留 2 年", "Keep 2 years")],
-      ]),
+  const { daily, weekly, monthly } = c.retention;
+  const kept = `${daily},${weekly},${monthly}`;
+  const plans = [["7,4,3", L("约 3 个月", "About 3 months")], ["7,4,12", L("约 1 年", "About a year")], ["14,8,24", L("约 2 年", "About 2 years")]];
+  return [
+    settingsRow(
+      L("历史版本保留多久", "How long versions are kept"),
+      L(`近 ${n(daily)} 天每天、近 ${n(weekly)} 周每周、近 ${n(monthly)} 个月每月至少保留一份。最新的一份始终保留。`,
+        `At least one a day for ${enPl(daily, "day")}, one a week for ${enPl(weekly, "week")}, and one a month for ${enPl(monthly, "month")}. The latest always stays.`),
+      settingsPick("retention", "retention", kept, plans.some(([v]) => v === kept) ? plans : [...plans, [kept, L("自定义", "Custom")]]),
     ),
-    row(
-      L("压缩强度", "Compression level"),
-      L("强度越高越节省空间", "Higher compression saves more disk space"),
-      select("compression", level, [["fast", L("快速", "Fast")], ["balanced", L("均衡", "Balanced")], ["max", L("最高", "Strongest")]]),
-    ),
-    row(
-      L("清理过期历史快照", "Prune old snapshots"),
-      L("按保留策略回收超出期限的历史版本空间", "Reclaim disk space from snapshots older than retention rules"),
+    settingsRow(
+      L("清理过期的历史版本", "Clean up old versions"),
+      L("现在就删除超过保留时间的历史版本，腾出空间。", "Deletes versions past that time now, to free up space."),
       h("button", {
         type: "button",
         class: "btn ghost sm",
+        id: "prune-now",
         onclick: () => runJob("/api/prune", {}, (j) => toast(
           j.error || ((j.result && j.result.bytes_freed > 0)
-            ? L(`已回收 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`)
-            : L("没有可回收的过期快照", "No expired snapshots to prune")),
+            ? L(`已腾出 ${bytes(j.result.bytes_freed)}`, `Freed ${bytes(j.result.bytes_freed)}`)
+            : L("没有可以清理的历史版本", "No old versions to clean up")),
           j.error ? "err" : "ok",
         )),
-      }, L("清理", "Prune")),
+      }, L("清理", "Clean up")),
     ),
-    row(
-      L("完整加密校验", "Verify backups"),
-      L("逐块解密核对所有会话归档与备份包完整性", "Decrypt and verify integrity of every backup chunk"),
-      h("button", {
-        type: "button",
-        class: "btn ghost sm",
-        onclick: () => runJob("/api/verify", {}, verified),
-      }, L("校验", "Verify")),
+    settingsRow(
+      L("压缩强度", "Compression"),
+      L("越高越省空间，备份也越慢。只影响之后的备份。", "Higher saves more space and takes longer. Only affects backups made from now on."),
+      settingsPick("compression", "compression", level, [["fast", L("快速", "Fast")], ["balanced", L("均衡", "Balanced")], ["max", L("最高", "Strongest")]]),
     ),
-    row("Claude Code", L("管理 Claude Code 会话", "Manage Claude Code sessions"), toggle("agent.claude", c.agents.claude)),
-    row("Codex", L("管理 Codex 会话", "Manage Codex sessions"), toggle("agent.codex", c.agents.codex)),
-    row("Antigravity", L("管理 Antigravity 会话", "Manage Antigravity sessions"), toggle("agent.agy", c.agents.agy)),
-    row(L("自动检查更新", "Check for updates"), L("每天检查一次 GitHub 新版本，绝不上传任何会话数据", "Checks GitHub releases daily; never sends session data"), toggle("check-updates", c.check_updates !== false)),
-    row(
-      L("当前版本", "Version"),
-      h("span", { class: "sub wrap" }, upSub, up.available && up.url ? [" · ", h("a", { class: "link", style: "padding:0", href: up.url, target: "_blank" }, L("更新日志", "Release notes"))] : null),
-      up.available
-        ? h("button", { type: "button", class: "btn sm", disabled: !!(S.job && S.job.running), onclick: openUpdate }, L(`更新到 ${up.latest}`, `Update to ${up.latest}`))
-        : h("button", { type: "button", class: "btn ghost sm", disabled: !!S.checkingUpdate, onclick: checkUpdate }, S.checkingUpdate ? L("检查中…", "Checking…") : L("检查更新", "Check now")),
+    settingsRow(
+      L("校验备份", "Verify backups"),
+      L("把保存的每个版本解密一遍，确认内容完好。", "Decrypts every saved version to make sure its content is intact."),
+      h("button", { type: "button", class: "btn ghost sm", id: "verify-now", onclick: () => runJob("/api/verify", {}, verified) }, L("校验", "Verify")),
     ),
-    row(
-      L("会话扫描目录", "Detected session folders"),
+    settingsRow(
+      L("会话文件夹", "Session folders"),
       roots.length
         ? h("div", { class: "paths" }, roots.flatMap((x) => [h("span", { class: "k" }, rootLabel(x)), h("span", { class: "p mono", "data-tip": x.path }, tilde(x.path))]))
-        : h("span", { class: "sub" }, L("暂未检测到会话目录", "No tool session folders detected yet")),
+        : L("还没有找到 AI 工具的会话文件夹。", "No session folders of AI tools found yet."),
       null,
     ),
-    row(
+    settingsRow(
       L("数据文件夹", "Data folder"),
       h("span", { class: "sub mono", "data-tip": c.paths && c.paths.data }, tilde(c.paths && c.paths.data)),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => reveal("data") }, L("打开", "Open")),
+      h("button", { type: "button", class: "btn ghost sm", id: "open-data", onclick: () => reveal("data") }, L("打开", "Open")),
     ),
-  ]));
-
-  out.push(advDetails);
-  return out;
+  ];
 }
 
 // ---- Settings: search, and AI tools (MCP)
-const settingsRow = (title, sub, right) => h("div", { class: "row" },
-  h("span", { class: "grow" },
-    h("span", { class: "t" }, title),
-    sub ? (sub instanceof Node ? sub : h("span", { class: "sub wrap" }, sub)) : null),
-  right);
+/** Sentences end with a period here; the same words stand alone elsewhere. */
+const sentence = (t) => (t && !/[。.!?…]$/.test(t) ? t + L("。", ".") : t);
 
 /** The rows of "Search"; painted again by paintMem() while something goes on. */
 function searchRows() {
@@ -4635,10 +4671,10 @@ function searchRows() {
   const stack = (title, parts, right) => h("div", { class: "row" },
     h("span", { class: "grow" },
       h("span", { class: "t" }, title),
-      h("span", { class: "sub wrap" }, parts.text),
+      h("span", { class: "sub wrap" }, sentence(parts.text)),
       memProgress(parts),
       parts.note ? h("span", { class: "sub wrap" }, parts.note) : null,
-      parts.warn ? h("span", { class: "sub wrap" + (parts.bad ? " bad" : "") }, parts.warn) : null),
+      parts.warn ? h("span", { class: "sub wrap" + (parts.bad ? " bad" : "") }, sentence(parts.warn)) : null),
     right);
   const textOnly = v.kind === "download"
     ? { text: memParts({ ...v, kind: "no-model" }).text }
@@ -4648,16 +4684,16 @@ function searchRows() {
     model
       ? stack(L("语义搜索", "Semantic search"),
           v.kind === "download" ? p : { text: L("还没启用，全文搜索不需要它就能用。", "Not enabled. Full-text search works without it."), note: p.note, warn: v.failedDownload ? p.warn : "", bad: p.bad },
-          memButton(p, "btn sm"))
+          memButton(p, "btn ghost sm"))
       : settingsRow(L("语义搜索", "Semantic search"),
           v.modelReady
-            ? L(`模型已在这台电脑上（${[name, v.modelSize].filter(Boolean).join("，")}），搜索时不联网`, `The model is on this computer (${[name, v.modelSize].filter(Boolean).join(", ")}). Searching works offline`)
-            : L("所有会话读取完后可以启用", "Can be enabled once all sessions are read"),
+            ? L(`模型已在这台电脑上（${[name, v.modelSize].filter(Boolean).join("，")}），搜索时不联网。`, `The model is on this computer (${[name, v.modelSize].filter(Boolean).join(", ")}). Searching works offline.`)
+            : L("所有会话读取完后可以启用。", "Can be enabled once all sessions are read."),
           v.modelReady ? h("span", { class: "value good" }, L("已启用", "On")) : null),
     settingsRow(
       L("重建搜索索引", "Rebuild the search index"),
-      L("重新读取所有会话。会话和备份不受影响，但完成之前会搜不全", "Reads every conversation again. Sessions and backups stay as they are, but searches are incomplete until it is done"),
-      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.jobOn, onclick: confirmMemoryRebuild }, L("重建", "Rebuild")),
+      L("重新读取所有会话。会话和备份不受影响，但完成之前会搜不全。", "Reads every conversation again. Sessions and backups stay as they are, but searches are incomplete until it is done."),
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.jobOn, onclick: confirmMemoryRebuild }, L("重建…", "Rebuild…")),
     ),
   ];
 }
@@ -4669,7 +4705,9 @@ function searchSection() {
 async function loadMcpInfo() {
   S.mcp = { loading: true };
   try { S.mcp = await api("/api/mcp/info"); } catch (e) { S.mcp = { error: e.message }; }
-  if ($("settings-mcp")) $("settings-mcp").replaceWith(mcpCard());
+  if (!$("settings-mcp")) return;
+  $("settings-mcp").replaceWith(mcpCard());
+  refocus();
 }
 
 /** What each MCP tool does, in the order the server lists them. One it doesn't know is shown by name. */
@@ -4680,71 +4718,60 @@ const MCP_TOOLS = () => ({
   session_stats: L("看会话数量、占用空间和备份情况", "Shows session counts, disk use and backups"),
   restore_session: L("恢复一个会话", "Restores a session"),
   archive_sessions: L("归档旧会话或指定的会话", "Archives old or chosen sessions"),
-  check_request: L("看你是否同意了请求", "Checks whether you approved a request"),
+  check_request: L("看你是否允许了请求", "Checks whether you allowed a request"),
 });
 
 function mcpCard() {
   if (!S.mcp) loadMcpInfo();
   const i = S.mcp;
-  const c = S.settings;
-  const ai = c.ai || {};
+  const ai = S.settings.ai || {};
   const add = (id) => h("button", {
     type: "button",
     class: "btn ghost sm",
+    "data-f": "mcp:" + id,
     onclick: async (e) => {
       const b = e.currentTarget;
       b.disabled = true;
       await mcpInstall([id]);
       b.disabled = false;
+      refocus();
     },
   }, brandSvg(id, 13), AG[id].name);
-  const onOff = (key, on, label) => h("button", {
-    type: "button",
-    role: "switch",
-    id: `set-${key}`, // keeps the focus when the page is painted again
-    "aria-checked": String(Boolean(on)),
-    "aria-label": label,
-    class: "switch" + (on ? " on" : ""),
-    onclick: () => setKey(key, on ? "off" : "on"),
-  }, h("span"));
   const list = (asks) => h("dl", { class: "mcp-tools" }, i.tools.filter((t) => t.asks_first === asks).map((t) => [h("dt", { class: "mono" }, t.name), h("dd", {}, MCP_TOOLS()[t.name] || "")]));
-  const more = i.loading
-    ? [h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))]
+  const text = (...kids) => h("p", { class: "fold-text" }, kids);
+  // Both folds show what the server says of itself.
+  const loaded = (make) => (i.loading
+    ? h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…"))
     : i.error
-      ? [settingsRow("Antigravity", L("配置内容没有加载出来：", "Couldn't load the configuration: ") + i.error, h("button", { type: "button", class: "btn ghost sm", onclick: loadMcpInfo }, L("重试", "Try again")))]
-      : [
-          h("div", { class: "row stack" },
-            h("div", { class: "mcp-head" },
-              h("span", { class: "t" }, "Antigravity"),
-              h("button", { type: "button", class: "btn ghost sm", onclick: () => copy(i.antigravity.json, L("已复制配置", "Configuration copied")) }, L("复制配置", "Copy configuration"))),
-            h("span", { class: "sub wrap" }, L("把这段内容放进 ", "Put this in "), h("code", { class: "selectable" }, tilde(i.antigravity.file)),
-              L("。如果文件里已经有别的服务，只把 hibernut 这一项加到 mcpServers 里。", ". If the file already lists other servers, only add the hibernut entry to mcpServers.")),
-            h("pre", { class: "mcp-json mono selectable", tabindex: "0", "aria-label": L("Antigravity 的 MCP 配置", "MCP configuration for Antigravity") }, i.antigravity.json),
-            h("span", { class: "sub wrap" }, L("在 Antigravity 里也能找到这个文件。应用：Plugins → Installed，点 MCP Servers 旁的 Copy Config File Path。IDE：智能体面板顶部「…」→ MCP Servers → Manage MCP Servers → View raw config。", "You can also get to this file from Antigravity. In the app: Plugins → Installed, then Copy Config File Path next to MCP Servers. In the IDE: … at the top of the agent side panel → MCP Servers → Manage MCP Servers → View raw config."))),
-          h("div", { class: "row stack" },
-            h("span", { class: "t" }, L("AI 可以做什么", "What the AI can do")),
-            h("span", { class: "sub wrap" }, L("只读，直接可用：", "These only read and need no approval:")),
-            list(false),
-            h("span", { class: "sub wrap" }, L("会改动会话，只能提交请求，你在 hibernut 里同意后才执行：", "These change sessions, so they only file a request. Nothing happens until you approve it in hibernut:")),
-            list(true)),
-        ];
+      ? [text(L("加载失败：", "Couldn’t load this: "), i.error), h("button", { type: "button", class: "btn ghost sm", "data-f": "mcp-again", onclick: loadMcpInfo }, L("重试", "Try again"))]
+      : make());
   return h("section", { class: "card", id: "settings-mcp" },
     settingsRow(
-      L("添加到 Claude Code 或 Codex", "Add to Claude Code or Codex"),
-      L("自动写入配置，之后新开的会话就能让 AI 搜索你以前的对话", "Writes the configuration for you. In new sessions the AI can then search your past conversations"),
-      h("span", { class: "actions" }, add("claude"), add("codex"))),
-    more,
-    settingsRow(
-      L("允许 AI 使用 hibernut", "Let AI tools use hibernut"),
-      L("关闭后，上面这些功能都会拒绝 AI 的调用", "When off, all of the tools above refuse to answer"),
-      onOff("ai", ai.enabled, L("允许 AI 使用 hibernut", "Let AI tools use hibernut"))),
+      L("允许 AI 工具使用 hibernut", "Let AI tools use hibernut"),
+      L("关闭后，拒绝 AI 工具的所有请求。", "When off, every request from an AI tool is refused."),
+      settingsSwitch("ai", ai.enabled)),
     settingsRow(
       L("遮盖密码和密钥", "Mask passwords and keys"),
-      L("在这里查看对话，或 AI 读取整个会话时，用 *** 代替密码、API Key 和私钥。搜索结果始终会遮盖", "Shows *** for passwords, API keys and private keys when you open a conversation here or an AI reads one. Search results are always masked"),
-      onOff("ai-mask", ai.mask_secrets, L("遮盖密码和密钥", "Mask passwords and keys"))));
+      L("在这里查看对话，或 AI 工具读取会话时，用 *** 代替认出的密码、API Key 和私钥。搜索结果始终会遮盖。", "Shows *** for the passwords, API keys, and private keys it recognizes when you open a conversation here or an AI tool reads one. Search results are always masked."),
+      settingsSwitch("ai-mask", ai.mask_secrets)),
+    settingsRow(
+      L("添加到 Claude Code 或 Codex", "Add to Claude Code or Codex"),
+      L("自动写入配置。之后新开的会话里，AI 就能搜索你以前的对话。", "Writes the configuration for you. In new sessions, the AI can then search your past conversations."),
+      h("span", { class: "actions" }, add("claude"), add("codex"))),
+    fold("agy", L("添加到 Antigravity", "Add to Antigravity"), L("需要把一段内容粘贴到它的配置文件里。", "You paste a short entry into its configuration file."), loaded(() => [
+      text(L("把这段内容放进 ", "Put this in "), h("code", { class: "selectable" }, tilde(i.antigravity.file)),
+        L("。如果文件里已经有别的服务，只把 hibernut 这一项加到 mcpServers 里。", ". If the file already lists other servers, only add the hibernut entry to mcpServers.")),
+      h("pre", { class: "mcp-json mono selectable", tabindex: "0", "aria-label": L("Antigravity 的 MCP 配置", "MCP configuration for Antigravity") }, i.antigravity.json),
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "mcp-copy", onclick: () => copy(i.antigravity.json, L("已复制配置", "Configuration copied")) }, L("复制配置", "Copy configuration")),
+      text(L("在 Antigravity 里也能找到这个文件。应用：Plugins → Installed，点 MCP Servers 旁的 Copy Config File Path。IDE：智能体面板顶部「…」→ MCP Servers → Manage MCP Servers → View raw config。", "You can also get to this file from Antigravity. In the app: Plugins → Installed, then Copy Config File Path next to MCP Servers. In the IDE: … at the top of the agent side panel → MCP Servers → Manage MCP Servers → View raw config.")),
+    ])),
+    fold("tools", L("AI 工具可以做什么", "What AI tools can do"), L("可以搜索和读取会话。归档和恢复要你允许后才执行。", "They can search and read sessions. Archiving and restoring wait until you allow it."), loaded(() => [
+      text(L("只读，直接可用：", "These only read, and answer right away:")),
+      list(false),
+      text(L("会改动会话，先在 hibernut 里问你：", "These change sessions, so hibernut asks you first:")),
+      list(true),
+    ])));
 }
-
-const mcpSection = () => [h("span", { class: "label" }, L("连接 AI 工具（MCP）", "Connect AI tools (MCP)")), mcpCard()];
 
 async function confirmMemoryRebuild() {
   const yes = await ask({
@@ -4765,11 +4792,13 @@ async function reveal(what) {
 }
 
 /** What runs in the background, in words. */
-function schedulerRow(c, row) {
+function schedulerRow(c) {
   const sc = c.scheduler || {};
   const every = sc.configured_interval_min || c.backup_interval_min;
   const reason = sc.reason;
   const idle = c.auto_archive_days == null && !(c.auto_backup && c.destinations.length);
+  // What a location says for itself is in its own row.
+  const problem = sc.last_error ? (S.ov ? checkProblem({ ...S.ov, scheduler: sc }) : sc.last_error) : "";
   let state, tone = "gray", act = null;
   if (!sc.running) {
     state = schedulerStart();
@@ -4778,12 +4807,11 @@ function schedulerRow(c, row) {
     state = L("已暂停，不会自动备份或归档。", "Paused. Nothing is backed up or archived automatically.");
     act = h("button", { type: "button", class: "btn ghost sm", id: "sched-resume", onclick: () => setKey("paused", "off") }, L("继续运行", "Resume"));
   } else if (reason === "onboarding") {
-    state = L("运行中。还没有选择旧会话怎么处理，所以不会自动归档。", "Running. Old sessions aren't archived automatically until you choose how to handle them.");
-    act = h("button", { type: "button", class: "btn ghost sm", onclick: () => go("home") }, L("去选择", "Choose"));
+    state = L("运行中。还没有选择旧会话怎么处理，所以不会自动归档。", "Running. Old sessions aren’t archived automatically until you choose how to handle them.");
+    act = h("button", { type: "button", class: "btn ghost sm", id: "sched-choose", onclick: () => go("home") }, L("去选择", "Choose"));
   } else if (reason === KEY_UNSAVED) {
     state = L("运行中。保存恢复密钥后才会自动归档。", "Running. Auto-archive waits until you have saved your recovery key.");
     tone = "orange";
-    act = h("button", { type: "button", class: "btn sm", id: "sched-key", onclick: () => recoveryKeyDialog() }, L("保存恢复密钥…", "Save recovery key…"));
   } else if (reason === "waiting_for_job") {
     state = L("运行中，正在等另一项任务结束。", "Running, waiting for another task to finish.");
     tone = "";
@@ -4793,19 +4821,20 @@ function schedulerRow(c, row) {
   } else {
     state = idle
       ? L("运行中。自动归档和自动备份都没有开启，所以没有要做的。", "Running. Auto-archive and automatic backup are both off, so there is nothing to do.")
-      : L(`运行中，每 ${every} 分钟检查一次。`, `Running, checks every ${enPl(every, "minute")}.`)
+      : L(`运行中，每 ${n(every)} 分钟检查一次。`, `Running, checks every ${enPl(every, "minute")}.`)
         + (reason === "nothing_to_do" ? L("上次检查没有要备份或归档的。", " Nothing to back up or archive last time.") : "");
-    tone = idle ? "gray" : "";
+    tone = idle ? "gray" : problem ? "orange" : "";
   }
-  const times = [
-    sc.last_success ? L(`上次成功 ${ago(sc.last_success)}`, `Last success ${ago(sc.last_success)}`) : L("还没有成功检查过", "No successful check yet"),
-    sc.next_check ? L(`下次检查 ${clock(Math.max(sc.next_check, Date.now()))}`, `Next check ${clock(Math.max(sc.next_check, Date.now()))}`) : null,
+  const last = Math.max(sc.last_success || 0, sc.last_error_at || 0);
+  const times = idle ? "" : [
+    last ? L(`上次检查：${ago(last)}`, `Last checked ${ago(last)}`) : L("还没有检查过", "Not checked yet"),
+    sc.next_check ? L(`下次：${clock(Math.max(sc.next_check, Date.now()))}`, `Next: ${clock(Math.max(sc.next_check, Date.now()))}`) : "",
   ].filter(Boolean).join(" · ");
-  return row(
-    h("span", { class: "with-dot" }, h("span", { class: "dot " + tone }), L("后台运行状态", "Background checks")),
+  return settingsRow(
+    dotted(tone, L("后台运行", "Background")),
     h("span", { class: "sub wrap", id: "sched-state" }, state,
-      h("br"), times,
-      sc.last_error ? [h("br"), h("span", { class: "danger-text selectable" }, L(`上次出错（${ago(sc.last_error_at)}）：`, `Last problem (${ago(sc.last_error_at)}): `), sc.last_error)] : null),
+      times ? [h("br"), times] : null,
+      problem ? [h("br"), h("span", { class: "danger-text selectable" }, L("上次检查有问题：", "The last check had a problem: "), problem)] : null),
     act,
   );
 }
@@ -4813,31 +4842,27 @@ function schedulerRow(c, row) {
 function autoToggle(c) {
   const has = c.destinations.length > 0;
   const on = has && c.auto_backup && !c.paused;
-  return h("button", {
-    type: "button",
-    role: "switch",
-    "aria-checked": String(on),
-    class: "switch" + (on ? " on" : ""),
+  return settingsSwitch("auto-backup", on, {
     disabled: !has,
     onclick: async () => {
       if (on) return setKey("auto-backup", "off");
       try { if (c.paused) await api("/api/settings", { body: { key: "paused", value: "off" } }); } catch (e) { return toast(e.message, "err"); }
       setKey("auto-backup", "on");
     },
-  }, h("span"));
+  });
 }
 
 /** What the full check found. Problems are listed: a mere number leaves people with nothing to go on. */
 function verified(j) {
   const bad = (j.result && j.result.problems) || [];
   if (j.error || !bad.length) {
-    toast(j.error || L(`${n(j.result.snapshots)} 个快照全部完好`, `All ${enPl(j.result.snapshots, "snapshot")} intact`), j.error ? "err" : "ok");
+    toast(j.error || L(`${n(j.result.snapshots)} 个版本全部完好`, `All ${enPl(j.result.snapshots, "version")} intact`), j.error ? "err" : "ok");
     return;
   }
   ask({
     title: L(`发现 ${n(bad.length)} 个问题`, `Found ${enPl(bad.length, "problem")}`),
     extra: [
-      h("p", {}, L("连不上的备份位置也会算作问题。如果有，先接好它，再校验一次。", "Backup locations that can't be reached count as problems too. If there is one, connect it and verify again.")),
+      h("p", {}, L("连不上的备份位置也会算作问题。如果有，先接好它，再校验一次。", "Backup locations that can’t be reached count as problems too. If there is one, connect it and verify again.")),
       h("ul", { class: "plain selectable" }, bad.slice(0, 10).map((x) => h("li", {}, x))),
       bad.length > 10 ? h("p", { class: "muted" }, L(`还有 ${n(bad.length - 10)} 个`, `and ${n(bad.length - 10)} more`)) : null,
     ],
@@ -4851,7 +4876,7 @@ async function checkUpdate() {
   paint();
   try { S.update = await api("/api/update/check", { body: {} }); } catch (e) { toast(e.message, "err"); }
   S.checkingUpdate = false;
-  if (S.update && S.update.error) toast(L("检查更新失败：", "Could not check for updates: ") + S.update.error, "err");
+  if (S.update && S.update.error) toast(L("检查更新失败：", "Couldn’t check for updates: ") + S.update.error, "err");
   else if (S.update && !S.update.available) toast(L(`已是最新版本（${S.update.current}）`, `Up to date (${S.update.current})`), "ok");
   paint();
 }
@@ -4895,7 +4920,7 @@ async function setKey(key, value) {
     await api("/api/settings", { body: { key, value } });
     await refresh();
   } catch (e) {
-    toast(L("没能保存：", "Not saved: ") + e.message, "err");
+    toast(L("保存失败：", "Couldn’t save: ") + e.message, "err");
     paint(); // or a list would go on showing what wasn't saved
   }
 }
@@ -4919,7 +4944,7 @@ async function mcpInstall(targets) {
   try {
     r = await api("/api/mcp/install", { body: { targets } });
   } catch (e) {
-    toast(L("没有添加成功：", "Couldn't add it: ") + e.message, "err");
+    toast(L("添加失败：", "Couldn’t add it: ") + e.message, "err");
     return;
   }
   const bad = r.results.find((x) => !x.ok);
@@ -4928,7 +4953,7 @@ async function mcpInstall(targets) {
     return;
   }
   const yes = await ask({
-    title: L("没能自动添加", "Couldn't add it automatically"),
+    title: L("自动添加失败", "Couldn’t add it automatically"),
     body: bad.text,
     extra: bad.command ? h("pre", { class: "mcp-json mono selectable" }, bad.command) : null,
     ok: bad.command ? L("复制命令", "Copy command") : L("好", "OK"),
