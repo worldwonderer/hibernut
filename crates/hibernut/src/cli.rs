@@ -36,7 +36,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Tokens used, by model, tool or day, with the cost at list price
+    /// Tokens used, by model, tool or day, with the estimated API cost
     Usage {
         /// today, 7d, 30d (any number of days) or all
         #[arg(long, default_value = "30d")]
@@ -44,7 +44,7 @@ enum Cmd {
         /// Only this tool: claude, codex or agy
         #[arg(long)]
         agent: Option<String>,
-        /// One line per model, tool, day (hours for today, months for a long time) or single request
+        /// One line per model, tool, day (hours for today; hours, days or months for all, by how long that is) or single request
         #[arg(long, default_value = "model", value_parser = ["model", "tool", "day", "request"])]
         by: String,
         /// Only this session (its id can be shortened)
@@ -501,11 +501,11 @@ const CMD_ZH: HelpZh = &[
     ("status", "一眼看懂：多少会话、占多大、能释放多少", &[JSON_ZH]),
     (
         "usage",
-        "Token 用量统计：按模型、工具或日期汇总，并按 API 标价折算费用",
+        "Token 用量统计：按模型、工具或日期汇总，并给出 API 估算费用",
         &[
             ("range", "today、7d、30d（任意天数）或 all"),
             AGENT_ZH,
-            ("by", "按 model（模型）、tool（工具）、day（日期；today 按小时，时间很长时按月）或 request（逐个请求）分行"),
+            ("by", "按 model（模型）、tool（工具）、day（日期；today 按小时，all 视时间长短按小时、天或月）或 request（逐个请求）分行"),
             ("session", "只看这个会话（id 可以只输前几位）"),
             ("limit", "配合 --by request：列出最近多少个请求"),
             JSON_ZH,
@@ -1532,7 +1532,7 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
             let cells: String = cells.iter().zip([10, 10, 10, 10, 13]).map(|(c, w)| right(c, w)).collect();
             println!("  {} {} {cells}  {}", crate::util::fit(at, 14), crate::util::fit(model, 26), crate::util::fit(title, 30).trim_end());
         };
-        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("折算", "Cost")], s("会话", "Session"));
+        line(s("时间", "Time"), s("模型", "Model"), [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("耗时", "Took"), s("估算费用", "Est. cost")], s("会话", "Session"));
         for r in &list {
             let at = chrono::DateTime::from_timestamp_millis(r.ts).map(|t| t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S").to_string());
             let model = [r.model.as_str(), r.effort.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
@@ -1561,11 +1561,13 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
     };
     let right = |c: &str, w: usize| format!("{}{c}", " ".repeat(w.saturating_sub(crate::util::width(c))));
     let head = [s("输入", "Input"), s("输出", "Output"), s("缓存读取", "Cached"), s("命中率", "Hit rate"), s("请求", "Requests")];
-    println!("  {} {}{}", " ".repeat(24), head.iter().map(|c| right(c, 10)).collect::<String>(), right(s("折算", "Cost"), 13));
+    println!("  {} {}{}", " ".repeat(24), head.iter().map(|c| right(c, 10)).collect::<String>(), right(s("估算费用", "Est. cost"), 13));
     match by {
         "tool" => r.agents.iter().for_each(|a| row(a.name, &a.sum)),
         "day" => {
             let format = match r.unit {
+                // Nothing else here says which day "all" began on.
+                "hour" if range == Range::All => "%Y-%m-%d %H:%M",
                 "hour" => "%H:%M",
                 "month" => "%Y-%m",
                 _ => "%Y-%m-%d",
@@ -1579,10 +1581,10 @@ fn usage(range: &str, agent: Option<&str>, by: &str, session: Option<&str>, limi
     }
     row(s("合计", "Total"), &r.total);
     println!();
-    println!("{}", s("  输入不含缓存读取。费用按各家 API 标价折算，订阅用户不会真的付这笔钱。", "  Input leaves out cache reads. Cost is an estimate at API list prices, not what a subscription charges."));
+    println!("{}", s("  输入不含缓存读取。费用按公开的 API 标价估算，不是账单。", "  Input leaves out cache reads. Costs are estimated from public API prices and are not a bill."));
     let unknown: Vec<&str> = r.models.iter().filter(|m| m.sum.unpriced_calls > 0 && !m.model.is_empty()).map(|m| m.model.as_str()).collect();
     if !unknown.is_empty() {
-        println!("{}", t!("  没有公开标价、未计入费用：{}", "  No list price, not in the cost: {}", unknown.join(s("、", ", "))));
+        println!("{}", t!("  没有已知的公开标价，不计入费用：{}", "  No known public price, left out of the cost: {}", unknown.join(s("、", ", "))));
     }
     Ok(())
 }

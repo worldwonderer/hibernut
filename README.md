@@ -39,7 +39,7 @@ Those transcripts are also your engineering logbook: how you tracked down a blan
 - **Unified offline search**: Search active and archived sessions together across all three tools in milliseconds — verbatim via SQLite `FTS5` or semantically via an optional local multilingual embedding model.
 - **Byte-exact restore & cross-tool handoff**: Restore any archived session to its original path with a ready-to-run resume command (`claude --resume`, `codex resume`, `agy --resume`), or export a secret-redacted brief to continue the work in a different AI tool.
 - **MCP memory & Agent Skill**: Let Claude Code, Codex, and Antigravity query your past fixes and usage directly, while keeping archiving, deletion, and request approval strictly under human control.
-- **Deduplicated token analytics**: Track input, output, cache reads, cache hit rate, and API list-price equivalents across tools, models, and projects — preserved even after sessions are archived — and export high-resolution PNG share cards locally.
+- **Deduplicated token analytics**: Track input, output, cache reads, cache hit rate, and estimated API cost across tools, models, and projects — preserved even after sessions are archived — and export high-resolution PNG share cards locally.
 
 ## How it works
 
@@ -190,7 +190,7 @@ claude plugin install hibernut --marketplace worldwonderer/hibernut
 
 The **Usage** view and `hibernut usage` aggregate input tokens, output tokens, cache reads, cache hit rates, and request counts by model, tool, day, or individual request across **Today**, **7 days**, **30 days**, or **All time**.
 
-- **Honest cost estimation**: API list-price equivalents are calculated from a built-in pricing table for reference (not your subscription invoice). Models without public list pricing are flagged explicitly as **unpriced** rather than counted as `$0`. *(Claude Code omits certain internal background calls from local logs, so its own billing dashboard may read a few percent higher.)*
+- **Honest cost estimation**: The estimated API cost is calculated from a built-in table of public API prices for reference (not your subscription invoice). Models without a known public price are flagged explicitly as **unpriced** rather than counted as `$0`. *(Claude Code omits certain internal background calls from local logs, so its own billing dashboard may read a few percent higher.)*
 - **Private 2400×1350 PNG share cards**: Rendered locally in dark or light theme for your active filter scope. Project or session titles appear only when you explicitly filter by one (and can be toggled off), and custom model strings automatically strip file paths, hostnames, and email addresses.
 
 ### 4 · Archiving, verification, restore & multi-device sync

@@ -249,8 +249,9 @@ fn filters_cover_the_same_requests_everywhere() {
     let site = web.get("/api/usage?range=7d&project=/w/site");
     assert_eq!((tokens(&site["total"]), &site["total"]["cost_state"]), (50_000, &json!("priced")));
     let projects = web.get("/api/usage/projects?range=7d");
-    assert_eq!(projects, json!({"items": [{"project": PROJECT, "tokens": 213_620, "calls": 3}, {"project": OTHER, "tokens": 50_000, "calls": 2}]}));
-    assert_eq!(web.get("/api/usage/projects?range=today"), json!({"items": []}));
+    assert_eq!(projects, json!({"items": [{"project": PROJECT, "tokens": 213_620, "calls": 3}, {"project": "", "tokens": 150_780, "calls": 3}, {"project": OTHER, "tokens": 50_000, "calls": 2}]}));
+    assert_eq!(web.get("/api/usage/projects?range=today"), json!({"items": [{"project": "", "tokens": 130_310, "calls": 2}]}));
+    assert_eq!(web.get("/api/usage/projects?range=7d&agent=codex"), json!({"items": []}));
 
     let list = |q: &str| {
         let v = web.get(&format!("/api/usage/requests?range=7d{q}"));
@@ -313,6 +314,20 @@ fn the_command_line_never_calls_an_unknown_cost_zero() {
     assert_eq!(requests["items"].as_array().unwrap().iter().filter(|r| r["cost_state"] == "unpriced").count(), 4);
     let requests = h.cli(&["usage", "--by", "request"], "en");
     assert!(!requests.contains("$0.00 ") && requests.contains("≈ $0.6001"), "{requests}");
+}
+
+/// Everything from today is listed by the hour. Asked for "all", nothing else says which day that is.
+#[test]
+fn hours_of_all_have_their_date() {
+    let h = Home::new(None);
+    let now = safely_today();
+    h.claude(SESSION, PROJECT, &[claude_request("a", now, "claude-opus-5-5", 100, 10)]);
+    let at = |format: &str| Local.timestamp_millis_opt(now).unwrap().format(format).to_string();
+    let rows = |range: &str| h.cli(&["usage", "--by", "day", "--range", range], "en");
+    let (all, today, week) = (rows("all"), rows("today"), rows("7d"));
+    assert!(all.contains(&format!("\n  {} ", at("%Y-%m-%d %H:00"))), "{all}");
+    assert!(today.contains(&format!("\n  {} ", at("%H:00"))), "{today}");
+    assert!(week.contains(&format!("\n  {} ", at("%Y-%m-%d"))), "{week}");
 }
 
 /// Requests right at the edges of today and of the last 30 days, seen from every

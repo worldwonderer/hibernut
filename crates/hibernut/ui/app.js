@@ -82,7 +82,7 @@ const S = {
     by: "model",
     data: null,
     stale: false,
-    order: { model: { key: "tokens", dir: "desc" }, tool: { key: "tokens", dir: "desc" }, time: { key: "name", dir: "desc" } },
+    order: { model: { key: "tokens", dir: "desc" }, tool: { key: "tokens", dir: "desc" }, project: { key: "tokens", dir: "desc" }, time: { key: "name", dir: "desc" } },
     model: "",
     unpriced: false,
     sort: "newest:desc",
@@ -249,7 +249,7 @@ function fmtTok(v) {
   const num = Number(v || 0);
   if (!num) return "0";
   if (num < 1e4) return n(num);
-  const [d, u] = num < 999950 ? [1e3, "K"] : num < 999950000 ? [1e6, "M"] : [1e9, "B"];
+  const [d, u] = num < 999950 ? [1e3, "K"] : num < 999950000 ? [1e6, "M"] : num < 999950000000 ? [1e9, "B"] : [1e12, "T"];
   return (num / d).toFixed(1) + u;
 }
 
@@ -270,10 +270,11 @@ function costAmount(s, decimals = 2) {
 const unpricedNote = (s) => (s && s.unpriced_calls > 0 ? L(`${n(s.unpriced_calls)} 次未计价`, `${n(s.unpriced_calls)} unpriced`) : "");
 /** With what it leaves out: "≥$1.67 · 3 unpriced". */
 const costText = (s) => [costAmount(s), unpricedNote(s)].filter(Boolean).join(" · ");
-const noPriceTip = () => L("暂无公开标价", "No public API pricing");
+const unpricedText = () => L("未计价", "Unpriced");
+const noPriceTip = () => L("没有已知的公开标价", "No known public price");
 const roundingTip = () => L("每行单独四舍五入，相加可能与总计相差几分钱。", "Rows are rounded one by one, so they may not add up to the total to the cent.");
 const costTip = (s) => (s && s.unpriced_calls > 0
-  ? L(`${noPriceTip()}：${n(s.unpriced_calls)} 次请求未计入金额。`, `${noPriceTip()} for ${enPl(s.unpriced_calls, "request")}, not included in the amount.`)
+  ? L(`${n(s.unpriced_calls)} 次请求没有已知的公开标价，没有计入金额。`, `${noPriceTip()} for ${enPl(s.unpriced_calls, "request")}, left out of the amount.`)
   : null);
 
 const localDay = (s) => {
@@ -5174,14 +5175,14 @@ const short = (t) => {
   return s.length > 28 ? s.slice(0, 27) + "…" : s;
 };
 
-function bucketLabel(ms, unit, isShort) {
+function bucketLabel(ms, unit, isShort, withYear) {
   const lang = S.lang === "zh" ? "zh-CN" : "en-US";
   const d = new Date(ms);
   if (unit === "hour") {
     const p = (x) => String(x).padStart(2, "0");
     return isShort ? `${p(d.getHours())}:00` : `${p(d.getHours())}:00 – ${p(d.getHours())}:59`;
   }
-  if (unit === "month") return d.toLocaleDateString(lang, isShort ? { year: "2-digit", month: "short" } : { year: "numeric", month: "long" });
+  if (unit === "month") return d.toLocaleDateString(lang, isShort ? { ...(withYear ? { year: "numeric" } : {}), month: "short" } : { year: "numeric", month: "long" });
   return d.toLocaleDateString(lang, isShort ? { month: "short", day: "numeric" } : { year: "numeric", month: "short", day: "numeric", weekday: "short" });
 }
 
@@ -5202,6 +5203,15 @@ function pickUsage(patch) {
   Object.assign(S.use, { limit: 50, open: "", at: -1, error: "" }, patch, { stale: true });
   paintUsage();
   loadUsage();
+}
+
+/** Shows only what was clicked in a table. The list that now names it, and can take it off again, gets the focus. */
+function pickOnly(patch, listId) {
+  hideTip();
+  // The whole page is about something else now: go to its totals. A model narrows only the requests, right here.
+  if (!patch.by) $("pane").scrollTop = 0;
+  pickUsage(patch);
+  if ($(listId)) $(listId).focus({ preventScroll: true });
 }
 
 /** Draws the page again. If the button that had the focus is gone, `next` or the chosen period gets it. */
@@ -5276,8 +5286,10 @@ async function loadUsage() {
       u.reqs = reqs;
     }
     u.error = "";
+    // Drawing again would close a list someone has open. One that only has the focus, as after
+    // a click on a name in a table, isn't open.
     const ae = document.activeElement;
-    if (auto && ae && ae.tagName === "SELECT" && $("main").contains(ae) && $("main").querySelector(".usage")) {
+    if (auto && ae && ae.tagName === "SELECT" && ae === lastUsed && $("main").contains(ae) && $("main").querySelector(".usage")) {
       loadUsage.shown = "";
       return;
     }
@@ -5292,21 +5304,19 @@ async function loadUsage() {
 
 function usageProjectSelect() {
   const u = S.use;
-  const all = u.projects.map((x) => x.project);
-  if (u.project && !all.includes(u.project)) all.push(u.project);
-  if (!all.length) return null;
-  const parts = all.map((p) => p.split(/[\\/]/).filter(Boolean));
-  // Two folders of the same name: with as much of the path before it as tells them apart.
-  const label = (p, i) => {
-    for (let k = 1; k <= parts[i].length; k++) {
-      const end = parts[i].slice(-k).join("/");
-      if (parts.filter((x) => x.slice(-k).join("/") === end).length === 1) return end;
-    }
-    return p;
-  };
-  return h("select", { id: "usage-project", class: "pick", "aria-label": L("项目", "Project"), onchange: (e) => pickUsage({ project: e.target.value }) },
+  const names = usageProjectNames();
+  if (!names.size) return null;
+  return h("select", { id: "usage-project", class: "pick", "aria-label": L("项目", "Project"), title: u.project ? tilde(u.project) : null, onchange: (e) => pickUsage({ project: e.target.value }) },
     h("option", { value: "" }, L("全部项目", "All projects")),
-    all.map((p, i) => h("option", { value: p, selected: u.project === p }, label(p, i))));
+    [...names].map(([p, name]) => h("option", { value: p, selected: u.project === p, title: tilde(p) }, name)));
+}
+
+/** Path → name of every project here, and of the chosen one even if nothing of it is. */
+function usageProjectNames() {
+  const u = S.use;
+  const all = u.projects.map((x) => x.project).filter(Boolean);
+  if (u.project && !all.includes(u.project)) all.push(u.project);
+  return projectLabels(all.map((project) => ({ project })));
 }
 
 function usagePage() {
@@ -5335,9 +5345,9 @@ function usagePage() {
     h("button", {
       type: "button",
       id: "open-share-card",
-      class: "btn",
+      class: "btn ghost",
       onclick: () => openShareModal(usageScope()),
-    }, IC.card(), L("生成分享卡", "Share card")))];
+    }, IC.card(), L("生成分享卡…", "Share card…")))];
 
   if (u.session) {
     out.push(h("section", { class: "card" }, h("div", { class: "free" },
@@ -5347,7 +5357,7 @@ function usagePage() {
   if (!r && u.error) {
     return [...out, h("section", { class: "card" }, h("div", { class: "empty" },
       h("span", { class: "ic bad" }, IC.warn()),
-      h("span", { class: "h selectable" }, L("读取用量出错：", "Could not load usage: ") + u.error),
+      h("span", { class: "h selectable" }, L("读取用量失败：", "Couldn’t load usage: ") + u.error),
       h("button", { type: "button", id: "usage-retry", class: "btn", onclick: () => pickUsage({ limit: u.limit }) }, L("重试", "Try again"))))];
   }
   if (!r) return [...out, h("section", { class: "card" }, h("div", { class: "loading" }, h("span", { class: "spin" }), L("加载中…", "Loading…")))];
@@ -5368,7 +5378,7 @@ function usagePage() {
         h("span", { class: "ic" }, IC.chart()),
         h("span", { class: "h" }, filtered
           ? L("这段时间里，当前筛选下没有请求", "No requests match these filters in this period")
-          : L("该时间段内暂无 Token 记录", "No tokens recorded in this period")),
+          : u.range === "all" ? L("还没有请求", "No requests yet") : L("这段时间没有请求", "No requests in this period")),
         filtered
           ? h("button", { type: "button", id: "usage-clear", class: "btn ghost sm", onclick: () => pick({ agent: "", project: "", session: null }) }, L("清除筛选", "Clear filters"))
           : null)));
@@ -5378,27 +5388,38 @@ function usagePage() {
 
   const costTile = tile(costAmount(t), L("API 估算费用", "Est. API cost"), unpricedNote(t) || L("估算值，不是账单", "An estimate, not a bill"));
   costTile.dataset.tip = [costTip(t), roundingTip()].filter(Boolean).join(L("", " "));
+  const tokenTile = tile(fmtTok(t.input + t.output), L("Token", "Tokens"), L(`输入 ${fmtTok(t.input)} · 输出 ${fmtTok(t.output)}`, `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`));
+  // Not every tool and version says how much of it was thinking.
+  if (t.reasoning) tokenTile.dataset.tip = L(`输出中至少有 ${n(t.reasoning)} 是思考`, `At least ${n(t.reasoning)} of the output is thinking`);
+  // Only Codex records background runs, and they belong to no other session and no known project.
+  const counted = r.agents.some((a) => a.agent === "codex") && !u.session && !u.project
+    ? L("包括子代理和后台任务", "Sub-agents and background runs included")
+    : L("包括子代理", "Sub-agents included");
   const body = h("div", { class: "usage" + (u.stale ? " stale" : "") },
     h("section", { class: "card tiles four" },
-      tile(fmtTok(t.input + t.output), L("Token", "Tokens"), L(`输入 ${fmtTok(t.input)} · 输出 ${fmtTok(t.output)}`, `${fmtTok(t.input)} in · ${fmtTok(t.output)} out`)),
-      tile(fmtTok(t.cache_read), L("缓存读取", "Cache read"), L(`命中率 ${hitRate(t)}`, `${hitRate(t)} hit rate`)),
-      tile(n(t.calls), L("请求次数", "Requests"), requestsNote(t)),
-      costTile),
+      tokenTile,
+      costTile,
+      tile(n(t.calls), L("请求", "Requests"), counted),
+      tile(fmtTok(t.cache_read), L("缓存读取", "Cache read"), L(`命中率 ${hitRate(t)}`, `${hitRate(t)} hit rate`))),
     usageChart(r),
     usageTable(r),
     h("p", { class: "note", id: "usage-note" }, L(
-      "仅统计本机用量（含子代理与后台任务），会话归档或清理后仍保留。金额按各厂商公开的 API 标价估算，不是账单；“未计价”表示暂无公开标价。每行单独四舍五入，相加可能与总计相差几分钱。",
-      "Counts usage on this computer, including sub-agents and background runs; it stays after sessions are archived. Amounts are estimated from public API prices and are not a bill. “Unpriced” means no public API pricing. Rows are rounded one by one, so they may not add up to the total to the cent.",
+      "统计本机会话里的请求；会话归档或删除后，用量仍会保留。费用按公开的 API 标价估算，不是账单；未计价的请求没有已知的公开标价，不计入费用。",
+      "Counts the requests in sessions on this computer. Usage stays after sessions are archived or deleted. Costs are estimated from public API prices and are not a bill. Unpriced requests have no known public price and are left out of the cost.",
     )));
   out.push(body);
   return out;
 }
 
-const requestsNote = (t) => (t.reasoning ? L(`思考 ${fmtTok(t.reasoning)}（含在输出）`, `${fmtTok(t.reasoning)} thinking, in output`) : L("去重后实际请求", "Deduplicated calls"));
-
+/** The top of the axis. Half of it is marked too, so it is even: there are no half tokens. */
 function niceMax(v) {
   const p = 10 ** Math.floor(Math.log10(Math.max(v, 1)));
-  return [1, 2, 4, 5, 10].map((m) => m * p).find((x) => x >= v);
+  return [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10, 20].map((m) => m * p).find((x) => x >= v && x % 2 === 0);
+}
+/** In the unit of the top, and never rounded: “0.75M” below “1.5M”. */
+function axisLabel(v, top) {
+  const [d, unit] = top < 1e4 ? [1, ""] : top < 1e6 ? [1e3, "K"] : top < 1e9 ? [1e6, "M"] : top < 1e12 ? [1e9, "B"] : [1e12, "T"];
+  return v ? n(v / d) + unit : "0";
 }
 
 function usageChart(r) {
@@ -5408,14 +5429,25 @@ function usageChart(r) {
   const title = { hour: L("每小时 Token", "Tokens by hour"), day: L("每日 Token", "Tokens by day"), month: L("每月 Token", "Tokens by month") }[r.unit];
   const mainEl = $("main");
   const wHint = (mainEl && mainEl.clientWidth) ? mainEl.clientWidth : 780;
-  const step = Math.ceil(bs.length / Math.max(2, Math.min(7, Math.floor((wHint - 110) / 76))));
+  const fewest = Math.ceil(bs.length / Math.max(2, Math.min(7, Math.floor((wHint - 110) / 76))));
+  // Hours count from midnight, days and months back from now.
+  const hours = r.unit === "hour";
+  const step = hours ? [1, 2, 3, 4, 6, 8, 12].find((x) => x >= fewest) : fewest;
+  const from = hours ? 0 : (bs.length - 1) % step;
+  const year = (i) => bs[i] && new Date(bs[i].start).getFullYear();
+  const dates = bs.map((b, i) => (i % step === from
+    ? h("em", {}, bucketLabel(b.start, r.unit, true, i >= step && year(i) !== year(i - step)))
+    : null));
+  const peak = bs.reduce((a, b, i) => (b.input + b.output > bs[a].input + bs[a].output ? i : a), 0);
   let at = -1;
   const back = Math.min(S.use.at, bs.length - 1);
   let tipEl = null;
 
   const cols = bs.map((b, i) => h("div", { class: "col", onpointerenter: () => show(i) },
     h("div", { class: "stack" },
-      pct(b.output) >= 0.6 ? h("span", { class: "out", style: `height:${pct(b.output)}%` }) : null,
+      i === peak && b.input + b.output ? h("span", { class: "peak", "aria-hidden": "true", style: `bottom:${pct(b.input + b.output)}%` }, fmtTok(b.input + b.output)) : null,
+      // Too thin to be told from the input; on its own it still shows.
+      pct(b.output) >= 0.6 || b.output && !b.input ? h("span", { class: "out", style: `height:${pct(b.output)}%` }) : null,
       b.input ? h("span", { class: "in", style: `height:${pct(b.input)}%` }) : null)));
 
   const plot = h("div", {
@@ -5426,7 +5458,11 @@ function usageChart(r) {
     "aria-label": L(`${title}，用左右方向键查看`, `${title}. Use arrow keys to inspect.`),
     onpointerleave: () => hide(),
     onblur: () => { hide(); S.use.at = -1; },
-    onfocus: () => { if (back >= 0 && at < 0) { S.use.at = back; show(back); } },
+    onfocus: () => {
+      // By keyboard there is something to read at once: the latest one with requests.
+      const i = back < 0 && "kbd" in ROOT.dataset ? bs.map((b) => b.calls > 0).lastIndexOf(true) : back;
+      if (i >= 0 && at < 0) { S.use.at = i; show(i); }
+    },
     onkeydown: (e) => {
       const to = { ArrowLeft: at < 0 ? bs.length - 1 : at - 1, ArrowRight: at + 1, Home: 0, End: bs.length - 1 }[e.key];
       if (to == null) return;
@@ -5449,49 +5485,57 @@ function usageChart(r) {
     at = i;
     const b = bs[i];
     cols[i].classList.add("on");
-    const line = (key, v, l) => h("span", { class: "tl" }, key ? h("i", { class: key }) : null, h("b", {}, v), l);
+    const line = (key, label, v) => h("span", { class: "tl" }, h("i", { class: key }), h("span", {}, label), " ", h("b", {}, v));
     tipEl = h("div", { class: "chart-tip" },
       h("span", { class: "when" }, bucketLabel(b.start, r.unit)),
-      line("out", fmtTok(b.output), L("输出", "output")),
-      line("in", fmtTok(b.input), L("输入", "input")),
-      line("", fmtTok(b.cache_read), L("缓存读取", "cache read")),
-      b.calls ? line("", costAmount(b), [L("估算费用", "est. cost"), unpricedNote(b)].filter(Boolean).join(" · ")) : null);
+      b.calls ? [
+        line("", L("Token", "Tokens"), fmtTok(b.input + b.output)),
+        line("out", L("输出", "Output"), fmtTok(b.output)),
+        line("in", L("输入", "Input"), fmtTok(b.input)),
+        line("", L("缓存读取", "Cache read"), fmtTok(b.cache_read)),
+        line("", L("请求", "Requests"), n(b.calls)),
+        line("", L("估算费用", "Est. cost"), b.cost_state === "unpriced" ? unpricedText() : costAmount(b)),
+        b.cost_state === "partial" ? line("", unpricedText(), n(b.unpriced_calls)) : null,
+      ] : h("span", {}, L("没有请求", "No requests")));
     plot.append(tipEl);
     const c = cols[i];
     const w = tipEl.offsetWidth;
     const right = c.offsetLeft + c.offsetWidth + 8;
     tipEl.style.left = (right + w > plot.clientWidth ? Math.max(0, c.offsetLeft - w - 8) : right) + "px";
-    live.textContent = document.activeElement === plot ? tipEl.textContent.replace(/\s+/g, " ") : "";
+    live.textContent = document.activeElement === plot ? [...tipEl.children].map((x) => x.textContent).join(L("，", ", ")) : "";
   }
 
   return h("section", { class: "card chart" },
     h("div", { class: "chart-head" },
-      h("span", { class: "t" }, title, " ", h("span", { class: "dates" }, periodText(r))),
+      h("span", { class: "t" }, title, h("span", { class: "dates" }, periodText(r))),
       h("span", { class: "legend" }, h("i", { class: "out" }), L("输出", "Output"), h("i", { class: "in" }), L("输入", "Input"))),
     h("div", { class: "chart-body" },
-      h("div", { class: "yaxis", "aria-hidden": "true" }, [top, top / 2, 0].map((v) => h("span", {}, fmtTok(v).replace(".0", "")))),
+      h("div", { class: "yaxis", "aria-hidden": "true" }, [top, top / 2, 0].map((v) => h("span", {}, axisLabel(v, top)))),
       plot),
-    h("div", { class: "xaxis", "aria-hidden": "true" }, bs.map((b, i) => h("span", {}, i % step === 0 ? h("em", {}, bucketLabel(b.start, r.unit, true)) : null))),
+    h("div", { class: "xaxis", "aria-hidden": "true" },
+      // The last one stays below the plot where its column is narrower than it.
+      dates.map((d, i) => h("span", { class: i === bs.length - 1 && (wHint - 110) / bs.length < 56 ? "end" : null }, d))),
     live);
 }
 
 /** Part of all tokens, as the tables and the share card write it. */
 function tokenShare(part, all) {
   const p = (part / Math.max(all, 1)) * 100;
-  return p > 0 && p < 1 ? "<1%" : Math.round(p) + "%";
+  return p > 0 && p < 1 ? "<1%" : p > 99 && p < 100 ? ">99%" : Math.round(p) + "%";
 }
 
 function costCell(s) {
-  const note = unpricedNote(s);
-  return h("td", { class: "cost" }, h("span", { "data-tip": costTip(s) },
-    costAmount(s),
+  const none = s.cost_state === "unpriced";
+  const note = none ? "" : unpricedNote(s);
+  return h("td", { class: "cost" }, h("span", { class: none ? "unpriced" : null, "data-tip": costTip(s) },
+    none ? unpricedText() : costAmount(s),
     note ? [h("span", { class: "sr" }, " · "), h("span", { class: "sub" }, note)] : null));
 }
 
 function usageTable(r) {
   const u = S.use;
   const time = { hour: L("小时", "Hour"), day: L("日期", "Day"), month: L("月份", "Month") }[r.unit];
-  const tabs = [["model", L("模型", "Model")], ["tool", L("工具", "Tool")], ["time", time], ["request", L("请求明细", "Requests")]];
+  const tabs = [["model", L("模型", "Model")], ["tool", L("工具", "Tool")], ["project", L("项目", "Project")], ["time", time], ["request", L("请求明细", "Requests")]];
   const head = h("div", { class: "table-head" },
     h("div", { class: "seg", "data-seg": "usage-by", role: "group", "aria-label": L("分组", "Group by") },
       tabs.map(([id, label]) => h("button", {
@@ -5503,33 +5547,57 @@ function usageTable(r) {
       }, label))));
   if (u.by === "request") return requestTable(r, head);
 
-  const rows = u.by === "tool"
-    ? r.agents.map((a) => ({ name: a.name, agentKey: a.agent, s: a }))
-    : u.by === "time"
-      ? r.buckets.filter((b) => b.calls).map((b) => ({ name: bucketLabel(b.start, r.unit), at: b.start, s: b }))
-      : r.models.map((m) => ({ name: modelLabel(m.model), sub: m.agents.map((a) => (AG[a] && AG[a].name) || a).join(L("、", ", ")), s: m }));
+  // `pick`: what a click on the name narrows the page to, unless it already is.
+  const rows = {
+    model: () => r.models.map((m) => ({
+      name: modelLabel(m.model),
+      sub: m.agents.map((a) => (AG[a] && AG[a].name) || a).join(L("、", ", ")),
+      pick: () => pickOnly({ by: "request", model: m.model || NO_MODEL, unpriced: false }, "req-model"),
+      id: m.model || NO_MODEL,
+      tip: L("查看这个模型的请求", "See this model’s requests"),
+      s: m,
+    })),
+    tool: () => r.agents.map((a) => ({
+      name: a.name,
+      agentKey: a.agent,
+      id: a.agent,
+      pick: u.agent ? null : () => pickOnly({ agent: a.agent }, "usage-agent"),
+      tip: L(`只看 ${a.name}`, `Only ${a.name}`),
+      s: a,
+    })),
+    project: () => projectRows(),
+    time: () => r.buckets.filter((b) => b.calls).map((b) => ({ name: bucketLabel(b.start, r.unit), at: b.start, s: b })),
+  }[u.by]();
+  const tokens = (x) => x.s.tokens ?? x.s.input + x.s.output;
   const cols = [
     ["name", tabs.find((x) => x[0] === u.by)[1], (x) => x.at ?? x.name],
-    ["tokens", L("占比", "Share"), (x) => x.s.input + x.s.output],
-    ["input", L("输入", "Input"), (x) => x.s.input],
-    ["output", L("输出", "Output"), (x) => x.s.output],
-    ["cache", L("缓存读取", "Cache read"), (x) => x.s.cache_read],
-    ["hit", L("命中率", "Hit rate"), (x) => (x.s.input + x.s.cache_read ? x.s.cache_read / (x.s.input + x.s.cache_read) : null)],
-    ["calls", L("请求", "Requests"), (x) => x.s.calls],
-    ["cost", L("估算费用", "Est. cost"), (x) => (x.s.cost_state === "unpriced" ? null : x.s.cost)],
+    ["tokens", L("占比", "Share"), tokens],
+    ...(u.by === "project" ? [
+      ["total", L("Token", "Tokens"), tokens],
+      ["calls", L("请求", "Requests"), (x) => x.s.calls],
+    ] : [
+      ["input", L("输入", "Input"), (x) => x.s.input],
+      ["output", L("输出", "Output"), (x) => x.s.output],
+      ["cache", L("缓存读取", "Cache read"), (x) => x.s.cache_read],
+      ["hit", L("命中率", "Hit rate"), (x) => (x.s.input + x.s.cache_read ? x.s.cache_read / (x.s.input + x.s.cache_read) : null)],
+      ["calls", L("请求", "Requests"), (x) => x.s.calls],
+      ["cost", L("估算费用", "Est. cost"), (x) => (x.s.cost_state === "unpriced" ? null : x.s.cost)],
+    ]),
   ];
   const order = u.order[u.by];
   const value = cols.find((c) => c[0] === order.key)[2];
   const up = order.dir === "asc" ? 1 : -1;
   rows.sort((a, b) => {
+    if (a.last || b.last) return a.last ? 1 : -1;
     const x = value(a);
     const y = value(b);
     // What isn't known goes last, whichever way the rest is sorted.
     if (x == null || y == null) return (x == null) - (y == null);
     return up * (typeof x === "string" ? x.localeCompare(y) : x - y);
   });
-  const max = Math.max(...rows.map((x) => x.s.input + x.s.output), 1);
-  const all = r.total.input + r.total.output;
+  const max = Math.max(...rows.map(tokens), 1);
+  // The projects were counted a moment apart from the rest: they are parts of their own sum.
+  const all = u.by === "project" ? rows.reduce((sum, x) => sum + tokens(x), 0) : r.total.input + r.total.output;
   const sortHead = ([key, label]) => {
     const on = order.key === key;
     const first = key === "name" && u.by !== "time" ? "asc" : "desc";
@@ -5547,20 +5615,46 @@ function usageTable(r) {
       }, label, IC.sort()));
   };
   return h("section", { class: "card" }, head,
-    h("div", { class: "table-wrap" }, h("table", { class: "utable" },
+    h("div", { class: "table-wrap" }, h("table", { class: "utable" + (u.by === "project" ? " projects" : "") },
       h("thead", {}, h("tr", {}, cols.map(sortHead))),
-      h("tbody", {}, rows.map(({ name, sub, agentKey, s }) => h("tr", {},
-        h("th", { scope: "row" },
-          agentKey
-            ? h("div", { class: "nm-cell" }, brandMark(agentKey, true, false), h("div", { class: "nm-text" }, h("span", { class: "nm" }, name)))
-            : [h("span", { class: "nm" }, name), sub ? h("span", { class: "sub" }, sub) : null]),
-        h("td", { class: "share" }, h("span", { class: "meter" }, h("span", { style: `width:${((s.input + s.output) / max) * 100}%` })), h("span", { class: "pc" }, tokenShare(s.input + s.output, all))),
-        h("td", {}, fmtTok(s.input)),
-        h("td", {}, fmtTok(s.output)),
-        h("td", {}, fmtTok(s.cache_read)),
-        h("td", {}, hitRate(s)),
-        h("td", {}, n(s.calls)),
-        costCell(s)))))));
+      h("tbody", {}, rows.map((x) => h("tr", {},
+        h("th", { scope: "row" }, rowName(x)),
+        h("td", { class: "share" }, h("span", { class: "meter" }, h("span", { style: `width:${(tokens(x) / max) * 100}%` })), h("span", { class: "pc" }, tokenShare(tokens(x), all))),
+        u.by === "project" ? [
+          h("td", {}, fmtTok(tokens(x))),
+          h("td", {}, n(x.s.calls)),
+        ] : [
+          h("td", {}, fmtTok(x.s.input)),
+          h("td", {}, fmtTok(x.s.output)),
+          h("td", {}, fmtTok(x.s.cache_read)),
+          h("td", {}, hitRate(x.s)),
+          h("td", {}, n(x.s.calls)),
+          costCell(x.s),
+        ]))))));
+}
+
+/** The list has every project, also while the page is about one: then it is that one's row. */
+function projectRows() {
+  const u = S.use;
+  const names = usageProjectNames();
+  return u.projects.filter((p) => !u.project || p.project === u.project).map((p) => (p.project
+    ? {
+        name: names.get(p.project),
+        id: p.project,
+        pick: u.project ? null : () => pickOnly({ project: p.project }, "usage-project"),
+        tip: u.project ? tilde(p.project) : L(`只看这个项目：${tilde(p.project)}`, `Only this project: ${tilde(p.project)}`),
+        s: p,
+      }
+    : { name: L("未知项目", "Unknown project"), sub: L("会话不在列表里，或没有记录项目", "Session not in the list, or no project recorded"), last: true, s: p }));
+}
+
+function rowName({ id, name, sub, agentKey, pick, tip: about }) {
+  const label = pick
+    // By name, not by place: the focus stays on it when the order changes.
+    ? h("button", { type: "button", id: "usage-only-" + id, class: "nm", "data-tip": about, "aria-label": `${name}${L("，", ", ")}${about}`, onclick: pick }, name)
+    : h("span", { class: "nm", "data-tip": agentKey ? null : about }, name);
+  const text = [label, sub ? h("span", { class: "sub" }, sub) : null];
+  return agentKey ? h("div", { class: "nm-cell" }, brandMark(agentKey, true, false), h("div", { class: "nm-text" }, text)) : text;
 }
 
 const KIND = {
@@ -5568,8 +5662,10 @@ const KIND = {
   background: () => L("后台任务", "Background run"),
   compact: () => L("压缩上下文", "Compaction"),
 };
-/** One request's cost is small: four decimals, and "—" says all there is to say. */
-const reqCost = (q) => h("span", { "data-tip": q.cost_state === "unpriced" ? noPriceTip() : null }, costAmount(q, 4));
+/** One request's cost is small: four decimals. */
+const reqCost = (q) => (q.cost_state === "unpriced"
+  ? h("span", { class: "unpriced", "data-tip": noPriceTip() }, unpricedText())
+  : h("span", {}, costAmount(q, 4)));
 function reqTime(ms) {
   const d = new Date(ms);
   const time = d.toLocaleTimeString("en-GB");
@@ -5605,8 +5701,8 @@ function requestTable(r, head) {
     ["newest:desc", L("最新优先", "Newest first")],
     ["newest:asc", L("最早优先", "Oldest first")],
     ["tokens:desc", L("Token 最多", "Most tokens")],
-    ["cost:desc", L("金额最高", "Highest cost")],
-    ["cost:asc", L("金额最低", "Lowest cost")],
+    ["cost:desc", L("估算费用最高", "Highest est. cost")],
+    ["cost:asc", L("估算费用最低", "Lowest est. cost")],
     ["slowest:desc", L("耗时最长", "Slowest")],
   ];
   head.append(h("span", { class: "fsel" },
@@ -5676,7 +5772,7 @@ function requestDetail(q) {
     [L("项目", "Project"), q.project ? tilde(q.project) : ""],
     [L("来源", "From"), [(AG[q.agent] && AG[q.agent].name) || q.agent, KIND[q.kind] ? KIND[q.kind]() : L("主对话", "Main conversation")].join(" · ")],
     [L("思考强度", "Effort"), q.effort ? q.effort + (q.fast ? L(" · 快速模式", " · fast mode") : "") : ""],
-    [L("发送上下文", "Context sent"), L(`${n(prompt)} tokens，${hitRate(q)} 来自缓存`, `${n(prompt)} tokens, ${hitRate(q)} from cache`)],
+    [L("发送上下文", "Context sent"), L(`${n(prompt)} Token，${hitRate(q)} 来自缓存`, `${n(prompt)} tokens, ${hitRate(q)} from cache`)],
     [L("新输入", "New input"), n(q.input - q.cache_write)],
     [L("缓存写入", "Cache write"), q.cache_write ? n(q.cache_write) + (q.cache_write_1h ? L(`（${n(q.cache_write_1h)} 保留 1 小时）`, ` (${n(q.cache_write_1h)} 1h)`) : "") : ""],
     [L("缓存读取", "Cache read"), n(q.cache_read)],
@@ -5984,9 +6080,8 @@ function drawShareCard(canvas, report, { theme, scope, named, hidden }) {
     write(unpricedNote(tot) || L("估算值，不是账单", "An estimate, not a bill"), 502, 286, { max: 222 });
 
     vRule(738, 180, 296);
-    write(L("请求次数", "Requests"), 764, 190, label);
+    write(L("请求", "Requests"), 764, 190, label);
     figure(n(tot.calls), 764, 240, 34, 160);
-    if (tot.reasoning) write(requestsNote(tot), 764, 286, { max: 166 });
 
     vRule(944, 180, 296);
     write(L("缓存命中率", "Cache hit rate"), 970, 190, label);
@@ -6073,7 +6168,7 @@ function shareCardText(report, { scope, named }) {
     periodText(report, true),
     scope.agent ? AG[scope.agent].name : L("全部工具", "All tools"),
     shareSubject(scope, named),
-    t.calls ? `${fmtTok(t.input + t.output)} Tokens` : L("没有请求", "No requests"),
+    t.calls ? `${fmtTok(t.input + t.output)} ${L("Token", "tokens")}` : L("没有请求", "No requests"),
     t.calls ? L(`${n(t.calls)} 次请求`, requestsEn(t.calls)) : "",
     t.calls ? costText(t) : "",
   ].filter(Boolean).join(L("，", ", "));
@@ -6114,7 +6209,7 @@ function openShareModal(scope) {
   const pick = (patch) => { Object.assign(sh.scope, patch); load(); };
 
   const copyImage = () => {
-    const instead = L("无法复制图片，请改用“下载 PNG”", "Could not copy the image. Use Download PNG instead");
+    const instead = L("无法复制图片，请改用「下载 PNG」", "Couldn’t copy the image. Use “Download PNG” instead");
     if (!(navigator.clipboard && navigator.clipboard.write && typeof ClipboardItem !== "undefined")) { toast(instead, "err"); return; }
     // The picture is still being made when it is handed over: WebKit only lets a
     // page write to the clipboard during the click, not once the picture is done.
@@ -6188,7 +6283,7 @@ function openShareModal(scope) {
       ? h("button", { type: "button", id: "share-zoom", class: "share-shot", "aria-label": L("放大预览", "Enlarge preview"), onclick: zoom }, canvas)
       : sh.error
         ? h("div", { class: "empty" },
-            h("span", { class: "h selectable" }, L("读取用量出错：", "Could not load usage: ") + sh.error),
+            h("span", { class: "h selectable" }, L("读取用量失败：", "Couldn’t load usage: ") + sh.error),
             h("button", { type: "button", id: "share-retry", class: "btn", onclick: load }, L("重试", "Try again")))
         : h("div", { class: "loading" }, h("span", { class: "spin" }), counting ? L("正在统计…", "Counting…") : L("加载中…", "Loading…")));
 
@@ -6218,7 +6313,7 @@ function openShareModal(scope) {
             onclick: (e) => {
               try { e.currentTarget.href = canvas.toDataURL("image/png"); } catch {
                 e.preventDefault();
-                toast(L("生成图片失败，请再试一次", "Could not make the image. Try again"), "err");
+                toast(L("生成图片失败，请再试一次", "Couldn’t make the image. Try again"), "err");
               }
             },
           }, L("下载 PNG", "Download PNG")),
@@ -6518,6 +6613,10 @@ document.addEventListener("keydown", (e) => {
   if (!e.metaKey && !e.ctrlKey && !e.altKey && /^(Tab|Arrow\w+|Home|End|PageUp|PageDown)$/.test(e.key)) ROOT.dataset.kbd = "";
 }, true);
 document.addEventListener("pointerdown", () => { delete ROOT.dataset.kbd; }, true);
+/** What was last clicked or typed into. A shortcut, such as the one to another app, isn't typing. */
+let lastUsed = null;
+document.addEventListener("pointerdown", (e) => { lastUsed = e.target; }, true);
+document.addEventListener("keydown", (e) => { if (!e.metaKey && !e.ctrlKey && !/^(Alt|Shift)$/.test(e.key)) lastUsed = e.target; }, true);
 
 const setActive = () => { if (document.hasFocus()) ROOT.dataset.active = ""; else delete ROOT.dataset.active; };
 window.addEventListener("focus", setActive);

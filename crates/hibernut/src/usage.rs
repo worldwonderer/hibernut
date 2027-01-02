@@ -963,6 +963,9 @@ fn bucket_starts(range: Range, (from, today): (NaiveDate, NaiveDate)) -> (&'stat
         }
         Range::Days(_) => ("day", days(from)),
         Range::All => {
+            if from == today {
+                return bucket_starts(Range::Today, (from, today));
+            }
             if (today - from).num_days() < 92 {
                 return ("day", days(from));
             }
@@ -1019,14 +1022,15 @@ pub fn report_on(ix: &Index, range: Range, scope: Scope, now: i64) -> Result<Rep
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectSum {
+    /// "" when it isn't known.
     pub project: String,
     /// As `Sum::tokens`.
     pub tokens: u64,
     pub calls: u64,
 }
 
-/// Projects with requests in `range`, most tokens first. Requests of sessions
-/// no longer listed have no known project.
+/// Projects with requests in `range`, most tokens first. Together they have all
+/// of its requests: those of sessions that aren't listed, or have no project, are under "".
 pub fn projects(ix: &Index, range: Range, scope: Scope, now: i64) -> Result<Vec<ProjectSum>> {
     let list = ix.usage_projects(span(range, now), scope)?;
     Ok(list.into_iter().map(|(project, tokens, calls)| ProjectSum { project, tokens, calls }).collect())
@@ -1194,7 +1198,8 @@ pub fn human_count(n: u64) -> String {
         0..=9_999 => return n.to_string(),
         10_000..=999_949 => (n as f64 / 1e3, "K"),
         999_950..=999_949_999 => (n as f64 / 1e6, "M"),
-        _ => (n as f64 / 1e9, "B"),
+        999_950_000..=999_949_999_999 => (n as f64 / 1e9, "B"),
+        _ => (n as f64 / 1e12, "T"),
     };
     format!("{v:.1}{unit}")
 }
@@ -1536,6 +1541,8 @@ mod tests {
         let days = |r: &Report| (r.period.start_date.clone(), r.period.end_date.clone(), r.period.start_ms, r.period.end_ms);
         let empty = report(&ix, Range::All, None, None, now).unwrap();
         assert_eq!(days(&empty), ("2026-12-27".into(), "2026-12-27".into(), at(27, 0, 0, 0), at(28, 0, 0, 0)));
+        // A single day is shown by the hour, also as "all".
+        assert_eq!((empty.unit, empty.buckets.len()), ("hour", 24));
         assert_eq!((empty.total.cost_state, empty.buckets[0].sum.cost_state), (CostState::None, CostState::None));
 
         // Just before and at the edges, both ways; and dated 1970 by a broken clock.
@@ -1643,5 +1650,6 @@ mod tests {
         assert_eq!(human_count(12_340), "12.3K");
         assert_eq!(human_count(999_999), "1.0M");
         assert_eq!(human_count(3_934_515_964), "3.9B");
+        assert_eq!(human_count(999_950_000_000), "1.0T");
     }
 }

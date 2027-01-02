@@ -95,8 +95,8 @@
   --shadow-lg: 0 20px 44px rgba(15, 18, 24, 0.14), 0 4px 12px rgba(15, 18, 24, 0.06), 0 0 0 0.5px rgba(15, 18, 24, 0.10);
   --mat-pop: rgba(255, 255, 255, 0.96);
 
-  /* Chart series: primary accent leads, muted slate supports */
-  --series-in: #9FA6B8;
+  /* Chart series: two steps of the accent's blue, checked for contrast and color blindness against the card */
+  --series-in: #7592E0;
   --series-out: #2554C7;
 }
 
@@ -150,8 +150,8 @@
     --shadow-lg: 0 24px 48px rgba(0, 0, 0, 0.52), 0 4px 12px rgba(0, 0, 0, 0.38), 0 0 0 0.5px rgba(255, 255, 255, 0.11);
     --mat-pop: rgba(32, 32, 37, 0.97);
 
-    --series-in: #586074;
-    --series-out: #5B89E5;
+    --series-in: #4467B6;
+    --series-out: #7699EE;
   }
   /* What lies over the page is lighter than the cards on it. */
   .dialog, .drawer-panel {
@@ -1714,55 +1714,74 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .usage.stale { opacity: 0.55; }
 .tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .chart { padding: 16px; overflow: visible; }
-.chart-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-.chart-head .t { font-size: 13.5px; font-weight: 600; }
-.chart-head .dates { margin-left: 6px; white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--fg-3); }
+.chart-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+.chart-head .t { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; font-size: 13.5px; font-weight: 600; }
+.chart-head .dates { white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--fg-3); }
 .legend { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--fg-3); }
 .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 .legend i + i, .legend i.out { margin-left: 8px; }
 .chart i.in, .col .in { background: var(--series-in); }
 .chart i.out, .col .out { background: var(--series-out); }
-.chart-body { display: flex; gap: 10px; height: 176px; }
+.chart-body { display: flex; gap: 8px; height: 200px; }
 .yaxis {
   flex: none;
-  width: 46px;
+  width: 36px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   margin: -8px 0;
-  text-align: right;
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 16px;
   color: var(--fg-3);
-  font-family: var(--mono);
 }
 .plot {
   position: relative;
   flex: 1;
   min-width: 0;
-  border-radius: 4px;
   border-bottom: 1px solid var(--line-strong);
   background:
     linear-gradient(var(--line), var(--line)) 0 0 / 100% 1px no-repeat,
     linear-gradient(var(--line), var(--line)) 0 50% / 100% 1px no-repeat;
 }
+/* Around the label of the highest column too, which may stand above the axis. */
+.plot:focus-visible { outline: none; }
+.plot:focus-visible::after { content: ""; position: absolute; inset: -20px -4px -5px; border: 2px solid var(--ring); border-radius: var(--r-tag); pointer-events: none; }
 .cols { display: flex; height: 100%; }
-.col { flex: 1; min-width: 0; padding: 0 1px; display: flex; justify-content: center; }
-.col .stack { width: 100%; max-width: 24px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; gap: 2px; }
-.col .stack span { display: block; min-height: 1px; flex: none; transition: opacity var(--t-fast) var(--ease); }
-.col .stack span:first-child { border-radius: 3px 3px 0 0; }
-.col.on { background: var(--bg-sunken); }
-.xaxis { display: flex; margin: 8px 0 0 56px; height: 16px; font-size: 11.5px; line-height: 16px; color: var(--fg-3); font-family: var(--mono); }
+.col { flex: 1; min-width: 0; display: flex; justify-content: center; }
+.col .stack { position: relative; width: 62%; max-width: 36px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; }
+.col .in, .col .out { min-height: 1px; flex: none; border-radius: 2px 2px 0 0; }
+/* The gap is part of the lower one, so that the column is as high as its total. */
+.col .out + .in { border-top: 1px solid transparent; border-radius: 0; background-clip: padding-box; }
+/* The highest column says how much it is. */
+.col .peak {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  margin-bottom: 3px;
+  padding: 0 3px;
+  background: var(--bg-group);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.col.on { background: color-mix(in srgb, var(--fg-1) 6%, transparent); }
+.col.on .peak { background: none; }
+/* High contrast modes take backgrounds away, and with them the columns. */
+.chart i, .col .in, .col .out, .meter span { forced-color-adjust: none; }
+.xaxis { display: flex; margin: 8px 0 0 44px; height: 16px; font-size: 11px; line-height: 16px; color: var(--fg-3); }
 .xaxis span { flex: 1; min-width: 0; display: flex; justify-content: center; }
+.xaxis .end { justify-content: flex-end; }
 .xaxis em { font-style: normal; white-space: nowrap; flex: none; }
 .chart-tip {
   position: absolute;
   top: 0;
   z-index: 5;
   pointer-events: none;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  display: grid;
+  grid-template-columns: 8px auto auto;
+  align-items: center;
+  gap: 3px 6px;
   padding: 8px 10px;
   border-radius: var(--r-panel);
   background: var(--mat-pop);
@@ -1773,7 +1792,9 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   white-space: nowrap;
 }
 .chart-tip .when { color: var(--fg-2); font-weight: 500; margin-bottom: 2px; }
-.chart-tip .tl { display: flex; align-items: center; gap: 6px; }
+.chart-tip > span { grid-column: 1 / -1; }
+.chart-tip .tl { display: contents; }
+.chart-tip b { margin-left: 10px; text-align: right; }
 .chart-tip .tl i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 .chart-tip b { font-weight: 600; color: var(--fg-1); }
 
@@ -1814,9 +1835,19 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .utable .nm, .utable .sub { display: block; overflow: hidden; text-overflow: ellipsis; }
 .utable .nm { font-weight: 500; color: var(--fg-1); }
 .utable .sub { font-size: 11.5px; line-height: 16px; color: var(--fg-3); }
+.utable button.nm { max-width: 100%; text-align: left; }
+.utable button.nm:hover { text-decoration: underline; text-underline-offset: 2px; }
+.utable button.nm { border-radius: 2px; }
+.utable .unpriced { color: var(--fg-3); }
 .utable .share { width: 112px; }
+/* Few columns: names and bars share the room, and the bars can be compared from afar. */
+.utable.projects { table-layout: fixed; }
+.utable.projects thead th { width: 96px; }
+.utable.projects thead th:first-child { width: auto; }
+.utable.projects thead th:nth-child(2) { width: 42%; }
+.utable.projects tbody th { max-width: none; }
 .utable:not(.reqs) thead th:nth-child(2) { text-align: left; }
-.share .meter { display: inline-block; vertical-align: middle; width: 56px; height: 4px; border-radius: 999px; background: var(--fill); overflow: hidden; }
+.share .meter { display: inline-block; vertical-align: middle; width: calc(100% - 38px); min-width: 58px; height: 4px; border-radius: 999px; background: var(--fill); overflow: hidden; }
 .share .meter span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .share .pc { display: inline-block; width: 38px; color: var(--fg-3); }
 
@@ -1828,7 +1859,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .utable.reqs thead th:nth-child(6) { width: 82px; }
 .utable.reqs thead th:nth-child(7) { width: 100px; }
 .utable.reqs tbody th { max-width: none; overflow: hidden; }
-.reqs button.nm { white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.reqs button.nm { white-space: normal; overflow-wrap: anywhere; }
 .rq { cursor: pointer; }
 .rq.busy { cursor: progress; opacity: 0.6; }
 /* `text-wrap: pretty` on .sub also allows wrapping: say no here. */
@@ -1837,9 +1868,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
 .rq-more { width: 24px; height: 24px; margin: -2px 0 0 -6px; }
 .rq-more .icon, .rq-more svg { transition: transform var(--t) var(--ease); }
 .rq-more[aria-expanded=true] svg { transform: rotate(90deg); }
-.reqs button.nm:hover { text-decoration: underline; }
 .rq:hover, .rq.open { background: var(--bg-sunken); }
-.rq button.nm { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 500; cursor: pointer; }
 .utable tbody .rq-detail td { border-top: 0; padding: 0 16px 14px 46px; text-align: left; white-space: normal; background: var(--bg-sunken); }
 .rq-box dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 4px 0 12px; }
 .rq-box dt { color: var(--fg-3); }
@@ -1882,6 +1911,9 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   .utable tbody th { max-width: 176px; }
   .tiles.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tiles.four .tile:nth-child(3)::before { display: none; }
+  .tiles.four .tile:nth-child(n+3)::after { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 0.5px; background: var(--line-strong); }
+  .tiles.four .tile:nth-child(3)::after { left: 16px; }
+  .tiles.four .tile:nth-child(4)::after { right: 16px; }
 }
 
 .pickrow { display: flex; gap: 8px; align-items: center; }
@@ -1945,6 +1977,7 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   .utable.reqs { min-width: 760px; }
   .utable.reqs thead th:first-child, .utable.reqs tr:not(.rq-detail) > :first-child { width: 190px; min-width: 190px; max-width: 190px; }
   .filters > .fsel { margin-left: 0; }
+  #open-share-card { margin-left: auto; }
 }
 
 /* ------------------------------------------------------------- narrow windows and phones (up to 720px)
@@ -2051,7 +2084,11 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   .tile .l { order: 0; grid-column: 1; grid-row: 1; }
   .tile .s { grid-column: 1; grid-row: 2; }
   .tile + .tile::before, .tiles.four .tile:nth-child(3)::before { display: block; left: 16px; right: 0; top: 0; bottom: auto; width: auto; height: 0.5px; background: var(--line); }
-  #open-share-card { flex: 1 1 100%; }
+  .tiles.four .tile:nth-child(n+3)::after { display: none; }
+  #open-share-card { flex: 1 1 100%; margin-left: 0; }
+  .utable.projects { min-width: 480px; }
+  .utable.projects thead th:nth-child(2) { width: 32%; }
+  .utable:not(.reqs) button.nm { padding: 10px 0; margin: -10px 0; }
   .table-head { gap: 12px 8px; }
 
   .utable th, .utable td { padding-left: 10px; padding-right: 10px; }

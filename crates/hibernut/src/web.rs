@@ -730,7 +730,7 @@ async fn usage_report(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) ->
     .await
 }
 
-/// Projects to filter by, within the same range and filters.
+/// How much each project used, within the same range and filters.
 async fn usage_projects(AxState(app): AxState<Shared>, Query(q): Query<UsageQ>) -> ApiResult {
     read(&app, move |e| Ok(json!({"items": usage::projects(&e.index, usage_range(&q)?, usage_scope(&q)?, now_ms())?}))).await
 }
