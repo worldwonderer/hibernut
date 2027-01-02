@@ -61,7 +61,8 @@ eq([bytes(KB ** 4 - 1), bytes(999.5 * KB ** 4)], ["1.0 TB", "1000 TB"], "the las
 
 #[test]
 fn times_and_sizes() {
-    let js = include_str!("../ui/app.js");
+    // Git may check it out with CRLF on Windows.
+    let js = &include_str!("../ui/app.js").replace("\r\n", "\n");
     let names = ["bytes", "otherYear", "dayText", "daysPast", "ago", "when", "fullTime", "clock", "reqTime"];
     let code = format!(
         "let NOW = 0; const Real = Date; globalThis.Date = class extends Real {{ constructor(...a) {{ super(...(a.length ? a : [NOW])); }} static now() {{ return NOW; }} }};
