@@ -1089,7 +1089,7 @@ input[type=checkbox]:indeterminate {
 .receipt .cmd, .about .cmd { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .receipt .cmd { background: var(--bg-sunken); }
 
-.with-dot { display: inline-flex; align-items: center; gap: 8px; }
+.with-dot { display: flex; align-items: center; gap: 8px; }
 .row .sub.wrap { overflow-wrap: anywhere; }
 @media (pointer: coarse) {
   .choice, .pick-row, .pick-all { min-height: 44px; }
@@ -2034,8 +2034,8 @@ mark.hit.part { color: inherit; background: var(--mark-part); font-weight: inher
   /* Lists: the text takes the first line; what doesn't fit beside it (a switch does) goes below. */
   .row:not(.click):not(.stack), .req, .wake-banner, .free { flex-wrap: wrap; }
   .req > span, .free > .grow { flex: 1 1 calc(100% - 84px); }
-  /* Room for one short button or list; what is wider goes below the text. */
-  .row:not(.click):not(.stack) > .grow { flex: 1 1 calc(100% - 120px); }
+  /* Room for one button or list, as far as the text can spare it; what is wider goes below the text. */
+  .row:not(.click):not(.stack) > .grow { flex: 1 1 calc(100% - max(132px, 28%)); }
   .row { row-gap: 4px; }
   .row:not(.click):not(.stack) { row-gap: 10px; }
   .row .actions { flex-wrap: wrap; }
