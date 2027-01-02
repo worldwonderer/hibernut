@@ -330,7 +330,7 @@ fn asks_hibernut(name: &str, input: &Value) -> bool {
 }
 
 /// Codex also calls tools from a script of its own:
-/// `tools.mcp__hibernut__recall_memory({…})`, `tools.exec_command({cmd: "…"})`.
+/// `tools.mcp__hibernut__recall_sessions({…})`, `tools.exec_command({cmd: "…"})`.
 fn script_asks(js: &str) -> bool {
     let calls = |rest: &str| {
         let (name, rest) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len()));
@@ -1704,11 +1704,11 @@ mod tests {
         ] {
             assert!(!shell_asks(line), "{line}");
         }
-        assert!(script_asks(r#"const r = await tools.mcp__hibernut__recall_memory({query: "x"}); text(r)"#));
+        assert!(script_asks(r#"const r = await tools.mcp__hibernut__recall_sessions({query: "x"}); text(r)"#));
         assert!(script_asks(r#"text(await tools.exec_command({cmd: "cd \"/w/a b\" && hibernut recall 'x'", workdir: "/w"}))"#));
         assert!(!script_asks(r#"text(await tools.exec_command({cmd: "rg 'hibernut recall' docs"}))"#));
         // Only named, in a patch or a search.
-        assert!(!script_asks(r#"text(await tools.apply_patch("*** Update File: a.json\n+  \"allow\": [\"mcp__hibernut__recall_memory\"]\n"))"#));
+        assert!(!script_asks(r#"text(await tools.apply_patch("*** Update File: a.json\n+  \"allow\": [\"mcp__hibernut__recall_sessions\"]\n"))"#));
         assert!(!script_asks(r#"text(await tools.exec_command({cmd: "grep -rn mcp__hibernut__ src"}))"#));
     }
 
@@ -1731,7 +1731,7 @@ mod tests {
         // Two calls at once, answered in another order.
         let claude = vec![
             json!({"type": "user", "message": {"content": "look it up"}}),
-            json!({"type": "assistant", "message": {"content": [call("a", "mcp__hibernut__recall_memory", json!({"query": "x"})), call("b", "Bash", json!({"command": "ls"}))]}}),
+            json!({"type": "assistant", "message": {"content": [call("a", "mcp__hibernut__recall_sessions", json!({"query": "x"})), call("b", "Bash", json!({"command": "ls"}))]}}),
             json!({"type": "user", "message": {"content": [result("b", "a.txt"), result("a", "old news")]}}),
             json!({"type": "assistant", "message": {"content": [call("c", "Bash", json!({"command": "hibernut recall x"}))]}}),
             json!({"type": "user", "message": {"content": [result("c", "old news")]}}),
@@ -1745,7 +1745,7 @@ mod tests {
             item(v)
         };
         let codex = vec![
-            call("function_call", "a", json!({"name": "hibernut__recall_memory", "arguments": "{\"query\":\"x\"}"})),
+            call("function_call", "a", json!({"name": "hibernut__recall_sessions", "arguments": "{\"query\":\"x\"}"})),
             call("function_call", "b", json!({"name": "shell", "arguments": "{\"command\":[\"bash\",\"-lc\",\"ls\"]}"})),
             call("function_call_output", "b", json!({"output": "a.txt"})),
             call("function_call_output", "a", json!({"output": [{"type": "input_text", "text": "old news"}]})),
@@ -1770,7 +1770,7 @@ mod tests {
             json!({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "look it up"}),
             json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok", "tool_calls": [
                 {"name": "run_command", "args": {"CommandLine": "\"ls\""}},
-                {"name": "call_mcp_tool", "args": {"ServerName": "\"hibernut\"", "ToolName": "\"recall_memory\""}},
+                {"name": "call_mcp_tool", "args": {"ServerName": "\"hibernut\"", "ToolName": "\"recall_sessions\""}},
                 {"name": "run_command", "args": {"CommandLine": "\"hibernut recall x\""}}]}),
             step("RUN_COMMAND", "a.txt"),
             json!({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "a note"}),

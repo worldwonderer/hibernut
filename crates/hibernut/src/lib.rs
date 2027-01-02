@@ -18,11 +18,11 @@ pub mod i18n;
 pub mod index;
 pub mod lock;
 pub mod mcp;
-pub mod memory;
 #[cfg(feature = "remote")]
 pub mod net;
 mod picture;
 mod prompt;
+pub mod recall;
 pub mod redact;
 mod repoint;
 pub mod scheduler;

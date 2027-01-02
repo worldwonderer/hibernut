@@ -139,20 +139,20 @@ enum Cmd {
         /// Show at most this many passages
         #[arg(long, default_value_t = 8)]
         limit: usize,
-        /// Attach this many neighboring chunks before and after each hit (0-3)
+        /// Attach this many neighboring passages before and after each hit (0-3)
         #[arg(long, default_value_t = 1)]
         neighbors: usize,
         /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// Semantic memory index and local embedding model
-    Memory {
+    /// Semantic search: the local embedding model and the search index
+    Semantic {
         /// Print JSON
         #[arg(long)]
         json: bool,
         #[command(subcommand)]
-        cmd: Option<MemoryCmd>,
+        cmd: Option<SemanticCmd>,
     },
     /// Archive old sessions: compress/back up and verify, then remove originals; restore anytime
     Archive {
@@ -448,8 +448,8 @@ enum McpCmd {
 }
 
 #[derive(Subcommand)]
-enum MemoryCmd {
-    /// Show memory index status and local embedding model state
+enum SemanticCmd {
+    /// Show how much is indexed and the state of the local embedding model
     Status {
         /// Print JSON
         #[arg(long)]
@@ -479,7 +479,7 @@ enum MemoryCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Rebuild the semantic memory index from scratch
+    /// Rebuild the search index from scratch
     Rebuild {
         /// Print JSON
         #[arg(long)]
@@ -536,18 +536,18 @@ const CMD_ZH: HelpZh = &[
     ("search", "搜索所有会话（包括已归档的、其他电脑的）", &[("query", "要找的词，每个都要出现；整句按原文找写成 '\"这样\"'"), ("limit", "最多显示多少个"), JSON_ZH]),
     (
         "recall",
-        "会话记忆：搜索历史对话中的技术决策、报错修复与配置记录（含已归档会话）",
+        "搜索历史对话中的技术决策、报错修复与配置记录（含已归档会话）",
         &[
             ("query", "要搜索的问题、决策主题、代码标识符或报错信息"),
             AGENT_ZH,
             ("project", "只看项目路径包含这段文字的会话"),
             ("since", "只看最近这段时间，例如 30d、7d、12h"),
-            ("limit", "最多显示多少段匹配对话"),
-            ("neighbors", "每条结果附带前后相邻片段数（0-3）"),
+            ("limit", "最多显示多少处相关内容"),
+            ("neighbors", "每条结果前后各附带几段相邻内容（0-3）"),
             JSON_ZH,
         ],
     ),
-    ("memory", "语义记忆索引与本地双语向量模型", &[JSON_ZH]),
+    ("semantic", "语义搜索：本地双语向量模型与搜索索引", &[JSON_ZH]),
     (
         "archive",
         "归档旧会话：先压缩校验（或存入备份位置），再移除原文件；随时可恢复",
@@ -655,12 +655,12 @@ const SERVICE_ZH: HelpZh = &[("install", "开机后自动在后台运行", &[]),
 
 const MCP_ZH: HelpZh = &[("install", "注册到 claude / codex / agy", &[("targets", "claude、codex、agy（默认 claude codex）"), ("dry_run", "只看会改什么，不真的修改")])];
 
-const MEMORY_ZH: HelpZh = &[
-    ("status", "查看记忆索引进度与本地向量模型状态", &[JSON_ZH]),
-    ("enable", "下载本地双语向量模型并建立语义记忆索引", &[("limit", "本次最多索引多少个会话（默认全部；0 表示只下载模型）"), JSON_ZH]),
+const SEMANTIC_ZH: HelpZh = &[
+    ("status", "查看搜索索引进度与本地向量模型状态", &[JSON_ZH]),
+    ("enable", "下载本地双语向量模型并建立语义索引", &[("limit", "本次最多索引多少个会话（默认全部；0 表示只下载模型）"), JSON_ZH]),
     ("download", "下载本地双语向量模型（缓存在本机，离线运行）", &[JSON_ZH]),
-    ("backfill", "增量建立记忆索引（可限制单次会话数）", &[("limit", "本次最多索引多少个会话"), JSON_ZH]),
-    ("rebuild", "从头重建本机语义记忆索引", &[JSON_ZH]),
+    ("backfill", "增量建立搜索索引（可限制单次会话数）", &[("limit", "本次最多索引多少个会话"), JSON_ZH]),
+    ("rebuild", "从头重建本机搜索索引", &[JSON_ZH]),
 ];
 
 fn apply_zh(cmd: Command, table: HelpZh) -> Command {
@@ -711,7 +711,7 @@ fn cli_command() -> Command {
         .mut_subcommand("key", |c| apply_zh(c, KEY_ZH))
         .mut_subcommand("service", |c| apply_zh(c, SERVICE_ZH))
         .mut_subcommand("mcp", |c| apply_zh(c, MCP_ZH))
-        .mut_subcommand("memory", |c| apply_zh(c, MEMORY_ZH));
+        .mut_subcommand("semantic", |c| apply_zh(c, SEMANTIC_ZH));
     let mut cmd = zh_chrome(cmd);
     // The `help` subcommands only exist once the command is built.
     cmd.build();
@@ -787,15 +787,15 @@ fn wants_json(cmd: &Cmd) -> bool {
         | Cmd::Devices { json }
         | Cmd::Usage { json, .. }
         | Cmd::Recall { json, .. }
-        | Cmd::Memory { json, cmd: None } => *json,
-        Cmd::Memory { json, cmd: Some(cmd) } => {
+        | Cmd::Semantic { json, cmd: None } => *json,
+        Cmd::Semantic { json, cmd: Some(cmd) } => {
             *json
                 || match cmd {
-                    MemoryCmd::Status { json }
-                    | MemoryCmd::Enable { json, .. }
-                    | MemoryCmd::Download { json }
-                    | MemoryCmd::Backfill { json, .. }
-                    | MemoryCmd::Rebuild { json } => *json,
+                    SemanticCmd::Status { json }
+                    | SemanticCmd::Enable { json, .. }
+                    | SemanticCmd::Download { json }
+                    | SemanticCmd::Backfill { json, .. }
+                    | SemanticCmd::Rebuild { json } => *json,
                 }
         }
         _ => false,
@@ -819,7 +819,7 @@ fn progress(stage: &str, done: usize, total: usize, _detail: &str) {
         "verify" => s("校验", "Verifying"),
         "reindex" => s("重建索引", "Rebuilding index"),
         "embed" => s("建立语义索引", "Embedding passages"),
-        "index" | "memory" | "backfill" => s("建立记忆索引", "Indexing memory"),
+        "index" | "backfill" => s("建立搜索索引", "Indexing sessions"),
         "model" => s("下载语义模型", "Downloading model"),
         _ => stage,
     };
@@ -972,7 +972,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Recall { query, agent, project, since, limit, neighbors, json } => {
             recall_cmd(&query, agent.as_deref(), project.as_deref(), since.as_deref(), limit, neighbors, json)
         }
-        Cmd::Memory { json, cmd } => memory_cmd(cmd, json),
+        Cmd::Semantic { json, cmd } => semantic_cmd(cmd, json),
         Cmd::Archive { ids, older_than, agent, device, account, query, limit, by_size, move_away, hibernated, dry_run, yes, json } => {
             let pick = sessions::Pick { agent, device, account, query, limit, by_size };
             sessions::archive(sessions::ArchiveArgs { ids, older_than, pick, move_away, hibernated, dry_run, yes, json })
@@ -1625,13 +1625,13 @@ fn status(json: bool) -> Result<()> {
             "  {here} active {here_noun} ({local_size}) · {archived_part}"
         )
     );
-    if let Ok(ms) = e.memory_status() {
+    if let Ok(ms) = e.semantic_status() {
         let mode = ms.mode.label();
         let sess_noun = en_sessions_u64(ms.total_sessions);
         let chunk_noun = if ms.total_chunks == 1 { "passage" } else { "passages" };
         let sess_summary = if ms.model_ready && ms.embedded_sessions < ms.indexed_sessions {
             t!(
-                "{}/{} 个会话已建立语义索引（全文检索已就绪 {} 个）",
+                "{}/{} 个会话已建立语义索引（全文搜索已就绪 {} 个）",
                 "{}/{} semantically indexed ({} full-text ready)",
                 ms.embedded_sessions,
                 ms.total_sessions,
@@ -1639,7 +1639,7 @@ fn status(json: bool) -> Result<()> {
             )
         } else {
             t!(
-                "{}/{} 个会话可检索",
+                "{}/{} 个会话可搜索",
                 "{}/{} searchable {sess_noun}",
                 ms.indexed_sessions,
                 ms.total_sessions
@@ -1648,8 +1648,8 @@ fn status(json: bool) -> Result<()> {
         println!(
             "{}",
             t!(
-                "  记忆：{sess_summary} · {} 段对话（{mode}）",
-                "  Memory: {sess_summary} · {} {chunk_noun} ({mode})",
+                "  搜索：{sess_summary} · {} 段内容（{mode}）",
+                "  Search: {sess_summary} · {} {chunk_noun} ({mode})",
                 ms.total_chunks
             )
         );
@@ -2039,7 +2039,7 @@ fn recall_cmd(
     let q = query.join(" ");
     let q = q.trim();
     if q.is_empty() {
-        bail!("{}", s("请输入要回忆的问题或关键词", "Enter a question or keywords to recall"));
+        bail!("{}", s("请输入要搜索的问题或关键词", "Enter a question or keywords to search for"));
     }
     let agent = agent.map(parse_agent).transpose()?;
     let since_ms = parse_since_ms(since)?;
@@ -2047,10 +2047,10 @@ fn recall_cmd(
     // What is new since is part of the library too: without it, coverage would
     // claim to be complete.
     e.scan(&crate::engine::no_progress)?;
-    if !crate::memory::paused(&e)? {
-        crate::memory::catch_up(&e, crate::memory::CATCH_UP, || true)?;
+    if !crate::recall::paused(&e)? {
+        crate::recall::catch_up(&e, crate::recall::CATCH_UP, || true)?;
     }
-    let rq = crate::memory::RecallQuery {
+    let rq = crate::recall::RecallQuery {
         query: q.to_string(),
         agent,
         project: project.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
@@ -2065,11 +2065,11 @@ fn recall_cmd(
         return Ok(());
     }
     let mode_desc = match res.mode {
-        crate::memory::RecallMode::Hybrid => s("语义 + 全文", "Semantic + Full-text"),
-        crate::memory::RecallMode::Bm25 if res.model_ready => s("全文检索（语义索引还没建好）", "Full-text (semantic index not built yet)"),
-        crate::memory::RecallMode::Bm25 => s(
-            "全文检索（运行 `hibernut memory enable` 启用本地双语语义理解）",
-            "Full-text (run `hibernut memory enable` for local bilingual semantic search)",
+        crate::recall::RecallMode::Hybrid => s("语义 + 全文", "Semantic + Full-text"),
+        crate::recall::RecallMode::Bm25 if res.model_ready => s("全文搜索（语义索引还没建好）", "Full-text (semantic index not built yet)"),
+        crate::recall::RecallMode::Bm25 => s(
+            "全文搜索（运行 `hibernut semantic enable` 启用本地双语语义搜索）",
+            "Full-text (run `hibernut semantic enable` for local bilingual semantic search)",
         ),
     };
     let covered = || {
@@ -2079,8 +2079,8 @@ fn recall_cmd(
             println!(
                 "{}",
                 t!(
-                    "  提示：目前只索引了 {}/{} 个会话，结果可能不全。运行 `hibernut memory backfill` 可索引其余会话。",
-                    "  Tip: only {}/{} {noun} indexed so far, so this may be incomplete — run `hibernut memory backfill` to index the rest.",
+                    "  提示：目前只索引了 {}/{} 个会话，结果可能不全。运行 `hibernut semantic backfill` 可索引其余会话。",
+                    "  Tip: only {}/{} {noun} indexed so far, so this may be incomplete — run `hibernut semantic backfill` to index the rest.",
                     c.fts_indexed_sessions,
                     c.discovered_sessions
                 )
@@ -2088,16 +2088,16 @@ fn recall_cmd(
         }
     };
     if res.hits.is_empty() {
-        println!("{}", t!("没有找到匹配的记忆片段（{mode_desc}）。", "No matching memory passages ({mode_desc})."));
+        println!("{}", t!("没有找到相关内容（{mode_desc}）。", "No matches ({mode_desc})."));
         covered();
         return Ok(());
     }
-    let hit_noun = if res.hits.len() == 1 { "passage" } else { "passages" };
+    let hit_noun = if res.hits.len() == 1 { "match" } else { "matches" };
     println!(
         "{}",
         t!(
-            "找到 {} 段匹配对话（{} · {} ms）",
-            "Recalled {} verbatim {hit_noun} ({} · {} ms)",
+            "找到 {} 处相关内容（{} · {} ms）",
+            "Found {} {hit_noun} ({} · {} ms)",
             res.hits.len(),
             mode_desc,
             res.elapsed_ms
@@ -2155,7 +2155,7 @@ fn recall_cmd(
     Ok(())
 }
 
-fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
+fn semantic_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
     let last_step = std::sync::atomic::AtomicUsize::new(usize::MAX);
     move |stage: &str, done: usize, total: usize, detail: &str| {
         if quiet || total == 0 {
@@ -2169,10 +2169,10 @@ fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
         let label = match stage {
             "download" | "model" => s("下载语义模型", "Downloading semantic model"),
             "embed" => s("建立语义索引", "Embedding passages"),
-            "index" | "memory" | "backfill" => s("建立全文索引", "Indexing sessions"),
-            "rebuild" => s("重建记忆索引", "Rebuilding memory"),
+            "index" | "backfill" => s("建立全文索引", "Indexing sessions"),
+            "rebuild" => s("重建搜索索引", "Rebuilding the search index"),
             "scan" => s("扫描会话", "Scanning"),
-            _ => s("建立记忆索引", "Indexing memory"),
+            _ => s("建立搜索索引", "Indexing sessions"),
         };
         let pct = ((done as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as usize;
         let filled = (pct * 20) / 100;
@@ -2192,15 +2192,15 @@ fn memory_progress_fn(quiet: bool) -> impl Fn(&str, usize, usize, &str) + Sync {
     }
 }
 
-fn print_backfill_report(rep: &crate::memory::BackfillReport, rebuilt: bool) {
+fn print_backfill_report(rep: &crate::recall::BackfillReport, rebuilt: bool) {
     let snoun = en_sessions(rep.indexed_sessions);
-    let cnoun = if rep.chunks_written == 1 { "chunk" } else { "chunks" };
+    let cnoun = if rep.chunks_written == 1 { "passage" } else { "passages" };
     if rebuilt {
         println!(
             "{}",
             t!(
-                "✓ 已重建记忆索引：{} 个会话，{} 个片段（{}），剩余 {} 个待索引",
-                "✓ Rebuilt memory index: {} {snoun}, {} {cnoun} ({}), {} remaining",
+                "✓ 已重建搜索索引：{} 个会话，{} 段内容（{}），剩余 {} 个待索引",
+                "✓ Rebuilt the search index: {} {snoun}, {} {cnoun} ({}), {} remaining",
                 rep.indexed_sessions,
                 rep.chunks_written,
                 rep.mode.label(),
@@ -2211,7 +2211,7 @@ fn print_backfill_report(rep: &crate::memory::BackfillReport, rebuilt: bool) {
         println!(
             "{}",
             t!(
-                "✓ 记忆索引已更新：新增/更新 {} 个会话，{} 个片段（{}），剩余 {} 个待索引",
+                "✓ 搜索索引已更新：新增/更新 {} 个会话，{} 段内容（{}），剩余 {} 个待索引",
                 "✓ Indexed {} {snoun} ({} {cnoun}, {}), {} remaining",
                 rep.indexed_sessions,
                 rep.chunks_written,
@@ -2225,21 +2225,21 @@ fn print_backfill_report(rep: &crate::memory::BackfillReport, rebuilt: bool) {
     }
 }
 
-fn memory_status_cmd(json: bool) -> Result<()> {
+fn semantic_status_cmd(json: bool) -> Result<()> {
     let e = Engine::open()?;
-    let st = e.memory_status()?;
+    let st = e.semantic_status()?;
     if json {
         println!("{}", serde_json::to_string_pretty(&st)?);
         return Ok(());
     }
-    println!("{}", t!("hibernut 记忆索引 · {}", "hibernut memory · {}", st.mode.label()));
+    println!("{}", t!("hibernut 语义搜索 · {}", "hibernut semantic search · {}", st.mode.label()));
     println!();
     let model_state = if st.test_embedder {
         s("测试向量器已启用", "test embedder active").to_string()
     } else if st.model_downloaded {
         t!("已就绪（{}，{}）", "ready ({}, {})", st.model_name, human_bytes(st.model_bytes))
     } else {
-        t!("未下载（{}，运行 `hibernut memory enable` 下载到本地）", "not downloaded ({} — run `hibernut memory enable`)", st.model_name)
+        t!("未下载（{}，运行 `hibernut semantic enable` 下载到本地）", "not downloaded ({} — run `hibernut semantic enable`)", st.model_name)
     };
     println!("{}", t!("  向量模型：{model_state}", "  Embedding model: {model_state}"));
     if !st.model_dir.is_empty() && st.model_downloaded {
@@ -2281,8 +2281,8 @@ fn memory_status_cmd(json: bool) -> Result<()> {
     println!(
         "{}",
         t!(
-            "  记忆片段：{} 个（含向量 {} 个）· 索引文件 {}",
-            "  Chunks:          {} ({} embedded) · index file {}",
+            "  已索引内容：{} 段（{} 段有向量）· 索引文件 {}",
+            "  Passages:        {} ({} embedded) · index file {}",
             st.total_chunks,
             st.embedded_chunks,
             human_bytes(st.index_bytes)
@@ -2298,31 +2298,31 @@ fn memory_status_cmd(json: bool) -> Result<()> {
         println!(
             "\n{}",
             s(
-                "  提示：当前已支持关键词与代码标识符检索；运行 `hibernut memory enable` 可启用中英双语语义回忆（模型本地运行，会话不外发）。",
-                "  Tip: Keyword & code recall works now. Run `hibernut memory enable` for local bilingual semantic recall (runs 100% locally)."
+                "  提示：当前已支持关键词与代码标识符搜索；运行 `hibernut semantic enable` 可启用中英双语语义搜索（模型本地运行，会话不外发）。",
+                "  Tip: Keyword & code search works now. Run `hibernut semantic enable` for local bilingual semantic search (runs 100% locally)."
             )
         );
     } else if st.pending_sessions + st.unembedded_sessions > 0 {
         println!(
             "\n{}",
             s(
-                "  提示：运行 `hibernut memory backfill` 可继续索引剩余旧会话。",
-                "  Tip: Run `hibernut memory backfill` to index remaining sessions."
+                "  提示：运行 `hibernut semantic backfill` 可继续索引剩余旧会话。",
+                "  Tip: Run `hibernut semantic backfill` to index remaining sessions."
             )
         );
     }
     Ok(())
 }
 
-fn memory_cmd(cmd: Option<MemoryCmd>, top_json: bool) -> Result<()> {
+fn semantic_cmd(cmd: Option<SemanticCmd>, top_json: bool) -> Result<()> {
     match cmd {
-        None => memory_status_cmd(top_json),
-        Some(MemoryCmd::Status { json }) => memory_status_cmd(json || top_json),
-        Some(MemoryCmd::Download { json }) => {
+        None => semantic_status_cmd(top_json),
+        Some(SemanticCmd::Status { json }) => semantic_status_cmd(json || top_json),
+        Some(SemanticCmd::Download { json }) => {
             let json = json || top_json;
             let mut e = Engine::open()?;
-            let prog = memory_progress_fn(json);
-            let dl = e.memory_download_model(&prog)?;
+            let prog = semantic_progress_fn(json);
+            let dl = e.semantic_download_model(&prog)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&dl)?);
                 return Ok(());
@@ -2351,16 +2351,16 @@ fn memory_cmd(cmd: Option<MemoryCmd>, top_json: bool) -> Result<()> {
             }
             Ok(())
         }
-        Some(MemoryCmd::Enable { limit, json }) => {
+        Some(SemanticCmd::Enable { limit, json }) => {
             let json = json || top_json;
             let mut e = Engine::open()?;
-            let prog = memory_progress_fn(json);
-            let dl = e.memory_download_model(&prog)?;
+            let prog = semantic_progress_fn(json);
+            let dl = e.semantic_download_model(&prog)?;
             let bf = match limit {
                 Some(0) => None,
                 other => {
                     e.scan(&prog)?;
-                    Some(e.memory_backfill(other, &prog)?)
+                    Some(e.semantic_backfill(other, &prog)?)
                 }
             };
             if json {
@@ -2381,12 +2381,12 @@ fn memory_cmd(cmd: Option<MemoryCmd>, top_json: bool) -> Result<()> {
             }
             Ok(())
         }
-        Some(MemoryCmd::Backfill { limit, json }) => {
+        Some(SemanticCmd::Backfill { limit, json }) => {
             let json = json || top_json;
             let mut e = Engine::open()?;
-            let prog = memory_progress_fn(json);
+            let prog = semantic_progress_fn(json);
             e.scan(&prog)?;
-            let rep = e.memory_backfill(limit, &prog)?;
+            let rep = e.semantic_backfill(limit, &prog)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
@@ -2394,12 +2394,12 @@ fn memory_cmd(cmd: Option<MemoryCmd>, top_json: bool) -> Result<()> {
             print_backfill_report(&rep, false);
             Ok(())
         }
-        Some(MemoryCmd::Rebuild { json }) => {
+        Some(SemanticCmd::Rebuild { json }) => {
             let json = json || top_json;
             let mut e = Engine::open()?;
-            let prog = memory_progress_fn(json);
+            let prog = semantic_progress_fn(json);
             e.scan(&prog)?;
-            let rep = e.memory_rebuild(&prog)?;
+            let rep = e.semantic_rebuild(&prog)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(());
@@ -2415,7 +2415,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_help_and_memory_subcommands_build_cleanly() {
+    fn cli_help_and_semantic_subcommands_build_cleanly() {
         crate::i18n::set("zh");
         let mut zh = cli_command();
         let zh_help = zh.render_help().to_string();
@@ -2464,12 +2464,13 @@ mod tests {
             _ => panic!("expected Recall"),
         }
 
-        assert!(Cli::try_parse_from(["hibernut", "memory"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "memory", "status", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "memory", "enable", "--limit", "10"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "memory", "download"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "memory", "backfill", "--limit", "25"]).is_ok());
-        assert!(Cli::try_parse_from(["hibernut", "memory", "rebuild"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "semantic"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "semantic", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "semantic", "enable", "--limit", "10"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "semantic", "download"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "semantic", "backfill", "--limit", "25"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "semantic", "rebuild"]).is_ok());
+        assert!(Cli::try_parse_from(["hibernut", "memory"]).is_err());
         assert!(Cli::try_parse_from(["hibernut", "wake", "2c81d0e4", "--project-dir", "/tmp/proj", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "restore", "2c81d0e4", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["hibernut", "archive", "--dry-run"]).is_ok());

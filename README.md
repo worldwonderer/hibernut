@@ -4,7 +4,7 @@
 
 # hibernut
 
-**Encrypted archive, verbatim offline search, MCP memory, and token analytics**<br>
+**Encrypted archive, verbatim offline search, MCP recall, and token analytics**<br>
 **for Claude Code, Codex, and Antigravity.**
 
 Reclaim gigabytes of disk space without losing a single past fix or architectural decision.<br>
@@ -20,7 +20,7 @@ Runs 100% locally on your machine — no account, cloud server, or external driv
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/overview-en-dark.png">
-  <img src="assets/readme/overview-en-light.png" width="880" alt="hibernut Overview showing archived sessions, reclaimed disk space, searchable session memory, and 30-day token usage across Claude Code, Codex, and Antigravity">
+  <img src="assets/readme/overview-en-light.png" width="880" alt="hibernut Overview showing archived sessions, reclaimed disk space, searchable sessions, and 30-day token usage across Claude Code, Codex, and Antigravity">
 </picture>
 
 </div>
@@ -38,7 +38,7 @@ Those transcripts are also your engineering logbook: how you tracked down a blan
 - **Verified encrypted archiving**: Compress, deduplicate, and encrypt old sessions with `zstd` and `age`, manually or automatically after an inactivity window you choose. Originals are deleted only after the stored archive is read back and verified by `BLAKE3` hash.
 - **Unified offline search**: Search active and archived sessions together across all three tools in milliseconds — verbatim via SQLite `FTS5` or semantically via an optional local multilingual embedding model.
 - **Byte-exact restore & cross-tool handoff**: Restore any archived session to its original path with a ready-to-run resume command (`claude --resume`, `codex resume`, `agy --resume`), or export a secret-redacted brief to continue the work in a different AI tool.
-- **MCP memory & Agent Skill**: Let Claude Code, Codex, and Antigravity query your past fixes and usage directly, while keeping archiving, deletion, and request approval strictly under human control.
+- **MCP recall & Agent Skill**: Let Claude Code, Codex, and Antigravity query your past fixes and usage directly, while keeping archiving, deletion, and request approval strictly under human control.
 - **Deduplicated token analytics**: Track input, output, cache reads, cache hit rate, and estimated API cost across tools, models, and projects — preserved even after sessions are archived — and export high-resolution PNG share cards locally.
 
 ## How it works
@@ -104,7 +104,7 @@ hibernut usage --range today --by request    # inspect individual logged request
 # Optional: backup targets, semantic search, AI tool integration, background daemon
 hibernut dest add folder /Volumes/Backup     # add a backup target (prompts for backup passphrase)
 hibernut backup                              # run an incremental backup immediately
-hibernut memory enable                       # download the 223 MB model and build vector index
+hibernut semantic enable                     # download the 223 MB model and build vector index
 hibernut mcp install claude codex            # register the local MCP server with your AI tools
 hibernut service install                     # run scheduled backup and auto-archive at login
 ```
@@ -116,7 +116,7 @@ hibernut service install                     # run scheduled backup and auto-arc
 <details>
 <summary><strong>Scripting & JSON output</strong></summary>
 
-`status`, `sessions`, `search`, `recall`, `archive`, `restore`, `backup`, `sync`, `devices`, `usage`, and `memory status` all support `--json`, emitting a single JSON document on `stdout` (even on error) while routing progress and interactive prompts to `stderr`:
+`status`, `sessions`, `search`, `recall`, `archive`, `restore`, `backup`, `sync`, `devices`, `usage`, and `semantic status` all support `--json`, emitting a single JSON document on `stdout` (even on error) while routing progress and interactive prompts to `stderr`:
 
 ```sh
 hibernut sessions --can-archive --json | jq -r '.items[] | "\(.session_id)  \(.size)"'
@@ -133,7 +133,7 @@ Run `hibernut --help` for additional commands including `versions`, `verify`, `p
 
 ## Architecture & capabilities
 
-### 1 · Verbatim session memory
+### 1 · Verbatim session search
 
 hibernut indexes raw transcripts directly rather than relying on lossy LLM summaries, preserving exact error codes, compiler flags, file paths, and rationale.
 
@@ -165,10 +165,10 @@ For **Antigravity**, add the server entry to `~/.gemini/config/mcp_config.json` 
 
 | MCP Tools | Permission Model |
 | :-- | :-- |
-| `recall_memory`, `search_sessions`, `read_session`, `session_stats`, `check_request` | **Read-only** — execute immediately with secret masking applied |
+| `recall_sessions`, `search_sessions`, `read_session`, `session_stats`, `check_request` | **Read-only** — execute immediately with secret masking applied |
 | `restore_session`, `archive_sessions` | **Approval-gated** — queue a pending request; nothing changes on disk until you approve it in the hibernut window or run `hibernut approve` in your own terminal |
 
-`recall_memory` and `read_session` cap output at ~8,000 tokens per call; messages over 4,000 characters are truncated with offset hints so the agent can paginate cleanly.
+`recall_sessions` and `read_session` cap output at ~8,000 tokens per call; messages over 4,000 characters are truncated with offset hints so the agent can paginate cleanly.
 
 **Human-only safety boundary**: Disabling **AI access** in Settings blocks AI tools across both MCP and the `hibernut` CLI. Even when AI access is enabled, the CLI rejects `archive`, `delete`, `prune`, `approve`, `key`, `settings`, and `init` whenever invoked from an AI agent environment (`CLAUDECODE`, `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `AI_AGENT`). This guardrail prevents accidental agent actions (not a malicious local binary running under your OS user).
 
@@ -244,7 +244,7 @@ Cold CLI and initial MCP runs include opening SQLite, checking for newly modifie
 
 - **Read-only scanning**: Listing sessions, searching transcripts, and computing token usage never modify your session directories. Originals are removed only during archiving after `BLAKE3` read-back verification succeeds.
 - **Auth files untouched**: `~/.codex/auth.json`, `~/.claude.json`, and OAuth credentials are never read or backed up.
-- **Encrypted at rest**: All archived session packs and synced memory packs are encrypted with `age` (X25519), both locally and in remote backup destinations.
+- **Encrypted at rest**: All archived session packs and synced search index packs are encrypted with `age` (X25519), both locally and in remote backup destinations.
 - **Local search index (`index.db`)**: Stored unencrypted on your local disk so offline search stays instantaneous, restricted to your OS user account (`0600`/`0700`) alongside the `folders` file-name cache. Enable full-disk encryption (FileVault, BitLocker, or LUKS) to protect against physical device theft.
 - **Multi-pass secret redaction**: Known API keys, tokens, private keys, recovery keys, URL credentials, and paired login/password lines are masked to `***` before indexing and again before UI rendering or MCP output. Because pattern matching cannot catch arbitrary secrets written in plain prose (e.g. `"my password is correcthorsebattery"`), treat the local index accordingly. Archived packs themselves are never modified, ensuring byte-identical restores.
 - **Minimal network footprint**: Zero telemetry. Network requests occur only when syncing to backup destinations you configure, checking GitHub Releases once per day for SHA-256-verified updates (can be disabled), or downloading the optional semantic model from Hugging Face (or its mirror). Respects `HTTPS_PROXY` and macOS/Windows system HTTPS proxy settings while connecting directly to LAN hosts (SOCKS proxies are not supported).
@@ -288,7 +288,7 @@ hibernut alerts you if your current settings leave a cleanup gap and never edits
 <details>
 <summary><strong>Does semantic search bloat the installer or drain battery?</strong></summary>
 
-Neither. The embedding model is omitted from the app bundle; running `hibernut memory enable` downloads it once (223 MB) and indexes transcripts in small, low-priority background batches that can be paused anytime. Full-text search works throughout.
+Neither. The embedding model is omitted from the app bundle; running `hibernut semantic enable` downloads it once (223 MB) and indexes transcripts in small, low-priority background batches that can be paused anytime. Full-text search works throughout.
 
 </details>
 
@@ -324,7 +324,7 @@ cargo test
 ## Acknowledgements
 
 - Simplified↔Traditional Chinese character folding uses tables from [OpenCC](https://github.com/BYVoid/OpenCC) (Apache-2.0).
-- Verbatim local agent memory recall inspired by [huggingface/funes](https://github.com/huggingface/funes) (Apache-2.0).
+- Verbatim local recall of past sessions inspired by [huggingface/funes](https://github.com/huggingface/funes) (Apache-2.0).
 - Community support from [LINUX DO](https://linux.do).
 
 ## License

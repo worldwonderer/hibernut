@@ -7,7 +7,7 @@ use crate::crypto::KeyError;
 use crate::engine::{no_progress, ArchiveSelect, Engine, PathGone, RestoreOpts};
 use crate::i18n::{self, s};
 use crate::index::{Filter, SessionRow, State};
-use crate::memory::RecallHit;
+use crate::recall::RecallHit;
 use crate::transcript::{to_markdown, RenderOpts, Role, Turn};
 use crate::util::{days_ms, human_bytes, now_ms};
 use anyhow::{Context, Result};
@@ -65,11 +65,11 @@ fn answer(engine: &mut Engine, next_scan: &mut Instant, msg: &Value) -> Option<V
                 "serverInfo": {"name": "hibernut", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": s(
                     "hibernut 保存并索引了用户过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括活跃与已归档会话）。\
-                     想知道以前为什么这样决定、某个报错当时怎么解决的，先用 recall_memory：它返回原话片段（密码和密钥已隐藏）、前后片段和出处，中英文和代码都能搜。\
+                     想知道以前为什么这样决定、某个报错当时怎么解决的，先用 recall_sessions：它返回原话片段（密码和密钥已隐藏）、前后片段和出处，中英文和代码都能搜。\
                      要看更多上下文，用返回的 session_id 和消息编号（messages）调用 read_session；只想列出会话用 search_sessions。\
                      restore_session 和 archive_sessions 只会发起请求，需要用户在 hibernut 里确认。",
                     "hibernut keeps and indexes the user's past AI coding sessions (Claude Code, Codex, Antigravity, including archived sessions). \
-                     To find out why something was decided or how an error was fixed, start with recall_memory: it returns verbatim passages (passwords and keys masked), what was said around them, and where they are from. Chinese, English, and code all work. \
+                     To find out why something was decided or how an error was fixed, start with recall_sessions: it returns verbatim passages (passwords and keys masked), what was said around them, and where they are from. Chinese, English, and code all work. \
                      For more context, pass the returned session_id and message numbers to read_session. To list sessions, use search_sessions. \
                      restore_session and archive_sessions only create requests that the user must approve in hibernut."
                 )
@@ -113,9 +113,9 @@ fn tools() -> Value {
     let project = json!({"type": "string", "description": s("只看项目路径包含这段文字的会话。", "Only sessions whose project path contains this text.")});
     let mut tools = json!([
         {
-            "name": "recall_memory",
+            "name": "recall_sessions",
             "description": s(
-                "按意思或关键词，从过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已归档的）里找出原话片段。想知道以前为什么这样决定、报错怎么解决的、当时怎么配置的，先用它。只需要匹配部分词；按意思搜索要用户启用语义检索（结果里的 mode: hybrid），否则只按词匹配（bm25）。每个片段附带前后片段和出处：session_id、agent、title、project、date、messages（消息编号），可以接着用 read_session 读原文。密码和密钥显示为 ***。最多返回约 8000 token：先放匹配的片段，再放相邻片段，并说明省略了多少。",
+                "按意思或关键词，从过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已归档的）里找出原话片段。想知道以前为什么这样决定、报错怎么解决的、当时怎么配置的，先用它。只需要匹配部分词；按意思搜索要用户启用语义搜索（结果里的 mode: hybrid），否则只按词匹配（bm25）。每个片段附带前后片段和出处：session_id、agent、title、project、date、messages（消息编号），可以接着用 read_session 读原文。密码和密钥显示为 ***。最多返回约 8000 token：先放匹配的片段，再放相邻片段，并说明省略了多少。",
                 "Find verbatim passages in past AI coding sessions (Claude Code, Codex, Antigravity, including archived ones), by meaning or by keyword. Start here to learn why something was decided, how an error was fixed, or how something was set up. Passages with only some of the words match too. Searching by meaning needs semantic search, which the user can enable (`mode: hybrid` in the result); otherwise it goes by words (`bm25`). Each passage comes with its neighbors and where it is from: session_id, agent, title, project, date, and messages (message numbers), to read on with read_session. Passwords and keys show as ***. Returns about 8,000 tokens at most: matches first, then neighbors, and it says how much was left out."
             ),
             "inputSchema": {"type": "object", "required": ["query"], "properties": {
@@ -130,8 +130,8 @@ fn tools() -> Value {
         {
             "name": "search_sessions",
             "description": s(
-                "列出过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已归档的和其他电脑上的），最近用过的在前。可以按关键词和项目筛选，不带参数则列出最近的会话。返回 id、标题、工具、最后活动日期、轮数、状态、项目、所在电脑，搜索时还有一段匹配的文字。想找具体内容，用 recall_memory。",
-                "List past AI coding sessions (Claude Code, Codex, Antigravity, including archived ones and those from other computers), the most recently active first. Filter them by keywords or project, or pass nothing for the latest ones. Returns id, title, tool, date of last activity, turns, state, project, and computer, plus a matching snippet for a search. To find what was said, use recall_memory."
+                "列出过去的 AI 编程会话（Claude Code、Codex、Antigravity，包括已归档的和其他电脑上的），最近用过的在前。可以按关键词和项目筛选，不带参数则列出最近的会话。返回 id、标题、工具、最后活动日期、轮数、状态、项目、所在电脑，搜索时还有一段匹配的文字。想找具体内容，用 recall_sessions。",
+                "List past AI coding sessions (Claude Code, Codex, Antigravity, including archived ones and those from other computers), the most recently active first. Filter them by keywords or project, or pass nothing for the latest ones. Returns id, title, tool, date of last activity, turns, state, project, and computer, plus a matching snippet for a search. To find what was said, use recall_sessions."
             ),
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": s("要在标题、项目路径和对话中搜索的关键词，每个词都要出现；用英文双引号括起来的内容按原文匹配。留空则列出最近的会话。", "Keywords to look for in titles, project paths, and conversations. Every word must be there; put an exact phrase in double quotes. Leave empty to list recent sessions.")},
@@ -148,9 +148,9 @@ fn tools() -> Value {
                 "Read one session's conversation as Markdown, also if it is archived; passwords and keys show as ***. Returns about 8,000 tokens at most, from the beginning or from `offset`. If more messages follow, the top says `next: offset=N`: pass that to go on. Of a message over 4,000 characters only the beginning is shown. It ends with how many characters are left and which `offset` and `from` to pass to read on in it. Use `last` to read the end of the session."
             ),
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
-                "id": {"type": "string", "description": s("recall_memory 或 search_sessions 返回的会话 id。只写开头也可以，只要能确定是哪个会话。", "Session id from recall_memory or search_sessions. Its beginning is enough if no other session starts the same.")},
+                "id": {"type": "string", "description": s("recall_sessions 或 search_sessions 返回的会话 id。只写开头也可以，只要能确定是哪个会话。", "Session id from recall_sessions or search_sessions. Its beginning is enough if no other session starts the same.")},
                 "include_tools": {"type": "boolean", "default": false, "description": s("包含工具调用和输出（较长的有删节）。", "Include tool calls and outputs (long ones are shortened).")},
-                "offset": {"type": "integer", "default": 0, "description": s("跳过前面这么多条消息（工具调用也计数，不论是否显示）。消息编号从 1 开始，与 recall_memory 返回的 messages 一致：从第 N 条读起用 N-1。", "Skip this many messages (tool calls count, shown or not). Messages are numbered from 1, the same as `messages` in recall_memory: to start at number N, pass N-1.")},
+                "offset": {"type": "integer", "default": 0, "description": s("跳过前面这么多条消息（工具调用也计数，不论是否显示）。消息编号从 1 开始，与 recall_sessions 返回的 messages 一致：从第 N 条读起用 N-1。", "Skip this many messages (tool calls count, shown or not). Messages are numbered from 1, the same as `messages` in recall_sessions: to start at number N, pass N-1.")},
                 "from": {"type": "integer", "description": s("在 offset 之后的第一条消息里，从第几个字符接着读（从 0 数起）。这样每次能读到一条长消息的更多内容；传 0 就从它的开头读。不能和 last 一起用。", "Read on in the first message after `offset`, from this character (counted from 0). This also shows more of a long message at a time; pass 0 to read it from its beginning. Not together with `last`.")},
                 "limit": {"type": "integer", "default": 60, "description": s("最多返回多少条消息（1-400）。", "Max messages to return (1-400).")},
                 "last": {"type": "integer", "description": s("只读最后 N 条消息（1-400），代替 offset 和 limit。", "Read only the last N messages (1-400), instead of offset and limit.")}
@@ -171,7 +171,7 @@ fn tools() -> Value {
                 "Request to put an archived session (or one from another computer) back into its tool, so that it can be continued. Not needed just to read it: read_session does that. Creates a request to approve in hibernut and returns its id. check_request then gives the result and the command to continue."
             ),
             "inputSchema": {"type": "object", "required": ["id"], "properties": {
-                "id": {"type": "string", "description": s("recall_memory 或 search_sessions 返回的会话 id。", "Session id from recall_memory or search_sessions.")},
+                "id": {"type": "string", "description": s("recall_sessions 或 search_sessions 返回的会话 id。", "Session id from recall_sessions or search_sessions.")},
                 "as_new": {"type": "boolean", "default": false, "description": s("另存为新会话，不复用原来的 id。Antigravity 的会话不支持。", "Save as a new session instead of reusing the original id. Not possible for Antigravity.")},
                 "project_dir": {"type": "string", "description": s("项目文件夹现在在这台电脑上的完整路径。只有位置变了才需要，文件夹必须存在。", "Full path of the project folder on this computer. Only needed if it moved. The folder has to exist.")}
             }}
@@ -219,7 +219,7 @@ fn run(engine: &mut Engine, name: &str, a: &Value, fresh: bool) -> Result<String
     anyhow::ensure!(engine.cfg.ai.enabled, access_off());
     check_names(name, a)?;
     match name {
-        "recall_memory" => recall_memory(engine, a, fresh),
+        "recall_sessions" => recall_sessions(engine, a, fresh),
         "search_sessions" => search(engine, a, fresh),
         "read_session" => read(engine, a, fresh),
         "session_stats" => stats(engine),
@@ -490,7 +490,7 @@ impl Pack {
             'A'..='Z' => 2,
             '0'..='9' => 4,
             '\0'..='\x7f' => 3,
-            c if crate::memory::is_cjk(c) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF) => 5,
+            c if crate::recall::is_cjk(c) || matches!(c as u32, 0x3000..=0x303F | 0xFF00..=0xFFEF) => 5,
             _ => 4,
         }
     }
@@ -523,7 +523,7 @@ impl Pack {
     }
 }
 
-fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<String> {
+fn recall_sessions(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<String> {
     let q = text(a, "query")?.context(s("query 不能为空", "query must not be empty"))?;
     let agent = agent_arg(a)?;
     let project = text(a, "project")?;
@@ -531,10 +531,10 @@ fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<Stri
     let limit = at_least(a, "limit", 1)?.unwrap_or(8).min(30) as usize;
     let neighbors = at_least(a, "neighbors", 0)?.unwrap_or(1).min(3) as usize;
 
-    let rq = crate::memory::RecallQuery { query: q.clone(), agent, project, since_ms, limit, neighbors, ..Default::default() };
+    let rq = crate::recall::RecallQuery { query: q.clone(), agent, project, since_ms, limit, neighbors, ..Default::default() };
     let res = loop {
-        if !crate::memory::paused(engine)? {
-            crate::memory::catch_up(engine, crate::memory::CATCH_UP, || true)?;
+        if !crate::recall::paused(engine)? {
+            crate::recall::catch_up(engine, crate::recall::CATCH_UP, || true)?;
         }
         let res = engine.recall(&rq)?;
         if fresh || !res.hits.is_empty() {
@@ -546,8 +546,8 @@ fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<Stri
     if res.hits.is_empty() {
         let q = crate::redact::one_line(&q, 200);
         return Ok(crate::t!(
-            "没有找到与「{q}」匹配的记忆片段（模式：{}，已索引 {}/{} 个会话）。",
-            "No verbatim memory passages matched \"{q}\" (mode: {}, {}/{} sessions indexed).",
+            "没有找到与「{q}」相关的内容（模式：{}，已索引 {}/{} 个会话）。",
+            "No passages matched \"{q}\" (mode: {}, {}/{} sessions indexed).",
             res.mode.as_str(),
             res.coverage.fts_indexed_sessions,
             res.coverage.discovered_sessions
@@ -556,8 +556,8 @@ fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<Stri
 
     let intro = |n: usize| {
         crate::t!(
-            "找到 {} 段匹配对话（模式：{} · {} ms）：\n",
-            "Recalled {} verbatim memory passages (mode: {} · {} ms):\n",
+            "找到 {} 处相关内容（模式：{} · {} ms）：\n",
+            "Found {} matching passages, verbatim (mode: {} · {} ms):\n",
             n,
             res.mode.as_str(),
             res.elapsed_ms
@@ -574,7 +574,7 @@ fn recall_memory(engine: &mut Engine, a: &Value, mut fresh: bool) -> Result<Stri
     }
     let left_out = |hits: usize, near: usize| {
         crate::t!(
-            "\n为控制长度，省略了 {hits} 段匹配和 {near} 段相邻片段。可以用 project、agent 或 since_days 缩小范围，或用 read_session 阅读。\n",
+            "\n为控制长度，省略了 {hits} 处相关内容和 {near} 段相邻片段。可以用 project、agent 或 since_days 缩小范围，或用 read_session 阅读。\n",
             "\nLeft out to keep this short: {hits} more matching and {near} neighboring passages. Narrow it down with project, agent or since_days, or read on with read_session.\n"
         )
     };
@@ -1070,7 +1070,7 @@ mod cli_exe_tests {
     }
 
     #[test]
-    fn recall_memory_tool_exposed_and_respects_ai_enabled() {
+    fn recall_sessions_tool_exposed_and_respects_ai_enabled() {
         let list = tools();
         let arr = list.as_array().expect("tools array");
         // Every tool that files a request is told apart from those that read.
@@ -1080,7 +1080,7 @@ mod cli_exe_tests {
             assert_eq!(super::asks_first(t), asks || zh, "{}", t["name"]);
             assert_eq!(t["annotations"]["readOnlyHint"], !(asks || zh), "{}", t["name"]);
         }
-        let rm = arr.iter().find(|t| t["name"] == "recall_memory").expect("recall_memory tool registered");
+        let rm = arr.iter().find(|t| t["name"] == "recall_sessions").expect("recall_sessions tool registered");
         assert_eq!(rm["inputSchema"]["required"], json!(["query"]));
         assert!(rm["inputSchema"]["properties"]["neighbors"].is_object());
 
@@ -1107,17 +1107,17 @@ mod cli_exe_tests {
 
         let mut engine = Engine::open_at(paths).unwrap();
         engine.cfg.ai.enabled = false;
-        let err = call(&mut engine, "recall_memory", &json!({"query": "candle"})).unwrap_err();
+        let err = call(&mut engine, "recall_sessions", &json!({"query": "candle"})).unwrap_err();
         assert!(err.to_string().contains("AI"), "expected AI disabled error, got: {err}");
 
         engine.cfg.ai.enabled = true;
         // `serve` does this before the first call.
         engine.scan(&crate::engine::no_progress).unwrap();
-        let out = call(&mut engine, "recall_memory", &json!({"query": "candle ONNX", "neighbors": 1})).unwrap();
+        let out = call(&mut engine, "recall_sessions", &json!({"query": "candle ONNX", "neighbors": 1})).unwrap();
         assert!(out.contains(sid), "expected provenance session_id in output:\n{out}");
         assert!(out.contains("candle"), "expected verbatim hit in output:\n{out}");
         assert!(out.contains("turns: 1..1") && out.contains("messages: 1..2"), "expected where it is:\n{out}");
-        assert!(!out.contains(secret), "secret leaked in MCP recall_memory output:\n{out}");
-        assert!(engine.index.requests(false).unwrap().is_empty(), "recall_memory must be read-only with no approval request");
+        assert!(!out.contains(secret), "secret leaked in MCP recall_sessions output:\n{out}");
+        assert!(engine.index.requests(false).unwrap().is_empty(), "recall_sessions must be read-only with no approval request");
     }
 }

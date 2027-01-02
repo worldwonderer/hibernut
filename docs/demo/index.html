@@ -2040,9 +2040,9 @@ function overview() {
   const input = h("input", { type: "text", class: "hero-input", id: "hero-q", "aria-label": L("搜索历史对话", "Search past conversations"), placeholder: L("搜以前的报错、配置、命令…", "Search an old bug, setting, or command…"),
     onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) find(input.value); } });
   const msgs = sum(SESSIONS, (s) => s.msgs.length);
-  const memory = h("section", { class: "card hero-card" },
+  const search = h("section", { class: "card hero-card" },
     h("div", { class: "hero-top" },
-      h("div", { class: "card-head-row" }, h("span", { class: "card-title" }, L("会话记忆", "Session memory")), h("span", { class: "quiet-tag" }, L("全文 + 语义", "Full-text + semantic"))),
+      h("div", { class: "card-head-row" }, h("span", { class: "card-title" }, L("搜索", "Search")), h("span", { class: "quiet-tag" }, L("全文 + 语义", "Full-text + semantic"))),
       h("div", { class: "hero-num-row" }, h("span", { class: "hero-num" }, SESSIONS.length), h("span", { class: "hero-unit" }, L("个可搜索的会话", "searchable sessions"))),
       h("span", { class: "hero-desc" }, L(`${msgs} 条消息。Claude Code、Codex、Antigravity 一起搜，活跃和已归档的都在内`, `${msgs} messages. Claude Code, Codex and Antigravity together, active and archived`))),
     h("div", { class: "hero-search-row" }, h("div", { class: "search-field" }, h("span", { class: "lead-ic" }, IC.search()), input, h("span", { class: "trail-slot" }, h("kbd", { class: "kbd" }, "⌘K"))), btn("ghost", L("查找", "Find"), () => find(input.value))));
@@ -2056,7 +2056,7 @@ function overview() {
         L(`${n(r.total.calls)} 次模型请求 · 缓存命中率 ${hitRate(r.total)}`, `${plural(r.total.calls, "request")} · ${hitRate(r.total)} cache hit rate`))),
     h("div", { class: "hero-btns" }, btn("", [IC.card(), L("生成分享卡", "Share card")], () => openShare({ range: "30d", agent: "", project: "" }), { id: "hero-share" }), btn("ghost", L("查看用量", "View usage"), () => go("usage"))));
 
-  return [archiveCard, runCard(), h("div", { class: "hero-grid" }, memory, usage),
+  return [archiveCard, runCard(), h("div", { class: "hero-grid" }, search, usage),
     h("span", { class: "section-head" }, L("工具", "Tools")),
     h("section", { class: "card" }, Object.keys(AG).map((k) => {
       const mine = SESSIONS.filter((s) => s.agent === k);

@@ -11,13 +11,13 @@ const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
 const PAGES = new Set(["home", "find", "usage", "settings"]);
 function normPage(raw) {
   const p = String(raw || "").replace(/^#/, "");
-  if (p === "memory" || p === "sessions") return "find";
+  if (p === "sessions") return "find";
   return PAGES.has(p) ? p : "home";
 }
 function hashPage() {
   const raw = location.hash.slice(1);
   const p = normPage(raw);
-  if (raw === "memory" || raw === "sessions") {
+  if (raw === "sessions") {
     history.replaceState(null, "", "#find");
   }
   return p;
@@ -66,8 +66,8 @@ const S = {
     ctxOpen: {}, // what is unfolded on the result cards
     asked: "", // the query `res` is for, or will be
   },
-  mem: {
-    status: null, // see fetchMemory()
+  semantic: {
+    status: null, // see fetchSemantic()
     seen: null,
   },
   projects: [],
@@ -763,11 +763,11 @@ async function pollJob(onDone) {
     }
     if (S.page === "home" || S.page === "settings") {
       paintArchiveRun();
-      if (typeof j.kind === "string" && j.kind.startsWith("memory-")) {
-        await loadMemoryStatus();
+      if (typeof j.kind === "string" && j.kind.startsWith("semantic-")) {
+        await loadSemantic();
       }
     }
-    if (S.page === "find") loadMemoryStatus();
+    if (S.page === "find") loadSemantic();
     await new Promise((r) => setTimeout(r, 550));
   }
   if (pollJob.on === me) pollJob.on = null;
@@ -1029,46 +1029,46 @@ function passphraseDialog({ code, place, change, send }) {
 
 // ------------------------------------------------------------------ What can be searched
 // Every number about indexing, on any page, comes from the `coverage` the server
-// sent last (S.mem.status), and every page says it with the words of memParts().
+// sent last (S.semantic.status), and every page says it with the words of semanticParts().
 
 /** Ask how much is searchable. Answers may overtake each other: an older one never replaces a newer one. */
-async function fetchMemory() {
-  const seq = (fetchMemory.seq = (fetchMemory.seq || 0) + 1);
-  const st = await api("/api/memory/status");
-  if (seq > (fetchMemory.shown || 0)) {
-    fetchMemory.shown = seq;
-    const lacked = S.mem.status && (S.mem.status.unembedded_sessions > 0 || !S.mem.status.model_ready);
-    S.mem.status = st;
+async function fetchSemantic() {
+  const seq = (fetchSemantic.seq = (fetchSemantic.seq || 0) + 1);
+  const st = await api("/api/semantic/status");
+  if (seq > (fetchSemantic.shown || 0)) {
+    fetchSemantic.shown = seq;
+    const lacked = S.semantic.status && (S.semantic.status.unembedded_sessions > 0 || !S.semantic.status.model_ready);
+    S.semantic.status = st;
     coverageChanged(st.coverage);
     // What was found by text alone may be found by meaning now.
     const r = S.find.res;
     if (lacked && st.model_ready && !st.unembedded_sessions && S.page === "find" && S.find.q.trim() && r
       && (r.mode !== "hybrid" || r.searched_embedded_sessions < r.searched_sessions)) runRecall();
   }
-  return S.mem.status;
+  return S.semantic.status;
 }
 
 /** What was worked out from a library that wasn't completely read yet is asked for again once it is. */
 function coverageChanged(c) {
   const now = c.complete ? `${c.discovered_sessions}/${c.fts_indexed_sessions}` : "";
-  const before = S.mem.seen;
-  S.mem.seen = now;
+  const before = S.semantic.seen;
+  S.semantic.seen = now;
   if (!now || now === before) return;
   if (before !== null) loadProjects();
   if (S.page === "find" && S.find.q.trim() && S.find.res && !S.find.res.coverage.complete) runRecall();
 }
 
 /** One of: empty, download, text-running, text-paused, text-waiting, no-model, vectors-running, vectors-paused, vectors-waiting, done. */
-function memView() {
-  const st = S.mem.status;
+function semanticView() {
+  const st = S.semantic.status;
   if (!st) return null;
   const c = st.coverage;
   const j = S.job;
-  const mine = Boolean(j && String(j.kind || "").startsWith("memory-"));
+  const mine = Boolean(j && String(j.kind || "").startsWith("semantic-"));
   const jobOn = mine && j.running;
   const working = jobOn || st.backfill_running;
   const how = st.paused && !jobOn ? "paused" : working ? "running" : "waiting";
-  const downloading = jobOn && j.kind === "memory-enable" && !st.model_ready;
+  const downloading = jobOn && j.kind === "semantic-enable" && !st.model_ready;
   const kind = downloading
     ? "download"
     : c.discovered_sessions === 0
@@ -1097,13 +1097,13 @@ function memView() {
     goal: downloading && j.stage === "download" ? j.total || 0 : 0,
     // The last thing tried didn't work, and there still is something to do.
     failed: mine && !j.running && j.error && kind !== "done" ? j.error : "",
-    failedDownload: mine && !j.running && j.kind === "memory-enable" && !st.model_ready,
+    failedDownload: mine && !j.running && j.kind === "semantic-enable" && !st.model_ready,
   };
 }
 
 
 /** The state in words: {text, note, warn, pct (null: no telling how far), button: [label, action]}. */
-function memParts(v) {
+function semanticParts(v) {
   const of = `${n(v.searchable)} / ${n(v.total)}`;
   const all = v.searchable === v.total;
   // In passages: a session may have thousands of them, and would seem stuck.
@@ -1111,7 +1111,7 @@ function memParts(v) {
   const byText = L(`${n(v.embedded)} / ${n(v.total)} 个会话已支持语义搜索，其余目前按全文搜索`, `Semantic search covers ${n(v.embedded)} of ${enPl(v.total, "session")} so far. The rest are searched by full text`);
   const p = {};
   const pct = (a, b) => (b > 0 ? Math.min(100, (a / b) * 100) : null);
-  const resume = [L("继续", "Resume"), resumeMemory];
+  const resume = [L("继续", "Resume"), resumeIndexing];
   if (v.kind === "empty") {
     p.text = L("还没有会话。用过 Claude Code、Codex 或 Antigravity 后，这里就能搜索。", "No sessions yet. Use Claude Code, Codex or Antigravity, then search here.");
   } else if (v.kind === "download") {
@@ -1128,7 +1128,7 @@ function memParts(v) {
     p.button = resume;
   } else if (v.kind === "text-waiting") {
     p.text = L(`${of} 个会话可以搜索，还有 ${n(v.pending)} 个没读取`, `${of} sessions can be searched, ${n(v.pending)} not read yet`);
-    p.button = [L("立即读取", "Read them now"), startMemoryBackfill];
+    p.button = [L("立即读取", "Read them now"), startBackfill];
   } else if (v.kind === "no-model") {
     p.text = all
       ? L(`${n(v.total)} 个会话都可以全文搜索`, `Full-text search covers ${v.total === 1 ? "your session" : `all ${n(v.total)} sessions`}`)
@@ -1137,7 +1137,7 @@ function memParts(v) {
       "启用语义搜索后，换个说法或中英文混着问也能找到。模型只下载一次，连不上 Hugging Face 时自动改用镜像 hf-mirror.com，之后搜索无需联网。",
       "Semantic search also finds things you describe in other words or another language. The model is downloaded once, from Hugging Face or its mirror hf-mirror.com. After that, searching works offline.",
     );
-    p.button = [enableLabel(v), enableMemoryModel];
+    p.button = [enableLabel(v), enableSemantic];
   } else if (v.kind === "vectors-running") {
     p.text = L(`正在建立语义索引，已完成 ${vec} 段内容`, `Building the semantic index: ${vec} passages done`);
     p.note = byText + L("。", ".");
@@ -1149,7 +1149,7 @@ function memParts(v) {
   } else if (v.kind === "vectors-waiting") {
     p.text = L(`语义索引已完成 ${vec} 段内容`, `The semantic index covers ${vec} passages`);
     p.note = byText + L("，稍后会自动补上。", " and will be added later.");
-    p.button = [L("现在补上", "Add them now"), startMemoryBackfill];
+    p.button = [L("现在补上", "Add them now"), startBackfill];
   } else {
     p.text = all
       ? L(`${n(v.total)} 个会话都可以全文搜索和语义搜索`, `Full-text and semantic search cover ${v.total === 1 ? "your session" : `all ${n(v.total)} sessions`}`)
@@ -1171,12 +1171,12 @@ function memParts(v) {
 
 const enableLabel = (v) => (v.modelSize ? L(`下载约 ${v.modelSize} 并启用`, `Download ~${v.modelSize} & enable`) : L("下载并启用", "Download & enable"));
 
-function memProgress(p) {
+function semanticProgress(p) {
   if (p.pct === undefined) return null;
   const known = p.pct !== null;
   return h("div", {
     class: "bar" + (known ? "" : " indet"),
-    "data-bar": "mem",
+    "data-bar": "semantic",
     role: "progressbar",
     "aria-label": p.text,
     "aria-valuemin": known ? "0" : null,
@@ -1185,32 +1185,32 @@ function memProgress(p) {
   }, h("span", { style: known ? `width:${Math.max(2, p.pct)}%` : "" }));
 }
 
-const memButton = (p, cls) => (p.button ? h("button", { type: "button", class: cls, "data-f": "mem-act", onclick: () => { const { button } = memParts(memView()); if (button) memAct(button[1]); } }, p.button[0]) : null);
+const semanticButton = (p, cls) => (p.button ? h("button", { type: "button", class: cls, "data-f": "semantic-act", onclick: () => { const { button } = semanticParts(semanticView()); if (button) semanticAct(button[1]); } }, p.button[0]) : null);
 
 /** A double click asks once. Not by disabling the button: it would lose the focus. */
-async function memAct(f) {
-  if (memAct.busy) return;
-  memAct.busy = true;
-  try { await f(); } finally { memAct.busy = false; }
+async function semanticAct(f) {
+  if (semanticAct.busy) return;
+  semanticAct.busy = true;
+  try { await f(); } finally { semanticAct.busy = false; }
 }
 
 /** The same block on Overview and Find. */
-function memBlock(p) {
+function semanticBlock(p) {
   return [
-    h("div", { class: "mem-status-row" },
-      h("span", { class: "mem-status-stats" }, p.text),
-      memButton(p, "btn ghost sm")),
-    memProgress(p),
-    p.note ? h("p", { class: "mem-note" }, p.note) : null,
-    p.warn ? h("p", { class: "mem-note" + (p.bad ? " bad" : "") }, p.warn) : null,
+    h("div", { class: "semantic-status-row" },
+      h("span", { class: "semantic-status-stats" }, p.text),
+      semanticButton(p, "btn ghost sm")),
+    semanticProgress(p),
+    p.note ? h("p", { class: "recall-note" }, p.note) : null,
+    p.warn ? h("p", { class: "recall-note" + (p.bad ? " bad" : "") }, p.warn) : null,
   ];
 }
 
 /** Bring what the page shows about indexing up to date, and nothing else of it: typing goes on undisturbed. */
-function paintMem() {
-  const v = memView();
+function paintSemantic() {
+  const v = semanticView();
   const sig = JSON.stringify([S.lang, v, Boolean(S.find.q.trim())]);
-  for (const [id, make] of [["mem-status-host", findMemory], ["hero-mem-live", heroMemory], ["settings-search", searchRows]]) {
+  for (const [id, make] of [["semantic-status-host", findSemantic], ["hero-semantic", heroSemantic], ["settings-search", searchRows]]) {
     const host = $(id);
     if (!host || host.dataset.sig === sig) continue;
     const f = host.contains(document.activeElement) ? document.activeElement.dataset.f : null;
@@ -1302,7 +1302,7 @@ function paintRun() {
   const scanning = L("扫描会话", "Scanning sessions");
   if (j && j.running) {
     if (j.kind === "update") return setRun("orange", L("正在下载更新", "Downloading update"), percent(j));
-    if (j.stage === "download" || j.stage === "model" || (j.kind === "memory-enable" && !(S.mem.status && S.mem.status.model_ready) && j.stage !== "embed")) {
+    if (j.stage === "download" || j.stage === "model" || (j.kind === "semantic-enable" && !(S.semantic.status && S.semantic.status.model_ready) && j.stage !== "embed")) {
       return setRun("orange", L("正在下载语义模型", "Downloading model"), j.total > 10000 ? percent(j) : "");
     }
     const names = {
@@ -1321,16 +1321,15 @@ function paintRun() {
       delete: L("正在删除", "Deleting"),
       embed: indexing,
       index: reading,
-      "memory-enable": indexing,
-      "memory-backfill": reading,
-      "memory-rebuild": L("重建索引", "Rebuilding index"),
-      memory: reading,
+      "semantic-enable": indexing,
+      "semantic-backfill": reading,
+      "semantic-rebuild": L("重建索引", "Rebuilding index"),
       backfill: reading,
     };
     return setRun("orange", (["delete", "restore", "wake"].includes(j.kind) ? names[j.kind] : names[j.stage] || names[j.kind]) || L("正在处理", "Working"), of(j));
   }
   if (o && o.scanning && o.scanning.running) return setRun("orange", o.scanning.stage === "usage" ? counting : scanning, of(o.scanning));
-  const v = memView();
+  const v = semanticView();
   if (v && /-running$/.test(v.kind)) {
     return v.kind === "text-running"
       ? setRun("orange", reading, `${n(v.searchable)} / ${n(v.total)}`)
@@ -2303,10 +2302,10 @@ function jumpToFindWithQuery(raw) {
 }
 
 /** On Overview, only while indexing is going on or didn't work. */
-function heroMemory() {
-  const v = memView();
+function heroSemantic() {
+  const v = semanticView();
   if (!v || v.kind === "empty" || v.kind === "no-model" || (v.kind === "done" && !v.unreadable)) return [];
-  return [h("div", { class: "card mem-status" }, memBlock(memParts(v)))];
+  return [h("div", { class: "card semantic-status" }, semanticBlock(semanticParts(v)))];
 }
 
 /** Empties a search field from inside it; Esc does the same. */
@@ -2323,7 +2322,7 @@ const clearOnEsc = (inp, clear) => inp.addEventListener("keydown", (e) => {
 function heroSearchInput() {
   const clear = () => { const inp = heroSearchInput.el; S.heroQ = inp.value = ""; heroSearchInput.wrap.classList.remove("has-val"); inp.focus({ preventScroll: true }); };
   if (!heroSearchInput.el || heroSearchInput.lang !== S.lang) {
-    const inp = h("input", { type: "search", id: "hero-mem-q", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
+    const inp = h("input", { type: "search", id: "hero-q", autocomplete: "off", spellcheck: "false", enterkeyhint: "search" });
     const wrap = h("div", { class: "search-field" });
     const keep = () => { S.heroQ = inp.value; wrap.classList.toggle("has-val", Boolean(inp.value.trim())); };
     inp.addEventListener("input", keep);
@@ -2421,7 +2420,7 @@ function home() {
   if (isOnboardingNeeded(o)) return [requestsBanner(), rebuiltNotice(o), onboardingPage(o)];
 
   // Its state is next to it, not in it: typing goes on while that changes.
-  out.push(h("section", { class: "home-search", id: "hero-memory" }, heroSearchInput(), h("div", { id: "hero-mem-live" }, heroMemory())));
+  out.push(h("section", { class: "home-search", id: "hero-search" }, heroSearchInput(), h("div", { id: "hero-semantic" }, heroSemantic())));
   out.push(archiveRunHost());
   out.push(butlerReportCard(o));
   out.push(heroLedgerCard(o));
@@ -2681,21 +2680,21 @@ async function loadRows() {
 }
 
 /** A failure to ask leaves the last answer on screen; the footer says when hibernut can't be reached at all. */
-async function loadMemoryStatus() {
-  try { await fetchMemory(); } catch { return; }
+async function loadSemantic() {
+  try { await fetchSemantic(); } catch { return; }
   paintRun();
-  paintMem();
+  paintSemantic();
 }
 
 /** Vectors may take hours, and change nothing but their own numbers: ask only for those, also while a job holds them up. */
 function followVectors() {
-  const kind = () => (memView() || {}).kind || "";
+  const kind = () => (semanticView() || {}).kind || "";
   const text = () => kind().startsWith("text-");
   if (followVectors.timer || !(/^vectors-(running|waiting)$/.test(kind()) || (text() && working()))) return;
   followVectors.timer = setTimeout(async () => {
     // A job for the index is followed by pollJob.
-    const mine = working() && String((S.job || {}).kind || "").startsWith("memory-");
-    if (document.visibilityState === "visible" && !mine) await loadMemoryStatus();
+    const mine = working() && String((S.job || {}).kind || "").startsWith("semantic-");
+    if (document.visibilityState === "visible" && !mine) await loadSemantic();
     followVectors.timer = null;
     if (text() && !working()) refresh(true);
     else followVectors();
@@ -2743,13 +2742,13 @@ async function runRecall(more) {
   if (f.state === "on_hand" || f.state === "put_away") p.set("state", f.state);
 
   try {
-    const res = await api("/api/memory/recall?" + p);
+    const res = await api("/api/recall?" + p);
     if (seq !== runRecall.seq) return;
     f.res = res;
     f.resFor = key;
     f.error = "";
     // The library moved on since the page last asked.
-    if (S.mem.status && JSON.stringify(res.coverage) !== JSON.stringify(S.mem.status.coverage)) loadMemoryStatus();
+    if (S.semantic.status && JSON.stringify(res.coverage) !== JSON.stringify(S.semantic.status.coverage)) loadSemantic();
   } catch (e) {
     if (seq !== runRecall.seq) return;
     f.error = e.message;
@@ -2761,40 +2760,40 @@ async function runRecall(more) {
   }
 }
 
-function enableMemoryModel() {
-  return runJob("/api/memory/enable", {}, (j) => {
+function enableSemantic() {
+  return runJob("/api/semantic/enable", {}, (j) => {
     const err = jobError(j);
     if (err) {
-      toast(j.stage && j.stage !== "download" ? L("语义模型已下载，但建立索引失败", "The semantic model is downloaded, but indexing didn’t finish") : L("下载语义模型失败", "Couldn’t download the semantic model"), "err", "memory");
+      toast(j.stage && j.stage !== "download" ? L("语义模型已下载，但建立索引失败", "The semantic model is downloaded, but indexing didn’t finish") : L("下载语义模型失败", "Couldn’t download the semantic model"), "err", "semantic");
       return;
     }
     indexingDone(j.result && j.result.backfill, L("语义搜索已启用", "Semantic search is on"));
-  }, { failed: L("下载语义模型失败：", "Couldn’t download the semantic model: "), about: "memory" });
+  }, { failed: L("下载语义模型失败：", "Couldn’t download the semantic model: "), about: "semantic" });
 }
 
-function startMemoryBackfill() {
+function startBackfill() {
   const failed = L("建立索引失败：", "Couldn’t finish indexing: ");
-  return runJob("/api/memory/backfill", {}, (j) => {
+  return runJob("/api/semantic/backfill", {}, (j) => {
     const err = jobError(j);
-    if (err) { toast(failed + (err.msg || ""), "err", "memory"); return; }
+    if (err) { toast(failed + (err.msg || ""), "err", "semantic"); return; }
     indexingDone(j.result, L("索引已是最新", "The index is up to date"));
-  }, { failed, about: "memory" });
+  }, { failed, about: "semantic" });
 }
 
 /** What an indexing job really got done. */
 function indexingDone(r, ok) {
-  if (r && r.paused) toast(L("hibernut 已暂停，索引没有继续。点「继续」可以取消暂停。", "hibernut is paused, so indexing stopped. Press Resume to go on."), "info", "memory");
+  if (r && r.paused) toast(L("hibernut 已暂停，索引没有继续。点「继续」可以取消暂停。", "hibernut is paused, so indexing stopped. Press Resume to go on."), "info", "semantic");
   else {
     const failed = r && r.failed ? r.failed.length : 0;
     const but = failed ? L(`，但有 ${n(failed)} 个会话处理失败`, `, but ${enPl(failed, "session")} couldn’t be processed`) : "";
     const more = r && r.remaining_sessions > 0 ? L("。语义索引会在后台继续建立", ". The semantic index is being built in the background") : "";
-    toast((more ? L("会话已读取", "Sessions are read") : ok) + but + more, failed ? "info" : "ok", "memory");
+    toast((more ? L("会话已读取", "Sessions are read") : ok) + but + more, failed ? "info" : "ok", "semantic");
   }
   if (S.find.q.trim()) runRecall();
 }
 
 /** Indexing can be paused by itself or together with everything else. */
-async function resumeMemory() {
+async function resumeIndexing() {
   const everything = Boolean(S.ov && S.ov.paused);
   if (everything) {
     const yes = await ask({
@@ -2807,22 +2806,22 @@ async function resumeMemory() {
   }
   try {
     if (everything) await api("/api/settings", { body: { key: "paused", value: false } });
-    await api("/api/memory/pause", { body: { paused: false } });
+    await api("/api/semantic/pause", { body: { paused: false } });
   } catch (e) {
-    toast(L("继续运行失败：", "Couldn’t resume: ") + e.message, "err", "memory");
+    toast(L("继续运行失败：", "Couldn’t resume: ") + e.message, "err", "semantic");
     return;
   }
-  await startMemoryBackfill();
+  await startBackfill();
 }
 
 /** On Find, only while there is something to say. */
-function findMemory() {
-  const v = memView();
+function findSemantic() {
+  const v = semanticView();
   if (!v || v.kind === "empty" || (v.kind === "done" && !v.unreadable)) return [];
-  const p = memParts(v);
+  const p = semanticParts(v);
   // With results below, they matter more than what could be had in addition.
   if (v.kind === "no-model" && S.find.q.trim()) p.note = "";
-  return [h("section", { class: "card mem-status", "aria-label": L("搜索范围", "What can be searched") }, memBlock(p))];
+  return [h("section", { class: "card semantic-status", "aria-label": L("搜索范围", "What can be searched") }, semanticBlock(p))];
 }
 
 /** The project folder of a session is gone: ask for the present one. dir, problem: what was tried before. */
@@ -3420,7 +3419,7 @@ function messageText(first, last) {
 // those it only has in another form or as part of a longer word, `match.forms`
 // how it writes them then (`shrank` for `shrink`, `備份` for `备份`).
 
-/** `image`, `images` and `imaging` come to the same (memory.rs knows more of them: see `match.forms`). */
+/** `image`, `images` and `imaging` come to the same (recall.rs knows more of them: see `match.forms`). */
 function wordStem(w) {
   if (w.length < 4 || !/^[a-z]+$/.test(w)) return w;
   const cut = (end, min) => (w.endsWith(end) && w.length - end.length >= min ? w.slice(0, -end.length) : "");
@@ -3563,8 +3562,8 @@ function oneLine(text, find, tool) {
 }
 
 const segBody = (seg, find, text) => markIn(seg.tool
-  ? h("div", { class: "mem-rich msg-body" }, h("pre", {}, text ?? toolLine(seg.text)))
-  : h("div", { class: "mem-rich msg-body" }, richText(text ?? seg.text)), find);
+  ? h("div", { class: "recall-rich msg-body" }, h("pre", {}, text ?? toolLine(seg.text)))
+  : h("div", { class: "recall-rich msg-body" }, richText(text ?? seg.text)), find);
 
 /** A line that opens and closes what is below it. */
 function foldLine(id, open, ...kids) {
@@ -3675,7 +3674,7 @@ const hitNote = {
 };
 
 /** One session: its best match, and below it where else the words are. alike: the page says already that nothing has them. */
-function memoryHitCard(group, idx, alike) {
+function hitCard(group, idx, alike) {
   const hit = group[0];
   const more = group.slice(1);
   const agentKey = AG[hit.agent] ? hit.agent : "claude";
@@ -3699,17 +3698,17 @@ function memoryHitCard(group, idx, alike) {
   const show = () => openAt(hit, hit.segments.find((s) => s.message_index === hit.message_index), hit.message_index);
   const fold = (id, on, text) => h("button", { type: "button", class: "btn quiet sm muted", "aria-expanded": String(on), "data-f": id, onclick: () => foldHit(id, on) }, text);
 
-  return h("article", { class: "card mem-hit", "data-key": hit.key, "aria-labelledby": `hit-${idx}` },
-    h("div", { class: "mem-hit-head" },
+  return h("article", { class: "card recall-hit", "data-key": hit.key, "aria-labelledby": `hit-${idx}` },
+    h("div", { class: "recall-hit-head" },
       brandMark(agentKey, true, true),
       h("div", { class: "grow" },
-        h("div", { class: "mem-hit-title-row" },
+        h("div", { class: "recall-hit-title-row" },
           markIn(h("button", { type: "button", class: "t", id: `hit-${idx}`, "data-f": `title:${hitKey}`, "data-tip": L(`会话 ${hit.short_id || shortId(hit.session_id)}`, `Session ${hit.short_id || shortId(hit.session_id)}`), onclick: show }, h("span", { class: "clamp" }, title)), find),
           archivedPill(hit.state, hit)),
-        h("div", { class: "mem-prov" },
+        h("div", { class: "recall-prov" },
           hit.project ? projectLink(hit.project, "", projLabel(hit.project)) : L("无项目", "no project"),
           hit.ts ? [" · ", h("span", { "data-tip": fullTime(hit.ts) }, ago(hit.ts))] : null)),
-      h("div", { class: "mem-hit-acts" },
+      h("div", { class: "recall-hit-acts" },
         isPutAway(hit.state, hit)
           ? jobButton(hit.key, "restore", "ghost sm", `act:${hitKey}`, L("恢复", "Restore"), () => wakeSession(hit))
           : hit.resume && !wokenTells(hit.key)
@@ -3718,8 +3717,8 @@ function memoryHitCard(group, idx, alike) {
         h("button", { type: "button", class: "btn ghost sm", "data-f": `open:${hitKey}`, onclick: show }, L("查看对话", "Open conversation")))),
     // Right below the button, however much was found.
     wokenAt(hit.key) ? wakeBannerCard(true) : null,
-    h("div", { class: "mem-hit-body" },
-      hitNote[reason] && !alike ? h("p", { class: "mem-note" }, hitNote[reason]()) : null,
+    h("div", { class: "recall-hit-body" },
+      hitNote[reason] && !alike ? h("p", { class: "recall-note" }, hitNote[reason]()) : null,
       open
         ? [
             hit.before.map((nb, i) => neighborRow(nb, "before", `${hitKey}:b${i}`, find, full)),
@@ -3791,7 +3790,7 @@ function paintFindResults(hostEl) {
   const shown = found.some((x) => x.matches("#wake-banner") || x.querySelector("#wake-banner"));
   // What it belongs to isn't in the list.
   host.replaceChildren(...(shown ? [] : [wakeBannerCard()].filter(Boolean)), ...found);
-  paintMem();
+  paintSemantic();
   host.setAttribute("aria-busy", String(Boolean(S.find.q.trim() && S.find.loading && S.find.slow)));
   const again = f
     ? [...host.querySelectorAll("[data-f]")].find((x) => x.dataset.f === f)
@@ -3804,7 +3803,7 @@ function paintFindResults(hostEl) {
 }
 
 /** What the arrow keys go to on Find, from top to bottom. */
-const findStops = () => [...($("find-results") || $("main")).querySelectorAll('#rows > .row, .mem-hit-title-row button.t, .msg-line[data-f^="hit:"], [data-f=more]')];
+const findStops = () => [...($("find-results") || $("main")).querySelectorAll('#rows > .row, .recall-hit-title-row button.t, .msg-line[data-f^="hit:"], [data-f=more]')];
 
 /** ↑ and ↓ between the search field and what is below it. Fields and lists to choose from keep them. */
 function findArrow(e) {
@@ -3825,7 +3824,7 @@ function findArrow(e) {
   all[to].focus({ preventScroll: true });
   if (!to) $("pane").scrollTop = 0;
   // As much of the result as there is room for, and its title in any case.
-  (all[to].closest(".mem-hit") || all[to]).scrollIntoView({ block: "nearest" });
+  (all[to].closest(".recall-hit") || all[to]).scrollIntoView({ block: "nearest" });
   all[to].scrollIntoView({ block: "nearest" });
 }
 
@@ -3865,7 +3864,7 @@ function recallResults() {
   if (!res || (!current && !res.hits.length)) return [h("section", { class: "card" }, waiting(L("正在搜索…", "Searching…"), slow ? 0 : 180))];
   const c = res.coverage;
   const filtered = current && filterWords().length > 0;
-  const paused = Boolean(S.mem.status && S.mem.status.paused);
+  const paused = Boolean(S.semantic.status && S.semantic.status.paused);
   // Said wherever there may be more than is shown.
   const missing = c.complete ? "" : paused
     ? L(`还有 ${n(c.pending_sessions)} 个会话没读取（索引已暂停），结果可能不全。`, `${enPl(c.pending_sessions, "session")} not read yet (indexing is paused), so there may be more.`)
@@ -3891,14 +3890,14 @@ function recallResults() {
   const searching = L("正在搜索…", "Searching…");
   return [
     alike
-      ? h("div", { class: "mem-none" },
+      ? h("div", { class: "recall-none" },
           h("p", { class: "h selectable" }, noExactText(res.query), slow ? spin() : null),
           h("p", {}, stale ? searching : [
             L("以下会话意思相近，可能并不相关。", "These sessions are close in meaning and may be unrelated."),
             missing,
             filtered ? filterText() : null,
           ].filter(Boolean).join(L("", " "))))
-      : h("div", { class: "mem-meta-bar" },
+      : h("div", { class: "recall-meta-bar" },
           h("span", {}, stale ? searching : [
             foundText(res.hits, f.limit),
             res.mode === "hybrid" ? null : L("仅全文搜索", "Full-text only"),
@@ -3906,9 +3905,9 @@ function recallResults() {
             filtered ? filterText() : null,
           ].filter(Boolean).join(" · ")),
           slow ? spin() : null,
-          missing && !stale ? h("span", { class: "mem-missing" }, missing) : null),
-    ...[...groups.values()].map((g, idx) => memoryHitCard(g, idx, alike)),
-    more && f.limit < 50 ? h("div", { class: "mem-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", onclick: (e) => { if (!f.loading) goOnAfter(e.currentTarget, () => runRecall(true)); } }, slow && !stale ? spin() : null, L("显示更多", "Show more"))) : null,
+          missing && !stale ? h("span", { class: "recall-missing" }, missing) : null),
+    ...[...groups.values()].map((g, idx) => hitCard(g, idx, alike)),
+    more && f.limit < 50 ? h("div", { class: "recall-more" }, h("button", { type: "button", class: "btn ghost sm", "data-f": "more", onclick: (e) => { if (!f.loading) goOnAfter(e.currentTarget, () => runRecall(true)); } }, slow && !stale ? spin() : null, L("显示更多", "Show more"))) : null,
   ];
 }
 
@@ -4002,8 +4001,8 @@ function findPage() {
   const qWrap = h("div", { class: "search-field" + (f.q.trim() ? " has-val" : "") }, qEl, kbdHint(), fieldClear(clearFind));
 
   const searchBar = h("div", { class: "filters find-bar", id: "find-bar", role: "search" },
-    h("div", { class: "mem-search-row" }, qWrap),
-    h("div", { class: "mem-filter-row" },
+    h("div", { class: "recall-search-row" }, qWrap),
+    h("div", { class: "recall-filter-row" },
       h("div", { class: "seg segs", "data-seg": "find-agent", role: "group", "aria-label": L("按工具筛选", "Filter by tool") },
         agentTabs.map(([id, iconKey, label]) => h("button", {
           type: "button",
@@ -4019,8 +4018,8 @@ function findPage() {
         devSel,
         filterWords().length ? clearFiltersButton("btn quiet sm") : null)));
 
-  const statusHost = h("div", { id: "mem-status-host", style: "display:contents" }, findMemory());
-  const resultsHost = h("div", { id: "find-results", class: "mem-results" });
+  const statusHost = h("div", { id: "semantic-status-host", style: "display:contents" }, findSemantic());
+  const resultsHost = h("div", { id: "find-results", class: "recall-results" });
   paintFindResults(resultsHost);
 
   return [requestsBanner(), searchBar, statusHost, resultsHost];
@@ -5158,12 +5157,12 @@ function advancedRows(c) {
 /** Sentences end with a period here; the same words stand alone elsewhere. */
 const sentence = (t) => (t && !/[。.!?…]$/.test(t) ? t + L("。", ".") : t);
 
-/** The rows of "Search"; painted again by paintMem() while something goes on. */
+/** The rows of "Search"; painted again by paintSemantic() while something goes on. */
 function searchRows() {
-  const v = memView();
+  const v = semanticView();
   if (!v) return [waiting(L("加载中…", "Loading…"))];
-  const p = memParts(v);
-  const st = S.mem.status;
+  const p = semanticParts(v);
+  const st = S.semantic.status;
   // Getting the model has a row of its own.
   const model = v.kind === "download" || v.kind === "no-model";
   const id = String(st.model_id || "");
@@ -5176,19 +5175,19 @@ function searchRows() {
     h("span", { class: "grow" },
       h("span", { class: "t" }, title),
       h("span", { class: "sub wrap" }, sentence(parts.text)),
-      memProgress(parts),
+      semanticProgress(parts),
       parts.note ? h("span", { class: "sub wrap" }, parts.note) : null,
       parts.warn ? h("span", { class: "sub wrap" + (parts.bad ? " bad" : "") }, sentence(parts.warn)) : null),
     right);
   const textOnly = v.kind === "download"
-    ? { text: memParts({ ...v, kind: "no-model" }).text }
+    ? { text: semanticParts({ ...v, kind: "no-model" }).text }
     : { text: p.text, warn: v.failedDownload ? "" : p.warn, bad: p.bad };
   return [
-    stack(L("可以搜索的会话", "What can be searched"), model ? textOnly : p, model ? null : memButton(p, "btn ghost sm")),
+    stack(L("可以搜索的会话", "What can be searched"), model ? textOnly : p, model ? null : semanticButton(p, "btn ghost sm")),
     model
       ? stack(L("语义搜索", "Semantic search"),
           v.kind === "download" ? p : { text: L("还没启用，全文搜索不需要它就能用。", "Not enabled. Full-text search works without it."), note: p.note, warn: v.failedDownload ? p.warn : "", bad: p.bad },
-          memButton(p, "btn ghost sm"))
+          semanticButton(p, "btn ghost sm"))
       : settingsRow(L("语义搜索", "Semantic search"),
           v.modelReady
             ? L(`模型已在这台电脑上（${[name, v.modelSize].filter(Boolean).join("，")}），搜索时不联网。`, `The model is on this computer (${[name, v.modelSize].filter(Boolean).join(", ")}). Searching works offline.`)
@@ -5197,7 +5196,7 @@ function searchRows() {
     settingsRow(
       L("重建搜索索引", "Rebuild the search index"),
       L("重新读取所有会话。会话和备份不受影响，但完成之前会搜不全。", "Reads every conversation again. Sessions and backups stay as they are, but searches are incomplete until it is done."),
-      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.jobOn, onclick: confirmMemoryRebuild }, L("重建…", "Rebuild…")),
+      h("button", { type: "button", class: "btn ghost sm", "data-f": "rebuild", disabled: v.jobOn, onclick: confirmRebuild }, L("重建…", "Rebuild…")),
     ),
   ];
 }
@@ -5216,7 +5215,7 @@ async function loadMcpInfo() {
 
 /** What each MCP tool does, in the order the server lists them. One it doesn't know is shown by name. */
 const MCP_TOOLS = () => ({
-  recall_memory: L("按问题或关键词找出对话片段", "Finds passages by question or keyword"),
+  recall_sessions: L("按问题或关键词找出对话片段", "Finds passages by question or keyword"),
   search_sessions: L("按关键词列出会话", "Lists sessions by keyword"),
   read_session: L("读一个会话的对话", "Reads one conversation"),
   session_stats: L("看会话数量、占用空间和备份情况", "Shows session counts, disk use and backups"),
@@ -5277,7 +5276,7 @@ function mcpCard() {
     ])));
 }
 
-async function confirmMemoryRebuild() {
+async function confirmRebuild() {
   const yes = await ask({
     title: L("重建搜索索引？", "Rebuild the search index?"),
     body: L("所有会话会重新读取一遍，完成之前会搜不全。会话和备份不受影响。", "Every conversation is read again, and searches are incomplete until that is done. Sessions and backups stay as they are."),
@@ -5285,11 +5284,11 @@ async function confirmMemoryRebuild() {
   });
   if (!yes) return;
   const failed = L("重建索引失败：", "Couldn’t rebuild the index: ");
-  runJob("/api/memory/rebuild", {}, (j) => {
+  runJob("/api/semantic/rebuild", {}, (j) => {
     const err = jobError(j);
-    if (err) { toast(failed + (err.msg || ""), "err", "memory"); return; }
+    if (err) { toast(failed + (err.msg || ""), "err", "semantic"); return; }
     indexingDone(j.result, L("搜索索引已重建", "The search index has been rebuilt"));
-  }, { failed, about: "memory" });
+  }, { failed, about: "semantic" });
 }
 
 async function reveal(what) {
@@ -6645,7 +6644,7 @@ function drawShareCard(canvas, report, { theme, scope, named, hidden }) {
 
   // About the whole library, not just what the card counts
   const o = S.ov || {};
-  const cov = o.coverage || (S.mem.status && S.mem.status.coverage);
+  const cov = o.coverage || (S.semantic.status && S.semantic.status.coverage);
   const freed = overviewMetrics(o).freed;
   const foot = [];
   if (cov && cov.discovered_sessions > 0) {
@@ -6894,7 +6893,7 @@ function go(page, patch) {
 }
 
 function openedFind() {
-  loadMemoryStatus();
+  loadSemantic();
   loadProjects();
   if (S.find.q.trim()) runRecall();
   else loadRows();
@@ -6977,10 +6976,10 @@ function placeSegs(root) {
 
 async function loadSettings() {
   try {
-    [S.settings, S.devices, S.mem.status, S.passSet] = await Promise.all([
+    [S.settings, S.devices, S.semantic.status, S.passSet] = await Promise.all([
       api("/api/settings"),
       api("/api/devices"),
-      fetchMemory().catch(() => S.mem.status),
+      fetchSemantic().catch(() => S.semantic.status),
       api("/api/key/passphrase").then((r) => r.set, () => S.passSet),
     ]);
     unsay("load");
@@ -6994,7 +6993,7 @@ async function loadSettings() {
 
 async function refresh(auto) {
   try {
-    [S.ov, S.requests, S.devices, S.settings, S.update, S.mem.status] = await Promise.all([
+    [S.ov, S.requests, S.devices, S.settings, S.update, S.semantic.status] = await Promise.all([
       api("/api/overview"),
       api("/api/requests"),
       api("/api/devices"),
@@ -7002,7 +7001,7 @@ async function refresh(auto) {
         ? api("/api/settings").catch((e) => { if (!S.settings) toast(e.message, "err", "load"); return S.settings; })
         : S.settings,
       api("/api/update").catch(() => S.update),
-      fetchMemory().catch(() => S.mem.status),
+      fetchSemantic().catch(() => S.semantic.status),
     ]);
   } catch (e) {
     if (S.restarting) return waitForRestart();
@@ -7031,7 +7030,7 @@ async function refresh(auto) {
   if (S.ov.lang) S.lang = S.ov.lang;
   if (S.ov.scanning && S.ov.scanning.running && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 1500);
-  } else if (memView() && /^text-(running|waiting)$/.test(memView().kind) && !S.scanTimer) {
+  } else if (semanticView() && /^text-(running|waiting)$/.test(semanticView().kind) && !S.scanTimer) {
     S.scanTimer = setTimeout(() => { S.scanTimer = null; refresh(true); }, 2500);
   }
   followVectors();
@@ -7048,7 +7047,7 @@ async function refresh(auto) {
   if (S.page === "find") {
     paintChrome();
     paintRun();
-    paintMem();
+    paintSemantic();
     if (!S.find.q.trim()) await loadRows();
     else if (!auto) paint();
     return;
@@ -7067,7 +7066,7 @@ async function refresh(auto) {
   if (auto && S.page === "home" && document.activeElement && document.activeElement.tagName === "INPUT" && document.activeElement.type !== "radio") {
     paintChrome();
     paintRun();
-    paintMem();
+    paintSemantic();
     return;
   }
   paint();
@@ -7257,7 +7256,7 @@ function showTip() {
   const r = t.getBoundingClientRect();
   const w = node.offsetWidth;
   const ht = node.offsetHeight;
-  const inRow = !!t.closest(".row, .mem-hit-title-row");
+  const inRow = !!t.closest(".row, .recall-hit-title-row");
   // Beside the sidebar, not on the next page's button.
   const beside = !!t.closest(".nav") && innerWidth > 720;
   let x = beside ? r.right + 8 : inRow ? r.left - 4 : r.left + r.width / 2 - w / 2;
@@ -7333,8 +7332,8 @@ document.addEventListener("scroll", () => { if (tip.el || !tip.focus) hideTip();
   }
   const j = await api("/api/job").catch(() => null);
   resumeJob(j);
-  // A memory job that failed before this page was opened: say so and offer it again.
-  if (j && !j.running && j.error && !S.job && String(j.kind).startsWith("memory-")) { S.job = j; paintMem(); }
+  // A semantic search job that failed before this page was opened: say so and offer it again.
+  if (j && !j.running && j.error && !S.job && String(j.kind).startsWith("semantic-")) { S.job = j; paintSemantic(); }
   setInterval(async () => {
     if (working() || document.visibilityState !== "visible") return;
     // The scheduler may have started something by itself.

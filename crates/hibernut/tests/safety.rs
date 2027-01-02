@@ -521,9 +521,9 @@ fn an_empty_conversation_is_not_an_unreadable_one() {
         keys.map(Result::unwrap).collect::<Vec<_>>()
     };
     let key = |n: u32| format!("agy-ide:{}", id(n));
-    let rep = hibernut::memory::read_texts(&mut e, &no_progress).unwrap();
+    let rep = hibernut::recall::read_texts(&mut e, &no_progress).unwrap();
     assert_eq!((rep.failed.len(), unreadable(&e)), (2, vec![key(2), key(3)]));
-    let c = hibernut::memory::engine_coverage(&e).unwrap();
+    let c = hibernut::recall::engine_coverage(&e).unwrap();
     assert_eq!((c.discovered_sessions, c.unreadable_sessions, c.complete), (3, 2, true));
     let said = |e: &Engine, n: u32| e.transcript(&key(n), None).unwrap_err().to_string();
     assert_eq!(said(&e, 1), "There are no messages in this session");
@@ -531,7 +531,7 @@ fn an_empty_conversation_is_not_an_unreadable_one() {
 
     // Their archives are what they were.
     assert_eq!(e.archive(&[key(1), key(2), key(3)], ArchiveMode::Keep, false, &no_progress).unwrap().archived.len(), 3);
-    hibernut::memory::read_texts(&mut e, &no_progress).unwrap();
+    hibernut::recall::read_texts(&mut e, &no_progress).unwrap();
     assert_eq!((said(&e, 1).as_str(), unreadable(&e)), ("There are no messages in this session", vec![key(2), key(3)]));
     assert!(said(&e, 2).contains("is missing") && said(&e, 3).contains("is missing"), "{} {}", said(&e, 2), said(&e, 3));
 }

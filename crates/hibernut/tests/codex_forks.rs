@@ -55,7 +55,7 @@ impl Pc {
     /// The real program; its one JSON value, or its text.
     fn run(&self, args: &[&str]) -> String {
         let mut c = Command::new(env!("CARGO_BIN_EXE_hibernut"));
-        c.args(args).env("HIBERNUT_HOME", self.base.join("home")).env("HIBERNUT_LANG", "en").env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1");
+        c.args(args).env("HIBERNUT_HOME", self.base.join("home")).env("HIBERNUT_LANG", "en").env("HIBERNUT_SEMANTIC_TEST_EMBEDDER", "1");
         c.env("HIBERNUT_MODEL_DIR", self.base.join("models"));
         for (var, dir) in [("CLAUDE", "claude"), ("CODEX", "codex"), ("AGY_CLI", "agy-cli"), ("AGY_IDE", "agy-ide")] {
             c.env(format!("HIBERNUT_{var}_DIR"), self.base.join(dir));

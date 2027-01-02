@@ -60,7 +60,7 @@ impl Pc {
             .env("HIBERNUT_AGY_CLI_DIR", self.base.join("agy-cli"))
             .env("HIBERNUT_AGY_IDE_DIR", self.base.join("agy-ide"))
             .env("HIBERNUT_MODEL_DIR", self.base.join("models"))
-            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "0")
+            .env("HIBERNUT_SEMANTIC_TEST_EMBEDDER", "0")
             .env("HIBERNUT_LANG", "en")
             .env("HIBERNUT_PASSPHRASE", "test passphrase")
             .stdin(Stdio::null());
@@ -341,9 +341,9 @@ fn a_session_made_meanwhile_is_found() {
     pc.session(C, "about an ocelot");
     assert!(ai.ask("search_sessions", json!({"query": "ocelot"})).contains(C));
     pc.session(D, "about a narwhal");
-    assert!(ai.ask("recall_memory", json!({"query": "narwhal"})).contains(D));
+    assert!(ai.ask("recall_sessions", json!({"query": "narwhal"})).contains(D));
     // Still not there: said without the whole of a long question.
-    let none = ai.ask("recall_memory", json!({"query": "zyzzyva ".repeat(3000)}));
+    let none = ai.ask("recall_sessions", json!({"query": "zyzzyva ".repeat(3000)}));
     assert!(none.contains("4/4 sessions indexed") && none.len() < 600, "{none}");
 
     // On the command line too.
@@ -362,11 +362,11 @@ fn mcp_refuses_wrong_arguments() {
     pc.session(A, "alpha");
     let mut ai = pc.chat();
     for (tool, args, says) in [
-        ("recall_memory", json!({"query": "alpha", "agent": ["claude"]}), "agent must be a single string"),
-        ("recall_memory", json!({"query": "alpha", "project": 5}), "project must be"),
-        ("recall_memory", json!({"query": "alpha", "since_days": 0}), "since_days must be 1 or more"),
-        ("recall_memory", json!({"query": ["alpha"]}), "query must be"),
-        ("recall_memory", json!({"question": "alpha"}), "recall_memory has no argument question (it takes: agent, limit"),
+        ("recall_sessions", json!({"query": "alpha", "agent": ["claude"]}), "agent must be a single string"),
+        ("recall_sessions", json!({"query": "alpha", "project": 5}), "project must be"),
+        ("recall_sessions", json!({"query": "alpha", "since_days": 0}), "since_days must be 1 or more"),
+        ("recall_sessions", json!({"query": ["alpha"]}), "query must be"),
+        ("recall_sessions", json!({"question": "alpha"}), "recall_sessions has no argument question (it takes: agent, limit"),
         ("search_sessions", json!({"query": 5}), "query must be"),
         ("search_sessions", json!({"project": ["x"]}), "project must be"),
         ("search_sessions", json!({"since_days": -3}), "since_days must be 1 or more"),
@@ -634,6 +634,6 @@ fn an_ai_tool_is_not_the_user() {
         let (ok, text) = ai(args);
         assert!(!ok && text.contains("turned AI access off") && !text.contains("alpha"), "{args:?}: {text}");
     }
-    assert!(pc.tool("recall_memory", json!({"query": "alpha"})).1.contains("turned AI access off"));
+    assert!(pc.tool("recall_sessions", json!({"query": "alpha"})).1.contains("turned AI access off"));
     assert!(pc.ok(&["recall", "alpha"]).contains("alpha"), "the user still can");
 }

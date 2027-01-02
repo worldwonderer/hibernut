@@ -60,7 +60,7 @@ impl Pc {
             .env("HIBERNUT_AGY_CLI_DIR", self.dir("agy-cli"))
             .env("HIBERNUT_AGY_IDE_DIR", self.dir("agy-ide"))
             .env("HIBERNUT_MODEL_DIR", self.dir("models"))
-            .env("HIBERNUT_MEMORY_TEST_EMBEDDER", "1")
+            .env("HIBERNUT_SEMANTIC_TEST_EMBEDDER", "1")
             .env("HIBERNUT_LANG", "en")
             .env("HIBERNUT_PASSPHRASE", "test passphrase")
             .stdin(Stdio::null());
@@ -803,7 +803,7 @@ fn old_antigravity_conversations_go_and_come_back_whole() {
     assert_eq!(keys(&pc.json(&["sessions", "--archived"]).1["items"]), all);
     cant_be_shown();
     // Not one that is tried again and again to be searched.
-    assert_eq!(hibernut::memory::engine_coverage(&e).unwrap().unreadable_sessions, 0);
+    assert_eq!(hibernut::recall::engine_coverage(&e).unwrap().unreadable_sessions, 0);
 
     for key in &all {
         let r = e.restore(key, &RestoreOpts::default()).unwrap();
@@ -891,8 +891,8 @@ fn a_restore_from_an_unplugged_drive_says_which_one() {
     let shown = pc.run(&["show", A]);
     assert!(!shown.status.success() && String::from_utf8_lossy(&shown.stderr).contains("stored only in the backup location “usb”"));
     std::fs::remove_dir_all(pc.dir("home/data/store/memory")).unwrap();
-    pc.run(&["memory", "rebuild"]);
-    let m = pc.json(&["memory", "status"]).1;
+    pc.run(&["semantic", "rebuild"]);
+    let m = pc.json(&["semantic", "status"]).1;
     assert_eq!(m["coverage"]["unreadable_sessions"], 1, "{m}");
     std::fs::rename(tmp.path().join("drawer"), &usb).unwrap();
     assert!(pc.ok(&["show", A]).contains("alpha question"));

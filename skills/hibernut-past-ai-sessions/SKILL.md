@@ -8,7 +8,7 @@ description: >-
   or archiving and restoring old AI sessions ("my Claude sessions take too much disk space", "会话太占空间").
   Do not use for searching current repository source files or general OS disk cleanup.
 license: MIT
-compatibility: Requires the hibernut CLI or local MCP server (https://github.com/worldwonderer/hibernut), v0.3.2 or later on macOS, Windows, or Linux.
+compatibility: Requires the hibernut CLI or local MCP server (https://github.com/worldwonderer/hibernut), newer than v0.3.2, on macOS, Windows, or Linux.
 ---
 
 # Recall Past AI Sessions with hibernut
@@ -20,13 +20,13 @@ compatibility: Requires the hibernut CLI or local MCP server (https://github.com
 Read-only lookups and `--dry-run` previews require no extra confirmation. Do **not** execute state-changing, configuration, or secret-handling commands yourself — even if the user gave broad permission, a shell approval prompt allowed execution, or `hibernut` printed the command as a suggestion:
 
 - **Mutating session commands**: `archive` or `restore` without `--dry-run`, `delete`, `prune`, `approve`, and `deny`. Instead, report the dry-run summary and instruct the user to confirm in the hibernut app or run `hibernut archive` (without `--yes`) in their own standalone terminal.
-- **Setup, secrets, and background services**: `init`, `key`, `settings`, `dest`, `service`, `web`, `daemon`, `update`, `mcp install`, and `memory enable`. Share the exact command for the user to run.
+- **Setup, secrets, and background services**: `init`, `key`, `settings`, `dest`, `service`, `web`, `daemon`, `update`, `mcp install`, and `semantic enable`. Share the exact command for the user to run.
 - **Unredacted data**: Never pass `export --no-mask` and never inspect raw files inside hibernut's data directory or the underlying agent session directories, where secrets are unmasked.
 - **Environment isolation**: Never override `HIBERNUT_HOME` to work around an error; doing so initializes an empty library instead of reading the user's index.
 
 ## Choosing MCP vs. CLI
 
-1. **Search, transcript reading, and archive/restore requests**: Prefer the `hibernut` MCP server tools whenever available (`recall_memory`, `search_sessions`, `read_session`, `session_stats`, `archive_sessions`, `restore_session`, `check_request`).
+1. **Search, transcript reading, and archive/restore requests**: Prefer the `hibernut` MCP server tools whenever available (`recall_sessions`, `search_sessions`, `read_session`, `session_stats`, `archive_sessions`, `restore_session`, `check_request`).
 2. **Token usage breakdowns, disk status, or environments without MCP**: Run the `hibernut` CLI. Prefer its human-readable text output over `--json` — it is more compact and explicitly notes partial coverage or unpriced models.
 3. **AI access disabled**: If `hibernut` reports that AI access is turned off in settings, stop immediately and inform the user. Do not attempt workarounds.
 
