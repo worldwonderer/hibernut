@@ -4460,7 +4460,7 @@ function archivingRows(c) {
     bad.length ? L(`让${quoted(bad, "and")}能够同步`, `${quoted(bad, "and")} can be synced`) : "",
   ].filter(Boolean);
   const auto = waits.length
-    ? L(`要先${waits.join("、")}，超过 ${oldDays} 天未修改的会话才会自动归档。归档后仍可搜索和恢复。`, `Once ${waits.join(", ").replace(/, (?=[^,]*$)/, waits.length > 2 ? ", and " : " and ")}, sessions not modified for ${oldDays}+ days are archived automatically. You can still search and restore them.`)
+    ? L(`要先${waits.join("、")}，超过 ${oldDays} 天未修改的会话才会自动归档。归档后仍可搜索和恢复。`, `Once ${waits.length > 2 ? `${waits.slice(0, -1).join(", ")}, and ${waits[waits.length - 1]}` : waits.join(" and ")}, sessions not modified for ${oldDays}+ days are archived automatically. You can still search and restore them.`)
     : L(`超过 ${oldDays} 天未修改的会话会自动归档，归档后仍可搜索和恢复。`, `Sessions not modified for ${oldDays}+ days are archived automatically. You can still search and restore them.`);
   return [
     settingsRow(
@@ -4626,7 +4626,7 @@ function advancedRows(c) {
     settingsRow(
       L("历史版本保留多久", "How long versions are kept"),
       L(`每个会话至少保留近 ${n(daily)} 天每天、近 ${n(weekly)} 周每周、近 ${n(monthly)} 个月每月最新的一份。当前的版本始终保留。`,
-        `For each session, at least the newest version of each day for ${enPl(daily, "day")}, of each week for ${enPl(weekly, "week")}, and of each month for ${enPl(monthly, "month")}. The current version always stays.`),
+        `Each session keeps at least the newest version of each day for ${enPl(daily, "day")}, of each week for ${enPl(weekly, "week")}, and of each month for ${enPl(monthly, "month")}. The current version always stays.`),
       settingsPick("retention", "retention", kept, plans.some(([v]) => v === kept) ? plans : [...plans, [kept, L("自定义", "Custom")]]),
     ),
     settingsRow(
