@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 pub type Progress<'a> = &'a (dyn Fn(&str, usize, usize, &str) + Sync);
 
 /// Bump when session parsing changes, so cached titles get refreshed.
-const META_VERSION: &str = "6";
+const META_VERSION: &str = "7";
 
 /// Notes in the index's `kv` about sessions being put away or woken.
 const UNFINISHED: &str = "unfinished:";
@@ -260,7 +260,7 @@ pub struct RestoreReport {
 impl RestoreReport {
     /// `also_restored` in words. None if there are none.
     pub fn also_text(&self) -> Option<String> {
-        let titles: Vec<&str> = self.also_restored.iter().map(|a| a.title.as_str()).collect();
+        let titles: Vec<String> = self.also_restored.iter().map(|a| crate::util::short(&a.title, 60)).collect();
         let titles = titles.join(crate::i18n::s("」「", "”, “"));
         (!titles.is_empty()).then(|| crate::t!("它接着「{titles}」往下聊，所以那个会话也一起恢复。", "It continues from “{titles}”, which is restored along with it."))
     }
@@ -1953,7 +1953,7 @@ impl Engine {
                 let ids = self.short_ids()?;
                 let line = |r: &SessionRow| {
                     let when = chrono::DateTime::from_timestamp_millis(r.mtime).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
-                    format!("{}  {}  {}", ids.of(&r.session_id), when.unwrap_or_default(), crate::redact::one_line(&crate::redact::mask(&r.meta.title), 60))
+                    format!("{}  {}  {}", ids.of(&r.session_id), when.unwrap_or_default(), crate::util::short(&crate::redact::mask(&r.meta.title), 60))
                 };
                 let mut list: Vec<String> = found.iter().take(10).map(line).collect();
                 if found.len() > list.len() {
@@ -3340,7 +3340,7 @@ impl Engine {
         also.reverse();
         for a in &also {
             let done = self.restore_files(&a.key, &RestoreOpts { dry_run, ..Default::default() }).map_err(|e| self.out_of_reach(&a.key, None, e));
-            done.with_context(|| crate::t!("它接着「{}」往下聊，而那个会话没能恢复", "It continues from “{}”, which couldn't be restored", a.title))?;
+            done.with_context(|| crate::t!("它接着「{}」往下聊，而那个会话没能恢复", "It continues from “{}”, which couldn't be restored", crate::util::short(&a.title, 60)))?;
         }
         Ok(also)
     }

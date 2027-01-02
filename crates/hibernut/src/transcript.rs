@@ -436,6 +436,10 @@ fn shell_commands(line: &str) -> Vec<Vec<String>> {
     all
 }
 
+/// A title made from what was said has at most this many characters: enough for
+/// a wide window. Whoever shows it cuts it to the room there is.
+pub const TITLE: usize = 120;
+
 /// A title from the first thing the person actually asked.
 fn title_from_turns(turns: &[Turn]) -> String {
     for t in turns.iter().filter(|t| t.role == Role::User) {
@@ -451,7 +455,7 @@ fn title_from_turns(turns: &[Turn]) -> String {
         if is_weak_title(text) {
             continue;
         }
-        return redact::headline(text, 40);
+        return redact::headline(text, TITLE);
     }
     String::new()
 }

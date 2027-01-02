@@ -235,14 +235,15 @@ async function api(path, opts = {}) {
   return j;
 }
 
+/** The same as `human_bytes` in util.rs. */
 function bytes(v) {
-  const num = Number(v || 0);
-  if (!num || num <= 0) return "0 B";
+  let val = Math.max(0, Number(v) || 0);
   const u = ["B", "KB", "MB", "GB", "TB"];
-  let val = num;
   let i = 0;
-  while (val >= 1000 && i < u.length - 1) { val /= 1000; i++; }
-  return (i === 0 ? Math.round(val) : val.toFixed(val >= 100 ? 0 : 1)) + " " + u[i];
+  // What is rounded up to 1000 is 1 of the next unit.
+  while (Math.round(val) >= 1000 && i < u.length - 1) { val /= 1000; i++; }
+  const tenths = Math.round(val * 10) / 10;
+  return (i > 0 && tenths < 100 ? tenths.toFixed(1) : Math.round(val)) + " " + u[i];
 }
 
 function fmtTok(v) {
@@ -287,27 +288,37 @@ function periodText(p, withYear) {
   const b = localDay(p && p.end_date);
   if (!a || !b) return "";
   const twoYears = a.getFullYear() !== b.getFullYear();
-  const year = withYear || twoYears || b.getFullYear() !== new Date().getFullYear();
-  const day = (d, y) => d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { ...(y ? { year: "numeric" } : {}), month: "short", day: "numeric" });
-  if (p.start_date === p.end_date) return day(b, year);
+  const year = withYear || twoYears || otherYear(b);
+  if (p.start_date === p.end_date) return dayText(b, year);
   // The year stands first in Chinese, last in English.
-  return S.lang === "zh" ? `${day(a, year)} – ${day(b, twoYears)}` : `${day(a, twoYears)} – ${day(b, year)}`;
+  return S.lang === "zh" ? `${dayText(a, year)} – ${dayText(b, twoYears)}` : `${dayText(a, twoYears)} – ${dayText(b, year)}`;
 }
+const otherYear = (d) => d.getFullYear() !== new Date().getFullYear();
+/** "Dec 3" */
+const dayText = (d, year) => d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { ...(year ? { year: "numeric" } : {}), month: "short", day: "numeric" });
+/** How many days on the calendar a time is in the past. Not every day has 24 hours. */
+const daysPast = (d, now = new Date()) => Math.round((new Date(now).setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 864e5);
 
+/** The same as `ago` in util.rs. Later than 30 days it's the date. */
 function ago(ms) {
   if (!ms) return L("从未", "never");
-  const d = (Date.now() - ms) / 1000;
-  if (d < 60) return L("刚刚", "just now");
-  if (d < 3600) return L(`${Math.floor(d / 60)} 分钟前`, `${Math.floor(d / 60)}m ago`);
-  if (d < 86400) return L(`${Math.floor(d / 3600)} 小时前`, `${Math.floor(d / 3600)}h ago`);
-  if (d < 172800) return L("昨天", "yesterday");
-  return L(`${Math.floor(d / 86400)} 天前`, `${Math.floor(d / 86400)}d ago`);
+  const at = new Date(ms);
+  const days = daysPast(at);
+  const min = Math.floor((Date.now() - ms) / 6e4);
+  // Another computer's clock may be a little ahead.
+  if (min < 1 && (days === 0 || min > -10)) return L("刚刚", "just now");
+  if (min >= 1 && min < 60) return L(`${min} 分钟前`, `${min}m ago`);
+  if (days === 0) return L(`${Math.floor(min / 60)} 小时前`, `${Math.floor(min / 60)}h ago`);
+  if (days === 1) return L("昨天", "yesterday");
+  if (days > 1 && days <= 30) return L(`${days} 天前`, `${days}d ago`);
+  return dayText(at, otherYear(at));
 }
 
-function when(ms) {
+/** "12-03 14:05", with the year if it isn't this one. */
+function when(ms, year = otherYear(new Date(ms))) {
   const d = new Date(ms);
   const p = (x) => String(x).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${year ? d.getFullYear() + "-" : ""}${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 function svg(size, kids, vb, sw) {
@@ -1709,16 +1720,13 @@ const schedulerStart = () => [
 // ------------------------------------------------------------- archiving
 /** With the year: these are old. */
 function fullTime(ms) {
-  if (!ms) return "—";
-  return `${new Date(ms).getFullYear()}-${when(ms)}`;
+  return ms ? when(ms, true) : "—";
 }
 /** A time to come: with the day, unless it is today. */
 function clock(ms) {
-  const time = when(ms).slice(6);
-  const on = (d) => when(d).slice(0, 5) === when(ms).slice(0, 5);
-  const now = new Date();
-  if (on(now)) return time;
-  return on(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)) ? L(`明天 ${time}`, `tomorrow ${time}`) : when(ms);
+  const time = when(ms, false).slice(6);
+  const days = -daysPast(ms);
+  return days === 0 ? time : days === 1 ? L(`明天 ${time}`, `tomorrow ${time}`) : when(ms);
 }
 const untitled = () => L("(无标题)", "(untitled)");
 const shortId = (id) => String(id || "").slice(0, 8);
@@ -6040,9 +6048,7 @@ const reqCost = (q) => (q.cost_state === "unpriced"
 function reqTime(ms) {
   const d = new Date(ms);
   const time = d.toLocaleTimeString("en-GB");
-  return d.toDateString() === new Date().toDateString()
-    ? time
-    : `${d.toLocaleDateString(S.lang === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric" })} ${time}`;
+  return daysPast(d) === 0 ? time : `${dayText(d, otherYear(d))} ${time}`;
 }
 
 /** The conversation a request belongs to, at the message it wrote. */

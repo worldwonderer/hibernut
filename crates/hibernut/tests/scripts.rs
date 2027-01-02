@@ -168,6 +168,34 @@ fn folder(p: &Path) -> PathBuf {
     if cfg!(windows) { p.components().collect() } else { p.canonicalize().unwrap() }
 }
 
+/// A title has up to 120 characters, and a Chinese one takes two columns each:
+/// what stands behind it stays in its column, and sentences stay short.
+#[test]
+fn long_titles_leave_the_columns_alone() {
+    use hibernut::util::width;
+    let t = tempfile::tempdir().unwrap();
+    let pc = Pc::new(t.path(), "pc");
+    pc.key_saved();
+    pc.session(A, &"把旧的支付服务换成新的，一个订单都不能丢".repeat(20));
+    pc.session(B, "Fix the cart");
+    let (_, list) = pc.json(&["sessions"]);
+    let title = list["items"].as_array().unwrap().iter().find(|r| r["session_id"] == A).unwrap()["meta"]["title"].as_str().unwrap().to_string();
+    assert_eq!((title.chars().count(), title.ends_with('…')), (121, true), "{title}");
+    // 40 days ago: a date, in English.
+    let day = (chrono::Local::now() - chrono::Duration::days(40)).format("%b %-d").to_string();
+    for (args, n) in [(&["sessions"][..], 2), (&["archive", "--older-than", "1d", "--dry-run"], 2), (&["search", "把旧的支付服务"], 1), (&["search", "cart"], 1)] {
+        let out = pc.ok(args);
+        let at: Vec<usize> = out.lines().filter_map(|l| Some(width(&l[..l.find(&day)?]))).collect();
+        assert!(at.len() == n && at.iter().all(|a| *a == at[0]), "{args:?}\n{out}");
+        // What was found in the text has a line of its own.
+        assert!(out.lines().filter(|l| !l.starts_with("    …")).all(|l| width(l) <= 110), "{args:?}\n{out}");
+    }
+    let (error, text) = pc.tool("search_sessions", json!({"query": "把旧的支付服务"}));
+    assert!(!error && text.contains(&title), "an AI gets the whole title: {text}");
+    let (error, text) = pc.tool("archive_sessions", json!({"ids": [A, B]}));
+    assert!(!error && text.contains("把旧的支付服务") && !text.contains(&title) && width(&text) < 900, "{text}");
+}
+
 #[test]
 fn failures_are_json_too() {
     let t = tempfile::tempdir().unwrap();

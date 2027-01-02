@@ -377,7 +377,7 @@ pub fn describe_with(root: &Root, found: &Found, ctx: &DescribeCtx) -> (Meta, St
         Ok((mut m, t)) => {
             if m.title.trim().is_empty() {
                 m.title_derived = true;
-                m.title = if m.last_reply.is_empty() { fallback() } else { crate::util::one_line(&m.last_reply, 40) };
+                m.title = if m.last_reply.is_empty() { fallback() } else { crate::util::one_line(&m.last_reply, crate::transcript::TITLE) };
             }
             (m, t)
         }
